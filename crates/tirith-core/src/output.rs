@@ -444,8 +444,9 @@ fn human_action_label(action: Action, warn_only: bool) -> &'static str {
 }
 
 /// `TIRITH_HUMAN_LAYOUT=table` asks for a summary table of findings followed by
-/// numbered, wrapped details. Verdicts that carry homoglyph evidence keep the
-/// classic layout, whose byte-level breakdown does not fit a table row.
+/// numbered, wrapped details. The classic layout is kept for verdicts that
+/// carry homoglyph evidence, whose byte-level breakdown does not fit a table
+/// row, and when the window is too narrow for the columns plus readable text.
 fn use_table_layout(verdict: &Verdict) -> bool {
     std::env::var("TIRITH_HUMAN_LAYOUT").is_ok_and(|v| v.eq_ignore_ascii_case("table"))
         && !verdict.findings.iter().any(|f| {
@@ -453,6 +454,33 @@ fn use_table_layout(verdict: &Verdict) -> bool {
                 .iter()
                 .any(|e| matches!(e, Evidence::HomoglyphAnalysis { .. }))
         })
+        && table_fits(&verdict.findings, table_width())
+}
+
+/// Narrowest text column the table layout accepts before falling back.
+const TABLE_MIN_TEXT: usize = 20;
+
+fn table_fits(findings: &[Finding], width: usize) -> bool {
+    table_columns(findings).3 + TABLE_MIN_TEXT <= width
+}
+
+/// Widths of the `#`, severity and rule columns, and the column where the
+/// finding title starts.
+fn table_columns(findings: &[Finding]) -> (usize, usize, usize, usize) {
+    let num_w = findings.len().to_string().len();
+    let sev_w = findings
+        .iter()
+        .map(|f| f.severity.to_string().len())
+        .chain(["SEVERITY".len()])
+        .max()
+        .unwrap_or(0);
+    let rule_w = findings
+        .iter()
+        .map(|f| f.rule_id.to_string().len())
+        .chain(["RULE".len()])
+        .max()
+        .unwrap_or(0);
+    (num_w, sev_w, rule_w, 2 + num_w + 2 + sev_w + 2 + rule_w + 2)
 }
 
 /// Target line width for the table layout: `COLUMNS` when it is a sane
@@ -501,7 +529,7 @@ fn write_wrapped(
     text: &str,
     width: usize,
 ) -> std::io::Result<()> {
-    let body_width = width.saturating_sub(indent).max(20);
+    let body_width = width.saturating_sub(indent).max(TABLE_MIN_TEXT);
     for (i, line) in wrap_words(text, body_width).iter().enumerate() {
         if i == 0 {
             writeln!(w, "{first}{line}")?;
@@ -521,20 +549,7 @@ fn write_findings_table(
     let width = table_width();
     let findings = &verdict.findings;
     let rules: Vec<String> = findings.iter().map(|f| f.rule_id.to_string()).collect();
-    let num_w = findings.len().to_string().len();
-    let sev_w = findings
-        .iter()
-        .map(|f| f.severity.to_string().len())
-        .chain(["SEVERITY".len()])
-        .max()
-        .unwrap_or(0);
-    let rule_w = rules
-        .iter()
-        .map(String::len)
-        .chain(["RULE".len()])
-        .max()
-        .unwrap_or(0);
-    let title_col = 2 + num_w + 2 + sev_w + 2 + rule_w + 2;
+    let (num_w, sev_w, rule_w, title_col) = table_columns(findings);
 
     writeln!(w)?;
     let header = format!(
@@ -2491,6 +2506,17 @@ mod tests {
     }
 
     #[test]
+    fn findings_table_falls_back_when_columns_leave_too_little_text_width() {
+        let verdict = block_verdict_with_bypass();
+        let title_col = table_columns(&verdict.findings).3;
+        assert!(table_fits(&verdict.findings, title_col + TABLE_MIN_TEXT));
+        assert!(!table_fits(
+            &verdict.findings,
+            title_col + TABLE_MIN_TEXT - 1
+        ));
+    }
+
+    #[test]
     fn findings_table_lists_findings_then_numbered_details() {
         let mut verdict = block_verdict_with_bypass();
         let mut second = verdict.findings[0].clone();
@@ -2499,7 +2525,11 @@ mod tests {
         let compiled = crate::redact::CompiledCustomPatterns::new(&[]);
         let mut buf = Vec::new();
         write_findings_table(&verdict, &compiled, &mut buf).unwrap();
-        let output = String::from_utf8(buf).unwrap();
+        // CLICOLOR_FORCE in the test environment may color labels; compare text.
+        let ansi = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
+        let output = ansi
+            .replace_all(&String::from_utf8(buf).unwrap(), "")
+            .into_owned();
 
         let header = output.lines().find(|l| l.contains("SEVERITY")).unwrap();
         assert!(header.trim_start().starts_with('#'), "{output}");
