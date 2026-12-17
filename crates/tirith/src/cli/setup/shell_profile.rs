@@ -92,7 +92,23 @@ pub(super) fn has_executable_tirith_init(content: &str) -> bool {
                 && (trimmed.contains("$(tirith init")
                     || trimmed.contains("`tirith init")
                     || trimmed.contains("<(tirith init")))
+            || is_powershell_tirith_init(trimmed)
     })
+}
+
+/// The documented PowerShell activation, `Invoke-Expression (& tirith init
+/// --shell powershell)`, and its `iex` alias. Cmdlet names are
+/// case-insensitive, so the leading word is compared without case.
+fn is_powershell_tirith_init(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("invoke-expression")
+        .or_else(|| lower.strip_prefix("iex"))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with("(& tirith init") || rest.starts_with("(tirith init")
 }
 
 /// Why a managed marker sequence cannot be edited safely.
@@ -484,6 +500,29 @@ mod tests {
     fn detects_fish_form() {
         let content = "set -x PATH ...\ntirith init --shell fish | source\n";
         assert!(has_executable_tirith_init(content));
+    }
+
+    #[test]
+    fn detects_powershell_form() {
+        for content in [
+            "Invoke-Expression (& tirith init --shell powershell)\n",
+            "invoke-expression (& tirith init --shell pwsh | Out-String)\n",
+            "iex (tirith init --shell pwsh)\n",
+        ] {
+            assert!(has_executable_tirith_init(content), "{content}");
+        }
+    }
+
+    #[test]
+    fn skips_non_activating_powershell_lines() {
+        for content in [
+            "# Invoke-Expression (& tirith init --shell pwsh)\n",
+            "Write-Host 'Invoke-Expression (& tirith init)'\n",
+            "Invoke-Expression (& other init --shell pwsh)\n",
+            "iexplore (tirith init)\n",
+        ] {
+            assert!(!has_executable_tirith_init(content), "{content}");
+        }
     }
 
     #[test]
