@@ -97,8 +97,11 @@ pub(super) fn has_executable_tirith_init(content: &str) -> bool {
 }
 
 /// The documented PowerShell activation, `Invoke-Expression (& tirith init
-/// --shell powershell)`, and its `iex` alias. Cmdlet names are
-/// case-insensitive, so the leading word is compared without case.
+/// --shell powershell)`, and its `iex` alias. The Windows installer writes the
+/// same line with a quoted absolute path (`(& "C:\...\tirith.exe" init ...)`),
+/// so the invoked command may be `tirith`, `tirith.exe` or a path to either.
+/// Cmdlet names and Windows paths are case-insensitive, so the line is
+/// compared without case.
 fn is_powershell_tirith_init(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     let Some(rest) = lower
@@ -107,8 +110,20 @@ fn is_powershell_tirith_init(trimmed: &str) -> bool {
     else {
         return false;
     };
+    let Some(rest) = rest.trim_start().strip_prefix('(') else {
+        return false;
+    };
     let rest = rest.trim_start();
-    rest.starts_with("(& tirith init") || rest.starts_with("(tirith init")
+    let rest = rest.strip_prefix('&').unwrap_or(rest).trim_start();
+    let (command, after) = match rest.chars().next() {
+        Some(quote @ ('"' | '\'')) => match rest[1..].find(quote) {
+            Some(end) => (&rest[1..=end], &rest[end + 2..]),
+            None => return false,
+        },
+        _ => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+    };
+    let name = command.rsplit(['\\', '/']).next().unwrap_or(command);
+    matches!(name, "tirith" | "tirith.exe") && after.trim_start().starts_with("init")
 }
 
 /// Why a managed marker sequence cannot be edited safely.
@@ -508,6 +523,10 @@ mod tests {
             "Invoke-Expression (& tirith init --shell powershell)\n",
             "invoke-expression (& tirith init --shell pwsh | Out-String)\n",
             "iex (tirith init --shell pwsh)\n",
+            // packaging/windows/install.ps1 writes a quoted absolute path.
+            "Invoke-Expression (& \"C:\\Users\\me\\AppData\\Local\\tirith\\tirith.exe\" init --shell powershell)\n",
+            "Invoke-Expression (& 'C:\\Program Files\\tirith\\tirith.exe' init --shell powershell)\n",
+            "iex (& C:\\tools\\tirith.exe init --shell pwsh)\n",
         ] {
             assert!(has_executable_tirith_init(content), "{content}");
         }
@@ -520,6 +539,9 @@ mod tests {
             "Write-Host 'Invoke-Expression (& tirith init)'\n",
             "Invoke-Expression (& other init --shell pwsh)\n",
             "iexplore (tirith init)\n",
+            "Invoke-Expression (& \"C:\\tools\\not-tirith.exe\" init)\n",
+            "Invoke-Expression (& \"C:\\tools\\tirith.exe\" version)\n",
+            "Invoke-Expression (& \"C:\\tools\\tirith.exe init)\n",
         ] {
             assert!(!has_executable_tirith_init(content), "{content}");
         }
