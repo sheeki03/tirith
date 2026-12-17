@@ -257,8 +257,42 @@ function global:_tirith_parse_warn_ack {
     return $true
 }
 
+# Key handlers run while PSReadLine owns the input line. A plain Write-Host
+# there draws over the rendered buffer, and PSReadLine's next redraw
+# (RevertLine, AcceptLine, Insert) repaints at the row where the prompt
+# started. Move below the buffer before the first message, and re-anchor the
+# prompt below the messages before handing control back to PSReadLine.
+$script:_tirith_output_started = $false
+
+function global:_tirith_begin_output {
+    if ($script:_tirith_output_started) { return }
+    $script:_tirith_output_started = $true
+    $buffer = $null
+    $bufferCursor = $null
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$buffer, [ref]$bufferCursor)
+    [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($buffer.Length)
+    [Console]::WriteLine()
+}
+
+function global:_tirith_end_output {
+    if (-not $script:_tirith_output_started) { return }
+    $script:_tirith_output_started = $false
+    [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [Console]::CursorTop)
+}
+
+function global:_tirith_finish_line {
+    param([switch]$Accept)
+    _tirith_end_output
+    if ($Accept) {
+        [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+    } else {
+        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+    }
+}
+
 # Override Enter key
 Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
+    $script:_tirith_output_started = $false
     $line = $null
     $cursor = $null
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
@@ -300,8 +334,9 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     }
     if ($invocationFailed) {
         $global:TIRITH_STATUS = 'degraded'
+        _tirith_begin_output
         Write-Host 'tirith: checker or temporary storage unavailable; command was not run. Restore the checker/storage and retry.' -ForegroundColor Yellow
-        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+        _tirith_finish_line
         return
     }
     if ($rc -in @(0, 1, 2, 3)) { $global:TIRITH_STATUS = 'blocks' }
@@ -322,12 +357,15 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     if ($rc -eq 0) {
         # Allow: no output
     } elseif ($rc -eq 2 -or $rc -eq 3) {
+        _tirith_begin_output
         Write-Host "command> $(_tirith_escape_preview $line)"
         if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
     } elseif ($rc -eq 1) {
+        _tirith_begin_output
         Write-Host "command> $(_tirith_escape_preview $line)"
         if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
     } else {
+        _tirith_begin_output
         # Preserve this surface's existing unexpected-exit fallback, and make
         # the reduced protection visible until a subsequent check succeeds.
         $global:TIRITH_STATUS = 'degraded'
@@ -339,7 +377,7 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
         if (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
             Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
         }
-        [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+        _tirith_finish_line -Accept
         return
     }
 
@@ -348,6 +386,7 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     if (-not [string]::IsNullOrWhiteSpace($approvalPath)) {
         _tirith_parse_approval $approvalPath.Trim()
         if ($script:_tirith_ap_required -eq "yes") {
+            _tirith_begin_output
             Write-Host "tirith: approval required for $($script:_tirith_ap_rule)"
             if (-not [string]::IsNullOrWhiteSpace($script:_tirith_ap_desc)) {
                 Write-Host "  $($script:_tirith_ap_desc)"
@@ -373,7 +412,7 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
                         if (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
                             Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
                         }
-                        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+                        _tirith_finish_line
                         return
                     }
                 }
@@ -383,17 +422,18 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
             if (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
                 Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
             }
-            [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+            _tirith_finish_line
             return
         }
     } elseif ($rc -eq 1) {
         # No approval file: honor block
-        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+        _tirith_finish_line
         return
     }
 
     # Warn-ack workflow (exit code 3): strict_warn requires explicit acknowledgement
     if ($rc -eq 3 -and -not [string]::IsNullOrWhiteSpace($warnAckPath)) {
+        _tirith_begin_output
         _tirith_parse_warn_ack $warnAckPath.Trim()
         Write-Host -NoNewline "tirith: proceed with $($script:_tirith_wa_findings) warning(s)? [y/N] "
         $response = Read-Host
@@ -401,14 +441,14 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
             # Acknowledged: fall through to execute
         } else {
             Write-Host "tirith: warnings not acknowledged - command blocked"
-            [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+            _tirith_finish_line
             return
         }
     } elseif (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
         Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
     }
 
-    [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+    _tirith_finish_line -Accept
 }
 
 # Override Ctrl+V for paste interception
@@ -419,6 +459,7 @@ Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
     if ([string]::IsNullOrEmpty($pasted)) {
         return
     }
+    $script:_tirith_output_started = $false
 
     # Capture failures without leaving a stale blocking or native-exit claim.
     $tmpfile = $null
@@ -450,7 +491,9 @@ Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
     }
     if ($invocationFailed) {
         $global:TIRITH_STATUS = 'degraded'
+        _tirith_begin_output
         Write-Host 'tirith: checker or temporary storage unavailable; paste was not inserted. Restore the checker/storage and retry.' -ForegroundColor Yellow
+        _tirith_end_output
         return
     }
     if ($rc -in @(0, 1, 2)) { $global:TIRITH_STATUS = 'blocks' }
@@ -458,19 +501,23 @@ Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
     if ($rc -eq 0) {
         # Allow: fall through to insert
     } elseif ($rc -eq 2) {
+        _tirith_begin_output
         if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
         # Warn: fall through to insert
     } else {
         # Block or unexpected: discard paste
+        _tirith_begin_output
         Write-Host "paste> $(_tirith_escape_preview $pasted)"
         if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
         if ($rc -ne 1) {
             $global:TIRITH_STATUS = 'degraded'
             Write-Host "tirith: unexpected exit code $rc - paste blocked for safety"
         }
+        _tirith_end_output
         return
     }
 
+    _tirith_end_output
     [Microsoft.PowerShell.PSConsoleReadLine]::Insert($pasted)
 }
 
