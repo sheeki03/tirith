@@ -262,7 +262,9 @@ function global:_tirith_parse_warn_ack {
 # (RevertLine, AcceptLine, Insert) repaints at the row where the prompt
 # started. Move below the buffer before the first message, and re-anchor the
 # prompt below the messages before handing control back to PSReadLine.
+# The editing cursor is restored so a paste still lands where the user was.
 $script:_tirith_output_started = $false
+$script:_tirith_saved_cursor = 0
 
 function global:_tirith_begin_output {
     if ($script:_tirith_output_started) { return }
@@ -270,6 +272,7 @@ function global:_tirith_begin_output {
     $buffer = $null
     $bufferCursor = $null
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$buffer, [ref]$bufferCursor)
+    $script:_tirith_saved_cursor = $bufferCursor
     [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($buffer.Length)
     [Console]::WriteLine()
 }
@@ -278,6 +281,7 @@ function global:_tirith_end_output {
     if (-not $script:_tirith_output_started) { return }
     $script:_tirith_output_started = $false
     [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [Console]::CursorTop)
+    [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($script:_tirith_saved_cursor)
 }
 
 function global:_tirith_finish_line {
