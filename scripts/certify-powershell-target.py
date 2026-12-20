@@ -4,6 +4,7 @@
 Windows uses the existing native Job controller in certify-powershell-target.ps1.
 Neither route loads a profile, installs a hook, or qualifies an automatic adapter.
 An optional private runtime copy leaves the installed runtime unchanged.
+The Unix process owner requires Python os.waitid with WNOWAIT (Python 3.13+ on macOS).
 """
 import argparse
 import hashlib
@@ -11,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -18,7 +20,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / 'tools/qualification/mixed_audit_native.py'
-HELPER_SHA = '913a3499bd78b39c6870b9dc280fcaad8a49739db7f2781bbfe914ff4db12e75'
+HELPER_SHA = 'eafcfafdc0d08ac0c0b77f8486b4dbe483fa9b3da4f9fbfcacc0f4356f222496'
 TEST = 'cli::shell_target::native_tests::native_powershell_profile_matches_resolver'
 SCOPE = 'native_current_user_console_profile_resolution_only'
 RUNTIME_BYTES = 512 * 1024 * 1024
@@ -44,9 +46,22 @@ def digest(path, cap=512*1024*1024):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'duplicate evidence field')
+    return result
+
+
+def document(data):
+    result = json.loads(data, object_pairs_hook=unique_object,
+                        parse_constant=lambda _: require(False, 'invalid JSON number'))
+    require(isinstance(result, dict), 'expected a JSON object')
+    return result
+
+
 def load_json(path, cap=128*1024):
     require(path.is_file() and not path.is_symlink() and path.stat().st_size <= cap, 'missing or oversized evidence')
-    return json.loads(path.read_bytes())
+    return document(path.read_bytes())
 
 
 def runtime_token(info):
@@ -213,15 +228,49 @@ def cleanup_runtime(copy):
 
 
 def select_artifact(messages, root):
-    rows = [json.loads(line) for line in messages.splitlines() if line.strip()]
-    require(rows and rows[-1].get('reason') == 'build-finished' and rows[-1].get('success') is True,
-            'Cargo did not retain successful completion')
-    selected = [r for r in rows if r.get('reason') == 'compiler-artifact' and r.get('executable')
-                and r.get('profile', {}).get('test') is True and r.get('target', {}).get('name') == 'tirith'
-                and r['target'].get('kind') == ['bin']
-                and Path(r.get('manifest_path', '')).resolve() == root / 'crates/tirith/Cargo.toml']
-    require(len(selected) == 1, 'expected exactly one current Tirith CLI test executable')
-    return selected[0]
+    manifest = root / 'crates/tirith/Cargo.toml'
+    require(manifest.is_file() and manifest.resolve() == manifest, 'missing or aliased Tirith manifest')
+    return select_manifest_artifact(messages.splitlines(), manifest)
+
+
+def select_manifest_artifact(lines, manifest):
+    """Match a caller-bound manifest without resolving any retained producer paths."""
+    manifest = str(manifest)
+    selected, finished = None, False
+    for line in lines:
+        require(not finished, 'unexpected data after Cargo completion')
+        row = document(line.decode('utf-8') if isinstance(line, bytes) else line)
+        reason = row.get('reason')
+        require(isinstance(reason, str) and reason, 'missing Cargo message reason')
+        if reason == 'build-finished':
+            require(row.get('success') is True, 'Cargo build failed')
+            finished = True
+        elif (reason == 'compiler-artifact' and row.get('executable')
+              and row.get('profile', {}).get('test') is True and row.get('target', {}).get('name') == 'tirith'
+              and row['target'].get('kind') == ['bin'] and row.get('manifest_path') == manifest):
+            require(selected is None and isinstance(row['executable'], str), 'invalid or ambiguous CLI test image')
+            selected = row
+    require(finished, 'Cargo did not retain successful completion')
+    require(selected is not None, 'expected a current Tirith CLI test executable')
+    return selected
+
+
+def validate_test_run(stdout, test):
+    """Admit one ordered libtest transcript, including its entire nonblank output."""
+    lines = [line for line in stdout.replace('\r\n', '\n').split('\n') if line]
+    error = 'wrong, missing or unsuccessful native test'
+    require(3 <= len(lines) <= 5 and lines[0] == 'running 1 test'
+            and re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                             r'[0-9]+ filtered out; finished in [0-9]+\.[0-9]+s', lines[-1]), error)
+    prefix = f'test {test} ... '
+    # Profile resolution writes native.json, not stdout. Only the coordination
+    # fixture prints a leading LF and a JSON witness before libtest's "ok".
+    if test == 'cli::control::lifecycle::native_fixture::pending_job_quiesce_and_identity_native_fixture':
+        marker = 'TIRITH_SERVICE_COORDINATION_RESULT '
+        require(len(lines) == 5 and lines[1] == prefix and lines[2].startswith(marker) and lines[3] == 'ok', error)
+        document(lines[2][len(marker):])
+    else:
+        require(lines[1:-1] in ([prefix + 'ok'], [prefix, 'ok']), error)
 
 
 def validate_report(report, binary_sha, shell_sha):
@@ -229,9 +278,10 @@ def validate_report(report, binary_sha, shell_sha):
             and report.get('scope') == SCOPE, 'native resolver did not establish a match')
     require(all(report.get(k) is False for k in ('profile_writes', 'profile_loaded', 'automatic_adapter_qualified')),
             'native resolver scope changed')
-    require(report.get('profile_unchanged') is True and report['profile_before'] == report['profile_after'],
-            'personal profile changed')
-    require(report['test_binary']['sha256'] == binary_sha and report['native_executable']['sha256'] == shell_sha,
+    require(report.get('profile_unchanged') is True and report['profile_before'] == report['profile_after']
+            and type(report['profile_before']['exists']) is bool, 'personal profile changed')
+    require(re.fullmatch('[0-9a-f]{64}', shell_sha) and report['test_binary']['sha256'] == binary_sha
+            and report['native_executable']['sha256'] == shell_sha,
             'native resolver executable identity changed')
     require(report['child']['outcome'] == 'completed' and report['child']['success'] is True
             and report['child']['supervised_cleanup_confirmed'] is True, 'native query cleanup is unconfirmed')
@@ -250,9 +300,9 @@ def owned(native, name, command, cwd, environment, report):
                 errors.append(str(error))
         report['owned_process'] = job.result()
         report['cleanup_errors'] = errors
-        require(not errors, 'native test image cleanup failed')
     native.success(report['owned_process'])
-    require('1 passed; 0 failed; 0 ignored' in report['owned_process']['stdout'], 'native test was skipped or omitted')
+    validate_test_run(report['owned_process']['stdout'], TEST)
+    require(not errors, 'native test image cleanup failed')
 
 
 def main():
@@ -314,7 +364,9 @@ def main():
                       directory, environment, case)
                 observed = load_json(output)
                 validate_report(observed, binary_sha, shell_sha)
-                require(observed['test_binary']['pid'] == case['owned_process']['pid'], 'native report PID differs')
+                require(observed['test_binary']['pid'] == case['owned_process']['pid']
+                        and observed['shell'] == 'pwsh' and observed['xdg_config'] == environment.get('XDG_CONFIG_HOME'),
+                        'native report does not match this process and profile case')
                 case.update(passed=True, native_report_sha256=digest(output))
             except BaseException as error:
                 case['error'] = str(error)[:4096]

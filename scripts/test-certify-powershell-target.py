@@ -36,12 +36,52 @@ class EvidenceControls(unittest.TestCase):
         with self.assertRaises(ValueError): target.validate_report(self.report(), 'c'*64, 'b'*64)
         with self.assertRaises(ValueError): target.validate_report(self.report(), 'a'*64, 'c'*64)
 
+    def test_profile_run_requires_one_ordered_libtest_result(self):
+        header = 'running 1 test\n'
+        prefix = f'test {target.TEST} ... '
+        summary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n'
+        for result in (prefix + 'ok\n', prefix + '\nok\n'):
+            transcript = '\n' + header + result + '\n' + summary
+            for newline in ('\n', '\r\n'):
+                target.validate_test_run(transcript.replace('\n', newline), target.TEST)
+            for invalid in (transcript * 2, transcript + 'ok\n', 'unexpected\n' + transcript,
+                            header + summary + result, header + result * 2 + summary,
+                            transcript.replace('1 passed', '11 passed'), transcript.replace(target.TEST, 'other')):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    target.validate_test_run(invalid, target.TEST)
+        for extra in ('unexpected', 'ok', 'TIRITH_SERVICE_COORDINATION_RESULT {"passed":true}'):
+            for separator in ('', '\n'):
+                with self.subTest(extra=extra, separator=separator), self.assertRaises(ValueError):
+                    target.validate_test_run(header + prefix + separator + extra + '\nok\n' + summary, target.TEST)
+
+    def test_only_coordination_permits_its_split_json_witness(self):
+        test = 'cli::control::lifecycle::native_fixture::pending_job_quiesce_and_identity_native_fixture'
+        marker = 'TIRITH_SERVICE_COORDINATION_RESULT {"test_process_pid":42}\n'
+        output = (f'running 1 test\ntest {test} ... \n{marker}ok\n\n'
+                  'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n')
+        target.validate_test_run(output, test)
+        for invalid in ('', marker * 2, 'unexpected\n', 'TIRITH_SERVICE_COORDINATION_RESULT not-json\n',
+                        marker + 'ok\n', marker + 'unexpected\n'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                target.validate_test_run(output.replace(marker, invalid), test)
+
     def test_cargo_wrong_or_ambiguous_target_is_rejected(self):
         row = {'reason': 'compiler-artifact', 'executable': '/fixture/tirith-test', 'profile': {'test': True},
                'target': {'name': 'tirith', 'kind': ['bin']}, 'manifest_path': str(target.ROOT/'crates/tirith/Cargo.toml')}
         finished = {'reason': 'build-finished', 'success': True}
         text = lambda rows: '\n'.join(json.dumps(r) for r in rows)
         self.assertEqual(target.select_artifact(text([row, finished]), target.ROOT), row)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / 'crates/tirith/Cargo.toml'
+            retained = dict(row, manifest_path=str(manifest))
+            messages = text([retained, finished])
+            # An offline replay may not have a checkout at the producer's location.
+            self.assertEqual(target.select_manifest_artifact(iter(messages.encode().splitlines()), manifest), retained)
+            with self.assertRaisesRegex(ValueError, 'missing or aliased'):
+                target.select_artifact(messages, root)
+            with self.assertRaises(ValueError):
+                target.select_manifest_artifact(messages.splitlines(), row['manifest_path'])
         for key, value in (('profile', {'test': False}), ('manifest_path', '/other/Cargo.toml'),
                            ('target', {'name': 'tirith', 'kind': ['test']})):
             changed = copy.deepcopy(row); changed[key] = value
