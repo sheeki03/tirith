@@ -4842,6 +4842,16 @@ fn segment_is_literal_unset(seg: &tokenize::Segment, shell: ShellType) -> bool {
             .all(|arg| command_word_is_statically_bound(arg, shell) && !arg.contains('='))
 }
 
+pub(crate) fn pipe_rule_id(source: &str) -> RuleId {
+    match source {
+        "curl" => RuleId::CurlPipeShell,
+        "wget" => RuleId::WgetPipeShell,
+        "http" | "https" => RuleId::HttpiePipeShell,
+        "xh" => RuleId::XhPipeShell,
+        _ => RuleId::PipeToInterpreter,
+    }
+}
+
 fn check_pipe_to_interpreter(
     segments: &[tokenize::Segment],
     shell: ShellType,
@@ -4873,7 +4883,6 @@ fn check_pipe_to_interpreter(
                     let source = &segments[source_index];
                     let source_cmd_ref = source.command.as_deref().unwrap_or("unknown");
                     let source_base = normalize_cmd_base(source_cmd_ref, shell);
-                    let source_label = source_base.clone();
 
                     // Issue #136: a DIRECT `python -c <body>` or `python -m
                     // json.tool` whose program only reads stdin as DATA is a
@@ -4900,25 +4909,15 @@ fn check_pipe_to_interpreter(
                         continue;
                     }
 
-                    let rule_id = match source_base.as_str() {
-                        "curl" => RuleId::CurlPipeShell,
-                        "wget" => RuleId::WgetPipeShell,
-                        "http" | "https" => RuleId::HttpiePipeShell,
-                        "xh" => RuleId::XhPipeShell,
-                        _ => RuleId::PipeToInterpreter,
-                    };
+                    let rule_id = pipe_rule_id(&source_base);
 
                     let display_cmd = seg.command.as_deref().unwrap_or(&interpreter);
 
                     // Fetch sources keep the stronger "downloaded content" wording;
                     // for a local (non-fetch) producer that would overclaim, since
                     // the piped bytes may be data rather than code (issue #136).
-                    let base_desc = if is_url_fetch_command(&source_base) {
-                        format!(
-                            "Command pipes output from '{source_label}' directly to \
-                             interpreter '{interpreter}'. Downloaded content will be \
-                             executed without inspection."
-                        )
+                    let description = if is_url_fetch_command(&source_base) {
+                        crate::output::fetch_pipe_description(&source_base, &interpreter)
                     } else {
                         format!(
                             "Command pipes local output into interpreter \
@@ -4926,18 +4925,6 @@ fn check_pipe_to_interpreter(
                              piped content; write it to a file and inspect it first \
                              when the content may be code."
                         )
-                    };
-
-                    let description = if is_url_fetch_command(&source_base) {
-                        format!(
-                            "{base_desc}\n  Safer: run `tirith check --suggest -- <command>`; \
-                             Tirith emits a typed capsule command only when it can prove the \
-                             URL, interpreter, argv, and stdin semantics. Otherwise download \
-                             into a private location and review the exact bytes before \
-                             execution."
-                        )
-                    } else {
-                        base_desc
                     };
 
                     let pipeline = segments[source_index..=i]
@@ -5049,15 +5036,8 @@ fn check_fish_source_psub_download(
         else {
             continue;
         };
-        let rule_id = match producer.as_str() {
-            "curl" => RuleId::CurlPipeShell,
-            "wget" => RuleId::WgetPipeShell,
-            "http" | "https" => RuleId::HttpiePipeShell,
-            "xh" => RuleId::XhPipeShell,
-            _ => RuleId::PipeToInterpreter,
-        };
         findings.push(Finding {
-            rule_id,
+            rule_id: pipe_rule_id(&producer),
             severity: Severity::High,
             title: format!("Downloaded script sourced through psub: {producer}"),
             description: "The command sources a `psub` temporary file filled with downloaded \
@@ -6124,7 +6104,7 @@ fn is_source_command(cmd: &str) -> bool {
 }
 
 /// All URL-fetching commands (union of POSIX + PowerShell).
-fn is_url_fetch_command(cmd: &str) -> bool {
+pub(crate) fn is_url_fetch_command(cmd: &str) -> bool {
     POSIX_FETCH_COMMANDS.contains(&cmd) || POWERSHELL_FETCH_COMMANDS.contains(&cmd)
 }
 

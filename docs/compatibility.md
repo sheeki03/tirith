@@ -7,6 +7,16 @@ summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
 
+## Unreleased compatibility changes
+
+**CLI callers:** In human output, built-in `Safer:` guidance for a download
+piped to an interpreter now starts on its own line. This layout change does
+not affect `check` exit codes or JSON schemas 3 and 4. Read `description`
+and, when present, `remediation` rather than parsing terminal line breaks.
+For `curl_pipe_shell`, `wget_pipe_shell`, `httpie_pipe_shell`, `xh_pipe_shell`
+and `pipe_to_interpreter`, the decoded `description` can still contain a
+newline before `Safer:`.
+
 ## Stability Tiers
 
 Tirith subcommands fall into two stability tiers:
