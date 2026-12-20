@@ -24,6 +24,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod fixture_helpers;
 mod owned;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +36,12 @@ use tempfile::TempDir;
 /// A writer shared between the reader thread (terminal-query answers) and the
 /// test driver (commands); each side writes a complete sequence under the lock
 /// so the two never interleave on the PTY master.
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+type SharedWriter = Arc<Mutex<std::fs::File>>;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) fn live_member(pid: i32, leader: i32) -> std::io::Result<bool> {
+    owned::live_member(pid, leader)
+}
 
 /// Certification overrides are paired to prevent combining a shipped binary
 /// with repository hook assets accidentally. Explicit invalid overrides fail.
@@ -240,6 +247,9 @@ pub fn fish_bin() -> Option<PathBuf> {
 
 /// Locate a zsh shell. Returns `None` when zsh is not installed.
 pub fn zsh_bin() -> Option<PathBuf> {
+    if std::env::var_os("TIRITH_CERTIFY_ZSH").is_some() {
+        return selected_shell("zsh", None);
+    }
     let mut candidates = vec![PathBuf::from("/bin/zsh"), PathBuf::from("/usr/bin/zsh")];
     if let Ok(out) = Command::new("sh").args(["-c", "command -v zsh"]).output() {
         if out.status.success() {
@@ -258,13 +268,17 @@ pub fn zsh_bin() -> Option<PathBuf> {
 struct Fixture {
     root: Option<TempDir>,
     failed: AtomicBool,
+    emit_ownership: bool,
     reports: Mutex<Vec<serde_json::Value>>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
         if self.failed.load(Ordering::Acquire) || thread::panicking() {
             if let Some(root) = self.root.take() {
-                eprintln!("TIRITH_PTY_FIXTURE_RETAINED {}", root.keep().display());
+                let retained = root.keep();
+                if self.emit_ownership {
+                    eprintln!("TIRITH_PTY_FIXTURE_RETAINED {}", retained.display());
+                }
             }
         }
     }
@@ -344,6 +358,7 @@ impl IsolatedEnv {
             fixture: Arc::new(Fixture {
                 root: Some(root),
                 failed: AtomicBool::new(false),
+                emit_ownership: true,
                 reports: Mutex::new(Vec::new()),
             }),
             home,
@@ -355,6 +370,17 @@ impl IsolatedEnv {
             shell_pid: Cell::new(None),
             loaded_session_id: RefCell::new(None),
         }
+    }
+
+    /// Keep native ownership, cleanup checks and failure retention, but don't
+    /// include fixture paths, processes or session IDs in latency diagnostics.
+    pub(super) fn for_latency() -> Self {
+        let mut env = Self::new();
+        Arc::get_mut(&mut env.fixture).unwrap().emit_ownership = false;
+        let bin = tirith_bin_dir();
+        let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.to_str().unwrap());
+        env.set("PATH", &path).unset("TIRITH_LOG");
+        env
     }
 
     /// Set (or override) an env var for the spawned shell.
@@ -413,9 +439,8 @@ impl IsolatedEnv {
             "exactly one capability for the spawned shell"
         );
         let id = matching.pop().unwrap();
-        assert_ne!(
-            Some(&id),
-            self.env.get("TIRITH_SESSION_ID"),
+        assert!(
+            Some(&id) != self.env.get("TIRITH_SESSION_ID"),
             "a fresh hook must not reuse the injected parent session ID"
         );
         *self.loaded_session_id.borrow_mut() = Some(id.clone());
@@ -491,6 +516,86 @@ impl Default for IsolatedEnv {
     }
 }
 
+pub(super) const LEDGER_SLOT_SIZE: u64 = 4 * 1024 * 1024;
+const LEDGER_MAGIC: &[u8; 8] = b"TIRXST02";
+
+#[derive(Debug)]
+pub(super) enum LedgerFrameError {
+    Truncated,
+    Magic,
+    Length,
+    Digest,
+}
+
+/// Read only the occupied part of each fixed slot. The caller decides whether
+/// both frames are required, and how to decode and rank checksummed payloads.
+pub(super) fn ledger_frames<T>(
+    path: &Path,
+    mut decode: impl FnMut(u64, &[u8], &[u8]) -> T,
+) -> [Result<T, LedgerFrameError>; 2] {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).expect("strict execution ledger");
+    let size = file.metadata().unwrap().len();
+    let mut payload = Vec::new();
+    [0, LEDGER_SLOT_SIZE].map(|offset| {
+        let mut header = [0; 48];
+        let start = offset + header.len() as u64;
+        if size < start {
+            return Err(LedgerFrameError::Truncated);
+        }
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut header).unwrap();
+        if &header[..8] != LEDGER_MAGIC {
+            return Err(LedgerFrameError::Magic);
+        }
+        let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        if !(1..=LEDGER_SLOT_SIZE - header.len() as u64).contains(&len) {
+            return Err(LedgerFrameError::Length);
+        }
+        if size < start + len {
+            return Err(LedgerFrameError::Truncated);
+        }
+        payload.resize(len as usize, 0);
+        file.read_exact(&mut payload).unwrap();
+        if Sha256::digest(&payload)[..] != header[16..] {
+            return Err(LedgerFrameError::Digest);
+        }
+        Ok(decode(offset, &header[16..], &payload))
+    })
+}
+
+/// A torn inactive update: both payloads decode, but the higher generation
+/// must never be eligible for selection.
+pub(super) fn damaged_inactive_ledger() -> tempfile::NamedTempFile {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(2 * LEDGER_SLOT_SIZE).unwrap();
+    for (offset, generation) in [(0, 1), (LEDGER_SLOT_SIZE, 2)] {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "schema_version": tirith_core::execution_state::EXECUTION_LEDGER_SCHEMA_VERSION,
+            "session_id": "fixture", "instance_id": "ledger-fixture",
+            "legacy_projection_sha256": null, "legacy_imported_unix_ms": 1,
+            "generation": generation, "confirmed": [], "unresolved": []
+        }))
+        .unwrap();
+        let mut digest = Sha256::digest(&payload);
+        if offset != 0 {
+            digest[0] ^= 1;
+        }
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(LEDGER_MAGIC).unwrap();
+        file.write_all(&(payload.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&digest).unwrap();
+        file.write_all(&payload).unwrap();
+    }
+    file
+}
+
 /// Answer the terminal-capability queries a shell emits at startup. Fish 4.x
 /// probes DA1, cursor position, OSC 11, kitty-keyboard and XTGETTCAP; unanswered
 /// in a bare PTY it blocks in startup forever, so this writes minimal honest
@@ -537,6 +642,13 @@ struct ReaderEnd {
     error: Option<String>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum TimingExit {
+    Unproved,
+    Natural,
+    ForcedAfterLeaderAndEof,
+}
+
 pub struct PtySession {
     writer: Option<SharedWriter>,
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
@@ -546,12 +658,14 @@ pub struct PtySession {
     reader_done: mpsc::Receiver<ReaderEnd>,
     reader_end: Option<ReaderEnd>,
     reader_stop: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Vec<u8>>,
+    pub(super) spawned_at: Instant,
+    rx: mpsc::Receiver<(Instant, Vec<u8>)>,
     buf: String,
     output_closed: bool,
     closed: bool,
     id: String,
     cleanup_passed: bool,
+    pub(super) timing_exit: TimingExit,
 }
 
 /// How long any single `expect` may wait WITHOUT NEW OUTPUT before failing.
@@ -610,13 +724,15 @@ impl PtySession {
         // test: the hooks resolve `tirith` by name, cargo doesn't put
         // `target/<profile>/` on PATH, and a missing tirith → exit 127 → false
         // block. Prepending wins over any stale installed copy.
-        let parent_path = std::env::var("PATH").unwrap_or_default();
-        let path = if parent_path.is_empty() {
-            tirith_bin_dir().display().to_string()
-        } else {
-            format!("{}:{}", tirith_bin_dir().display(), parent_path)
-        };
-        cmd.env("PATH", path);
+        if !env.env.contains_key("PATH") {
+            let parent_path = std::env::var("PATH").unwrap_or_default();
+            let path = if parent_path.is_empty() {
+                tirith_bin_dir().display().to_string()
+            } else {
+                format!("{}:{}", tirith_bin_dir().display(), parent_path)
+            };
+            cmd.env("PATH", path);
+        }
         for (k, v) in &env.env {
             cmd.env(k, v);
         }
@@ -635,10 +751,11 @@ impl PtySession {
             flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0
         );
         let id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::channel();
         let (done_tx, reader_done) = mpsc::channel();
         let reader_stop = Arc::new(AtomicBool::new(false));
         let fixture = Arc::clone(&env.fixture);
+        let spawned_at = Instant::now();
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -654,19 +771,23 @@ impl PtySession {
             reader_done,
             reader_end: None,
             reader_stop,
+            spawned_at,
             rx,
             buf: String::new(),
             output_closed: false,
             closed: false,
             id,
             cleanup_passed: false,
+            timing_exit: TimingExit::Unproved,
         };
-        eprintln!(
-            "TIRITH_PTY_OWNED_BEGIN {}",
-            serde_json::json!({"schema_version":1,
-            "id":session.id,"pid":session.child.pid,"scope":"original_owned_pty_session",
-            "fixture_root":session.fixture.root.as_ref().map(|root| root.path())})
-        );
+        if session.fixture.emit_ownership {
+            eprintln!(
+                "TIRITH_PTY_OWNED_BEGIN {}",
+                serde_json::json!({"schema_version":1,
+                "id":session.id,"pid":session.child.pid,"scope":"original_owned_pty_session",
+                "fixture_root":session.fixture.root.as_ref().map(|root| root.path())})
+            );
+        }
         assert!(
             session.child.valid_group(),
             "pty harness: native original session/group required"
@@ -677,10 +798,10 @@ impl PtySession {
         // portable-pty's UnixMasterWriter Drop writes newline/EOT. Fresh
         // owned CLOEXEC File duplicates release this PTY without injecting
         // further input during teardown, including failure/unwind paths.
-        let writer: SharedWriter = Arc::new(Mutex::new(Box::new(
+        let writer = Arc::new(Mutex::new(
             clone_master_file(session.master.as_ref().unwrap().as_ref())
                 .expect("pty harness: writer handle"),
-        )));
+        ));
         session.writer = Some(Arc::clone(&writer));
         let mut reader = clone_master_file(session.master.as_ref().unwrap().as_ref())
             .expect("pty harness: reader handle");
@@ -690,6 +811,12 @@ impl PtySession {
             thread::Builder::new()
                 .name("tirith-pty-reader".into())
                 .spawn(move || {
+                    use std::os::fd::AsRawFd;
+                    let mut input = libc::pollfd {
+                        fd: reader.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
                     let mut outcome = ReaderEnd::default();
                     let mut chunk = [0u8; 4096];
                     let mut total = 0usize;
@@ -700,18 +827,28 @@ impl PtySession {
                                 break;
                             }
                             Ok(n) => {
+                                let at = Instant::now();
                                 total += n;
                                 if total > 8 * 1024 * 1024 {
                                     outcome.error = Some("PTY transcript bound exceeded".into());
                                     break;
                                 }
                                 answer_terminal_queries(&writer, &chunk[..n]);
-                                if tx.send(chunk[..n].to_vec()).is_err() {
+                                if tx.send((at, chunk[..n].to_vec())).is_err() {
                                     break;
                                 }
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5))
+                                // Wake on input, not on a timer tick. The timeout only
+                                // bounds cancellation when the terminal stays silent.
+                                // SAFETY: one pollfd, owned reader alive throughout.
+                                if unsafe { libc::poll(&mut input, 1, 20) } < 0 {
+                                    let error = std::io::Error::last_os_error();
+                                    if error.kind() != std::io::ErrorKind::Interrupted {
+                                        outcome.error = Some(error.to_string());
+                                        break;
+                                    }
+                                }
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                                 continue
@@ -737,28 +874,76 @@ impl PtySession {
         session
     }
 
+    /// Append just one read, preserving its observation time even if the
+    /// caller was descheduled or the next prompt is already queued.
+    pub(super) fn read_event(&mut self, timeout: Duration) -> Option<Instant> {
+        match self.rx.recv_timeout(timeout) {
+            Ok((at, bytes)) => {
+                self.buf.push_str(&String::from_utf8_lossy(&bytes));
+                Some(at)
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                self.output_closed = true;
+                None
+            }
+        }
+    }
+
     /// Pull available output into the buffer, blocking at most `slice` for the
     /// first chunk.
     fn pump(&mut self, slice: Duration) {
-        match self.rx.recv_timeout(slice) {
-            Ok(bytes) => self.buf.push_str(&String::from_utf8_lossy(&bytes)),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => self.output_closed = true,
-        }
+        let _ = self.read_event(slice);
         // Greedily absorb any further queued chunks.
-        while let Ok(bytes) = self.rx.try_recv() {
+        while let Ok((_, bytes)) = self.rx.try_recv() {
             self.buf.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, std::fs::File> {
+        self.writer
+            .as_ref()
+            .expect("live PTY writer")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sample the receipt prompt's line discipline, not the shell editor's.
+    /// Send exactly one terminator: a second byte could reach the next editor.
+    pub(super) fn prompt_enter(&self) -> u8 {
+        use std::os::fd::AsRawFd;
+
+        let writer = self.lock_writer();
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let mode = loop {
+            // SAFETY: the guard holds the master open and tcgetattr initializes
+            // the termios output on success only.
+            if unsafe { libc::tcgetattr(writer.as_raw_fd(), mode.as_mut_ptr()) } == 0 {
+                break unsafe { mode.assume_init() };
+            }
+            let error = std::io::Error::last_os_error();
+            assert!(
+                error.kind() == std::io::ErrorKind::Interrupted,
+                "pty harness: read prompt mode: {error}"
+            );
+        };
+        // Enter is CR. In canonical mode it must become NL to release
+        // the line. Zsh can swap both bytes; other editors disable ICRNL.
+        let canonical = mode.c_lflag & libc::ICANON != 0;
+        if mode.c_iflag & libc::IGNCR == 0 && (!canonical || mode.c_iflag & libc::ICRNL != 0) {
+            b'\r'
+        } else {
+            assert!(
+                !canonical || mode.c_iflag & libc::INLCR == 0,
+                "pty harness: neither CR nor LF terminates the prompt line"
+            );
+            b'\n'
         }
     }
 
     /// Write raw bytes to the shell's stdin (the PTY master).
     pub fn send_raw(&mut self, bytes: &[u8]) {
-        let mut w = self
-            .writer
-            .as_ref()
-            .expect("live PTY writer")
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut w = self.lock_writer();
         w.write_all(bytes).expect("pty harness: write to pty");
         w.flush().expect("pty harness: flush pty");
     }
@@ -912,13 +1097,57 @@ impl PtySession {
         );
     }
 
+    // A forced stop can satisfy conformance ownership, never timing admission.
+    pub(super) fn close_for_latency(&mut self, grace: Duration) -> bool {
+        self.close_observing_exit(grace, None)
+    }
+
+    pub(super) fn close_observing_exit(
+        &mut self,
+        grace: Duration,
+        after_snapshot: Option<owned::SnapshotHook<'_>>,
+    ) -> bool {
+        self.finish_with_grace(Some(grace), after_snapshot);
+        self.timing_exit == TimingExit::Natural && self.cleanup_passed
+    }
+
+    #[cfg(test)]
+    pub(super) fn reader_release_check(&self) -> impl FnOnce(&Self) + 'static {
+        let writer = Arc::downgrade(self.writer.as_ref().expect("live PTY writer"));
+        let reader = Arc::downgrade(&self.reader_stop);
+        move |session| {
+            assert!(reader.ptr_eq(&Arc::downgrade(&session.reader_stop)));
+            assert!(
+                session.reader.is_none() && session.master.is_none() && session.writer.is_none()
+            );
+            // The reader drops both files before its acknowledgement, and
+            // the joined thread must no longer hold either shared reference.
+            assert!(session
+                .reader_end
+                .as_ref()
+                .is_some_and(|end| end.native_eof && end.error.is_none()));
+            assert_eq!(reader.strong_count(), 1);
+            assert_eq!(writer.strong_count(), 0);
+        }
+    }
+
     fn finish(&mut self, graceful: bool) {
+        self.finish_with_grace(graceful.then_some(Duration::from_secs(5)), None);
+    }
+
+    fn finish_with_grace(
+        &mut self,
+        grace: Option<Duration>,
+        mut after_snapshot: Option<owned::SnapshotHook<'_>>,
+    ) {
         if self.closed {
             return;
         }
         self.closed = true;
         let mut errors = Vec::new();
-        if graceful {
+        let mut timely = false;
+        if let Some(grace) = grace {
+            let until = Instant::now() + grace;
             if let Some(writer) = self.writer.as_ref() {
                 if let Ok(mut writer) = writer.lock() {
                     if let Err(error) = writer.write_all(b"exit\r").and_then(|_| writer.flush()) {
@@ -926,17 +1155,27 @@ impl PtySession {
                     }
                 }
             }
-            let until = Instant::now() + Duration::from_secs(5);
             while Instant::now() < until {
                 if self.reader_end.is_none() {
                     self.reader_end = self.reader_done.try_recv().ok();
                 }
-                match self.child.exited() {
-                    Ok(true) if self.reader_end.is_some() => break,
-                    Ok(_) => {}
-                    Err(error) => {
-                        errors.push(error.to_string());
+                if let Some(end) = &self.reader_end {
+                    if !end.native_eof {
                         break;
+                    }
+                    // A worker can close all slave descriptors and outlive a
+                    // successful shell. Check the pinned session before any
+                    // stop request, within the same grace as leader and EOF.
+                    match self.child.observe_exit(&mut after_snapshot) {
+                        Ok(true) => {
+                            timely = Instant::now() < until;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            errors.push(error.to_string());
+                            break;
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -1003,13 +1242,25 @@ impl PtySession {
             && private_pty_handles_released
             && reader_joined
             && errors.is_empty();
+        if native_eof
+            && native.leader_exit_success
+            && leader_exited_before_reader_drain == Some(true)
+            && !original_group_stop_requested_before_reader_drain
+        {
+            if native.original_group_stop_requested {
+                self.timing_exit = TimingExit::ForcedAfterLeaderAndEof;
+            } else if timely && self.cleanup_passed {
+                self.timing_exit = TimingExit::Natural;
+            }
+        }
         if !self.cleanup_passed || thread::panicking() {
             self.fixture.failed.store(true, Ordering::Release);
         }
         let report = serde_json::json!({"schema_version":1,
             "id":self.id,"pid":self.child.pid,"scope":"original_owned_pty_session",
             "passed":self.cleanup_passed,"native":native,"native_eof":native_eof,
-            "graceful_exit_requested":graceful,
+            "graceful_exit_requested":grace.is_some(),
+            "natural_exit_before_deadline":self.timing_exit == TimingExit::Natural,
             "leader_exited_before_reader_drain":leader_exited_before_reader_drain,
             "original_group_stop_requested_before_reader_drain":original_group_stop_requested_before_reader_drain,
             "group_signal_permission_denied_before_reader_drain":group_signal_permission_denied_before_reader_drain,
@@ -1022,7 +1273,9 @@ impl PtySession {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(report.clone());
-        eprintln!("TIRITH_PTY_OWNED_CLEANUP {report}");
+        if self.fixture.emit_ownership {
+            eprintln!("TIRITH_PTY_OWNED_CLEANUP {report}");
+        }
     }
 }
 
