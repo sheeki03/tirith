@@ -4,12 +4,13 @@ Tirith has a named setup path for 19 agent hosts. Depending on the host, setup
 installs a blocking pre-execution hook or plugin, an MCP gateway, cooperative
 MCP tools, or a combination of those layers.
 
-The distinction matters. MCP makes Tirith's check and scan tools *available* to
-the agent; it does **not** force the agent to call Tirith before running a
-shell command. A pre-execution hook does: the host asks Tirith first and
-honours a refusal. Where a host offers both, setup installs both, and it writes
-the hook **before** the MCP entry so that a partial failure leaves the half that
-can refuse a command.
+MCP makes Tirith's check and scan tools *available* to the agent; it does
+**not** force the agent to call Tirith before running a shell command. A
+gateway can refuse a guarded MCP call routed through it, not a host-native
+command. A pre-execution hook can stop a native call only if the host invokes
+the hook for that tool and honors its refusal. Where setup installs both a
+blocking adapter and MCP, it writes the adapter **before** the MCP entry so
+that a partial failure leaves the half that can refuse a command.
 
 The table is the authoritative quick comparison and deliberately includes the
 earlier integrations as well as the hosts added for 0.4.0. An MCP-only row is
@@ -95,7 +96,7 @@ the current embedded asset.
 | Client | Enforcement | Setup command | Supported scope and config | Verification |
 |---|---|---|---|---|
 | Claude Code | Hook; optional MCP | `tirith setup claude-code --with-mcp` | Project default: `.claude/settings.json` and `.claude/hooks/`; user: `~/.claude/`. Project MCP uses `.mcp.json`; user MCP is merged into Claude settings | `tirith doctor`, then ask Claude to run a known-blocked and a clean command |
-| OpenAI Codex | MCP gateway; optional zsh guard | `tirith setup codex` | User only. Registers a generation-bound Tirith gateway through `codex mcp`; `--install-zshenv` adds the non-interactive zsh path | `codex mcp get tirith-gateway`; run `scripts/codex-upgrade-smoke.sh` and a native-shell block check |
+| [OpenAI Codex](codex.md) | Cooperative Tirith tools behind a gateway; [native Bash hook](codex.md#opt-in-to-the-native-bash-hook) is manual, never installed by setup | `tirith setup codex` | User only. The gateway wraps Tirith's MCP server only. `--install-zshenv` adds a conditional zsh guard, not a Bash hook | Check `codex mcp get tirith-gateway`, then [verify each route](codex.md#verify-each-path-separately); the local smoke script does not run Codex |
 | GitHub Copilot CLI | Hook | `tirith setup copilot-cli` | Project only: repo-root `.github/hooks/tirith-security.json` plus its pinned Python hook. Copilot loads it only when launched from that repo root | Start Copilot at the repo root; test one blocked `bash` call and one clean call |
 | Cursor | Hook + MCP gateway | `tirith setup cursor` | Project default or user: `.cursor/hooks.json`, hook asset, and `mcp.json`; `--install-zshenv` adds the non-interactive zsh path | `tirith doctor`, restart Cursor, and perform host-shaped hook and MCP checks |
 | Gemini CLI | Hook; optional MCP | `tirith setup gemini-cli --with-mcp` | Project default: `.gemini/`; user: `$GEMINI_CLI_HOME/.gemini`, otherwise `~/.gemini` | Restart Gemini CLI; test `run_shell_command` allow/deny and list MCP tools when enabled |
@@ -189,11 +190,21 @@ deny remains active.
 ## Trust and enforcement boundary
 
 An MCP registration is cooperative. The host decides whether to advertise,
-approve, and call the registered tools. It cannot be described as a command
-guard unless the host has an effective pre-tool hook that invokes Tirith and
-can deny execution. Keep Tirith's shell integration, a supported blocking agent
-hook, CI scanning, or another enforcement layer enabled where automatic
-coverage is required.
+approve, and call the registered tools. To enforce checks on a specific MCP
+server, route its calls through a gateway configured for its tools and
+argument shapes. That route does not include other servers or native tools.
+
+For **Codex**, an interactive shell hook checks that terminal, and the
+optional `.zshenv` guard checks only zsh command strings that reach it.
+Neither covers a native tool launching profile-free Bash. The separate
+`PreToolUse` adapter checks in process. In the [Codex CLI 0.177.4 trial
+with a development Tirith binary](codex.md#native-host-trial), a missing
+executable, malformed hook output and timeout all let the probe run by
+default. Setting `"onFailure": "block"` on the registered handler stopped
+all three. This is a Codex setting, independent of `TIRITH_FAIL_OPEN` in
+a running adapter. Neither setting covers a missing registration. Verify
+[actual native refusal](codex.md#verify-native-refusal-in-codex) on your
+installed versions, separately from MCP and shell diagnostics.
 
 On POSIX systems, Grok Build setup also installs a `PreToolUse` hook matching
 its Bash-compatible terminal tool. The adapter handles Grok's native

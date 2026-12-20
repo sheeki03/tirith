@@ -7,6 +7,113 @@ summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
 
+## Unreleased compatibility changes
+
+These differences from 0.5.0 (released 2026-11-02) describe the pre-freeze
+build as of 2026-12-20 UTC, not a release commitment.
+
+**Policy files:** A policy that loaded in 0.5.0 can now block even a clean
+command. The schema stays at 2; an absent `schema_version` still means v1.
+Check both forms of the internal package list:
+
+- In v1, `internal_package_names` must be a list of nonblank strings.
+  A non-string entry is now an error, not a name to skip.
+- In v1 and v2, each `package_policy.internal_package_names` entry must
+  have a nonblank string `name`. An optional `ecosystem` must be a string
+  or null. A missing name does not default to an empty string.
+
+0.5.0 accepted blank names in both forms. A malformed declaration now
+rejects the whole policy. If that file supplies the required policy,
+`tirith check` fails closed (normally Block, exit 1), with
+`policy_path_used: "fail-closed"` and `tirith-effective-policy-unavailable`.
+Correct the reported field and run `tirith policy validate` before retrying.
+Loading never edits the file.
+
+When a v1 file lists `shared` both at the top level and in a nested
+`{name: shared, ecosystem: npm}` entry, 0.5.0 kept only the npm scope.
+Migration now retains both declarations in either key order. The unscoped
+name covers PyPI as well as npm for dependency-confusion checks. A nested
+npm-only entry by itself still covers only npm.
+
+**Rust callers:** `tirith_core::policy_migrations::MigrationError` adds
+`InvalidField { field, expected }`. This breaks exhaustive matches against
+the 0.5 enum and requires a minor-line change, not a 0.5.x patch. Handle it
+as a rejected policy: `field` identifies the declaration and `expected`
+describes the required shape. This is distinct from a schema version error.
+
+**Human output (#295):** `Safer:` guidance for a download piped to an
+interpreter now starts on its own line. `Fix:` already did. Local pipes do
+not gain download guidance. This display change leaves `check` exit codes
+and JSON schemas 3 and 4 unchanged. In either schema the decoded
+`description` can still contain a newline before `Safer:` for
+`curl_pipe_shell`, `wget_pipe_shell`, `httpie_pipe_shell`, `xh_pipe_shell`
+or `pipe_to_interpreter`. Match `rule_id`, not line breaks or labels.
+Render `description` and `remediation` as untrusted text.
+
+When comparing verdicts, distinguish a [literal POSIX `LD_LIBRARY_PATH`
+clear](troubleshooting.md#clearing-a-library-search-path) from a list with
+empty components. Only the former avoids that assignment's loader finding.
+A [numeric curl operand](troubleshooting.md#numeric-curl-destinations-and-ports)
+can be a second host, not a port. Keep findings for each destination.
+
+A standalone `tirith check` is preflight. Session escalation or correlation
+can tighten the initial stateless policy decision. The check can record
+warnings and audit entries, but neither runs the command nor records it as
+executed. Even on an honored bypass, sanitized policy diagnostics go to
+stderr for human and legacy `--approval-check` callers, leaving hook metadata
+on stdout. When present, JSON diagnostics appear in `policy_diagnostics`
+with `policy_diagnostics_count`.
+
+If configured [fallbacks](troubleshooting.md#offline-checks-and-incomplete-package-lookups)
+cannot supply a valid effective policy, `check` blocks even if a daemon
+returned Allow. Look for `policy_path_used: "fail-closed"` and the
+`tirith-effective-policy-unavailable` finding. A valid `fail_mode: closed`
+setting alone is not a load error. If the scan target's policy is unavailable,
+`ecosystem scan` refuses to score with defaults and directory `scan --ci`
+fails even on an empty tree or with `--fail-on critical`.
+Restore the required policy or correct the reported field before retrying.
+
+`gateway run` checks **local policy** before starting the upstream. It
+refuses startup if that policy cannot load. It does not fetch legacy remote
+policy or apply `policy_fetch_fail_mode` at startup. With valid local policy
+and `policy_fetch_fail_mode: closed`, an unreachable legacy server can block
+`check` without preventing the gateway from starting. Startup is not a
+verdict on any routed request.
+
+### Persisted state and rollback
+
+**Do not downgrade a live installation to a contract-1-only reader.**
+The new build reads persisted-state contracts 1 and 2 but requires a
+replacement that reads 2. Contract 2 adds offline shell receipts (5 before
+acknowledgement, 6 after) alongside online receipts (3 and 4). These are
+[storage formats](internals.md#signed-compatibility-artifact), not changes
+to hook protocol v3 or `check` JSON schemas 3 and 4. Waiting for receipt
+cleanup does not change the required contract.
+
+- Before changing binaries, resolve pending operations with their originating
+  client and retain it for owned undo. Do not run an incompatible client
+  against newer state.
+- On a self-replaceable installation, preview `tirith update --rollback --dry-run --json`.
+  Rollback requires the saved executable, a matching compatibility receipt,
+  readable local formats and a compatible reader. The local service must
+  drain and any paired helper state must also be recoverable.
+- If refused, keep the compatible binary, private records and permissions
+  intact. Inspect `tirith version --provenance --json` and the preview's
+  issues. Stay on the current build or use the owning installation channel
+  to obtain a verified release that reads the retained state. There is no
+  automatic conversion back to contract 1. After replacement, reload the host
+  or start a **new shell process** and verify protection. In Bash, Zsh and
+  Fish, `exec` can keep the old process identity but lose its private
+  [receipt registration](troubleshooting.md#execution-receipts-unavailable-or-degraded)
+  credential. Re-sourcing cannot recover it.
+
+The isolated PowerShell test switches the signed 0.5.0 executable and a
+different build at the same install location. It checks profile repair,
+undo and refusal of an unapproved image, even with the same version label.
+Restoring profile bytes does not test an older reader against newer state
+or qualify a stateful rollback. [Review managed activation](troubleshooting.md#powershell-psreadline-conflicts)
+separately.
+
 ## Stability Tiers
 
 Tirith subcommands fall into two stability tiers:
@@ -46,8 +153,8 @@ what an experimental command must satisfy to move to stable.
 | `threat-db` | Experimental | Threat-DB `update` / `status` / `explain` / `sources` / `health` / `diff`. |
 | `package risk` / `package explain` / `package scan` | Experimental | Advisory package-name, local-content, installed-tree, and optional registry-provenance analysis. Does not enforce an install. |
 | `package inspect` | Experimental | Local-only verdict over wheel artifacts, artifact sets, or installed Python environments. No implicit download. |
-| `pkg approve` | Experimental | Disabled with `pkg install`: after its native-authority check it refuses with `private_input_execution_unqualified` and records no approval. |
-| `pkg install` | Experimental | Disabled on every host: `private_input_execution_unqualified` refuses before resolver, quarantine, checkpoint, or package execution. Flags and elevation cannot enable it. Local inspection, `pkg verify-env`, ordinary command checks, and shell protection remain available. |
+| `pkg approve` | Experimental | Disabled with `pkg install`. Native-authority or request errors can come first. Otherwise it refuses with `private_input_execution_unqualified` and records no approval. |
+| `pkg install` | Experimental | Disabled on every host. Valid requests receive `private_input_execution_unqualified` before resolution, quarantine, checkpoint or package execution. [Installing a helper or elevating](install-privileges.md) cannot enable it. Local inspection, `pkg verify-env`, ordinary checks and shell protection remain available. |
 | `pkg verify-env` | Experimental | Read-only RECORD verification of an installed Python environment. |
 | `pkg inspect` | Experimental | npm tarball inspection with exact hashes and bounded static evidence; nothing is extracted, installed or run. Inspection is not installation approval. |
 | `pkg graph` / `pkg diff` / `pkg attest` / `pkg receipt` | Experimental | Provenance, differential, attestation-binding, and receipt evidence. Graph and attestation are not auto-allow decisions. |
@@ -149,10 +256,46 @@ caller that executes commands must deny on `requires_approval: true` instead
 of branching on the exit code alone. The shipped agent adapters do so, and
 they treat a missing or non-boolean value as a checker error.
 
+For the separate [Hermes plugin](release-checklist.md#hermes-plugin-cutover),
+check which gate the host actually loaded before enabling the plugin. A
+catalog entry does not replace a legacy built-in gate. Verify one check
+per call, not just the installed versions.
+
 A usage error also exits 2: since 0.5.0, an option `tirith check` does not
 know before the command (`tirith check --json --bogus -- cmd`) prints clap's
 error on stderr and nothing on stdout. A caller that reads JSON should treat
 exit 2 with empty stdout as an error, not a warning.
+
+### Codex Bash hook (unreleased)
+
+`tirith agent codex-pre-tool-use` reads one `PreToolUse` event and checks
+the POSIX command **offline**, even without `TIRITH_OFFLINE=1`. It never
+fetches legacy remote policy. The [offline fallback](troubleshooting.md#offline-checks-and-incomplete-package-lookups)
+applies even when the server is healthy: `open` uses local policy, `cached`
+tries the matching cache first, and `closed` refuses. Enrolled team policy
+has separate cache and grace rules.
+
+`--json-schema` selects the internal check format, not the host protocol.
+These responses all exit 0. **None grants permission.**
+
+- JSON with `permissionDecision: "deny"` refuses the call. A block, deferred
+  block, required approval or acknowledgement always denies.
+- An ordinary warning defers by default. Stdout contains a JSON object with
+  only `systemMessage`; stderr also carries a notice. There is no permission
+  decision and no guarantee that the host displays the notice.
+- A clean call defers with empty stdout. Bad input and checker errors deny
+  by default. `TIRITH_FAIL_OPEN=1` can defer an error without a verdict,
+  also with empty stdout. It never overrides an established refusal.
+
+Start Codex in the intended working directory. An event `cwd` must match
+the hook process's directory; it cannot redirect policy discovery. A
+mismatch is invalid input, even for a subdirectory.
+
+Neither `setup codex` nor this command installs the native hook. A gateway
+only sees routed MCP calls, and an interactive shell hook does not cover
+native Codex launches. Set [`onFailure: block`](../mcp/clients/codex.md#opt-in-to-the-native-bash-hook)
+for handler failures. It cannot cover a missing registration or turn a
+successful deferral into a refusal. [Verify each route separately](../mcp/clients/codex.md#verify-each-path-separately).
 
 ### Per-command exit codes are deliberately distinct
 
@@ -174,6 +317,11 @@ NOT a warn acknowledgement. Reusing `3` across unrelated meanings would be worse
 than making the codes distinct, because a script that already handles `3` as
 "acknowledge and continue" would treat incomplete evidence as an accepted
 warning.
+
+For `tirith clipboard scan --json`, require `status: "ok"` and a verdict
+before treating content as checked. Both `empty` and `no_backend` can exit
+0 without a verdict. [Android and Termux](android-termux.md) have no clipboard
+backend; pass text directly to `tirith paste` instead.
 
 ## JSON Output
 
@@ -202,8 +350,8 @@ warning.
   behaves identically. See
   [web3 command guard](security/web3-command-guard.md) and
   [task envelope](task-envelope.md) for the field references
-- Tirith does not auto-write a schema-upgraded policy file, so rolling a binary
-  back does not strand a user who never enabled the new sections
+- Loading a policy migrates it in memory, not on disk. Unchanged policy bytes
+  alone do not establish [rollback compatibility](#persisted-state-and-rollback).
 
 ## Document schemas
 
@@ -251,8 +399,24 @@ The following detection rules apply when `--shell powershell` is passed to
 
 `tirith run` and `tirith fetch` are not exposed on Windows and do not apply to
 PowerShell workflows. On Unix, `run --no-exec` is inspection-only; live
-remote-script execution is Linux-only. `tirith check`, `tirith paste`, `tirith
-score`, and the shell hook work on Windows with `pwsh`.
+remote-script execution is Linux-only. Windows supports `tirith check`,
+`tirith paste`, `tirith score` and the interactive PSReadLine handler in
+`pwsh`. The handler checks Enter and Ctrl+V before delivery; it does not
+issue protocol-v3 execution receipts.
+
+**Unreleased PowerShell changes:** setup preserves a recognized manual
+activation for the selected executable and shell without certifying it.
+A conflicting manual invocation needs review even with `--force`. Check
+the live Enter and Ctrl+V bindings after changing the profile. The hook
+captures checker diagnostics, so verdict text can be plain even when a
+direct terminal check uses color. Color does not indicate protection.
+
+Support for the handler is distinct from a recorded native Windows
+interactive qualification. Parsing PowerShell
+commands, evaluating a profile in a script host or testing `pwsh` on Unix
+does not demonstrate blocking, cursor and selection recovery, or redraw of
+wrapped and multiline input in a Windows console. No such qualification is
+claimed here. See [PowerShell troubleshooting](troubleshooting.md#powershell-psreadline-conflicts).
 
 `tirith doctor --compat` reports PowerShell hook health when `pwsh`
 (PowerShell 7+) or `powershell` (Windows PowerShell 5.1) is found on PATH:

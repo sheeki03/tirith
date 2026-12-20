@@ -8,10 +8,9 @@ in JSON) plus
 the currently-active kubernetes / AWS / SSH / sudo context — at a glance.
 
 This doc is the manual-install reference. `tirith init --shell <name>
---prompt-status` does the same thing automatically for the four supported
-shells; reach for the snippets below when you'd rather hand-edit your
-rc file, or for shells that the auto-install path can't safely splice
-(like nushell).
+--prompt-status` can emit a combined hook and prompt for Bash, Zsh, Fish
+and PowerShell. If you use [managed PowerShell setup](#powershell), do not
+add another activation to your profile. Nushell requires separate handling.
 
 For the longer "what is `TIRITH_STATUS`" companion piece — the
 non-exported shell variable that the **shell hook itself** sets — see
@@ -53,9 +52,9 @@ would read `off` (`unknown` in the text forms) regardless of output format — s
 
 ## Auto-install (recommended)
 
-`tirith init --shell <name> --prompt-status` emits the rc-file snippet
-for your shell. It's intended to be `eval`-ed at the same point you
-already `eval` `tirith init`:
+In Zsh or Bash, first check that `tirith` resolves to your trusted
+installation. Replace the existing `init` line rather than adding a second
+one. For example:
 
 ```sh
 # ~/.zshrc — single line that loads both the hook and the prompt
@@ -118,21 +117,37 @@ instead and prepend the substitution.
 
 ### PowerShell
 
+Use [managed console setup](user-journeys.md#protect-a-powershell-console)
+first. For a protection indicator, [read the session-local
+`$global:TIRITH_STATUS`](prompt-status.md#powershell--add-it-to-your-prompt-function)
+in your prompt. This needs no executable lookup. Do not add another `init`
+line or edit the managed block. `--prompt-status` is an `init` option, not
+a `setup shell` flag.
+
+For the combined context display, use the hook's selected executable only
+after successful activation. If activation was refused, the prompt must not
+launch a replacement through `PATH` or a hard-coded path of its own. Add
+this function **outside** the managed block, or adapt your existing `prompt`
+function rather than replacing it:
+
 ```powershell
-# $PROFILE
 function global:prompt {
-    # The hook stores $global:TIRITH_STATUS (a PowerShell variable, not $env:),
-    # which a child process cannot see — forward it via $env: for this one call,
-    # restored in finally so it does not leak into the session.
-    $prev = $env:TIRITH_STATUS; $env:TIRITH_STATUS = $global:TIRITH_STATUS
-    try { $line = (& tirith prompt-status --short) 2>$null }
-    finally { if ($null -eq $prev) { Remove-Item Env:\TIRITH_STATUS -ErrorAction SilentlyContinue } else { $env:TIRITH_STATUS = $prev } }
-    "$line PS $($executionContext.SessionState.Path.CurrentLocation)> "
+    $suffix = "PS $($executionContext.SessionState.Path.CurrentLocation)> "
+    if (-not $ExecutionContext.SessionState.PSVariable.GetValue('global:_TIRITH_PS_LOADED')) {
+        return "[tirith:unknown] $suffix"
+    }
+    $prev = $env:TIRITH_STATUS
+    $env:TIRITH_STATUS = $global:TIRITH_STATUS
+    try { $line = (& $global:_TIRITH_BIN prompt-status --short) 2>$null }
+    finally { $env:TIRITH_STATUS = $prev }
+    "$line $suffix"
 }
 ```
 
-If you already have a `prompt` function (oh-my-posh, starship, etc.),
-prefix its output rather than replacing it.
+The two `_TIRITH_` variables are internal to this hook version. It supplies
+the absolute path at load, not a new integrity check on each redraw. Close
+hooked consoles before replacing the executable and [review the new
+image](user-journeys.md#refresh-a-managed-powershell-profile) before restarting.
 
 ### nushell
 

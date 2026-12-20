@@ -75,10 +75,14 @@ secret and grants nothing:
 
 - `current`: registered by this Tirith executable (loaded, not a blocking proof).
 - `stale`: registered by a different or since-replaced executable, for example
-  before an upgrade. Open a new terminal to load the upgraded hook.
-- `unregistered`: no completed registration for this shell. Open a new terminal
-  after setup, or run `tirith init`. A PowerShell or Nushell terminal opened
-  before this release also reports `unregistered` until it is reopened.
+  before an upgrade. Check the startup configuration before opening a new
+  terminal. For [managed PowerShell](user-journeys.md#refresh-a-managed-powershell-profile),
+  independently verify the replacement and refresh the profile first.
+- `unregistered`: no completed registration for this shell. Check setup and
+  open a fresh interactive terminal that loads the intended profile. Running
+  `tirith init` only prints shell code; it does not activate the current shell.
+  On Unix, a PowerShell or Nushell terminal opened before hook load records
+  were introduced also needs a fresh start.
 - `unknown`: the calling shell or its record could not be determined. On
   Windows no shell can be registered (the process identity used here is
   Unix-only), so PowerShell and Nushell there report the inherited, unverified

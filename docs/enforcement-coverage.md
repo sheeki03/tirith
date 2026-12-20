@@ -573,6 +573,47 @@ Neither receipt is anchored in the audit hash chain, for the same
 operator-chosen-path reason as the browser baseline. `BuildCoverage::audit_chain_anchored`
 is always `false` and `validate` refuses a receipt that claims otherwise.
 
+## Unreleased coverage limits
+
+These changes are separate from the 0.5.0 matrix.
+
+### Native members of Python wheels (#293)
+
+`tirith package inspect --artifact` reads a local wheel without installing
+or importing it. Match the wheel and member hashes and inspect the named
+member's signals and coverage. A module initializer and a loader import
+such as `dlopen` show capability. OID identifiers and an attribute like
+`self.node` do not by themselves show a payload or a process launch.
+
+With an initialization entry, a loader plus a path such as
+`./plugins/self.node` can point to a native payload. A spawn import plus
+separate runtime and script arguments can suggest a child process. These
+are distinct **static inferences** within the same member. A Medium-confidence
+inference can still produce a Critical `native_import_execution_chain`
+block. It is not an observed call, a known-malicious hash match or proof of
+a particular campaign.
+
+An unlisted executable or a hash mismatch has its own integrity finding.
+Malformed native data can block as `analysis_incomplete` without any
+execution chain. An allow is not installation approval. Similarly, a source
+scan distinguishes private-key delimiters from key-like payloads; it does
+not establish that a key is usable.
+
+### Shell and agent decisions
+
+A protocol-v3 receipt records a shell-boundary decision, not execution of
+each command in a script. After `exec`, legacy checks can continue without
+authenticated receipts. [Recover in a fresh process](troubleshooting.md#execution-receipts-unavailable-or-degraded).
+PowerShell's interactive PSReadLine handler is preflight only.
+
+The [Codex Bash adapter](../mcp/clients/codex.md#opt-in-to-the-native-bash-hook)
+can deny a matching native call only when the host invokes it and honors
+the response. Host launch errors and timeouts have a separate failure
+policy. A cooperative MCP verdict, a gateway refusal on a routed call and
+a verified interactive shell are not evidence that Codex stopped a native
+tool. Verify the actual route with both a successful control and a refused
+probe that produces no execution or forwarding.
+
 ## What 0.5.0 does not do
 
 Named explicitly so no reader has to infer it from silence.

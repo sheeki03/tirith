@@ -168,37 +168,60 @@ the guarded dashboard ThreatDB refresh button remain.
 The scanner provides bounded evidence, not a promise that every attack is
 prevented. Ordinary warnings run by default.
 
+## Current integration evidence
+
 ### Hermes delivery
 
-The plugin lives in
-[`sheeki03/hermes-plugin-tirith`](https://github.com/sheeki03/hermes-plugin-tirith),
-is released from that repository, requires the 0.5.0 check contract (it refuses
-older Tirith builds), and does not install Tirith. Its CI covers Hermes 0.21.5,
-0.21.7 and 0.22.2. A Hermes plugin-catalog entry is submitted after this
-release; once the plugin implementation merges, the entry's pin is set to the
-resulting commit on the plugin's `main`. Do not promise automatic migration.
-The [latest maintainer direction](https://github.com/sheeki03/tirith/issues/272#issuecomment-6057907776)
-withdraws the v50 migration pointer and asks for catalog-based discovery.
+For #272, the separate [Hermes plugin v0.1.1](https://github.com/sheeki03/hermes-plugin-tirith/releases/tag/v0.1.1)
+was reviewed at commit [`42862b4e49cc5a46985973d982e2bf3969ad724f`](https://github.com/sheeki03/hermes-plugin-tirith/commit/42862b4e49cc5a46985973d982e2bf3969ad724f).
+The [Hermes catalog change](https://github.com/NousResearch/hermes-agent/pull/148337)
+merged. Catalog discovery does not install Tirith or migrate a legacy gate.
+
+The plugin's `test_real_tirith.py` passed 28 applicable checks against signed
+Linux arm64 musl binaries, including compatibility with Tirith 0.5.0 and
+refusal of 0.4.2. Two prerelease-only checks were skipped. This was not an
+installed Hermes session. [Verify the active hooks](release-checklist.md#hermes-plugin-cutover)
+before enabling the plugin; neither the catalog nor a single plugin copy rules
+out a second active gate.
+
+### Codex execution paths
+
+For #288, an interactive shell hook, a native Codex `PreToolUse` hook and an
+MCP gateway protect different calls. `tirith setup codex` registers the
+gateway, not the native hook. A profile-free Bash launch can bypass interactive
+startup files, and a gateway can refuse only requests routed through it.
+
+In the [Codex CLI 0.177.4 trial](../mcp/clients/codex.md#native-host-trial)
+on macOS arm64, the separately configured development adapter denied the
+probe with both checker schemas. Without a hook the probe ran. Handler
+failures also let it run by default; `onFailure: "block"` stopped those
+failures, not an absent registration. This does not qualify released binaries,
+managed configurations or other hosts.
 
 ### Still open after 0.5.0
 
 - Replace the deprecated `serde_yaml` 0.9 (its `unsafe-libyaml` dependency is
   flagged unmaintained, RUSTSEC-2024-0449; no vulnerability is reported).
 - Complete production ThreatDB signing/feed rollout on released artifacts.
-- Qualify physical Android/Windows and the reported virtual filesystem only
-  when those environments are available; do not relabel compile tests as
-  device evidence.
+- **Android (#261):** CI cross-compiles for `aarch64-linux-android`; it does
+  not run on a device. Physical Android/Termux qualification is pending.
+  There is no Android release asset; the arm64 Linux musl archive is not one.
+- **KDE (#266):** confirmation on the affected `kio-fuse` mount is pending.
+  Ignoring a proven-absent name must not turn a real policy read or parse
+  error into permission. See the [platform controls](release-checklist.md#platform-and-host-evidence).
+- Qualify physical Windows environments separately from CI runner coverage.
 - Record a consented beginner activation/recovery/upgrade/removal pilot.
 
 
 ## Publication contract
 
-A release is cut only from the final default-branch tree after the cross-platform
-and package-assembly gates pass on that exact commit. Known issues are
-explicitly deferred in the changelog, and publication uses the protected,
-single-use tag workflow. Registry state is verified independently after the
-workflow completes; Chocolatey moderation and Homebrew core bottle publication
-may lag and are reported separately.
+The [candidate gates](release-checklist.md#non-publishing-candidate-qualification)
+assess one commit and the selected scope. They do not publish, certify every
+host or authorize a speed claim. A release requires the qualified commit to
+remain the default-branch tip, explicit deferral of known issues in the
+changelog, and a separate protected, single-use tag run. Verify registry state
+independently after publication; Chocolatey moderation and Homebrew core
+bottle publication may lag and are reported separately.
 
 ## Later
 
