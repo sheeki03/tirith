@@ -29,11 +29,28 @@ TARGETS = (
 )
 
 
-def source_constant(root: Path, path: str, name: str) -> int:
-    matches = re.findall(rf"\bconst\s+{re.escape(name)}\s*:\s*u32\s*=\s*(\d+)\s*;", (root / path).read_text())
+def source_constant(source: str, name: str) -> int:
+    matches = re.findall(rf"\bconst\s+{re.escape(name)}\s*:\s*u32\s*=\s*(\d+)\s*;", source)
     if len(matches) != 1:
         raise ValueError(f"cannot uniquely bind {name} to its implementation")
     return int(matches[0])
+
+
+def source_readers(source: str, name: str, constants: dict[str, int]) -> tuple[int, ...]:
+    """Accept only explicit Rust slices of literals or the reviewed constants."""
+    matches = re.findall(rf"\bconst\s+{re.escape(name)}\s*:\s*&\[u32\]\s*=\s*&\[([^]]*)\]\s*;", source)
+    if len(matches) != 1:
+        raise ValueError(f"cannot uniquely bind {name} to its implementation")
+    versions = []
+    for item in matches[0].strip().removesuffix(",").split(","):
+        token = item.strip()
+        if token in constants:
+            versions.append(constants[token])
+        elif re.fullmatch(r"[0-9]+", token):
+            versions.append(int(token))
+        else:
+            raise ValueError(f"unreviewed reader declaration in {name}")
+    return tuple(versions)
 
 
 # Every persisted-state contract version and the implementation constants it
@@ -41,7 +58,8 @@ def source_constant(root: Path, path: str, name: str) -> int:
 # schema and policy semantics, shell receipt schemas). A changed constant needs
 # a new reviewed contract version, never an automatically widened claim.
 STATE_CONTRACTS = {
-    1: {"journal": 1, "protocol": 1, "team": 1, "semantics": 1, "receipt": 3, "acknowledged_receipt": 4},
+    1: {"journal": 1, "protocol": 1, "team": 1, "semantics": 1, "receipts": (3, 4), "readers": (1,)},
+    2: {"journal": 1, "protocol": 1, "team": 1, "semantics": 1, "receipts": (3, 4, 5, 6), "readers": (1, 2)},
 }
 
 
@@ -67,19 +85,29 @@ def contract(root: Path, version: str) -> dict:
     actual = workspace_version((root / "Cargo.toml").read_text())
     if version != actual or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("release version must equal the workspace release version")
-    policy = source_constant(root, "crates/tirith-core/src/policy_migrations.rs", "CURRENT_SCHEMA_VERSION")
-    lock = source_constant(root, "crates/tirith-core/src/mcp_lock.rs", "MCP_LOCK_FORMAT_VERSION")
-    grants = source_constant(root, "crates/tirith-core/src/trust_grants.rs", "STORE_VERSION")
-    state = source_constant(root, "crates/tirith/src/cli/lifecycle_formats.rs", "STATE_CONTRACT_VERSION")
+    core = root / "crates/tirith-core/src"
+    cli = root / "crates/tirith/src/cli"
+    policy = source_constant((core / "policy_migrations.rs").read_text(), "CURRENT_SCHEMA_VERSION")
+    lock = source_constant((core / "mcp_lock.rs").read_text(), "MCP_LOCK_FORMAT_VERSION")
+    grants = source_constant((core / "trust_grants.rs").read_text(), "STORE_VERSION")
+    state = source_constant((cli / "lifecycle_formats.rs").read_text(), "STATE_CONTRACT_VERSION")
+    readers = source_readers((cli / "release_compatibility.rs").read_text(), "STATE_CONTRACT_READ_VERSIONS", {})
+    team = (core / "policy_team.rs").read_text()
+    receipt = (core / "execution_state/shell_receipt.rs").read_text()
+    schemas = {name: source_constant(receipt, name) for name in (
+        "RECEIPT_SCHEMA_VERSION", "ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION",
+        "OFFLINE_RECEIPT_SCHEMA_VERSION", "OFFLINE_ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION",
+    )}
     implementation = {
-        "journal": source_constant(root, "crates/tirith/src/cli/setup/change_plan.rs", "SCHEMA"),
-        "protocol": source_constant(root, "crates/tirith/src/cli/control/lifecycle.rs", "PROTOCOL"),
-        "team": source_constant(root, "crates/tirith-core/src/policy_team.rs", "SCHEMA_VERSION"),
-        "semantics": source_constant(root, "crates/tirith-core/src/policy_team.rs", "POLICY_SEMANTICS_VERSION"),
-        "receipt": source_constant(root, "crates/tirith-core/src/execution_state/shell_receipt.rs", "RECEIPT_SCHEMA_VERSION"),
-        "acknowledged_receipt": source_constant(root, "crates/tirith-core/src/execution_state/shell_receipt.rs", "ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION"),
+        "journal": source_constant((cli / "setup/change_plan.rs").read_text(), "SCHEMA"),
+        "protocol": source_constant((cli / "control/lifecycle.rs").read_text(), "PROTOCOL"),
+        "team": source_constant(team, "SCHEMA_VERSION"),
+        "semantics": source_constant(team, "POLICY_SEMANTICS_VERSION"),
+        "receipts": tuple(schemas.values()),
+        "readers": readers,
     }
-    if STATE_CONTRACTS.get(state) != implementation:
+    if (STATE_CONTRACTS.get(state) != implementation
+            or source_readers(receipt, "SHELL_RECEIPT_READ_VERSIONS", schemas) != implementation["receipts"]):
         raise ValueError("persisted state implementation changed; bump STATE_CONTRACT_VERSION and review the compatibility contract before release")
     # A changed format needs a reviewed reader/migration contract, not an
     # automatically widened claim that every intervening version is supported.
@@ -93,7 +121,7 @@ def contract(root: Path, version: str) -> dict:
         "mcp_lock_authorize_versions": [8],
         "legacy_trust_read_versions": [1],
         "scoped_grant_read_versions": [1],
-        "state_contract_versions": [state],
+        "state_contract_versions": list(readers),
     }
 
 
