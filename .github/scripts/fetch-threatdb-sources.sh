@@ -11,16 +11,47 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 SOURCE_PINS_FILE=${THREATDB_SOURCE_PINS_FILE:-$REPO_ROOT/.github/threatdb-source-pins.json}
 
-if ! IFS=$'\t' read -r \
-  MANIFEST_OSSF_REF MANIFEST_OSSF_COMMIT_TIMESTAMP MANIFEST_OSSF_SELECTED_AT \
-  MANIFEST_DD_REF MANIFEST_DD_COMMIT_TIMESTAMP MANIFEST_DD_SELECTED_AT \
-  MANIFEST_TYPOSQUAT_REF MANIFEST_TYPOSQUAT_COMMIT_TIMESTAMP MANIFEST_TYPOSQUAT_SELECTED_AT \
-  < <(python3 "$SCRIPT_DIR/threatdb_source_pins.py" resolve "$SOURCE_PINS_FILE")
-then
+# Only the watcher invokes this private handoff. The no-argument publisher
+# never consults a cache, even if the environment or output contains one.
+# Each argument is a digest from a passed trial or "-" for a fresh checkout.
+OSSF_EXPECTED=-
+DD_EXPECTED=-
+TYPO_EXPECTED=-
+WATCHER_STEP=
+if (( $# )); then
+  if (( $# != 4 )) || [ "$1" != --watcher ] ||
+     [ ! "${THREATDB_FETCH_OUTPUT_DIR:-}" -ef . ] ||
+     [ ! -d .verified ] || [ -L .verified ]; then
+    echo "::error::invalid watcher handoff" >&2
+    exit 1
+  fi
+  WATCHER_STEP="$PWD/.fetch-step"
+  OSSF_EXPECTED=$2
+  DD_EXPECTED=$3
+  TYPO_EXPECTED=$4
+fi
+
+# A private checkpoint, never a child log. In particular, the outer deadline
+# can expire before bash has a chance to handle a command's exit code.
+fetch_step() {
+  if [ -n "$WATCHER_STEP" ]; then
+    printf '%s %s\n' "$1" "$2" > "$WATCHER_STEP"
+  fi
+}
+fetch_step transaction manifest
+
+# Capture the producer's status, not just read's status on a process substitution.
+if ! manifest=$(python3 "$SCRIPT_DIR/threatdb_source_pins.py" resolve "$SOURCE_PINS_FILE"); then
   echo "::error::cannot resolve the canonical ThreatDB source-pin manifest" >&2
   exit 1
 fi
+IFS=$'\t' read -r \
+  MANIFEST_OSSF_REF MANIFEST_OSSF_COMMIT_TIMESTAMP MANIFEST_OSSF_SELECTED_AT \
+  MANIFEST_DD_REF MANIFEST_DD_COMMIT_TIMESTAMP MANIFEST_DD_SELECTED_AT \
+  MANIFEST_TYPOSQUAT_REF MANIFEST_TYPOSQUAT_COMMIT_TIMESTAMP MANIFEST_TYPOSQUAT_SELECTED_AT \
+  <<< "$manifest"
 
+fetch_step transaction configuration
 OUTPUT_ROOT=${THREATDB_FETCH_OUTPUT_DIR:-/tmp}
 FINAL_DIR="$OUTPUT_ROOT/tirith-threatdb-sources"
 
@@ -74,9 +105,11 @@ fi
 
 pids=()
 labels=()
+sources=()
+borrowed=()
 
 cleanup() {
-  local pid
+  local pid directory
   # `${array[@]}` is an error for an empty array under Bash 3.2 + `set -u`;
   # the `${array+...}` guard keeps the cleanup portable to macOS as well as CI.
   for pid in ${pids+"${pids[@]}"}; do
@@ -86,6 +119,13 @@ cleanup() {
   done
   for pid in ${pids+"${pids[@]}"}; do
     wait "$pid" 2>/dev/null || true
+  done
+  # A failed sibling must not destroy a previously qualified control. Return
+  # only the exact directories lent by this invocation, never a fresh clone.
+  for directory in ${borrowed+"${borrowed[@]}"}; do
+    if [ -d "$STAGED_SOURCES/$directory" ]; then
+      mv -- "$STAGED_SOURCES/$directory" "$PWD/.verified/$directory" || true
+    fi
   done
   rm -rf -- "$STAGING_DIR"
 }
@@ -133,7 +173,7 @@ THREATDB_TRANSACTION_DEADLINE_EPOCH=$(($(date +%s) + TRANSACTION_TIMEOUT_SECONDS
 
 TIMEOUT_BIN=${THREATDB_FETCH_TIMEOUT_BIN:-}
 if [ -z "$TIMEOUT_BIN" ]; then
-  TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)
+  TIMEOUT_BIN=$(command -v gtimeout 2>/dev/null || command -v timeout 2>/dev/null || true)
 fi
 if [ -z "$TIMEOUT_BIN" ] || [ ! -x "$TIMEOUT_BIN" ]; then
   echo "::error::GNU timeout is required for bounded threatdb source fetches" >&2
@@ -150,7 +190,7 @@ remaining_timeout_seconds() {
   remaining=$((THREATDB_TRANSACTION_DEADLINE_EPOCH - $(date +%s)))
   if (( remaining <= 0 )); then
     echo "::error::threatdb source transaction exceeded ${TRANSACTION_TIMEOUT_SECONDS}s deadline" >&2
-    return 1
+    return 124
   fi
   if (( remaining < ceiling )); then
     printf '%s\n' "$remaining"
@@ -161,26 +201,48 @@ remaining_timeout_seconds() {
 
 run_bounded() {
   local timeout_seconds
-  timeout_seconds=$(remaining_timeout_seconds) || return 1
+  timeout_seconds=$(remaining_timeout_seconds) || return $?
   "$TIMEOUT_BIN" --signal=TERM --kill-after=10s "${timeout_seconds}s" "$@"
 }
 
 run_bounded_registry() {
   local timeout_seconds
-  timeout_seconds=$(remaining_timeout_seconds "$REGISTRY_TIMEOUT_SECONDS") || return 1
+  timeout_seconds=$(remaining_timeout_seconds "$REGISTRY_TIMEOUT_SECONDS") || return $?
   "$TIMEOUT_BIN" --signal=TERM --kill-after=10s "${timeout_seconds}s" "$@"
 }
 
 run_fetch() {
   local timeout_seconds
-  timeout_seconds=$(remaining_timeout_seconds) || return 1
+  timeout_seconds=$(remaining_timeout_seconds) || return $?
   "$TIMEOUT_BIN" --signal=TERM --kill-after=10s "${timeout_seconds}s" "$@" &
+}
+
+run_feed() {
+  local output="$STAGED_SOURCES/$1" max_bytes=$2 url=$3
+  local args=(-sSfL --retry 2 --retry-connrefused --retry-max-time 240
+              --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS"
+              --max-time "$CURL_MAX_TIME_SECONDS" --max-filesize "$max_bytes"
+              "$url" -o "$output")
+  if [ -z "$WATCHER_STEP" ]; then
+    run_fetch curl "${args[@]}"
+    return
+  fi
+  # The parent may still be waiting for a clone when this download ends.
+  # Keep both the transfer and its private evidence inside the same timeout.
+  run_fetch /bin/bash -ec '
+    output=$1
+    shift
+    curl "$@"
+    completed=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    digest=$(sha256sum < "$output")
+    printf "%s %s\n" "${digest%% *}" "$completed" > "$output.download"
+  ' watcher "$output" "${args[@]}"
 }
 
 git_commit_timestamp() {
   local checkout=$1
   local timestamp
-  timestamp=$(run_bounded git -C "$checkout" show -s --format=%cI HEAD)
+  timestamp=$(run_bounded git -C "$checkout" show -s --format=%cI HEAD) || return $?
   python3 -c '
 import datetime
 import sys
@@ -211,15 +273,21 @@ materialize_git_source() {
   local label=$1
   local repo=$2
   local ref=$3
-  shift 3
+  if [ "$4" != - ]; then
+    return 0
+  fi
+  shift 4
 
   # A blobless partial clone may contact the promisor remote during checkout or
   # sparse expansion. Keep every such operation inside both the per-source cap
   # and the single transaction deadline; nothing here writes outside staging.
+  fetch_step "${repo##*/}" revision_fetch
   run_source_git_step "$label" "reviewed revision fetch" \
     git -C "$repo" fetch --depth 1 origin "$ref"
+  fetch_step "${repo##*/}" checkout
   run_source_git_step "$label" "reviewed revision checkout" \
     git -C "$repo" checkout --detach "$ref"
+  fetch_step "${repo##*/}" sparse
   run_source_git_step "$label" "sparse materialization" \
     git -C "$repo" sparse-checkout set --no-cone "$@"
 }
@@ -238,124 +306,141 @@ content_sha256() {
   )
 }
 
-run_fetch git clone --depth 1 --filter=blob:none --sparse --no-checkout \
-  https://github.com/ossf/malicious-packages.git \
-  "$STAGED_SOURCES/ossf-mp"
-pids+=("$!")
-labels+=("OpenSSF malicious-packages")
+prepare_git_source() {
+  local directory=$1 expected=$2 label=$3 url=$4
+  if [ "$expected" != - ]; then
+    fetch_step "$directory" reuse
+    local checkout="$PWD/.verified/$directory"
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] ||
+       [ -L "$checkout" ] || [ -L "$checkout/.git" ] || [ ! -d "$checkout/.git" ]; then
+      echo "::error::invalid verified checkout handoff" >&2
+      exit 1
+    fi
+    mv -- "$checkout" "$STAGED_SOURCES/$directory"
+    borrowed+=("$directory")
+    return 0
+  fi
+  fetch_step "$directory" clone
+  run_fetch git clone --depth 1 --filter=blob:none --sparse --no-checkout \
+    "$url" "$STAGED_SOURCES/$directory"
+  pids+=("$!")
+  labels+=("$label")
+  sources+=("$directory")
+}
 
-run_fetch git clone --depth 1 --filter=blob:none --sparse --no-checkout \
-  https://github.com/DataDog/malicious-software-packages-dataset.git \
-  "$STAGED_SOURCES/dd-mp"
-pids+=("$!")
-labels+=("DataDog malicious-software-packages-dataset")
+prepare_git_source ossf-mp "$OSSF_EXPECTED" "OpenSSF malicious-packages" \
+  https://github.com/ossf/malicious-packages.git
+prepare_git_source dd-mp "$DD_EXPECTED" "DataDog malicious-software-packages-dataset" \
+  https://github.com/DataDog/malicious-software-packages-dataset.git
+prepare_git_source typosquats "$TYPO_EXPECTED" "ecosyste.ms typosquatting-dataset" \
+  https://github.com/ecosyste-ms/typosquatting-dataset.git
+fetch_step feodo download
 
-run_fetch git clone --depth 1 --filter=blob:none --sparse --no-checkout \
-  https://github.com/ecosyste-ms/typosquatting-dataset.git \
-  "$STAGED_SOURCES/typosquats"
-pids+=("$!")
-labels+=("ecosyste.ms typosquatting-dataset")
-
-run_fetch curl -sSfL --retry 2 --retry-connrefused --retry-max-time 240 \
-  --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS" \
-  --max-time "$CURL_MAX_TIME_SECONDS" \
-  --max-filesize "$FEODO_MAX_BYTES" \
-  https://feodotracker.abuse.ch/downloads/ipblocklist.txt \
-  -o "$STAGED_SOURCES/feodo.txt"
+run_feed feodo.txt "$FEODO_MAX_BYTES" \
+  https://feodotracker.abuse.ch/downloads/ipblocklist.txt
 pids+=("$!")
 labels+=("Feodo Tracker")
+sources+=("feodo")
+fetch_step cisa-kev download
 
-run_fetch curl -sSfL --retry 2 --retry-connrefused --retry-max-time 240 \
-  --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS" \
-  --max-time "$CURL_MAX_TIME_SECONDS" \
-  --max-filesize "$CISA_KEV_MAX_BYTES" \
-  https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json \
-  -o "$STAGED_SOURCES/cisa-kev.json"
+run_feed cisa-kev.json "$CISA_KEV_MAX_BYTES" \
+  https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
 pids+=("$!")
 labels+=("CISA KEV")
+sources+=("cisa-kev")
 
 failed=0
 for index in "${!pids[@]}"; do
-  if wait "${pids[$index]}"; then
-    echo "Fetched ${labels[$index]}"
-  else
+  if (( failed == 0 )); then
+    case "${sources[$index]}" in
+      feodo|cisa-kev) fetch_step "${sources[$index]}" download ;;
+      *) fetch_step "${sources[$index]}" clone ;;
+    esac
+  fi
+  wait "${pids[$index]}" || {
     status=$?
     echo "::error::failed to fetch ${labels[$index]} (exit $status)" >&2
-    failed=1
-  fi
+    if (( failed == 0 )); then
+      failed=$status
+    fi
+  }
 done
 pids=()
 if (( failed != 0 )); then
-  exit 1
+  exit "$failed"
 fi
 
+fetch_step anchors required
 if [ ! -s "$WEB3_ANCHOR_FILE" ]; then
   echo "::error::required Web3 anchor input is missing or empty: $WEB3_ANCHOR_FILE" >&2
   exit 1
 fi
 
-if [ ! -d "$STAGED_SOURCES/ossf-mp/.git" ] ||
-   [ ! -d "$STAGED_SOURCES/dd-mp/.git" ] ||
-   [ ! -d "$STAGED_SOURCES/typosquats/.git" ] ||
-   [ ! -s "$STAGED_SOURCES/feodo.txt" ] ||
-   [ ! -s "$STAGED_SOURCES/cisa-kev.json" ]; then
-  echo "::error::one or more required threatdb sources is empty or incomplete" >&2
-  exit 1
-fi
+for directory in ossf-mp dd-mp typosquats; do
+  fetch_step "$directory" required
+  if [ ! -d "$STAGED_SOURCES/$directory/.git" ]; then
+    echo "::error::required threatdb checkout is incomplete: $directory" >&2
+    exit 1
+  fi
+done
+
+# A successful transfer can still leave an empty response.
+require_feed() {
+  fetch_step "$1" required
+  if [ ! -s "$STAGED_SOURCES/$2" ]; then
+    echo "::error::required $3 feed is missing or empty: $2" >&2
+    exit 1
+  fi
+}
+require_feed feodo feodo.txt "Feodo Tracker"
+require_feed cisa-kev cisa-kev.json "CISA KEV"
+printf 'Fetched %s\n' "${labels[@]}"
 
 # Fetch and detach at each reviewed object, then materialize only its reviewed
 # compiler inputs and attribution files. Checkout and sparse expansion can both
 # lazy-fetch blobs, so the helper bounds and labels every network-capable step.
 materialize_git_source \
   "OpenSSF malicious-packages" \
-  "$STAGED_SOURCES/ossf-mp" "$OSSF_MP_REF" \
+  "$STAGED_SOURCES/ossf-mp" "$OSSF_MP_REF" "$OSSF_EXPECTED" \
   /osv/ /LICENSE /README.md
 materialize_git_source \
   "DataDog malicious-software-packages-dataset" \
-  "$STAGED_SOURCES/dd-mp" "$DD_MP_REF" \
+  "$STAGED_SOURCES/dd-mp" "$DD_MP_REF" "$DD_EXPECTED" \
   /samples/npm/manifest.json /samples/pypi/manifest.json /LICENSE /README.md
 materialize_git_source \
   "ecosyste.ms typosquatting-dataset" \
-  "$STAGED_SOURCES/typosquats" "$TYPOSQUAT_REF" \
+  "$STAGED_SOURCES/typosquats" "$TYPOSQUAT_REF" "$TYPO_EXPECTED" \
   /typosquats.csv /LICENSE /README.md
 
 # Record the exact upstream revisions that were fetched. A shallow clone's HEAD
 # is the resolved commit for the pinned ref above; feeds have no revision, so
 # their sha256 is recorded instead.
-OSSF_MP_SHA=$(git -C "$STAGED_SOURCES/ossf-mp" rev-parse HEAD)
-DD_MP_SHA=$(git -C "$STAGED_SOURCES/dd-mp" rev-parse HEAD)
-TYPOSQUAT_SHA=$(git -C "$STAGED_SOURCES/typosquats" rev-parse HEAD)
-case "$OSSF_MP_SHA$DD_MP_SHA$TYPOSQUAT_SHA" in
-  *[!0-9a-f]*)
-    echo "::error::resolved source commit is not lowercase hex: ossf=$OSSF_MP_SHA datadog=$DD_MP_SHA" >&2
+checkout_revision() {
+  local directory=$1 ref=$2 manifest_ref=$3 manifest_time=$4
+  fetch_step "$directory" head
+  resolved=$(run_bounded git -C "$STAGED_SOURCES/$directory" rev-parse HEAD)
+  fetch_step "$directory" identity
+  if [[ ! "$resolved" =~ ^[0-9a-f]{40}$ ]] || [ "$resolved" != "$ref" ]; then
+    echo "::error::$directory HEAD does not match reviewed revision" >&2
     exit 1
-    ;;
-esac
-if [ "$OSSF_MP_SHA" != "$OSSF_MP_REF" ] ||
-   [ "$DD_MP_SHA" != "$DD_MP_REF" ] ||
-   [ "$TYPOSQUAT_SHA" != "$TYPOSQUAT_REF" ]; then
-  echo "::error::source HEAD does not match reviewed revision: ossf=$OSSF_MP_SHA datadog=$DD_MP_SHA typosquats=$TYPOSQUAT_SHA" >&2
-  exit 1
-fi
-
-OSSF_COMMIT_TIMESTAMP=$(git_commit_timestamp "$STAGED_SOURCES/ossf-mp")
-DD_COMMIT_TIMESTAMP=$(git_commit_timestamp "$STAGED_SOURCES/dd-mp")
-TYPOSQUAT_COMMIT_TIMESTAMP=$(git_commit_timestamp "$STAGED_SOURCES/typosquats")
-if [ "$OSSF_MP_REF" = "$MANIFEST_OSSF_REF" ] &&
-   [ "$OSSF_COMMIT_TIMESTAMP" != "$MANIFEST_OSSF_COMMIT_TIMESTAMP" ]; then
-  echo "::error::OpenSSF commit timestamp disagrees with the canonical pin manifest" >&2
-  exit 1
-fi
-if [ "$DD_MP_REF" = "$MANIFEST_DD_REF" ] &&
-   [ "$DD_COMMIT_TIMESTAMP" != "$MANIFEST_DD_COMMIT_TIMESTAMP" ]; then
-  echo "::error::DataDog commit timestamp disagrees with the canonical pin manifest" >&2
-  exit 1
-fi
-if [ "$TYPOSQUAT_REF" = "$MANIFEST_TYPOSQUAT_REF" ] &&
-   [ "$TYPOSQUAT_COMMIT_TIMESTAMP" != "$MANIFEST_TYPOSQUAT_COMMIT_TIMESTAMP" ]; then
-  echo "::error::typosquat commit timestamp disagrees with the canonical pin manifest" >&2
-  exit 1
-fi
+  fi
+  fetch_step "$directory" timestamp
+  resolved_time=$(git_commit_timestamp "$STAGED_SOURCES/$directory")
+  fetch_step "$directory" identity
+  if [ "$ref" = "$manifest_ref" ] && [ "$resolved_time" != "$manifest_time" ]; then
+    echo "::error::$directory commit timestamp disagrees with the canonical pin manifest" >&2
+    exit 1
+  fi
+}
+checkout_revision ossf-mp "$OSSF_MP_REF" "$MANIFEST_OSSF_REF" "$MANIFEST_OSSF_COMMIT_TIMESTAMP"
+OSSF_MP_SHA=$resolved
+OSSF_COMMIT_TIMESTAMP=$resolved_time
+checkout_revision dd-mp "$DD_MP_REF" "$MANIFEST_DD_REF" "$MANIFEST_DD_COMMIT_TIMESTAMP"
+DD_MP_SHA=$resolved
+DD_COMMIT_TIMESTAMP=$resolved_time
+checkout_revision typosquats "$TYPOSQUAT_REF" "$MANIFEST_TYPOSQUAT_REF" "$MANIFEST_TYPOSQUAT_COMMIT_TIMESTAMP"
+TYPOSQUAT_SHA=$resolved
+TYPOSQUAT_COMMIT_TIMESTAMP=$resolved_time
 
 for required in \
   "$STAGED_SOURCES/ossf-mp/LICENSE" \
@@ -365,58 +450,132 @@ for required in \
   "$STAGED_SOURCES/typosquats/LICENSE" \
   "$STAGED_SOURCES/typosquats/typosquats.csv"
 do
-  if [ ! -s "$required" ]; then
+  relative=${required#"$STAGED_SOURCES/"}
+  fetch_step "${relative%%/*}" required
+  if [ -L "$required" ] || [ ! -f "$required" ] || [ ! -s "$required" ]; then
     echo "::error::required sparse source artifact is missing or empty: $required" >&2
     exit 1
   fi
 done
 
-read -r OSSF_MAL_COUNT OSSF_FILE_COUNT OSSF_FILE_BYTES < <(
-  python3 - "$STAGED_SOURCES/ossf-mp/osv" <<'PY'
+# Count the same regular files as the compiler. Reject symlinks before
+# registry projection, including in the quarantined part of the hashed tree.
+# Use a command substitution so timeout/validation failures propagate on
+# Bash 3.2 too. Do not build multiple lists of the entire OpenSSF corpus.
+fetch_step ossf-mp limits
+source_counts=$(run_bounded python3 -I - "$STAGED_SOURCES" "$OSSF_MAX_FILES" "$OSSF_MAX_BYTES" \
+  "$DATADOG_MANIFEST_MAX_BYTES" "$TYPOSQUAT_MAX_BYTES" "$WATCHER_STEP" <<'PY'
+import csv
 import os
-import pathlib
+from pathlib import Path
+import stat
 import sys
-root = pathlib.Path(sys.argv[1])
-files = [path for path in root.rglob("*") if path.is_file()]
-malicious = [path for path in files if path.name.startswith("MAL-") and path.suffix == ".json"]
-print(len(malicious), len(files), sum(os.stat(path).st_size for path in files))
+
+root = Path(sys.argv[1])
+max_files, max_bytes, max_dd, max_typo = map(int, sys.argv[2:6])
+
+
+def checkpoint(source, step):
+    if sys.argv[6]:
+        Path(sys.argv[6]).write_text(f"{source} {step}\n", encoding="ascii")
+
+
+osv = root / "ossf-mp/osv"
+samples = root / "dd-mp/samples"
+if not stat.S_ISDIR(osv.lstat().st_mode):
+    raise SystemExit("required sparse source directory is invalid")
+
+files = size = active = 0
+pending = [osv]
+while pending:
+    directory = pending.pop()
+    is_active = directory.is_relative_to(osv / "malicious")
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(Path(entry.path))
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                checkpoint("ossf-mp", "non_regular")
+                raise SystemExit("OpenSSF source contains a non-regular file")
+            files += 1
+            size += entry.stat(follow_symlinks=False).st_size
+            if files > max_files or size > max_bytes:
+                checkpoint("ossf-mp", "file_cap" if files > max_files else "byte_cap")
+                raise SystemExit("OpenSSF sparse snapshot exceeds file/byte caps")
+            if is_active and entry.name.startswith("MAL-") and entry.name.endswith(".json"):
+                active += 1
+if active < 100:
+    checkpoint("ossf-mp", "active_records")
+    raise SystemExit(f"OpenSSF active sparse snapshot has only {active} MAL records")
+
+checkpoint("dd-mp", "limits")
+for path in (samples, samples / "npm", samples / "pypi"):
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise SystemExit("required sparse source directory is invalid")
+dd_size = sum((samples / name / "manifest.json").stat().st_size for name in ("npm", "pypi"))
+if dd_size > max_dd:
+    checkpoint("dd-mp", "byte_cap")
+    raise SystemExit("Datadog manifests exceed byte cap")
+checkpoint("typosquats", "limits")
+typo = root / "typosquats/typosquats.csv"
+typo_size = typo.stat().st_size
+if typo_size > max_typo:
+    checkpoint("typosquats", "byte_cap")
+    raise SystemExit("typosquat snapshot exceeds byte cap")
+checkpoint("typosquats", "csv_records")
+# CSV records may contain embedded newlines or lack a final line terminator.
+csv.field_size_limit(max_typo)
+with typo.open(encoding="utf-8", newline="") as stream:
+    rows = sum(1 for row in csv.reader(stream) if row) - 1
+if rows < 100:
+    raise SystemExit(f"typosquat snapshot has only {rows} data rows")
+print(files, size, dd_size, rows, typo_size)
 PY
 )
-if [ "$OSSF_MAL_COUNT" -lt 100 ]; then
-  echo "::error::OpenSSF sparse snapshot has only $OSSF_MAL_COUNT MAL records" >&2
-  exit 1
-fi
-if [ "$OSSF_FILE_COUNT" -gt "$OSSF_MAX_FILES" ] ||
-   [ "$OSSF_FILE_BYTES" -gt "$OSSF_MAX_BYTES" ]; then
-  echo "::error::OpenSSF sparse snapshot exceeds file/byte caps: files=$OSSF_FILE_COUNT bytes=$OSSF_FILE_BYTES" >&2
-  exit 1
-fi
-TYPOSQUAT_COUNT=$(($(wc -l < "$STAGED_SOURCES/typosquats/typosquats.csv") - 1))
-if [ "$TYPOSQUAT_COUNT" -lt 100 ]; then
-  echo "::error::typosquat snapshot has only $TYPOSQUAT_COUNT data rows" >&2
-  exit 1
-fi
-TYPOSQUAT_BYTES=$(wc -c < "$STAGED_SOURCES/typosquats/typosquats.csv")
-if [ "$TYPOSQUAT_BYTES" -gt "$TYPOSQUAT_MAX_BYTES" ]; then
-  echo "::error::typosquat snapshot exceeds byte cap: $TYPOSQUAT_BYTES" >&2
-  exit 1
-fi
+read -r OSSF_FILE_COUNT OSSF_FILE_BYTES DD_FILE_BYTES TYPOSQUAT_COUNT TYPOSQUAT_BYTES <<< "$source_counts"
+
+# Recompute, never replay a previous provenance record. Check a loan against
+# the in-memory digest of its qualified trial *before* registry projection.
+source_digest() {
+  local directory=$1 expected=$2 actual
+  shift 2
+  fetch_step "$directory" hash
+  actual=$(content_sha256 "$STAGED_SOURCES/$directory" "$@") || return $?
+  if [ "$expected" != - ] && [ "$actual" != "$expected" ]; then
+    fetch_step "$directory" reuse
+    echo "::error::verified checkout content changed: $directory" >&2
+    return 1
+  fi
+  printf '%s\n' "$actual"
+}
+OSSF_CONTENT_SHA=$(source_digest ossf-mp "$OSSF_EXPECTED" osv)
+DD_CONTENT_SHA=$(source_digest dd-mp "$DD_EXPECTED" samples/npm/manifest.json samples/pypi/manifest.json)
+TYPOSQUAT_CONTENT_SHA=$(source_digest typosquats "$TYPO_EXPECTED" typosquats.csv)
 
 # The compiler owns OSV shape classification. It requests registry versions only
 # for unique bounded claims and writes one atomic capped snapshot; direct
 # introduced:0-without-close claims never trigger a request. This step runs
 # under the registry ceiling (see REGISTRY_TIMEOUT_SECONDS), not the per-fetch
 # bound.
+fetch_step registry snapshot
 run_bounded_registry "$COMPILER_BIN" fetch-registry-snapshots \
   --ossf "$STAGED_SOURCES/ossf-mp" \
   --ossf-commit "$OSSF_MP_SHA" \
   --output "$STAGED_SOURCES/registry-versions.json"
+fetch_step registry validate
 test -s "$STAGED_SOURCES/registry-versions.json"
-python3 - "$STAGED_SOURCES/registry-versions.json" "$OSSF_MP_SHA" <<'PY'
+registry_counts=$(run_bounded python3 -I - "$STAGED_SOURCES/registry-versions.json" "$OSSF_MP_SHA" <<'PY'
 import json
 import pathlib
+import stat
 import sys
-document = json.loads(pathlib.Path(sys.argv[1]).read_text())
+
+path = pathlib.Path(sys.argv[1])
+info = path.lstat()
+if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 1024 * 1024:
+    raise SystemExit("invalid or oversized registry snapshot")
+document = json.loads(path.read_bytes())
 assert document.get("schema_version") == 2
 assert document.get("ossf_commit") == sys.argv[2]
 packages = document.get("packages")
@@ -453,39 +612,39 @@ for package in packages:
         assert resolution == "package_not_found"
         assert status == 404 and package["response_bytes"] > 0 and not versions
 assert sum(package["response_bytes"] for package in packages) <= 128 * 1024 * 1024
+print(info.st_size, len(packages), document["retrieved_at"])
 PY
+)
+read -r REGISTRY_SNAPSHOT_BYTES REGISTRY_SNAPSHOT_PACKAGES REGISTRY_SNAPSHOT_RETRIEVED_AT <<< "$registry_counts"
 
-FEODO_SHA=$(sha256sum "$STAGED_SOURCES/feodo.txt" | cut -d' ' -f1)
-CISA_KEV_SHA=$(sha256sum "$STAGED_SOURCES/cisa-kev.json" | cut -d' ' -f1)
+if [ -n "$WATCHER_STEP" ]; then
+  fetch_step feodo hash
+  read -r FEODO_SHA _ < "$STAGED_SOURCES/feodo.txt.download"
+  fetch_step cisa-kev hash
+  read -r CISA_KEV_SHA _ < "$STAGED_SOURCES/cisa-kev.json.download"
+else
+  FEODO_SHA=$(sha256sum "$STAGED_SOURCES/feodo.txt" | cut -d' ' -f1)
+  CISA_KEV_SHA=$(sha256sum "$STAGED_SOURCES/cisa-kev.json" | cut -d' ' -f1)
+fi
+fetch_step registry hash
 REGISTRY_SNAPSHOT_SHA=$(sha256sum "$STAGED_SOURCES/registry-versions.json" | cut -d' ' -f1)
-REGISTRY_SNAPSHOT_BYTES=$(wc -c < "$STAGED_SOURCES/registry-versions.json")
-REGISTRY_SNAPSHOT_RETRIEVED_AT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["retrieved_at"])' "$STAGED_SOURCES/registry-versions.json")
-REGISTRY_SNAPSHOT_PACKAGES=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["packages"]))' "$STAGED_SOURCES/registry-versions.json")
+fetch_step compiler version
 RETRIEVED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-COMPILER_VERSION=$("$COMPILER_BIN" --version | awk '{print $NF}')
+COMPILER_VERSION=$(run_bounded "$COMPILER_BIN" --version | awk '{print $NF}')
 case "$COMPILER_VERSION" in
   ''|*[!0-9A-Za-z.+-]*)
     echo "::error::invalid compiler version metadata: $COMPILER_VERSION" >&2
     exit 1
     ;;
 esac
-DD_FILE_BYTES=$(wc -c < "$STAGED_SOURCES/dd-mp/samples/npm/manifest.json")
-DD_FILE_BYTES=$((DD_FILE_BYTES + $(wc -c < "$STAGED_SOURCES/dd-mp/samples/pypi/manifest.json")))
-if [ "$DD_FILE_BYTES" -gt "$DATADOG_MANIFEST_MAX_BYTES" ]; then
-  echo "::error::Datadog manifests exceed byte cap: $DD_FILE_BYTES" >&2
-  exit 1
-fi
-OSSF_CONTENT_SHA=$(content_sha256 "$STAGED_SOURCES/ossf-mp" osv)
-DD_CONTENT_SHA=$(content_sha256 "$STAGED_SOURCES/dd-mp" \
-  samples/npm/manifest.json samples/pypi/manifest.json)
-TYPOSQUAT_CONTENT_SHA=$(content_sha256 "$STAGED_SOURCES/typosquats" \
-  typosquats.csv)
+fetch_step anchors hash
 ANCHOR_ROOT=$(dirname -- "$WEB3_ANCHOR_FILE")
 ANCHOR_NAME=$(basename -- "$WEB3_ANCHOR_FILE")
 ANCHOR_CONTENT_SHA=$(content_sha256 "$ANCHOR_ROOT" "$ANCHOR_NAME")
 ANCHOR_BYTES=$(wc -c < "$WEB3_ANCHOR_FILE")
 FEODO_BYTES=$(wc -c < "$STAGED_SOURCES/feodo.txt")
 CISA_KEV_BYTES=$(wc -c < "$STAGED_SOURCES/cisa-kev.json")
+fetch_step transaction provenance
 jq -cS -n \
   --arg retrieved_at "$RETRIEVED_AT" \
   --arg compiler_version "$COMPILER_VERSION" \
@@ -557,5 +716,6 @@ cat "$PINS_FILE"
 
 # STAGING_DIR was created inside OUTPUT_ROOT, so this publishes the complete set
 # atomically on the same filesystem. No compiler-visible path exists beforehand.
+fetch_step transaction transfer
 mv -- "$STAGED_SOURCES" "$FINAL_DIR"
 echo "Sources fetched successfully into $FINAL_DIR"

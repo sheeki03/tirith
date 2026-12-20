@@ -194,6 +194,72 @@ class OperationsTests(unittest.TestCase):
             VERIFY.verify_with_propagation_retry(7, True, self.key, lambda url, limit: self.documents[url], advance)
         self.assertGreaterEqual(elapsed, 300, "cover the raw-file cache lifetime before timing out")
 
+    def retired_publication(self, previous, probe, sleeps):
+        name = "threatdb-manifest.json"
+        (self.root / name).write_bytes(self.documents[VERIFY.PRIMARY + name])
+        before = self.root / "before"
+        before.mkdir(exist_ok=True)
+        path = before / "threatdb-index-v2.json"
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(previous)
+        return VERIFY.verify_with_propagation_retry(
+            7, False, self.key, lambda url, cap: self.documents[url], sleeps.append,
+            expected_directory=self.root, previous_directory=before, probe=probe)
+
+    def test_cached_retired_index_waits_for_two_public_404s(self):
+        previous = self.signed({"assets": self.assets, "sequence": 6, "manifest_version": 2})
+        for cached in (VERIFY.PRIMARY, VERIFY.FALLBACK):
+            with self.subTest(cached=cached):
+                sleeps = []
+                observations = []
+                def probe(url):
+                    observations.append(url)
+                    if url.startswith(cached) and not sleeps:
+                        return b"200", previous
+                    return b"404", None
+                report = self.retired_publication(previous, probe, sleeps)
+                self.assertIs(report["v2_retired"], True)
+                self.assertEqual(report["status"], "verified")
+                self.assertEqual(len(sleeps), 1)
+                self.assertEqual(set(observations[-2:]), {p + "threatdb-index-v2.json"
+                                                         for p in (VERIFY.PRIMARY, VERIFY.FALLBACK)})
+
+    def test_retirement_never_retries_unconfirmed_identity_or_transport_errors(self):
+        old = self.signed({"assets": self.assets, "sequence": 6, "manifest_version": 2})
+        other = self.signed({"assets": self.assets, "sequence": 5, "manifest_version": 2})
+        current = self.documents[VERIFY.PRIMARY + "threatdb-index-v2.json"]
+        bad = VERIFY.canonical({**json.loads(old), "signature": base64.b64encode(bytes(64)).decode()})
+        malformed = self.signed({"assets": [], "sequence": 6, "manifest_version": 2})
+        for previous, status, response in (
+            (None, b"200", old), (old, b"200", other), (old, b"200", b"<html>"),
+            (bad, b"200", bad), (malformed, b"200", malformed), (current, b"200", current),
+            (old, b"403", None), (old, b"500", None),
+        ):
+            with self.subTest(status=status, response=response and response[:40]):
+                sleeps = []
+                def probe(url):
+                    return (b"200", old) if url.startswith(VERIFY.PRIMARY) and previous == old else (status, response)
+                with self.assertRaises(ValueError) as error:
+                    self.retired_publication(previous, probe, sleeps)
+                self.assertNotIsInstance(error.exception, VERIFY.PublicationLag)
+                self.assertEqual(sleeps, [])
+        def timeout(url):
+            raise subprocess.TimeoutExpired("fixture-index", 1)
+        sleeps = []
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.retired_publication(old, timeout, sleeps)
+        self.assertEqual(sleeps, [])
+
+    def test_persistent_retired_index_is_not_proof_of_retirement(self):
+        old = self.signed({"assets": self.assets, "sequence": 6, "manifest_version": 2})
+        sleeps = []
+        with self.assertRaises(VERIFY.PublicationLag):
+            self.retired_publication(old, lambda url: (b"200", old), sleeps)
+        self.assertGreaterEqual(sum(sleeps), 300)
+        self.assertLessEqual(sum(sleeps), 600)
+
     def test_same_sequence_equivocation_and_mixed_run_assets_are_refused(self):
         original = copy.deepcopy(self.documents)
         self.replace_signed("threatdb-index-v2.json", lambda value: value["assets"][0].update(sha256="b" * 64))
@@ -225,18 +291,43 @@ class OperationsTests(unittest.TestCase):
         self.replace_signed("threatdb-source-integrity-123-1.json", lambda value: value.update(v2_filename="different.dat"), VERIFY.FALLBACK)
         self.assertIn("does not bind", self.no_validation_retry())
 
+    def test_cold_v2_requires_verified_source_rows_at_the_sibling_path(self):
+        asset = self.assets[1]
+        installed = self.root / "tirith-threatdb-v2.dat"
+        installed.write_bytes(self.documents[asset["url"]])
+        evidence = {"source_evidence": "signature_verified_for_installed_database",
+                    "sources": [{"source": "fixture"}]}
+        health = {"installed": True, "signature_valid": True, "build_sequence": 7,
+                  "path": str(installed), "error": None, "freshness": evidence}
+
+        def check(report):
+            VERIFY.verify_cold_client(report, self.root, asset, 7, self.key, lambda path, cap: path.read_bytes())
+
+        check(health)
+        with self.assertRaisesRegex(ValueError, "cold-client installation"):
+            check(health | {"path": str(self.root / "tirith-threatdb.dat")})
+        for invalid in (None, evidence | {"source_evidence": "unavailable"},
+                        *(evidence | {"sources": value} for value in ([], True, "missing", [None]))):
+            with self.subTest(freshness=invalid), self.assertRaisesRegex(ValueError, "signed source evidence"):
+                check(health | {"freshness": invalid})
+
     def test_verifier_failure_is_retained_as_failed_evidence_and_nonzero_exit(self):
         key = self.root / "key.pub"; key.write_bytes(self.key)
         output = self.root / "verification.json"
         argv = ["--sequence", "7", "--v2", "true", "--verify-key", str(key), "--output", str(output)]
-        for error, category in ((ValueError("invalid successful response"), "invalid_publication"),
-                                (VERIFY.PublicationLag("still old"), "propagation_timeout"),
-                                (subprocess.TimeoutExpired("fixture-fetch", 1), "transport_or_verifier_failure")):
+        for error, category in ((ValueError("private-response"), "invalid_publication"),
+                                (KeyError("private-key"), "invalid_publication"),
+                                (VERIFY.PublicationLag("private-generation"), "propagation_timeout"),
+                                (subprocess.TimeoutExpired("private-command", 1), "transport_or_verifier_failure"),
+                                (subprocess.CalledProcessError(1, ["private-command"], stderr=b"private-response"),
+                                 "transport_or_verifier_failure")):
             with self.subTest(category=category), patch.object(VERIFY, "verify_with_propagation_retry", side_effect=error):
                 self.assertEqual(VERIFY.main(argv), 1)
                 result = json.loads(output.read_text())
                 self.assertEqual(result["status"], "refused")
                 self.assertEqual(result["failure_class"], category)
+                self.assertIn(type(error).__name__, result["error"])
+                self.assertNotIn("private-", output.read_text())
 
     def test_repeated_failure_key_is_stable_and_recovery_is_explicit(self):
         steps = {"fetch": {"outcome": "failure"}}
@@ -260,6 +351,19 @@ class OperationsTests(unittest.TestCase):
                     self.assertEqual(result["recovery"], "required")
         result = REPORT.build_report({"publish_legacy": {"outcome": "skipped"}, "compile": {"outcome": "failure"}}, {}, {}, 1)
         self.assertEqual(result["publication_state"], "previous_generation_retained")
+
+    def test_failed_snapshot_needs_reconciliation_even_if_all_writes_were_skipped(self):
+        for outcome in ("failure", "cancelled"):
+            for readback in ("success", "failure", "skipped"):
+                with self.subTest(outcome=outcome, readback=readback):
+                    steps = {name: {"outcome": "skipped"} for name in REPORT.PUBLICATION_PHASES}
+                    steps.update(snapshot={"outcome": outcome}, interrupted={"outcome": readback})
+                    result = REPORT.build_report(steps, {}, {}, 1)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["publication_state"], "partial_or_unverified")
+                    self.assertEqual(result["recovery"], "required")
+                    self.assertIn("snapshot", result["failed_phases"])
+                    self.assertIn("Reconcile both discovery surfaces", result["next_action"])
 
     def test_late_failure_never_claims_recovery_and_same_run_retry_is_bound_to_attempt(self):
         previous = {"workflow_runs": [{"id": 2, "conclusion": "success"}],
