@@ -1569,13 +1569,17 @@ impl ThreatDb {
     /// Verify the Ed25519 signature and signer fingerprint against the embedded
     /// public key. Returns `Err(reason)` on any failure.
     pub fn verify_signature(&self) -> Result<(), String> {
-        let key_fingerprint = Sha256::digest(VERIFY_KEY_BYTES);
+        self.verify_signature_with_key(VERIFY_KEY_BYTES)
+    }
+
+    fn verify_signature_with_key(&self, key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<(), String> {
+        let key_fingerprint = Sha256::digest(key);
         let stored_fp = &self.data[FINGERPRINT_OFFSET..FINGERPRINT_OFFSET + FINGERPRINT_LEN];
         if key_fingerprint.as_slice() != stored_fp {
             return Err("signer fingerprint does not match embedded public key".to_string());
         }
 
-        let verify_key = VerifyingKey::from_bytes(VERIFY_KEY_BYTES)
+        let verify_key = VerifyingKey::from_bytes(key)
             .map_err(|e| format!("invalid embedded public key: {e}"))?;
 
         let sig_bytes = &self.data[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
@@ -2712,20 +2716,24 @@ impl ThreatDb {
         }
     }
 
+    /// Compare the signed primary alone, never its local supplemental overlay.
+    #[doc(hidden)]
+    pub fn matches_primary(&self, size: u64, sha256: &str) -> bool {
+        self.data.len() as u64 == size && crate::util::sha256_hex(&self.data) == sha256
+    }
+
     /// Get the cached threat DB instance, loading/reloading as needed.
     /// Re-checks file mtime every 60s; returns `None` on miss/failure (fail-open).
     pub fn cached() -> Option<Arc<ThreatDb>> {
-        let cache = CACHE.get_or_init(ThreatDbCache::new);
-        cache.get()
+        ThreatDbCache::shared().get()
     }
 
-    /// Force-refresh the cached DB. Honors source/overlay changes even when the
-    /// primary build sequence is unchanged (tests, supplemental rebuilds).
+    /// Re-read the source and overlay immediately, without authorizing rollback.
     pub fn refresh_cache() {
         if let Some(cache) = CACHE.get() {
-            cache.force_reload();
+            cache.refresh();
         } else {
-            let _ = CACHE.get_or_init(ThreatDbCache::new);
+            let _ = ThreatDbCache::shared();
         }
     }
 }
@@ -3028,14 +3036,49 @@ fn merge_assessments(
 
 static CACHE: OnceLock<ThreatDbCache> = OnceLock::new();
 
-struct ThreatDbCache {
+/// The updater and lookups must share the same accepted generation.
+#[doc(hidden)]
+pub struct ThreatDbCache {
     state: RwLock<Option<CachedThreatDb>>,
     last_mtime_check: AtomicU64,
 }
 
 struct CachedThreatDb {
-    db: Arc<ThreatDb>,
+    publication: Publication,
     source: CacheSource,
+}
+
+// Holding the Arc across I/O makes its allocation a non-reusable publication
+// epoch. Removing the file changes visibility without discarding that floor.
+#[derive(Debug, Clone)]
+struct Publication {
+    db: Arc<ThreatDb>,
+    available: bool,
+}
+
+impl PartialEq for Publication {
+    fn eq(&self, other: &Self) -> bool {
+        self.available == other.available && Arc::ptr_eq(&self.db, &other.db)
+    }
+}
+
+/// An updater's observation, not a lookup handle. Equality requires the same
+/// publication and the same result of checking the resolved primary on disk.
+#[doc(hidden)]
+#[derive(Debug, PartialEq)]
+pub struct AcceptedGeneration {
+    publication: Publication,
+    installed: bool,
+}
+
+impl AcceptedGeneration {
+    pub fn primary(&self) -> &ThreatDb {
+        &self.publication.db
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3076,14 +3119,41 @@ struct CacheSource {
 }
 
 impl ThreatDbCache {
+    pub fn shared() -> &'static Self {
+        CACHE.get_or_init(Self::new)
+    }
+
     fn new() -> Self {
         let cache = Self {
             state: RwLock::new(None),
             last_mtime_check: AtomicU64::new(0),
         };
-        // Attempt initial load
-        cache.force_reload();
+        cache.refresh();
         cache
+    }
+
+    #[cfg(feature = "test-network-seams")]
+    pub fn isolated() -> Self {
+        Self::new()
+    }
+
+    // Only the initial, isolated snapshot may use the fixture's verifier.
+    // Subsequent loads use the normal pin. Never seed the process singleton.
+    #[cfg(any(test, feature = "test-network-seams"))]
+    pub fn isolated_verified_prior(key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<Self, String> {
+        let source = current_cache_source().ok_or("missing fixture primary")?;
+        let db = ThreatDb::load_from_path(&source.primary.path, 0).map_err(|e| e.to_string())?;
+        db.verify_signature_with_key(key)?;
+        Ok(Self {
+            state: RwLock::new(Some(CachedThreatDb {
+                publication: Publication {
+                    db: Arc::new(db),
+                    available: true,
+                },
+                source,
+            })),
+            last_mtime_check: AtomicU64::new(0),
+        })
     }
 
     fn get(&self) -> Option<Arc<ThreatDb>> {
@@ -3091,90 +3161,181 @@ impl ThreatDbCache {
         let last_check = self.last_mtime_check.load(Ordering::Relaxed);
         if now.saturating_sub(last_check) >= MTIME_CHECK_INTERVAL_SECS {
             self.last_mtime_check.store(now, Ordering::Relaxed);
-            match current_cache_source() {
-                Some(source) => {
-                    let changed = self.state.read().ok().is_some_and(|guard| {
-                        guard.as_ref().is_none_or(|cached| cached.source != source)
-                    });
-                    if changed {
-                        self.reload(&source, false);
-                    }
-                }
-                None => self.clear(),
+            if let Err(error) = self.check_source(false, Self::load_verified) {
+                eprintln!("tirith: warning: ignoring threat DB update: {error}");
             }
         }
+        self.visible()
+    }
+
+    fn visible(&self) -> Option<Arc<ThreatDb>> {
         self.state
             .read()
             .ok()?
             .as_ref()
-            .map(|cached| Arc::clone(&cached.db))
+            .filter(|cached| cached.publication.available)
+            .map(|cached| Arc::clone(&cached.publication.db))
     }
 
-    fn force_reload(&self) {
-        if let Some(source) = current_cache_source() {
-            self.reload(&source, true);
-        } else {
-            self.clear();
+    /// Observe the publication itself without triggering a corrective reload.
+    #[cfg(feature = "test-network-seams")]
+    pub fn observed_primary(&self) -> Option<Arc<ThreatDb>> {
+        self.visible()
+    }
+
+    /// A retained lookup can outlive its installed bytes. Always read and
+    /// authenticate the resolved primary for an update, even at an equal mtime.
+    pub fn accepted_for_update(&self) -> Result<Option<AcceptedGeneration>, String> {
+        self.check_source(true, Self::load_verified)
+    }
+
+    pub fn refresh(&self) {
+        if let Err(error) = self.accepted_for_update() {
+            eprintln!("tirith: warning: ignoring threat DB update: {error}");
         }
     }
 
-    fn reload(&self, source: &CacheSource, allow_downgrade: bool) {
-        match ThreatDb::load_from_path(&source.primary.path, 0) {
-            Ok(primary_db) => {
-                if let Err(e) = primary_db.verify_signature() {
+    fn check_source(
+        &self,
+        unconditional: bool,
+        load: impl FnOnce(&CacheSource) -> Result<ThreatDb, String>,
+    ) -> Result<Option<AcceptedGeneration>, String> {
+        // Capture the epoch before even resolving v2 vs v1. Neither a delayed
+        // load nor a delayed "missing" may undo a later publication.
+        let previous = self
+            .state
+            .read()
+            .map_err(|_| "threat DB cache unavailable")?
+            .as_ref()
+            .map(|cached| cached.publication.clone());
+        let source = current_cache_source();
+        if !unconditional
+            && self.state.read().ok().is_some_and(|guard| {
+                guard.as_ref().is_some_and(|cached| {
+                    cached.publication.available && Some(&cached.source) == source.as_ref()
+                })
+            })
+        {
+            return Ok(None);
+        }
+        let loaded = source.map(|source| (load(&source), source));
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "threat DB cache unavailable")?;
+        if guard.as_ref().map(|cached| &cached.publication) != previous.as_ref() {
+            return Err("accepted threat DB changed during reload".into());
+        }
+        let installed = match loaded {
+            Some((Ok(db), source)) => Self::accept_verified(&mut guard, source, db, None)?,
+            Some((Err(error), _)) => {
+                // A corrupt or untrusted source cannot prevent a verified
+                // repair. A conflict between *verified* primaries above can.
+                eprintln!("tirith: warning: ignoring threat DB update: {error}");
+                false
+            }
+            None => {
+                if let Some(cached) = guard.as_mut() {
+                    cached.publication.available = false;
+                }
+                false
+            }
+        };
+        Ok(guard.as_ref().map(|cached| AcceptedGeneration {
+            publication: cached.publication.clone(),
+            installed,
+        }))
+    }
+
+    /// Only the exact, durably installed rollback may supersede `previous`.
+    /// Recheck the resolved file and the accepted generation independently:
+    /// neither another reload nor a path swap inherits the operator's grant.
+    pub fn refresh_installed_rollback(
+        &self,
+        previous: AcceptedGeneration,
+        installed: &ThreatDb,
+    ) -> Result<(), String> {
+        let source = current_cache_source().ok_or("installed rollback is missing")?;
+        let db = Self::load_verified(&source)?;
+        if installed.data != db.data {
+            return Err("installed threat DB differs from the authorized rollback".into());
+        }
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "threat DB cache unavailable")?;
+        Self::accept_verified(&mut guard, source, db, Some(&previous))?;
+        Ok(())
+    }
+
+    fn load_verified(source: &CacheSource) -> Result<ThreatDb, String> {
+        let primary = ThreatDb::load_from_path(&source.primary.path, 0)
+            .map_err(|e| format!("failed to reload threat DB: {e}"))?;
+        primary.verify_signature()?;
+        // Supplemental authenticity is anchored to local policy, not CI.
+        let supplemental = source.supplemental.as_ref().and_then(|file| {
+            match ThreatDb::load_from_path(&file.path, 0) {
+                Ok(db) => Some(db),
+                Err(e) => {
                     eprintln!(
-                        "tirith: warning: threat DB failed signature verification, ignoring update: {e}"
+                        "tirith: warning: failed to load supplemental threat DB {}: {e}",
+                        file.path.display()
                     );
-                    return;
-                }
-                // Supplemental overlays are intentionally NOT signature-verified
-                // (authenticity is anchored to local machine policy, not CI);
-                // `load_from_path` still validates binary structure/header/version.
-                let supplemental_db = source.supplemental.as_ref().and_then(|file| {
-                    match ThreatDb::load_from_path(&file.path, 0) {
-                        Ok(db) => Some(db),
-                        Err(e) => {
-                            eprintln!(
-                                "tirith: warning: failed to load supplemental threat DB {}: {e}",
-                                file.path.display()
-                            );
-                            None
-                        }
-                    }
-                });
-                let new_db = primary_db.with_supplemental(supplemental_db);
-                if let Ok(mut guard) = self.state.write() {
-                    // Read the currently accepted sequence under the publication
-                    // lock: another reload may have completed during validation.
-                    let current_seq = guard.as_ref().map_or(0, |cached| cached.db.build_sequence);
-                    let source_changed =
-                        guard.as_ref().is_none_or(|cached| cached.source != *source);
-                    if should_replace_cached_db(
-                        current_seq,
-                        new_db.build_sequence,
-                        source_changed,
-                        allow_downgrade,
-                    ) {
-                        // Publish the DB and its accepted source together. A bad
-                        // signature, malformed primary DB, or rollback never
-                        // advances it. Invalid supplemental data is still omitted.
-                        *guard = Some(CachedThreatDb {
-                            db: Arc::new(new_db),
-                            source: source.clone(),
-                        });
-                    }
+                    None
                 }
             }
-            Err(e) => {
-                eprintln!("tirith: warning: failed to reload threat DB: {e}");
-            }
-        }
+        });
+        Ok(primary.with_supplemental(supplemental))
     }
 
-    fn clear(&self) {
-        if let Ok(mut guard) = self.state.write() {
-            *guard = None;
+    /// Returns whether the authenticated file is the accepted primary, not
+    /// whether the previous generation remains available to lookups.
+    fn accept_verified(
+        state: &mut Option<CachedThreatDb>,
+        source: CacheSource,
+        new_db: ThreatDb,
+        rollback_from: Option<&AcceptedGeneration>,
+    ) -> Result<bool, String> {
+        if let Some(previous) = rollback_from {
+            if state.as_ref().map(|cached| &cached.publication) != Some(&previous.publication) {
+                return Err("accepted threat DB changed during rollback".into());
+            }
         }
+        if let Some(cached) = state.as_ref() {
+            let current = &cached.publication.db;
+            // Signed identity is per format. A local move, a rebuilt overlay
+            // and even an explicit rollback cannot redefine that identity.
+            let same_identity = current.build_sequence == new_db.build_sequence
+                && current.format_version == new_db.format_version;
+            if same_identity && current.data != new_db.data {
+                return Err("threat DB equivocation at the accepted sequence and format".into());
+            }
+            let changed = !cached.publication.available
+                || cached.source != source
+                || current.format_version != new_db.format_version
+                || current.supplemental.as_ref().map(|db| &db.data)
+                    != new_db.supplemental.as_ref().map(|db| &db.data);
+            // Rechecking identical bytes must preserve the publication epoch,
+            // including for a real, installed sequence zero.
+            if (same_identity && !changed)
+                || !should_replace_cached_db(
+                    current.build_sequence,
+                    new_db.build_sequence,
+                    changed,
+                    rollback_from.is_some(),
+                )
+            {
+                return Ok(same_identity);
+            }
+        }
+        *state = Some(CachedThreatDb {
+            publication: Publication {
+                db: Arc::new(new_db),
+                available: true,
+            },
+            source,
+        });
+        Ok(true)
     }
 }
 
@@ -4175,7 +4336,7 @@ impl ThreatDbWriter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
@@ -4183,13 +4344,14 @@ mod tests {
 
     fn invalidate_global_test_caches() {
         if let Some(cache) = CACHE.get() {
-            cache.clear();
+            *cache.state.write().unwrap_or_else(|e| e.into_inner()) = None;
+            cache.state.clear_poison();
             cache.last_mtime_check.store(0, Ordering::Relaxed);
         }
         crate::context_detect::invalidate_cache();
     }
 
-    fn isolated_global_state() -> GlobalStateGuard {
+    pub(crate) fn isolated_global_state() -> GlobalStateGuard {
         let mut guard = GlobalStateGuard::new().expect("isolate process-global ThreatDB state");
         invalidate_global_test_caches();
         guard.after_restore(invalidate_global_test_caches);
@@ -4248,7 +4410,7 @@ mod tests {
         ThreatDb::from_bytes(bytes, 0).expect("load failed")
     }
 
-    fn signed_fixture_db_path() -> PathBuf {
+    pub(crate) fn signed_fixture_db_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -5282,6 +5444,46 @@ mod tests {
     }
 
     #[test]
+    fn loader_sequence_floor_matrix_for_both_formats() {
+        // Unlike cache refresh, a nonzero loader floor rejects equality.
+        // Columns are floors; zero means no previously accepted generation.
+        let floors = [0, 1, u64::MAX - 1, u64::MAX];
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut counts = [0; 2];
+        for format in [ThreatDbFormat::V1, ThreatDbFormat::V2] {
+            for (sequence, expected) in [
+                (0, [true, false, false, false]),
+                (1, [true, false, false, false]),
+                (u64::MAX - 1, [true, true, false, false]),
+                (u64::MAX, [true, true, true, false]),
+            ] {
+                let mut writer = ThreatDbWriter::new(1_700_000_000, sequence);
+                writer.add_ip(Ipv4Addr::new(192, 0, 2, 1), ThreatSource::FeodoTracker);
+                let bytes = writer.build_format(format, &key).unwrap();
+                for (floor, accept) in floors.into_iter().zip(expected) {
+                    let loaded = match ThreatDb::from_bytes(bytes.clone(), floor) {
+                        Ok(db) => {
+                            assert_eq!(db.build_sequence(), sequence);
+                            true
+                        }
+                        Err(ThreatDbError::RollbackDetected { got, current }) => {
+                            assert_eq!((got, current), (sequence, floor));
+                            false
+                        }
+                        Err(error) => panic!("unexpected database refusal: {error}"),
+                    };
+                    assert_eq!(
+                        loaded, accept,
+                        "{format:?} floor={floor} sequence={sequence}"
+                    );
+                    counts[usize::from(loaded)] += 1;
+                }
+            }
+        }
+        assert_eq!(counts, [18, 14], "refused and accepted loads");
+    }
+
+    #[test]
     fn test_rollback_rejected() {
         let key = SigningKey::generate(&mut OsRng);
         let mut writer = ThreatDbWriter::new(1700000000, 5);
@@ -5722,6 +5924,268 @@ mod tests {
             cache.state.read().unwrap().as_ref().unwrap().source,
             current_cache_source().unwrap()
         );
+    }
+
+    #[test]
+    fn changed_source_needs_explicit_rollback_to_replace_a_newer_signed_cache() {
+        let mut guard = isolated_global_state();
+        let original = &guard.roots().threatdb;
+        let relocated = original.with_file_name("relocated.dat");
+
+        // Seed only this cache with a verified test-key generation. Both
+        // reloads below use the unchanged pinned verifier and signed fixture.
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut writer = ThreatDbWriter::new(1_700_000_000, 43);
+        writer.add_ip(Ipv4Addr::new(192, 0, 2, 1), ThreatSource::FeodoTracker);
+        writer.write_to(original, &key).unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+        let prior = cache.get().unwrap();
+        assert!(prior.verify_signature().is_err());
+        assert_eq!(prior.build_sequence(), 43);
+        let accepted = current_cache_source().unwrap();
+
+        std::fs::copy(signed_fixture_db_path(), &relocated).unwrap();
+        guard.set_env("TIRITH_THREATDB_PATH", &relocated);
+        let changed = current_cache_source().unwrap();
+        assert!(changed.primary.path != accepted.primary.path);
+        cache.last_mtime_check.store(0, Ordering::Relaxed);
+        let retained = cache.get().unwrap();
+        assert!(Arc::ptr_eq(&prior, &retained));
+        assert!(cache.state.read().unwrap().as_ref().unwrap().source == accepted);
+
+        cache.refresh();
+        assert!(Arc::ptr_eq(&prior, &cache.get().unwrap()));
+        let observed = cache.accepted_for_update().unwrap().unwrap();
+        assert!(!observed.is_installed());
+        assert!(cache.refresh_installed_rollback(observed, &prior).is_err());
+        assert!(Arc::ptr_eq(&prior, &cache.get().unwrap()));
+        let installed = ThreatDb::load_from_path(&relocated, 0).unwrap();
+        let observed = cache.accepted_for_update().unwrap().unwrap();
+        cache
+            .refresh_installed_rollback(observed, &installed)
+            .unwrap();
+        let replaced = cache.get().unwrap();
+        replaced.verify_signature().unwrap();
+        assert_eq!(replaced.build_sequence(), 42);
+        assert!(cache.state.read().unwrap().as_ref().unwrap().source == changed);
+        assert_eq!(retained.build_sequence(), 43);
+    }
+
+    #[test]
+    fn in_flight_refresh_cannot_republish_a_generation_after_rollback() {
+        let guard = isolated_global_state();
+        let primary = &guard.roots().threatdb;
+        let overlay = &guard.roots().threatdb_supplemental;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let verifier = key.verifying_key();
+        ThreatDbWriter::new(1_700_000_000, 43)
+            .write_to(primary, &key)
+            .unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(verifier.as_bytes()).unwrap();
+        let previous = cache.accepted_for_update().unwrap().unwrap();
+        assert_eq!(previous.primary().build_sequence(), 43);
+
+        std::thread::scope(|scope| {
+            let (loaded, ready) = std::sync::mpsc::sync_channel(0);
+            let (resume, paused) = std::sync::mpsc::sync_channel(0);
+            let reader = &cache;
+            let refresh = scope.spawn(move || {
+                reader.check_source(true, |source| {
+                    // Only the isolated prior is signed by the test key. Pause
+                    // the ordinary load after authentication, before acceptance.
+                    let db = ThreatDb::load_from_path(&source.primary.path, 0).unwrap();
+                    db.verify_signature_with_key(verifier.as_bytes())?;
+                    loaded.send(db.build_sequence()).unwrap();
+                    paused.recv().unwrap();
+                    Ok(db)
+                })
+            });
+            assert_eq!(ready.recv().unwrap(), 43);
+            std::fs::copy(signed_fixture_db_path(), primary).unwrap();
+            write_cache_test_overlay(overlay, "rollback-package", 100_000_000);
+            let installed = ThreatDb::load_from_path(primary, 0).unwrap();
+            cache
+                .refresh_installed_rollback(previous, &installed)
+                .unwrap();
+            let selected = cache.visible().unwrap();
+            resume.send(()).unwrap();
+            assert!(refresh.join().unwrap().is_err());
+            let after = cache.visible().unwrap();
+            assert!(Arc::ptr_eq(&selected, &after));
+            assert_eq!(after.build_sequence(), 42);
+            assert!(after
+                .check_package(Ecosystem::Npm, "rollback-package", None)
+                .is_some());
+            assert_eq!(after.data, std::fs::read(primary).unwrap());
+        });
+        let current = cache.accepted_for_update().unwrap().unwrap();
+        assert!(current.is_installed());
+        assert_eq!(current.primary().build_sequence(), 42);
+    }
+
+    #[test]
+    fn verified_primary_identity_survives_relocation_and_overlay_changes() {
+        let guard = isolated_global_state();
+        let primary = &guard.roots().threatdb;
+        let moved = primary.with_file_name("moved.dat");
+        let overlay = &guard.roots().threatdb_supplemental;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        for format in [ThreatDbFormat::V1, ThreatDbFormat::V2] {
+            for sequence in [0, 42] {
+                let bytes = |ip| {
+                    let mut writer = ThreatDbWriter::new(1_700_000_000, sequence);
+                    writer.add_ip(Ipv4Addr::new(192, 0, 2, ip), ThreatSource::FeodoTracker);
+                    writer.build_format(format, &key).unwrap()
+                };
+                let original = bytes(1);
+                let different = bytes(2);
+                std::fs::write(primary, &original).unwrap();
+                let cache =
+                    ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+                let prior = cache.get().unwrap();
+                let accepted = current_cache_source().unwrap();
+                let verified = |path: &Path| {
+                    let db = ThreatDb::load_from_path(path, 0).unwrap();
+                    db.verify_signature_with_key(key.verifying_key().as_bytes())
+                        .unwrap();
+                    db
+                };
+                std::fs::write(&moved, &different).unwrap();
+                write_cache_test_overlay(overlay, "overlay-package", 100_000_000);
+                let source = CacheSource {
+                    primary: CacheFile::from_path(moved.clone()).unwrap(),
+                    supplemental: CacheFile::from_path(overlay.clone()),
+                };
+                let candidate = || verified(&moved).with_supplemental(Some(verified(overlay)));
+                let observed = cache.accepted_for_update().unwrap().unwrap();
+                for previous in [None, Some(&observed)] {
+                    let error = ThreatDbCache::accept_verified(
+                        &mut cache.state.write().unwrap(),
+                        source.clone(),
+                        candidate(),
+                        previous,
+                    )
+                    .unwrap_err();
+                    assert!(error.contains("equivocation"));
+                    assert!(Arc::ptr_eq(&prior, &cache.get().unwrap()));
+                    assert_eq!(
+                        cache.state.read().unwrap().as_ref().unwrap().source,
+                        accepted
+                    );
+                    assert_eq!(std::fs::read(&moved).unwrap(), different);
+                }
+
+                std::fs::write(&moved, &original).unwrap();
+                let mut identical_source = source;
+                identical_source.primary = CacheFile::from_path(moved.clone()).unwrap();
+                ThreatDbCache::accept_verified(
+                    &mut cache.state.write().unwrap(),
+                    identical_source,
+                    candidate(),
+                    None,
+                )
+                .unwrap();
+                let updated = cache.get().unwrap();
+                assert_eq!(updated.data, original);
+                assert!(updated
+                    .check_package(Ecosystem::Npm, "overlay-package", None)
+                    .is_some());
+                assert!(prior
+                    .check_package(Ecosystem::Npm, "overlay-package", None)
+                    .is_none());
+                std::fs::remove_file(overlay).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn verified_disk_conflict_keeps_the_accepted_source_and_bytes() {
+        let mut guard = isolated_global_state();
+        let original = guard.roots().threatdb.clone();
+        let moved = original.with_file_name("moved.dat");
+        let key = SigningKey::from_bytes(&[7; 32]);
+        ThreatDbWriter::new(1_700_000_000, 42)
+            .write_to(&original, &key)
+            .unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+        let before = cache.get().unwrap();
+        let accepted = current_cache_source().unwrap();
+        let observation = cache.accepted_for_update().unwrap().unwrap();
+        let candidate = std::fs::read(signed_fixture_db_path()).unwrap();
+        std::fs::write(&moved, &candidate).unwrap();
+        guard.set_env("TIRITH_THREATDB_PATH", &moved);
+        cache.last_mtime_check.store(0, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&before, &cache.get().unwrap()));
+        let error = cache.accepted_for_update().unwrap_err();
+        assert!(error.contains("equivocation"));
+        let installed = ThreatDb::load_from_path(&moved, 0).unwrap();
+        installed.verify_signature().unwrap();
+        let error = cache
+            .refresh_installed_rollback(observation, &installed)
+            .unwrap_err();
+        assert!(error.contains("equivocation"));
+        assert!(Arc::ptr_eq(&before, &cache.get().unwrap()));
+        assert_eq!(
+            cache.state.read().unwrap().as_ref().unwrap().source,
+            accepted
+        );
+        assert_eq!(std::fs::read(original).unwrap(), before.data);
+        assert_eq!(std::fs::read(moved).unwrap(), candidate);
+    }
+
+    #[test]
+    fn missing_source_does_not_reset_the_accepted_floor() {
+        let guard = isolated_global_state();
+        let primary = &guard.roots().threatdb;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        ThreatDbWriter::new(1_700_000_000, 43)
+            .write_to(primary, &key)
+            .unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+        let accepted = cache.get().unwrap();
+        std::fs::remove_file(primary).unwrap();
+        cache.refresh();
+        assert!(cache.get().is_none());
+        std::fs::copy(signed_fixture_db_path(), primary).unwrap();
+        cache.refresh();
+        assert!(cache.get().is_none());
+        let floor = cache.accepted_for_update().unwrap().unwrap();
+        assert!(!floor.is_installed());
+        assert!(Arc::ptr_eq(&accepted, &floor.publication.db));
+        assert_eq!(
+            std::fs::read(primary).unwrap(),
+            std::fs::read(signed_fixture_db_path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn cache_replacement_generation_matrix() {
+        // Each cell gives normal (unchanged, changed) then explicitly
+        // authorized (unchanged, changed). Rows are accepted generations.
+        let replace = [true; 4];
+        let refresh = [false, true, true, true];
+        let rollback = [false, false, true, true];
+        let candidates = [0, 1, u64::MAX - 1, u64::MAX];
+        let mut counts = [0; 2];
+        for (current, row) in [
+            (0, [replace; 4]),
+            (1, [rollback, refresh, replace, replace]),
+            (u64::MAX - 1, [rollback, rollback, refresh, replace]),
+            (u64::MAX, [rollback, rollback, rollback, refresh]),
+        ] {
+            for (candidate, expected) in candidates.into_iter().zip(row) {
+                let modes = [(false, false), (true, false), (false, true), (true, true)];
+                for ((changed, authorized), expected) in modes.into_iter().zip(expected) {
+                    let actual = should_replace_cached_db(current, candidate, changed, authorized);
+                    assert_eq!(
+                        actual, expected,
+                        "{current} -> {candidate}, changed={changed}, authorized={authorized}"
+                    );
+                    counts[usize::from(actual)] += 1;
+                }
+            }
+        }
+        assert_eq!(counts, [15, 49], "retained and replaced cache entries");
     }
 
     #[test]

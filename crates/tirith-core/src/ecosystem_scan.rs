@@ -2529,6 +2529,37 @@ pub struct ScanRequest<'a> {
 /// dependency, folds in [`slopsquat`], and assembles a [`Verdict`]. Never
 /// panics; a malformed manifest is skipped with a note.
 pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
+    let root_display = request.root.display().to_string();
+    // This scanner does not run the command engine's catch-all refusal rule.
+    // Refuse before collection, allowlisting, or any registry lookups, even
+    // when there are no dependencies on which a threshold could fire.
+    if let Some(policy) = request.policy.filter(|p| p.effective_unavailable()) {
+        let finding = Finding {
+            rule_id: RuleId::AnalysisIncomplete,
+            severity: Severity::High,
+            title: "Effective policy is unavailable".into(),
+            description: "Tirith could not validate the effective policy. Dependency discovery and scoring were not run.".into(),
+            evidence: Vec::new(),
+            human_view: None,
+            agent_view: None,
+            mitre_id: None,
+            custom_rule_id: None,
+        };
+        let mut verdict = Verdict::from_findings(vec![finding], 0, Timings::default());
+        verdict.policy_path_used = policy.path.clone();
+        return EcosystemScanReport {
+            scan_root: root_display,
+            mode: request.mode.as_str(),
+            manifests: Vec::new(),
+            dependency_count: 0,
+            assessments: Vec::new(),
+            online: false,
+            notes: Vec::new(),
+            integrity: None,
+            verdict,
+        };
+    }
+
     let mut notes: Vec<ScanNote> = Vec::new();
 
     if request.db.is_none() {
@@ -2540,8 +2571,6 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
                 .to_string(),
         });
     }
-
-    let root_display = request.root.display().to_string();
 
     // Dispatch on mode → (manifest_labels, declared_deps). Downstream scoring +
     // verdict assembly is mode-independent (the byte-identical-JSON invariant).
@@ -2578,75 +2607,119 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
     let online = matches!(request.online, OnlineMode::Resolver(_));
     let mut api_cache: std::collections::HashMap<(Ecosystem, String), ApiSignals> =
         std::collections::HashMap::new();
-    let mut assessments: Vec<DependencyAssessment> = Vec::new();
+    let mut assessments = Vec::with_capacity(declared.len());
 
     for (dep, manifest) in declared {
         let assessment = assess_dependency(&dep, &manifest, request, &mut api_cache);
         assessments.push(assessment);
     }
 
-    // On `--online`, surface how many deps could not get provenance — a
-    // fully-degraded online scan would otherwise look clean. A representative
-    // reason is carried so the note is actionable without one line per dep.
-    if online {
-        let unavailable: Vec<&DependencyAssessment> = assessments
-            .iter()
-            .filter(|a| matches!(a.risk.api_signals, ApiSignals::Unavailable { .. }))
-            .collect();
-        if !unavailable.is_empty() {
-            let sample_reason = unavailable.iter().find_map(|a| match &a.risk.api_signals {
-                ApiSignals::Unavailable { reason } => Some(reason.clone()),
-                _ => None,
-            });
-            let note = match sample_reason {
-                Some(reason) => format!(
-                    "registry-API provenance was unavailable for {} of {} dependency/dependencies \
-                     — the --online half of the scan was degraded for them (e.g. {reason}). \
-                     Those packages were scored with offline signals only.",
-                    unavailable.len(),
-                    assessments.len(),
-                ),
-                None => format!(
-                    "registry-API provenance was unavailable for {} of {} dependency/dependencies \
-                     — the --online half of the scan was degraded for them; they were scored \
-                     with offline signals only.",
-                    unavailable.len(),
-                    assessments.len(),
-                ),
-            };
-            notes.push(ScanNote {
-                manifest: None,
-                note,
-            });
-        }
-    }
+    // Missing package age is distinct from a wholly unavailable lookup:
+    // the registry may still have supplied useful release evidence.
+    let mut unavailable = 0;
+    let mut sample_reason = None;
+    let mut age_gaps = Vec::new();
+    let mut age_example = None;
 
     // Assemble the verdict: every finding from every assessment.
-    let default_policy = crate::policy::Policy::default();
-    let effective_policy = request.policy.unwrap_or(&default_policy);
-    let mut findings: Vec<Finding> = Vec::new();
-    // Coverage gaps (repo-0273/repo-0277): unreadable, oversized, truncated, or
-    // budget-capped inputs become policy-aware `AnalysisIncomplete` findings so
-    // an incompletely-read project can never look clean by default.
-    findings.extend(ecosystem_coverage_gap_findings(&scan_gaps, request.policy));
+    let default_policy;
+    let effective_policy = if let Some(policy) = request.policy {
+        policy
+    } else {
+        default_policy = crate::policy::Policy::default();
+        &default_policy
+    };
+    let scoped_rules = !effective_policy.allowlist_rules.is_empty();
+    let age_rule = std::cell::LazyCell::new(|| RuleId::PackagePolicyNewerThanDays.to_string());
+    let mut findings = ecosystem_coverage_gap_findings(&scan_gaps, request.policy);
     for assessment in &assessments {
-        let mut dep_findings = findings_for(assessment, effective_policy);
-        // Policy-driven per-dependency rules; allowlisted assessments suppress
-        // these too, matching `findings_for`.
-        if !assessment.allowlisted {
-            dep_findings.extend(policy_findings_for_assessment(assessment, effective_policy));
+        let api = &assessment.risk.api_signals;
+        if let ApiSignals::Unavailable { reason } = api {
+            unavailable += 1;
+            sample_reason.get_or_insert(reason);
         }
-        // repo-0380: rule-scoped allowlist entries suppress ONLY their own
-        // rule for this dependency — never the whole dependency.
-        dep_findings.retain(|f| {
-            !rule_scoped_allowlisted(
-                effective_policy,
-                assessment.dependency.ecosystem,
-                &assessment.dependency.name,
-                &f.rule_id.to_string(),
-            )
-        });
+        if assessment.allowlisted {
+            continue;
+        }
+        let dep = &assessment.dependency;
+        let mut dep_findings = findings_for(assessment, effective_policy);
+        dep_findings.extend(policy_findings_for_assessment(assessment, effective_policy));
+        // repo-0380: rule-scoped entries suppress only their own rule.
+        if scoped_rules {
+            dep_findings.retain(|f| {
+                !rule_scoped_allowlisted(
+                    effective_policy,
+                    dep.ecosystem,
+                    &dep.name,
+                    &f.rule_id.to_string(),
+                )
+            });
+        }
         findings.extend(dep_findings);
+
+        let Some(reason) =
+            crate::registry_api::package_age_policy_gap(api, &effective_policy.package_policy)
+        else {
+            continue;
+        };
+        if scoped_rules
+            && rule_scoped_allowlisted(effective_policy, dep.ecosystem, &dep.name, &age_rule)
+        {
+            continue;
+        }
+        age_example.get_or_insert((&dep.name, reason));
+        age_gaps.push(Evidence::Text {
+            detail: format!(
+                "manifest={} package={} ecosystem={} package_age_days=unknown: {reason}",
+                assessment.manifest, dep.name, dep.ecosystem,
+            ),
+        });
+    }
+
+    if let Some(reason) = sample_reason {
+        notes.push(ScanNote {
+            manifest: None,
+            note: format!(
+                "registry-API provenance was unavailable for {unavailable} of {} dependency/dependencies \
+                 — the --online half of the scan was degraded for them (e.g. {reason}). \
+                 Those packages were scored with offline signals only.",
+                assessments.len(),
+            ),
+        });
+    }
+    let mut required_age_gap = None;
+    if let Some((name, reason)) = age_example {
+        // A large offline tree needs one explanation, not one warning per
+        // package. Keep each affected dependency in the structured evidence.
+        notes.push(ScanNote {
+            manifest: None,
+            note: format!(
+                "package age was unknown for {} of {} assessed dependencies (e.g. '{name}': {reason}).",
+                age_gaps.len(),
+                assessments.len(),
+            ),
+        });
+        let gap = Finding {
+            rule_id: RuleId::AnalysisIncomplete,
+            severity: Severity::Medium,
+            title: "Package age policy could not be evaluated".into(),
+            description: "The registry must establish when the package was first published. \
+                          A release date alone cannot establish whether the package meets the \
+                          configured age thresholds."
+                .into(),
+            evidence: age_gaps,
+            human_view: None,
+            agent_view: None,
+            mitre_id: None,
+            custom_rule_id: None,
+        };
+        if effective_policy.scan.require_complete
+            || matches!(effective_policy.fail_mode, crate::policy::FailMode::Closed)
+        {
+            required_age_gap = Some(gap);
+        } else {
+            findings.push(gap);
+        }
     }
 
     // B5 installed-distribution integrity: only in `--installed` mode (the
@@ -2674,12 +2747,22 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
     // tier_reached is 3 — `ecosystem scan` does the full analysis. Assemble via
     // the shared finalizer so policy `action_overrides` (and severity overrides
     // and paranoia) are honored here, not only on the engine hot path.
-    let verdict = crate::escalation::finalize_static_verdict(
+    let mut verdict = crate::escalation::finalize_static_verdict(
         findings,
         effective_policy,
         3,
         Timings::default(),
     );
+    // As in install planning, a blanket severity downgrade must not waive
+    // an explicit fail-closed coverage requirement.
+    if let Some(mut gap) = required_age_gap {
+        gap.severity = effective_policy
+            .severity_override(&gap.rule_id)
+            .unwrap_or(Severity::High)
+            .max(Severity::High);
+        verdict.findings.push(gap);
+        verdict.action = Action::Block;
+    }
 
     EcosystemScanReport {
         scan_root: root_display,
@@ -2694,24 +2777,47 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
     }
 }
 
-/// repo-0380: `true` when a rule-scoped allowlist entry names exactly this
-/// rule and this dependency (bare `name` or qualified `eco:name`,
-/// case-insensitive). Global allowlisting is handled separately via the
-/// assessment-level `allowlisted` flag.
+/// Match the global package allowlist for [`ScanRequest::is_allowlisted`].
+/// Rule-scoped entries must never suppress a whole dependency.
+pub fn package_allowlisted(policy: &crate::policy::Policy, eco: Ecosystem, name: &str) -> bool {
+    package_patterns_match(&policy.allowlist, eco, name)
+}
+
+/// Match a bare name or `ecosystem:name` exactly. Only the qualifier is
+/// universally case-insensitive; Go module paths and gem names retain case.
+fn package_patterns_match(patterns: &[String], eco: Ecosystem, name: &str) -> bool {
+    use crate::registry_api::canonical_registry_name;
+
+    let qualifier = std::cell::LazyCell::new(|| eco.to_string());
+    let pypi_name = std::cell::LazyCell::new(|| canonical_registry_name(eco, name));
+    patterns.iter().any(|entry| {
+        let entry = entry.trim();
+        let pattern = match entry.split_once(':') {
+            Some((prefix, bare)) if prefix.eq_ignore_ascii_case(&qualifier) => bare,
+            Some(_) => return false,
+            None => entry,
+        };
+        match eco {
+            Ecosystem::Npm | Ecosystem::Crates => pattern.eq_ignore_ascii_case(name),
+            Ecosystem::PyPI => {
+                pattern.eq_ignore_ascii_case(name)
+                    || canonical_registry_name(eco, pattern) == *pypi_name
+            }
+            _ => pattern == name,
+        }
+    })
+}
+
+/// repo-0380: suppress only the named rule for the matching dependency.
 fn rule_scoped_allowlisted(
     policy: &crate::policy::Policy,
     eco: Ecosystem,
     name: &str,
     rule_id: &str,
 ) -> bool {
-    let bare = name.to_lowercase();
-    let qualified = format!("{}:{}", eco, bare);
     policy.allowlist_rules.iter().any(|rule| {
         rule.rule_id.eq_ignore_ascii_case(rule_id)
-            && rule.patterns.iter().any(|p| {
-                let entry = p.trim().to_lowercase();
-                entry == bare || entry == qualified
-            })
+            && package_patterns_match(&rule.patterns, eco, name)
     })
 }
 
@@ -4479,10 +4585,22 @@ mod tests {
             "other-pkg",
             "threat_package_typosquat"
         ));
-        // Qualified form also matches.
+        policy.allowlist_rules[0].patterns = vec![" NPM:Left-Pad ".into()];
         assert!(rule_scoped_allowlisted(
             &policy,
             Ecosystem::Npm,
+            "left-pad",
+            "THREAT_PACKAGE_TYPOSQUAT"
+        ));
+        assert!(!rule_scoped_allowlisted(
+            &policy,
+            Ecosystem::Npm,
+            "left_pad",
+            "threat_package_typosquat"
+        ));
+        assert!(!rule_scoped_allowlisted(
+            &policy,
+            Ecosystem::PyPI,
             "left-pad",
             "threat_package_typosquat"
         ));
@@ -5737,6 +5855,143 @@ gem 'toplevelgem'
     }
 
     #[test]
+    fn unavailable_policy_refuses_before_registry_resolution() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("package.json");
+        std::fs::write(&manifest, r#"{"dependencies":{"legacy-tool":"1.0.0"}}"#).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let resolver = |_: Ecosystem, _: &str| {
+            calls.set(calls.get() + 1);
+            ApiSignals::offline()
+        };
+        let unavailable = crate::policy::Policy::fail_closed_policy();
+        let closed = crate::policy::Policy::try_parse_yaml("fail_mode: closed\n").unwrap();
+        let mut request = ScanRequest {
+            root: dir.path(),
+            db: None,
+            online: OnlineMode::Resolver(&resolver),
+            is_allowlisted: &never_allow,
+            mode: ScanMode::Manifests,
+            installed_max_entries: DEFAULT_MAX_INSTALLED_ENTRIES,
+            policy: Some(&unavailable),
+        };
+        for mode in [
+            ScanMode::Installed,
+            ScanMode::SpecificLockfile(manifest),
+            ScanMode::Manifests,
+        ] {
+            request.mode = mode;
+            let report = scan(&request);
+            assert_eq!(report.action(), Action::Block);
+            assert_eq!(
+                report.verdict.findings[0].rule_id,
+                RuleId::AnalysisIncomplete
+            );
+            assert!(report.assessments.is_empty());
+            assert!(report.integrity.is_none());
+            assert!(!report.online);
+        }
+        assert_eq!(calls.get(), 0);
+
+        request.policy = Some(&closed);
+        let report = scan(&request);
+        assert_eq!(report.action(), Action::Allow);
+        assert_eq!(report.assessments[0].dependency.name, "legacy-tool");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn explicit_age_policy_honors_scan_completeness_and_package_exemptions_offline() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("requirements.txt"), "probe==1.2.3\n").unwrap();
+        let scan_with = |policy: &crate::policy::Policy| {
+            scan(&ScanRequest {
+                root: dir.path(),
+                db: None,
+                online: OnlineMode::Off,
+                is_allowlisted: &never_allow,
+                mode: ScanMode::Manifests,
+                installed_max_entries: DEFAULT_MAX_INSTALLED_ENTRIES,
+                policy: Some(policy),
+            })
+        };
+        let mut policy = crate::policy::Policy::default();
+        policy.package_policy.warn_newer_than_days = Some(0);
+        assert_eq!(scan_with(&policy).action(), Action::Warn);
+        policy.scan.require_complete = true;
+        policy
+            .severity_overrides
+            .insert("analysis_incomplete".into(), Severity::Info);
+        assert_eq!(scan_with(&policy).action(), Action::Block);
+        policy.allowlist_rules.push(crate::policy::AllowlistRule {
+            rule_id: RuleId::PackagePolicyNewerThanDays.to_string(),
+            patterns: vec!["probe".into()],
+        });
+        assert_eq!(scan_with(&policy).action(), Action::Allow);
+    }
+
+    #[test]
+    fn go_rule_exemptions_preserve_module_case_for_findings_and_age_gaps() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "require example.test/M v1.0.0\nrequire example.test/m v1.0.0\n",
+        )
+        .unwrap();
+        let young = |_: Ecosystem, _: &str| ApiSignals::Available {
+            provenance: package_risk::ApiProvenance {
+                package_age_days: Some(1),
+                ..Default::default()
+            },
+        };
+        for (pattern, online, expected) in [
+            (
+                "example.test/M",
+                OnlineMode::Resolver(&young),
+                RuleId::PackagePolicyNewerThanDays,
+            ),
+            (
+                "GO:example.test/M",
+                OnlineMode::Off,
+                RuleId::AnalysisIncomplete,
+            ),
+        ] {
+            let mut policy = crate::policy::Policy::default();
+            policy.package_policy.block_newer_than_days = Some(7);
+            policy.scan.require_complete = true;
+            policy.allowlist_rules.push(crate::policy::AllowlistRule {
+                rule_id: "PACKAGE_POLICY_NEWER_THAN_DAYS".into(),
+                patterns: vec![pattern.into()],
+            });
+            let report = scan(&ScanRequest {
+                root: dir.path(),
+                db: None,
+                online,
+                is_allowlisted: &|eco, name| package_allowlisted(&policy, eco, name),
+                mode: ScanMode::Manifests,
+                installed_max_entries: DEFAULT_MAX_INSTALLED_ENTRIES,
+                policy: Some(&policy),
+            });
+            assert_eq!(report.action(), Action::Block);
+            assert_eq!(report.allowlisted_count(), 0);
+            let mut evidence = report
+                .verdict
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == expected)
+                .flat_map(|f| &f.evidence);
+            assert!(matches!(
+                evidence.next(),
+                Some(Evidence::Text { detail }) if detail.contains("package=example.test/m ")
+            ));
+            assert!(evidence.next().is_none());
+        }
+    }
+
+    #[test]
     fn scan_online_resolver_is_memoized_per_package() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use std::cell::RefCell;
@@ -5894,6 +6149,26 @@ gem 'toplevelgem'
             !rules.contains(&RuleId::ThreatUnresolvedMaliciousPackage),
             "a resolved exact hit must NOT emit the unresolved warn"
         );
+
+        // An age exemption for the same PyPI identity in another spelling
+        // removes the coverage gap, never the confirmed malicious finding.
+        let mut policy = crate::policy::Policy::default();
+        policy.package_policy.block_newer_than_days = Some(7);
+        policy.allowlist_rules.push(crate::policy::AllowlistRule {
+            rule_id: RuleId::PackagePolicyNewerThanDays.to_string(),
+            patterns: vec!["PyPI:EVIL_.Installed".into()],
+        });
+        let scoped = scan(&ScanRequest {
+            is_allowlisted: &|eco, name| package_allowlisted(&policy, eco, name),
+            policy: Some(&policy),
+            ..request
+        });
+        assert_eq!(scoped.action(), Action::Block);
+        assert!(matches!(
+            scoped.verdict.findings.as_slice(),
+            [finding] if finding.rule_id == RuleId::ThreatMaliciousPackage
+                && finding.severity == Severity::Critical
+        ));
     }
 
     #[test]

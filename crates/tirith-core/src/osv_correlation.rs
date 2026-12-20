@@ -1,15 +1,8 @@
-//! M6 ch6 — thin adapter over the shipping `threatdb_api.rs` OSV cache.
-//!
-//! [`for_package`] consults the same on-disk cache layout `threatdb_api.rs`
-//! uses (1-hour TTL) and falls through to a fresh OSV query on a cold cache,
-//! returning an [`OsvAdvisorySummary`] for the deterministic factor model.
-//!
-//! No new `ThreatSource` variant and no new cache dir (same
-//! `state_dir()/threatdb-api-cache/`, `osv2-`-namespaced keys). Best-effort: any
-//! error is a silent empty result, never a panic; read-only beyond the cache
-//! file the shipping path already writes.
+//! OSV summaries for online package-risk scoring. The `osv2-` cache stores
+//! score inputs, not the inline checker's `osv-` records. Only a complete
+//! advisory list can establish a negative result.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -29,7 +22,7 @@ pub enum OsvLookupState {
     NotChecked,
     /// Completed; the (possibly empty) advisory set is verified.
     Verified,
-    /// Attempted but failed — treat the advisory set as unknown, not empty.
+    /// Full coverage is unavailable. Observed advisories still count.
     Unavailable(String),
 }
 
@@ -69,7 +62,6 @@ const MAX_OSV_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_OSV_VULNS: usize = 256;
 const MAX_OSV_ALIASES: usize = 64;
 const MAX_OSV_SEVERITIES: usize = 16;
-const MAX_OSV_REFERENCES: usize = 64;
 const MAX_OSV_ID_LEN: usize = 256;
 const MAX_OSV_SUMMARY_LEN: usize = 4096;
 const MAX_OSV_URL_LEN: usize = 2048;
@@ -87,19 +79,19 @@ pub fn for_package_with_state(eco: Ecosystem, name: &str, version: &str) -> OsvL
     };
     let cache_key = format!("{}:{name}:{version}", eco_label(eco));
 
-    if let Some(cached) = load_cache::<Vec<OsvAdvisorySummary>>(&cache_key) {
-        return OsvLookupResult::verified(cached);
+    if let Some(cached) = load_cache(&cache_key) {
+        return cached;
     }
 
-    // Cache miss — query OSV. `None` means the lookup failed; don't claim
-    // "verified empty" from a failed lookup.
-    let advs = match query_osv_sync(eco_name, name, version) {
-        Some(v) => v,
-        None => return OsvLookupResult::unavailable("osv.dev query failed (network/parse error)"),
+    let Some(result) = query_osv_sync(eco_name, name, version) else {
+        return OsvLookupResult::unavailable("osv.dev query failed (network/parse error)");
     };
-
-    store_cache(&cache_key, &advs);
-    OsvLookupResult::verified(advs)
+    // Older readers assume every stored list is complete. Never publish
+    // a prefix to them or let an empty first page suppress a retry.
+    if result.state == OsvLookupState::Verified {
+        store_cache(&cache_key, &result.advisories);
+    }
+    result
 }
 
 /// Legacy shape — the advisory list only (empty conflates several outcomes).
@@ -111,9 +103,12 @@ pub fn for_package(eco: Ecosystem, name: &str, version: &str) -> Vec<OsvAdvisory
 // --- cache ---
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CacheEnvelope<T> {
     fetched_at: u64,
     value: T,
+    #[serde(default)]
+    complete: bool,
 }
 
 /// Cache file path under `state_dir()/threatdb-api-cache/`, `osv2-`-prefixed so
@@ -129,7 +124,7 @@ fn cache_path(key: &str) -> Option<std::path::PathBuf> {
     )
 }
 
-fn load_cache<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
+fn load_cache(key: &str) -> Option<OsvLookupResult> {
     let path = cache_path(key)?;
     // repo-0305: the cached model is deserialized into memory, so the read
     // itself must be bounded — a corrupted or attacker-influenced cache file
@@ -138,18 +133,27 @@ fn load_cache<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
     let mut limited = std::io::Read::take(file, MAX_OSV_CACHE_BYTES + 1);
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut limited, &mut buf).ok()?;
-    if buf.len() as u64 > MAX_OSV_CACHE_BYTES {
+    if buf.len() as u64 > MAX_OSV_CACHE_BYTES || !buf.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let content = String::from_utf8(buf).ok()?;
-    let env: CacheEnvelope<T> = serde_json::from_str(&content).ok()?;
-    if unix_now().saturating_sub(env.fetched_at) > CACHE_TTL_SECS {
+    let env: CacheEnvelope<Vec<OsvAdvisorySummary>> = serde_json::from_slice(&buf).ok()?;
+    if unix_now().checked_sub(env.fetched_at)? > CACHE_TTL_SECS {
         return None;
     }
-    Some(env.value)
+    if env.complete && env.value.len() <= MAX_OSV_VULNS {
+        return Some(OsvLookupResult::verified(env.value));
+    }
+    // Legacy rows made no claim about pagination. Retain known positives,
+    // but an unproven negative is a cache miss.
+    let mut advisories = env.value;
+    advisories.truncate(MAX_OSV_VULNS);
+    (!advisories.is_empty()).then(|| OsvLookupResult {
+        advisories,
+        state: OsvLookupState::Unavailable("cached advisory coverage is unknown".into()),
+    })
 }
 
-fn store_cache<T: Serialize>(key: &str, value: &T) {
+fn store_cache(key: &str, value: &[OsvAdvisorySummary]) {
     let Some(path) = cache_path(key) else { return };
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_err() {
@@ -158,6 +162,7 @@ fn store_cache<T: Serialize>(key: &str, value: &T) {
     let env = CacheEnvelope {
         fetched_at: unix_now(),
         value,
+        complete: true,
     };
     if let Ok(serialized) = serde_json::to_vec(&env) {
         let _ = std::fs::write(path, serialized);
@@ -172,12 +177,6 @@ fn unix_now() -> u64 {
 }
 
 // --- network query ---
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct OsvQueryResponse {
-    #[serde(default)]
-    vulns: Vec<OsvVuln>,
-}
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct OsvVuln {
@@ -206,24 +205,23 @@ struct OsvReference {
     url: String,
 }
 
-fn query_osv_sync(
-    ecosystem_name: &str,
-    name: &str,
-    version: &str,
-) -> Option<Vec<OsvAdvisorySummary>> {
-    let deadline = Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .build()
-        .ok()?;
+fn query_osv_sync(ecosystem_name: &str, name: &str, version: &str) -> Option<OsvLookupResult> {
+    #[cfg(not(test))]
+    let endpoint = "https://api.osv.dev/v1/query";
+    #[cfg(test)]
+    let endpoint = tests::loopback_endpoint();
+    let builder =
+        reqwest::blocking::Client::builder().timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    let client = builder.build().ok()?;
     let body = serde_json::json!({
         "package": { "name": name, "ecosystem": ecosystem_name },
         "version": version,
     });
 
-    let _ = deadline; // the client enforces the global timeout
     let resp = client
-        .post("https://api.osv.dev/v1/query")
+        .post(endpoint)
         .header("Content-Type", "application/json")
         .header(
             "User-Agent",
@@ -251,17 +249,24 @@ fn query_osv_sync(
     if body_buf.len() as u64 > MAX_OSV_RESPONSE_BYTES {
         return None;
     }
-    let resp: OsvQueryResponse = serde_json::from_slice(&body_buf).ok()?;
+    decode_page(&body_buf)
+}
 
-    let summaries: Vec<OsvAdvisorySummary> = resp
+fn decode_page(bytes: &[u8]) -> Option<OsvLookupResult> {
+    // Serde's positional struct representation would also accept `[]`.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let page: crate::threatdb_api::OsvPage<OsvVuln> = serde_json::from_slice(bytes).ok()?;
+    let complete = !page.has_more_pages() && page.vulns.len() <= MAX_OSV_VULNS;
+    let advisories = page
         .vulns
         .into_iter()
         .take(MAX_OSV_VULNS)
         .map(|v| {
-            let severity: Vec<OsvSeverity> =
-                v.severity.into_iter().take(MAX_OSV_SEVERITIES).collect();
+            let severity = &v.severity[..v.severity.len().min(MAX_OSV_SEVERITIES)];
             OsvAdvisorySummary {
-                cvss: parse_cvss3_base(&severity),
+                cvss: parse_cvss3_base(severity),
                 id: truncate_str(v.id, MAX_OSV_ID_LEN),
                 aliases: v
                     .aliases
@@ -273,13 +278,19 @@ fn query_osv_sync(
                 reference: v
                     .references
                     .into_iter()
-                    .take(MAX_OSV_REFERENCES)
-                    .map(|r| truncate_str(r.url, MAX_OSV_URL_LEN))
-                    .next(),
+                    .next()
+                    .map(|r| truncate_str(r.url, MAX_OSV_URL_LEN)),
             }
         })
         .collect();
-    Some(summaries)
+    Some(OsvLookupResult {
+        advisories,
+        state: if complete {
+            OsvLookupState::Verified
+        } else {
+            OsvLookupState::Unavailable("advisory results are incomplete".into())
+        },
+    })
 }
 
 /// Truncate on a char boundary (repo-0305 string-length caps).
@@ -470,6 +481,98 @@ fn osv_ecosystem_name(eco: Ecosystem) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static DESTINATION: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn loopback_endpoint() -> String {
+        let address = DESTINATION
+            .take()
+            .expect("unscripted OSV correlation request");
+        format!("http://{address}/v1/query")
+    }
+
+    fn lookup_with_reply(body: &[u8]) -> OsvLookupResult {
+        use crate::ssrf_guard::test_support::{http_response, ScriptedHttpServer};
+        let server = ScriptedHttpServer::start(vec![http_response("200 OK", &[], body)]);
+        DESTINATION.set(Some(server.address()));
+        let result = for_package_with_state(Ecosystem::Npm, "probe", "1.0.0");
+        let requests = server.finish();
+        let [request] = requests.as_slice() else {
+            panic!("expected one OSV query");
+        };
+        assert!(request.starts_with(b"POST /v1/query HTTP/1.1\r\n"));
+        let (_, payload) = std::str::from_utf8(request)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            serde_json::json!({"package":{"ecosystem":"npm","name":"probe"},"version":"1.0.0"})
+        );
+        result
+    }
+
+    #[test]
+    fn failed_and_partial_score_queries_do_not_replace_verified_evidence() {
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let key = "npm:probe:1.0.0";
+        let path = cache_path(key).unwrap();
+        for body in [
+            br#"{"error":{"message":"not available"}}"#.as_slice(),
+            br#"{"code":503,"message":"not available"}"#,
+            br#"{"error":"not a page","vulns":[]}"#,
+            b"[]",
+            br#"{"nextPageToken":"more"}"#,
+        ] {
+            let result = lookup_with_reply(body);
+            assert!(matches!(result.state, OsvLookupState::Unavailable(_)));
+            assert!(result.advisories.is_empty());
+            assert!(!path.exists());
+        }
+        let partial =
+            lookup_with_reply(br#"{"vulns":[{"id":"OSV-FIXTURE"}],"next_page_token":"more"}"#);
+        assert!(matches!(partial.state, OsvLookupState::Unavailable(_)));
+        assert_eq!(partial.advisories[0].id, "OSV-FIXTURE");
+        assert!(!path.exists());
+
+        let since = unix_now();
+        let assert_published = |value: serde_json::Value| {
+            let row: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let fetched_at = row["fetched_at"].as_u64().unwrap();
+            assert!((since..=unix_now()).contains(&fetched_at));
+            assert_eq!(
+                row,
+                serde_json::json!({"fetched_at":fetched_at,"value":value,"complete":true})
+            );
+        };
+        let negative = lookup_with_reply(b"{}");
+        assert_eq!(negative.state, OsvLookupState::Verified);
+        assert!(negative.advisories.is_empty());
+        assert_published(serde_json::json!([]));
+        let replay = for_package_with_state(Ecosystem::Npm, "probe", "1.0.0");
+        assert_eq!(replay.state, OsvLookupState::Verified);
+        assert!(replay.advisories.is_empty());
+
+        for invalid in [
+            serde_json::json!({"fetched_at":since,"value":[],"complete":true,"error":"unavailable"}),
+            serde_json::json!({"fetched_at":since - CACHE_TTL_SECS - 1,"value":[],"complete":true}),
+            serde_json::json!({"fetched_at":since + CACHE_TTL_SECS,"value":[],"complete":true}),
+        ] {
+            std::fs::write(&path, invalid.to_string()).unwrap();
+            let positive = lookup_with_reply(br#"{"vulns":[{"id":"OSV-FIXTURE"}]}"#);
+            assert_published(serde_json::json!([{
+                "id":"OSV-FIXTURE","aliases":[],"summary":null,"cvss":null,"reference":null
+            }]));
+            let replay = for_package_with_state(Ecosystem::Npm, "probe", "1.0.0");
+            for result in [positive, replay] {
+                assert_eq!(result.state, OsvLookupState::Verified);
+                assert_eq!(result.advisories[0].id, "OSV-FIXTURE");
+            }
+        }
+    }
+
     #[test]
     fn unsupported_ecosystem_returns_empty() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
@@ -539,14 +642,47 @@ mod tests {
     }
 
     #[test]
-    fn for_package_offline_failure_is_empty_not_panic() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        // Graceful fallback path; no emptiness assertion (a cached CI row may
-        // exist).
-        let _ = for_package(
-            Ecosystem::Npm,
-            "this-package-name-cannot-exist-xyzzy-12345",
-            "1.0.0",
-        );
+    fn continuation_and_local_limits_retain_hits_without_claiming_completeness() {
+        assert_eq!(decode_page(b"{}").unwrap().state, OsvLookupState::Verified);
+        for cursor in ["next_page_token", "nextPageToken"] {
+            for rows in [vec![], vec![serde_json::json!({"id": "OSV-FIXTURE"})]] {
+                let wire = serde_json::json!({"vulns": rows, (cursor): "private-cursor"});
+                let result = decode_page(&serde_json::to_vec(&wire).unwrap()).unwrap();
+                assert!(matches!(result.state, OsvLookupState::Unavailable(_)));
+                assert_eq!(result.advisories.len(), rows.len());
+                assert!(!format!("{result:?}").contains("private-cursor"));
+            }
+        }
+        for count in [MAX_OSV_VULNS, MAX_OSV_VULNS + 1] {
+            let wire =
+                serde_json::json!({"vulns": vec![serde_json::json!({"id":"OSV-FIXTURE"}); count]});
+            let result = decode_page(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            assert_eq!(result.advisories.len(), MAX_OSV_VULNS);
+            assert_eq!(
+                result.state == OsvLookupState::Verified,
+                count == MAX_OSV_VULNS
+            );
+        }
+    }
+
+    #[test]
+    fn only_complete_cache_rows_justify_a_negative() {
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let key = "npm:fixture:1";
+        store_cache(key, &[]);
+        let path = cache_path(key).unwrap();
+        let cached = load_cache(key).unwrap();
+        assert_eq!(cached.state, OsvLookupState::Verified);
+        assert!(cached.advisories.is_empty());
+
+        let mut old = serde_json::json!({"fetched_at": unix_now(), "value": []});
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert!(load_cache(key).is_none());
+        let hit = decode_page(br#"{"vulns":[{"id":"OSV-FIXTURE"}]}"#).unwrap();
+        old["value"] = serde_json::to_value(&hit.advisories).unwrap();
+        std::fs::write(path, old.to_string()).unwrap();
+        let cached = load_cache(key).unwrap();
+        assert!(matches!(cached.state, OsvLookupState::Unavailable(_)));
+        assert_eq!(cached.advisories[0].id, "OSV-FIXTURE");
     }
 }

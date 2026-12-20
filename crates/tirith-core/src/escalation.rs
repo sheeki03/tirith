@@ -24,6 +24,11 @@ use crate::verdict::{Action, Evidence, Finding, RuleId, Severity, Verdict};
 /// discarded rather than merged: they would re-raise the action of a command
 /// the policy let the user run unchecked, which then prompts or blocks on the
 /// receipt path (#284).
+///
+/// Trust the engine's resolved bypass, not a request or availability alone.
+/// Otherwise consume each late finding once, override only its severity, append
+/// in order and upgrade over the full set. Only findings and action can change;
+/// approval normalization belongs to post-processing, not enrichment.
 pub fn merge_late_findings(
     verdict: &mut Verdict,
     mut findings: Vec<Finding>,
@@ -127,6 +132,12 @@ pub(crate) fn apply_escalation_at(
 }
 
 /// Contextual equivalent retaining every authority in the analyzed command.
+/// The caller supplies a frozen session, canonical UTC warning timestamps,
+/// and a clock supporting subtraction of the configured window (capped at
+/// `u32::MAX` minutes). Combined per-key and aggregate counts must fit `u32`.
+/// Each rule consumes finite evidence; only a transition to Block can add a
+/// cause. No clock reads or session writes; cooldown hits are returned to the
+/// caller, not persisted here.
 pub(crate) fn apply_escalation_at_with_urls(
     current_action: Action,
     findings: &[Finding],
@@ -546,6 +557,21 @@ pub(crate) fn apply_stateless_policy_effects(
     policy: &crate::policy::Policy,
     caller: CallerContext,
 ) -> Verdict {
+    stateless_policy_decision(raw_verdict, policy, caller).effective
+}
+
+/// A Block has no prompt metadata. Retain the underlying approval obligation
+/// separately so neither preview nor strict execution can offer a bypass.
+pub(crate) struct PolicyDecision {
+    pub(crate) effective: Verdict,
+    pub(crate) runner_approval_required: bool,
+}
+
+pub(crate) fn stateless_policy_decision(
+    raw_verdict: &Verdict,
+    policy: &crate::policy::Policy,
+    caller: CallerContext,
+) -> PolicyDecision {
     let mut effective = raw_verdict.clone();
     let mut causal_rule_ids: HashSet<String> = HashSet::new();
 
@@ -566,14 +592,8 @@ pub(crate) fn apply_stateless_policy_effects(
     // rules only upgrade to Block, so escalation later still has nothing to weaken.
     apply_agent_rules(&mut effective, policy);
 
-    // Approval runs before warning recording (so it isn't booked as a vanilla
-    // warning) and only when not already Block (a denied verdict has no approval contract).
-    if effective.action != Action::Block {
-        if let Some(meta) = crate::approval::check_approval(&effective, policy) {
-            crate::approval::apply_approval(&mut effective, &meta);
-            causal_rule_ids.insert(meta.rule_id.clone());
-        }
-    }
+    let runner_approval_required =
+        apply_approval_rules(&mut effective, policy, &mut causal_rule_ids);
 
     // Save the pre-paranoia action to enforce "never downgrade" after paranoia
     // recalculates the action from what's left.
@@ -589,9 +609,10 @@ pub(crate) fn apply_stateless_policy_effects(
 
     crate::engine::filter_findings_by_paranoia(&mut effective, policy.paranoia);
 
-    // Paranoia must not downgrade an action set by an override/approval, but
-    // engine-natural verdicts (no causal rules) CAN be downgraded.
-    if !causal_rule_ids.is_empty()
+    // Filtering can dismiss an ordinary Low warning, not discharge an
+    // existing denial or acknowledgement that severity alone cannot express.
+    if (!causal_rule_ids.is_empty()
+        || matches!(pre_paranoia_action, Action::Block | Action::WarnAck))
         && action_rank(pre_paranoia_action) > action_rank(effective.action)
     {
         effective.action = pre_paranoia_action;
@@ -628,7 +649,31 @@ pub(crate) fn apply_stateless_policy_effects(
     }
 
     normalize_approval_contract(&mut effective, caller);
-    effective
+    PolicyDecision {
+        effective,
+        runner_approval_required,
+    }
+}
+
+/// Run on unfiltered evidence in both passes. A denial must remain
+/// unapprovable, even when it coincides with a native or policy gate.
+fn apply_approval_rules(
+    effective: &mut Verdict,
+    policy: &crate::policy::Policy,
+    causal_rule_ids: &mut HashSet<String>,
+) -> bool {
+    if effective.action == Action::Block {
+        return effective.requires_approval == Some(true)
+            || (!policy.approval_rules.is_empty()
+                && crate::approval::matching_rules(effective, policy)
+                    .next()
+                    .is_some());
+    }
+    if let Some(meta) = crate::approval::check_approval(effective, policy) {
+        crate::approval::apply_approval(effective, &meta);
+        causal_rule_ids.insert(meta.rule_id);
+    }
+    effective.requires_approval == Some(true)
 }
 
 fn clear_approval_metadata(verdict: &mut Verdict) {
@@ -642,6 +687,9 @@ fn clear_approval_metadata(verdict: &mut Verdict) {
 /// Keep the action and approval channel as one invariant at every return seam:
 /// a Block is never approvable, and a caller without a prompt channel must turn
 /// a live approval requirement into an unambiguous Block.
+/// `Some(true)` is pending even without descriptive or timeout metadata.
+/// The caller supplies the channel. Never prompt, grant or clear WarnAck in
+/// lieu of acknowledgement; a denial clears all approval fields.
 pub(crate) fn normalize_approval_contract(verdict: &mut Verdict, caller: CallerContext) {
     if verdict.action == Action::Block {
         clear_approval_metadata(verdict);
@@ -659,14 +707,33 @@ pub(crate) fn normalize_approval_contract(verdict: &mut Verdict, caller: CallerC
     }
 }
 
-pub(crate) fn apply_correlation_findings(
+/// Finish the session decision for both preflight and execution. Keep the
+/// boundary between already-enforced evidence and newly filterable findings.
+/// Return the approval obligation seen before filtering and normalization.
+pub(crate) fn apply_correlation_effects(
+    effective: &mut Verdict,
+    policy: &crate::policy::Policy,
+    correlation_hits: &[crate::event_buffer::CorrelationHit],
+    caller: CallerContext,
+) -> bool {
+    let approval_required = if correlation_hits.is_empty() {
+        effective.requires_approval == Some(true)
+    } else {
+        let prior = (effective.findings.len(), effective.action);
+        apply_correlation_findings(effective, policy, correlation_hits);
+        reapply_monotonic_policy_effects(effective, policy, prior)
+    };
+    // Escalation may have blocked a pending approval even without any hits.
+    normalize_approval_contract(effective, caller);
+    approval_required
+}
+
+fn apply_correlation_findings(
     effective: &mut Verdict,
     policy: &crate::policy::Policy,
     correlation_hits: &[crate::event_buffer::CorrelationHit],
 ) {
-    if correlation_hits.is_empty() {
-        return;
-    }
+    let start = effective.findings.len();
     for hit in correlation_hits {
         let mut severity = hit.severity;
         if let Some(override_sev) = policy.severity_override(&hit.rule_id) {
@@ -686,8 +753,10 @@ pub(crate) fn apply_correlation_findings(
             custom_rule_id: None,
         });
     }
-    effective.action =
-        crate::verdict::upgraded_action_from_findings(&effective.findings, effective.action);
+    effective.action = crate::verdict::upgraded_action_from_findings(
+        &effective.findings[start..],
+        effective.action,
+    );
 }
 
 /// Read-only equivalent of [`post_process_verdict`] for candidate verification.
@@ -701,15 +770,7 @@ pub fn post_process_verdict_for_verification(
     session_id: &str,
     caller: CallerContext,
 ) -> Verdict {
-    post_process_verdict_for_verification_with_urls(
-        raw_verdict,
-        policy,
-        cmd,
-        session_id,
-        caller,
-        ShellType::Posix,
-        &[],
-    )
+    verification_decision(raw_verdict, policy, cmd, session_id, caller, None).effective
 }
 
 /// Shell-aware counterpart for callers holding the actual analyzed command.
@@ -721,36 +782,29 @@ pub fn post_process_verdict_for_verification_for_shell(
     caller: CallerContext,
     shell: ShellType,
 ) -> Verdict {
-    let urls = crate::extract::extract_urls(cmd, shell);
-    post_process_verdict_for_verification_with_urls(
-        raw_verdict,
-        policy,
-        cmd,
-        session_id,
-        caller,
-        shell,
-        &urls,
-    )
+    verification_decision(raw_verdict, policy, cmd, session_id, caller, Some(shell)).effective
 }
 
-fn post_process_verdict_for_verification_with_urls(
+pub(crate) fn verification_decision(
     raw_verdict: &Verdict,
     policy: &crate::policy::Policy,
     cmd: &str,
     session_id: &str,
     caller: CallerContext,
-    shell: ShellType,
-    urls: &[crate::extract::ExtractedUrl],
-) -> Verdict {
-    let mut effective = apply_stateless_policy_effects(raw_verdict, policy, caller);
+    shell: Option<ShellType>,
+) -> PolicyDecision {
+    let urls = shell
+        .map(|shell| crate::extract::extract_urls(cmd, shell))
+        .unwrap_or_default();
+    let mut decision = stateless_policy_decision(raw_verdict, policy, caller);
     let session = crate::session_warnings::load(session_id);
-    apply_read_only_session_effects(
-        &mut effective,
+    decision.runner_approval_required |= apply_read_only_session_effects(
+        &mut decision.effective,
         policy,
         caller,
         &session,
         chrono::Utc::now(),
-        (cmd, shell, urls),
+        (cmd, shell.unwrap_or(ShellType::Posix), &urls),
         |provisional_events| {
             crate::session_warnings::correlate_session_with_provisional(
                 session_id,
@@ -758,7 +812,7 @@ fn post_process_verdict_for_verification_with_urls(
             )
         },
     );
-    effective
+    decision
 }
 
 /// The read-only session stages that follow [`apply_stateless_policy_effects`]:
@@ -777,7 +831,7 @@ pub(crate) fn apply_read_only_session_effects(
     now: chrono::DateTime<chrono::Utc>,
     (cmd, shell, urls): (&str, ShellType, &[crate::extract::ExtractedUrl]),
     correlate: impl FnOnce(&[TypedEvent]) -> Vec<crate::event_buffer::CorrelationHit>,
-) {
+) -> bool {
     if !policy.escalation.is_empty() && matches!(effective.action, Action::Warn | Action::WarnAck) {
         let (new_action, _caused_by, _hits, reason) = apply_escalation_at_with_urls(
             effective.action,
@@ -793,30 +847,17 @@ pub(crate) fn apply_read_only_session_effects(
         effective.action = new_action;
     }
 
-    let timestamp = now.to_rfc3339();
-    let provisional_events: Vec<TypedEvent> =
-        derive_event_prototypes_with_urls(cmd, effective, shell, urls)
-            .into_iter()
-            .map(|prototype| {
-                prototype.materialize(
-                    String::new(),
-                    0,
-                    timestamp.clone(),
-                    crate::event_buffer::EventProvenance::Confirmed,
-                )
-            })
-            .collect();
+    let provisional_events = materialize_diagnostic_events(
+        derive_event_prototypes_with_urls(cmd, effective, shell, urls),
+        now,
+        crate::event_buffer::EventProvenance::Provisional,
+    );
     let correlation_hits = if provisional_events.is_empty() {
         Vec::new()
     } else {
         correlate(&provisional_events)
     };
-    apply_correlation_findings(effective, policy, &correlation_hits);
-    if !correlation_hits.is_empty() {
-        reapply_monotonic_policy_effects(effective, policy, caller);
-    }
-
-    normalize_approval_contract(effective, caller);
+    apply_correlation_effects(effective, policy, &correlation_hits, caller)
 }
 
 /// Re-run the monotonic policy controls (action overrides, approval, paranoia
@@ -829,22 +870,22 @@ pub(crate) fn apply_read_only_session_effects(
 /// rule (e.g. `DependencyChangeThenNetwork`) or an approval rule targeting it
 /// was silently ignored, and paranoia never evaluated the appended finding.
 ///
-/// Only correlation findings can change the outcome here: every control below
-/// is idempotent over the findings the first pass already processed
-/// (`apply_action_overrides` only upgrades, approval matching is stable for an
-/// unchanged finding set, and paranoia filtering removes nothing twice).
+/// Match overrides and approval rules over the augmented set, but apply
+/// paranoia only to new findings. The earlier pass may have deliberately
+/// retained an otherwise hidden cause of a denial or approval.
 /// `apply_agent_rules` is deliberately NOT re-run: it keys on the caller
 /// origin, not findings, and re-running would duplicate its denial finding.
 /// Escalation is likewise not re-run: it is session-stateful (repeat-density
 /// recording), not a monotonic pure function of the finding set.
-pub(crate) fn reapply_monotonic_policy_effects(
+///
+/// The incoming action includes decisions not derivable from severity. In
+/// particular, filtering the augmented findings must not reopen a prior Block
+/// just because the original override no longer needs to raise the action.
+fn reapply_monotonic_policy_effects(
     effective: &mut Verdict,
     policy: &crate::policy::Policy,
-    caller: CallerContext,
-) {
-    // Snapshot for the causal re-add lookups below (paranoia must never leave a
-    // causal action without its explaining finding, mirroring the first pass).
-    let baseline_findings = effective.findings.clone();
+    (start, prior_action): (usize, Action),
+) -> bool {
     let mut causal_rule_ids: HashSet<String> = HashSet::new();
 
     // Action overrides over the AUGMENTED finding set: an operator override
@@ -859,28 +900,35 @@ pub(crate) fn reapply_monotonic_policy_effects(
         causal_rule_ids.extend(caused_by);
     }
 
-    // Approval rules over the augmented set: an approval rule targeting a
-    // correlation finding can now match (and, for non-CLI callers, blocks).
-    if effective.action != Action::Block {
-        if let Some(meta) = crate::approval::check_approval(effective, policy) {
-            crate::approval::apply_approval(effective, &meta);
-            causal_rule_ids.insert(meta.rule_id.clone());
-        }
-    }
+    let approval_required = apply_approval_rules(effective, policy, &mut causal_rule_ids);
 
-    // Paranoia filtering evaluates the correlation findings too, with the same
-    // "never downgrade a causal action" protection as the first pass.
-    let pre_paranoia_action = effective.action;
-    crate::engine::filter_findings_by_paranoia(effective, policy.paranoia);
-    if !causal_rule_ids.is_empty()
-        && action_rank(pre_paranoia_action) > action_rank(effective.action)
+    // Medium and above survive every paranoia level. Do not copy or
+    // recompute the already-finalized prefix when a Low/Info hit can hide.
+    if effective.findings[start..]
+        .iter()
+        .all(|f| f.severity >= Severity::Medium)
     {
-        effective.action = pre_paranoia_action;
+        return approval_required;
     }
-    for causal in &baseline_findings {
-        if !causal_rule_ids.contains(&causal.rule_id.to_string()) {
-            continue;
-        }
+    let floor = if causal_rule_ids.is_empty() {
+        prior_action
+    } else {
+        effective.action
+    };
+    let mut late = effective.findings.split_off(start);
+    let causes: Vec<_> = late
+        .iter()
+        .filter(|f| {
+            f.severity < Severity::Medium
+                && !causal_rule_ids.is_empty()
+                && causal_rule_ids.contains(&f.rule_id.to_string())
+        })
+        .cloned()
+        .collect();
+    crate::engine::filter_findings_by_paranoia_vec(&mut late, policy.paranoia);
+    effective.action = crate::verdict::upgraded_action_from_findings(&late, floor);
+    effective.findings.extend(late);
+    for causal in causes {
         let already_present = effective.findings.iter().any(|ef| {
             ef.rule_id == causal.rule_id
                 && ef.severity == causal.severity
@@ -888,10 +936,10 @@ pub(crate) fn reapply_monotonic_policy_effects(
                 && ef.description == causal.description
         });
         if !already_present {
-            effective.findings.push(causal.clone());
+            effective.findings.push(causal);
         }
     }
-    normalize_approval_contract(effective, caller);
+    approval_required
 }
 
 /// Post-processing pipeline applied after the engine produces a raw verdict:
@@ -907,11 +955,11 @@ pub fn post_process_verdict(
     post_process_verdict_with_urls(
         raw_verdict,
         policy,
-        cmd,
+        (cmd, ShellType::Posix, &[]),
         session_id,
         caller,
-        ShellType::Posix,
-        &[],
+        cmd,
+        None,
     )
 }
 
@@ -925,19 +973,57 @@ pub fn post_process_verdict_for_shell(
     shell: ShellType,
 ) -> Verdict {
     let urls = crate::extract::extract_urls(cmd, shell);
-    post_process_verdict_with_urls(raw_verdict, policy, cmd, session_id, caller, shell, &urls)
+    post_process_verdict_with_urls(
+        raw_verdict,
+        policy,
+        (cmd, shell, &urls),
+        session_id,
+        caller,
+        cmd,
+        None,
+    )
+}
+
+/// CLI preflight with a separately disclosable command preview. Only the
+/// preview reaches warning/hidden history; extraction and correlation always
+/// use `cmd`. The observer may latch refusals, never grant permission: later
+/// session evidence can still tighten a decision.
+pub fn post_process_cli_preflight(
+    raw_verdict: &Verdict,
+    policy: &crate::policy::Policy,
+    cmd: &str,
+    session_id: &str,
+    shell: ShellType,
+    command_preview: &str,
+    observe: impl Fn(&Verdict),
+) -> Verdict {
+    let urls = crate::extract::extract_urls(cmd, shell);
+    post_process_verdict_with_urls(
+        raw_verdict,
+        policy,
+        (cmd, shell, &urls),
+        session_id,
+        CallerContext::Cli,
+        command_preview,
+        Some(&observe),
+    )
 }
 
 fn post_process_verdict_with_urls(
     raw_verdict: &Verdict,
     policy: &crate::policy::Policy,
-    cmd: &str,
+    (cmd, shell, urls): (&str, ShellType, &[crate::extract::ExtractedUrl]),
     session_id: &str,
     caller: CallerContext,
-    shell: ShellType,
-    urls: &[crate::extract::ExtractedUrl],
+    command_preview: &str,
+    observe: Option<&dyn Fn(&Verdict)>,
 ) -> Verdict {
     let mut effective = apply_stateless_policy_effects(raw_verdict, policy, caller);
+    // Only now have paranoia and policy decided which obligations survive.
+    // Even the provisional correlation read can wait on the session lock.
+    if let Some(observe) = observe {
+        observe(&effective);
+    }
 
     // Escalation runs BEFORE warning recording so the escalated action wins.
     if !policy.escalation.is_empty() && matches!(effective.action, Action::Warn | Action::WarnAck) {
@@ -951,12 +1037,16 @@ fn post_process_verdict_with_urls(
             urls,
         );
         if new_action != effective.action {
+            effective.action = new_action;
             effective.escalation_reason = reason;
+            normalize_approval_contract(&mut effective, caller);
+            if let Some(observe) = observe {
+                observe(&effective);
+            }
             // Escalation upgrades to Block, which skips the Warn/WarnAck recording
             // below — so record the escalation events separately.
             crate::session_warnings::record_escalation_event(session_id, &escalation_hits);
         }
-        effective.action = new_action;
     }
 
     // (`apply_agent_rules` used to be called HERE; PR #121 item 9 moved it above
@@ -1012,7 +1102,7 @@ fn post_process_verdict_with_urls(
             session_id,
             &warn_findings,
             &hidden_findings_vec,
-            cmd,
+            command_preview,
             &policy.dlp_custom_patterns,
             urls,
         );
@@ -1024,21 +1114,24 @@ fn post_process_verdict_with_urls(
     // command executed, and a correlation may itself upgrade the verdict to Block.
     // Persisting first would poison the ring with a denied attempt.
     //
-    // The correlator returns EVERY matching hit, including signatures already
-    // de-duplicated for session-warning presentation. Presentation de-duplication
-    // must never suppress a Critical hit's Block enforcement on a retry.
-    let provisional_events = derive_typed_events_with_urls(cmd, &effective, shell, urls);
+    // Every match involving this command counts, regardless of presentation
+    // de-duplication. Retrying a Critical sequence must still block.
+    let provisional_events = materialize_diagnostic_events(
+        derive_event_prototypes_with_urls(cmd, &effective, shell, urls),
+        chrono::Utc::now(),
+        crate::event_buffer::EventProvenance::Provisional,
+    );
     let correlation_hits = if provisional_events.is_empty() {
         Vec::new()
     } else {
         crate::session_warnings::correlate_session_with_provisional(session_id, &provisional_events)
     };
-    apply_correlation_findings(&mut effective, policy, &correlation_hits);
+    apply_correlation_effects(&mut effective, policy, &correlation_hits, caller);
     if !correlation_hits.is_empty() {
-        reapply_monotonic_policy_effects(&mut effective, policy, caller);
+        if let Some(observe) = observe {
+            observe(&effective);
+        }
     }
-
-    normalize_approval_contract(&mut effective, caller);
     effective
 }
 
@@ -1372,30 +1465,25 @@ pub(crate) fn derive_event_prototypes_with_urls(
 /// after evidence reaches a trusted boundary.
 #[cfg(test)]
 fn derive_typed_events(cmd: &str, verdict: &Verdict) -> Vec<TypedEvent> {
-    materialize_diagnostic_events(derive_event_prototypes(cmd, verdict))
+    materialize_diagnostic_events(
+        derive_event_prototypes(cmd, verdict),
+        chrono::Utc::now(),
+        crate::event_buffer::EventProvenance::Confirmed,
+    )
 }
 
-fn derive_typed_events_with_urls(
-    cmd: &str,
-    verdict: &Verdict,
-    shell: ShellType,
-    urls: &[crate::extract::ExtractedUrl],
+fn materialize_diagnostic_events(
+    prototypes: Vec<EventPrototype>,
+    now: chrono::DateTime<chrono::Utc>,
+    provenance: crate::event_buffer::EventProvenance,
 ) -> Vec<TypedEvent> {
-    materialize_diagnostic_events(derive_event_prototypes_with_urls(cmd, verdict, shell, urls))
-}
-
-fn materialize_diagnostic_events(prototypes: Vec<EventPrototype>) -> Vec<TypedEvent> {
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    if prototypes.is_empty() {
+        return Vec::new();
+    }
+    let timestamp = now.to_rfc3339();
     prototypes
         .into_iter()
-        .map(|prototype| {
-            prototype.materialize(
-                String::new(),
-                0,
-                timestamp.clone(),
-                crate::event_buffer::EventProvenance::Confirmed,
-            )
-        })
+        .map(|prototype| prototype.materialize(String::new(), 0, timestamp.clone(), provenance))
         .collect()
 }
 
@@ -3566,6 +3654,126 @@ mod tests {
         );
     }
 
+    fn assert_unapprovable_block(verdict: &Verdict) {
+        assert_eq!(verdict.action, Action::Block);
+        assert_eq!(verdict.requires_approval, None);
+        assert_eq!(verdict.approval_rule, None);
+        assert_eq!(verdict.approval_description, None);
+        assert_eq!(verdict.approval_fallback, None);
+        assert_eq!(verdict.approval_timeout_secs, None);
+    }
+
+    #[test]
+    fn late_warning_filtering_respects_approval_and_override_authority() {
+        let mut policy = crate::policy::Policy {
+            paranoia: 2,
+            allow_bypass_env: true,
+            ..Default::default()
+        };
+        policy
+            .severity_overrides
+            .insert("raw_ip_url".into(), Severity::Low);
+        let mut raw = Verdict::allow_fast(3, Timings::default());
+        raw.bypass_available = true;
+        merge_late_findings(
+            &mut raw,
+            vec![make_finding(RuleId::RawIpUrl, Severity::High)],
+            &policy,
+        );
+        // Availability alone is not a bypass. The trusted severity override
+        // precedes action derivation; this ordinary Low is then filterable.
+        assert_eq!(raw.action, Action::Warn);
+        assert_eq!(raw.findings[0].severity, Severity::Low);
+        let filtered = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+        assert_eq!(filtered.action, Action::Allow);
+        assert!(filtered.findings.is_empty());
+
+        policy.approval_rules.push(crate::policy::ApprovalRule {
+            rule_ids: vec!["raw_ip_url".into()],
+            timeout_secs: 1,
+            fallback: "allow".into(),
+        });
+        let pending = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+        assert_eq!(pending.action, Action::Warn);
+        assert_eq!(pending.requires_approval, Some(true));
+        assert_eq!(pending.approval_rule.as_deref(), Some("raw_ip_url"));
+        assert_eq!(pending.findings.len(), 1);
+        assert_eq!(pending.findings[0].rule_id, RuleId::RawIpUrl);
+        for caller in [
+            CallerContext::Daemon,
+            CallerContext::Gateway,
+            CallerContext::McpServer,
+        ] {
+            assert_unapprovable_block(&apply_stateless_policy_effects(&raw, &policy, caller));
+        }
+
+        policy
+            .action_overrides
+            .insert("raw_ip_url".into(), "block".into());
+        let denied = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+        assert_unapprovable_block(&denied);
+        assert_eq!(denied.findings[0].rule_id, RuleId::RawIpUrl);
+    }
+
+    #[test]
+    fn repeat_escalation_at_window_boundary_supersedes_both_obligations() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut session = session_with_history("raw_ip_url", 1);
+        let policy = crate::policy::Policy {
+            strict_warn: true,
+            approval_rules: vec![crate::policy::ApprovalRule {
+                rule_ids: vec!["raw_ip_url".into()],
+                timeout_secs: 0,
+                fallback: "allow".into(),
+            }],
+            escalation: vec![EscalationRule::RepeatCount {
+                rule_ids: vec!["raw_ip_url".into()],
+                threshold: 2,
+                window_minutes: 1,
+                action: EscalationAction::Block,
+                domain_scoped: false,
+                cooldown_minutes: 0,
+            }],
+            ..Default::default()
+        };
+        let raw = Verdict::from_findings(
+            vec![make_finding(RuleId::RawIpUrl, Severity::Medium)],
+            3,
+            Timings::default(),
+        );
+        for (age, expected) in [(61, Action::Warn), (60, Action::Block), (59, Action::Block)] {
+            session.events[0].timestamp = (now - chrono::Duration::seconds(age)).to_rfc3339();
+            let mut effective = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+            assert_eq!(effective.requires_approval, Some(true));
+            apply_read_only_session_effects(
+                &mut effective,
+                &policy,
+                CallerContext::Cli,
+                &session,
+                now,
+                ("printf reviewed", ShellType::Posix, &[]),
+                |events| crate::event_buffer::correlate(events, &now.to_rfc3339()),
+            );
+            let decision =
+                crate::execution_state::PreparedDecision::from_frozen_basis(&effective, &policy)
+                    .unwrap();
+            assert_eq!(decision.action(), expected, "age={age}");
+            assert_eq!(decision.requires_warn_ack(), expected == Action::Warn);
+            assert_eq!(decision.requires_approval(), expected == Action::Warn);
+            assert_eq!(
+                effective.escalation_reason.is_some(),
+                expected == Action::Block
+            );
+            if expected == Action::Block {
+                assert_unapprovable_block(&effective);
+            } else {
+                assert_eq!(effective.approval_timeout_secs, Some(0));
+                assert_eq!(effective.approval_fallback.as_deref(), Some("allow"));
+            }
+        }
+    }
+
     #[test]
     fn engine_native_approval_is_preserved_for_cli_and_refused_for_mcp() {
         let mut raw = raw_verdict_with(Action::Warn, vec![], None);
@@ -3593,6 +3801,19 @@ mod tests {
         assert_eq!(later_block.approval_fallback, None);
         assert_eq!(later_block.approval_rule, None);
         assert_eq!(later_block.approval_description, None);
+
+        // A late denial removes the prompt, not the runner's obligation.
+        // No policy approval rule can recreate the native requirement here.
+        raw.action = Action::WarnAck;
+        merge_late_findings(
+            &mut raw,
+            vec![make_finding(RuleId::RawIpUrl, Severity::High)],
+            &policy,
+        );
+        assert_eq!(raw.action, Action::Block);
+        let denied = stateless_policy_decision(&raw, &policy, CallerContext::Cli);
+        assert!(denied.runner_approval_required);
+        assert_unapprovable_block(&denied.effective);
     }
 
     #[test]
@@ -4358,13 +4579,125 @@ mod tests {
     }
 
     #[test]
+    fn correlation_reapply_preserves_an_earlier_override_block() {
+        use crate::event_buffer::{CorrelationHit, EventProvenance};
+        use Action::{Block, Warn};
+
+        let raw = Verdict::from_findings(
+            vec![make_finding(RuleId::RawIpUrl, Severity::Medium)],
+            3,
+            Timings::default(),
+        );
+        // Supply the correlator's output directly: this isolates the two policy
+        // passes and does not assume a particular host produced the events.
+        let hits = [CorrelationHit {
+            rule_id: RuleId::DependencyChangeThenNetwork,
+            severity: Severity::Medium,
+            title: "Dependency change".into(),
+            description: "Manifest write followed by network".into(),
+            provenance: EventProvenance::Provisional,
+            signature: "dependency-change".into(),
+        }];
+        for (override_id, before, after) in [
+            (None, Warn, Warn),
+            (Some("dependency_change_then_network"), Warn, Block),
+            (Some("raw_ip_url"), Block, Block),
+        ] {
+            let mut policy = crate::policy::Policy {
+                paranoia: 2,
+                ..Default::default()
+            };
+            if let Some(id) = override_id {
+                policy.action_overrides.insert(id.into(), "block".into());
+            }
+            let mut effective = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+            assert_eq!(effective.action, before);
+            let prior = (effective.findings.len(), effective.action);
+            apply_correlation_findings(&mut effective, &policy, &hits);
+            assert_eq!(effective.action, before);
+            reapply_monotonic_policy_effects(&mut effective, &policy, prior);
+            assert_eq!(effective.action, after, "override={override_id:?}");
+            assert_eq!(effective.requires_approval, None);
+            assert!(effective
+                .findings
+                .iter()
+                .map(|f| f.rule_id)
+                .eq([RuleId::RawIpUrl, RuleId::DependencyChangeThenNetwork]));
+        }
+    }
+
+    fn correlation_hit(rule_id: RuleId, severity: Severity) -> crate::event_buffer::CorrelationHit {
+        crate::event_buffer::CorrelationHit {
+            rule_id,
+            severity,
+            title: "Correlation".into(),
+            description: "Additional session evidence".into(),
+            provenance: crate::event_buffer::EventProvenance::Provisional,
+            signature: "session-evidence".into(),
+        }
+    }
+
+    #[test]
+    fn correlation_filtering_preserves_prior_decisions_and_hidden_causes() {
+        use Action::{Allow, Block, WarnAck};
+
+        let mut policy = crate::policy::Policy {
+            paranoia: 2,
+            ..Default::default()
+        };
+        policy
+            .severity_overrides
+            .insert("dependency_change_then_network".into(), Severity::Low);
+        let hits = [correlation_hit(
+            RuleId::DependencyChangeThenNetwork,
+            Severity::High,
+        )];
+        for current in [Allow, WarnAck, Block] {
+            let mut effective = raw_verdict_with(current, vec![], None);
+            apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Cli);
+            assert_eq!(effective.action, current);
+            assert!(effective.findings.is_empty());
+        }
+
+        let raw = Verdict::from_findings(
+            vec![make_finding(RuleId::RawIpUrl, Severity::Low)],
+            3,
+            Timings::default(),
+        );
+        policy.approval_rules.push(crate::policy::ApprovalRule {
+            rule_ids: vec!["raw_ip_url".into()],
+            timeout_secs: 5,
+            fallback: "allow".into(),
+        });
+        for caller in [CallerContext::Gateway, CallerContext::Cli] {
+            if caller == CallerContext::Cli {
+                policy
+                    .action_overrides
+                    .insert("raw_ip_url".into(), "block".into());
+            }
+            let mut effective = apply_stateless_policy_effects(&raw, &policy, caller);
+            assert_unapprovable_block(&effective);
+            apply_correlation_effects(&mut effective, &policy, &hits, caller);
+            assert_unapprovable_block(&effective);
+            assert!(effective
+                .findings
+                .iter()
+                .map(|finding| finding.rule_id)
+                .eq([RuleId::RawIpUrl]));
+        }
+    }
+
+    #[test]
     fn correlation_findings_are_subject_to_action_overrides() {
         // repo-0281: a correlation finding appended after the first policy pass
         // must still be evaluated by the operator's action overrides — before
         // the fix, an override blocking `DependencyChangeThenNetwork` was
         // silently ignored and the Medium correlation stayed at Warn.
-        let correlation = make_finding(RuleId::DependencyChangeThenNetwork, Severity::Medium);
-        let mut effective = raw_verdict_with(Action::Warn, vec![correlation], None);
+        let hits = [correlation_hit(
+            RuleId::DependencyChangeThenNetwork,
+            Severity::Medium,
+        )];
+        let mut effective = raw_verdict_with(Action::Warn, vec![], None);
         effective.requires_approval = Some(true);
         effective.approval_timeout_secs = Some(0);
         effective.approval_fallback = Some("block".into());
@@ -4375,7 +4708,7 @@ mod tests {
             RuleId::DependencyChangeThenNetwork.to_string(),
             "block".to_string(),
         );
-        reapply_monotonic_policy_effects(&mut effective, &policy, CallerContext::Cli);
+        apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Cli);
         assert_eq!(
             effective.action,
             Action::Block,
@@ -4398,20 +4731,23 @@ mod tests {
     fn correlation_findings_are_subject_to_approval_rules() {
         // repo-0281: an approval rule targeting a correlation finding must
         // match after augmentation (and, for non-CLI callers, block).
-        let correlation = make_finding(RuleId::SecretWriteThenNetwork, Severity::Medium);
-        let mut effective = raw_verdict_with(Action::Warn, vec![correlation], None);
+        let hits = [correlation_hit(
+            RuleId::SecretWriteThenNetwork,
+            Severity::Medium,
+        )];
+        let mut effective = raw_verdict_with(Action::Allow, vec![], None);
         let mut policy = crate::policy::Policy::default();
         policy.approval_rules = vec![crate::policy::ApprovalRule {
             rule_ids: vec![RuleId::SecretWriteThenNetwork.to_string()],
             timeout_secs: 0,
             fallback: "block".to_string(),
         }];
-        reapply_monotonic_policy_effects(&mut effective, &policy, CallerContext::Cli);
+        apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Cli);
+        assert_eq!(effective.action, Action::Warn);
         assert_eq!(effective.requires_approval, Some(true));
         // Non-CLI surfaces cannot prompt: approval becomes Block.
-        let correlation = make_finding(RuleId::SecretWriteThenNetwork, Severity::Medium);
-        let mut effective = raw_verdict_with(Action::Warn, vec![correlation], None);
-        reapply_monotonic_policy_effects(&mut effective, &policy, CallerContext::Gateway);
+        let mut effective = raw_verdict_with(Action::Allow, vec![], None);
+        apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Gateway);
         assert_eq!(effective.action, Action::Block);
         assert_eq!(effective.requires_approval, None);
         assert_eq!(effective.approval_timeout_secs, None);
@@ -5379,6 +5715,16 @@ mod tests {
         let before = crate::session_warnings::load(session_id);
         assert_eq!(before.surfaced_correlations.len(), 1);
         assert_eq!(before.total_warnings, 1);
+
+        let unrelated = post_process_verdict(
+            &raw_verdict_with(Action::Allow, vec![], None),
+            &policy,
+            "rm one",
+            session_id,
+            CallerContext::Cli,
+        );
+        assert_eq!(unrelated.action, Action::Allow);
+        assert!(unrelated.findings.is_empty());
 
         let retry = post_process_verdict(
             &raw_verdict_with(Action::Allow, vec![], None),

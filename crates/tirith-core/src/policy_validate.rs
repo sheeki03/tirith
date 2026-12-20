@@ -164,7 +164,10 @@ fn policy_document_error_issue(error: crate::policy::PolicyDocumentError) -> Pol
         crate::policy::PolicyDocumentError::Migration(error) => PolicyIssue {
             level: IssueLevel::Error,
             message: format!("Policy migration error: {error}"),
-            field: Some("schema_version".to_string()),
+            field: Some(match error {
+                crate::policy_migrations::MigrationError::InvalidField { field, .. } => field,
+                _ => "schema_version".into(),
+            }),
         },
     }
 }
@@ -700,19 +703,6 @@ fn validate_package_policy(policy: &crate::policy::Policy, issues: &mut Vec<Poli
                      typical values are 1..=3"
                 ),
                 field: Some("package_policy.block_typosquat_distance".into()),
-            });
-        }
-    }
-
-    // Internal-package-names entries: name must be non-empty.
-    for (i, spec) in pp.internal_package_names.iter().enumerate() {
-        if spec.name.trim().is_empty() {
-            issues.push(PolicyIssue {
-                level: IssueLevel::Error,
-                message: format!(
-                    "package_policy.internal_package_names[{i}]: name must not be empty"
-                ),
-                field: Some(format!("package_policy.internal_package_names[{i}].name")),
             });
         }
     }

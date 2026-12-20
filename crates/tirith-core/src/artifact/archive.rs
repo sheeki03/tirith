@@ -794,8 +794,7 @@ pub fn read_wheel<R: Read + Seek>(
         });
     }
 
-    let mut total_uncompressed: u64 = 0;
-    let mut total_budget_hit = false;
+    let mut remaining_total = limits.max_total_uncompressed;
     // Collected dist-info identity (name/version) for the wheel-identity check.
     let mut metadata_identity: Option<(String, Option<String>)> = None;
 
@@ -846,35 +845,7 @@ pub fn read_wheel<R: Read + Seek>(
             continue;
         }
 
-        // Whatever of the total-uncompressed budget remains. Recomputed each
-        // member from the running total, which now ONLY ever grows (every arm
-        // below debits the bytes it consumed), so a member can never read more
-        // than this no matter how an earlier member finished.
-        let remaining_total = limits
-            .max_total_uncompressed
-            .saturating_sub(total_uncompressed);
-
-        // Per-member size cap: do not buffer a member larger than the cap for
-        // full content analysis. We use the DECLARED size only as a fast pre-check
-        // here; the REAL byte budget is still enforced byte-by-byte in
-        // `stream_member` below, so a member that lies small but streams huge is
-        // still aborted. A native member over the cap still gets a STREAMING view
-        // (whole-member hash + header window + printable strings) for B7, plus a
-        // `NativeTruncated` gap noting the deep parse was truncated. The streaming
-        // view is bounded by `remaining_total`, and the bytes it reads are debited,
-        // so an oversized native member cannot bypass the total budget either.
-        // NO declared-size pre-check: `declared_size` is attacker-controlled (the field doc
-        // warns it is "NOT trusted"), so routing on it lets an inflated size skip a SMALL
-        // member's analysis entirely - a native module would evade B7's deep parser, and a
-        // non-native member (Python source, WHEEL, RECORD) would never be read at all while
-        // the wheel is still Accepted. EVERY member therefore falls through to
-        // `stream_member`, which routes on the REAL streamed bytes and enforces the per-member
-        // cap there: a member that actually fits is analyzed, and only one whose real bytes
-        // exceed the cap returns BudgetExceeded/MemberTooLarge (the same gap that the
-        // declared-size shortcut used to record, but now decided on actual bytes).
-
-        // Total-uncompressed budget reached: stop decompressing further members.
-        if total_budget_hit {
+        if remaining_total == 0 {
             inspection.coverage.gaps.push(CoverageGap {
                 location,
                 kind: CoverageGapKind::TotalBytesCapped,
@@ -883,43 +854,34 @@ pub fn read_wheel<R: Read + Seek>(
             continue;
         }
 
-        // Stream the member: decompress -> real byte budget + ratio guard ->
-        // SHA-256. The two byte bounds (the per-member cap and whatever remains of
-        // the total budget) are passed separately so the gap kind names the BINDING
-        // constraint, and the compression-ratio guard runs against the compressed
-        // size. CRC is validated by the zip reader as the stream completes.
-        let stream = stream_member(
-            &mut archive,
-            meta.index,
-            limits.max_member_uncompressed,
-            remaining_total,
-            &read_counter,
-            limits.max_compression_ratio,
-        );
+        // Never route on the declared size. A small member with an inflated
+        // size must still receive full analysis. Debit actual output once,
+        // including the probe byte and any work done before an error.
+        let kind = classify_member(&member_label);
+        let native = kind == ArtifactFileKind::NativeModule;
+        let (consumed, stream) = match archive.by_index(meta.index) {
+            Ok(file) => stream_member(file, limits, remaining_total, &read_counter, native),
+            Err(_) => (0, MemberStream::Stopped(CoverageGapKind::Unreadable)),
+        };
+        let over_total = consumed > remaining_total;
+        remaining_total = remaining_total.saturating_sub(consumed);
+        let over_member = consumed > limits.max_member_uncompressed;
 
-        // EVERY arm debits the REAL bytes the member forced (`consumed`) against
-        // the shared total budget and flips `total_budget_hit` once it is reached,
-        // so neither a completed member, a ratio bomb, a CRC failure, an I/O error,
-        // nor a budget abort can leave the total under-counted. The Complete arm's
-        // `consumed` equals `bytes.len()`.
-        match stream {
-            MemberStream::Complete {
-                bytes,
-                sha256,
-                consumed,
-            } => {
-                total_uncompressed = total_uncompressed.saturating_add(consumed);
-                if total_uncompressed >= limits.max_total_uncompressed {
-                    total_budget_hit = true;
-                }
-                let kind = classify_member(&member_label);
-                inspection.files.push(ArtifactFile {
-                    location: location.clone(),
-                    size: bytes.len() as u64,
-                    sha256: sha256.clone(),
-                    kind,
-                });
-
+        // Both views reached CRC-checked EOF. RECORD and the threat database
+        // need the same whole-file identity even when deep parsing was capped.
+        // Only the buffered branch below can claim complete inspection.
+        if let MemberStream::Complete { sha256, .. } | MemberStream::NativeView { sha256, .. } =
+            &stream
+        {
+            inspection.files.push(ArtifactFile {
+                location: location.clone(),
+                size: consumed,
+                sha256: sha256.clone(),
+                kind,
+            });
+        }
+        let stop = match stream {
+            MemberStream::Complete { bytes, sha256 } => {
                 // A member whose BYTES are themselves a ZIP is a second archive
                 // boundary, even when its suffix looks innocuous. We have fully
                 // streamed and hashed the member, but have not inspected its
@@ -961,93 +923,52 @@ pub fn read_wheel<R: Read + Seek>(
                         sha256,
                     });
                 }
+                continue;
             }
-            MemberStream::CrcFailed { consumed } => {
-                total_uncompressed = total_uncompressed.saturating_add(consumed);
-                if total_uncompressed >= limits.max_total_uncompressed {
-                    total_budget_hit = true;
-                }
+            MemberStream::NativeView {
+                sha256,
+                header_window,
+                printable_strings,
+            } => {
+                visitor.on_native_member(NativeMemberHandoff::Streaming {
+                    location: location.clone(),
+                    size: consumed,
+                    sha256,
+                    header_window,
+                    printable_strings,
+                });
+                None
+            }
+            MemberStream::CrcFailed => {
                 violations.push(ArchiveViolation::CrcMismatch {
                     member: meta.raw_name.clone(),
                 });
+                None
             }
-            MemberStream::RatioExceeded { consumed } => {
-                total_uncompressed = total_uncompressed.saturating_add(consumed);
-                if total_uncompressed >= limits.max_total_uncompressed {
-                    total_budget_hit = true;
-                }
-                inspection.coverage.gaps.push(CoverageGap {
-                    location,
-                    kind: CoverageGapKind::CompressionRatioExceeded,
-                    sha256: None,
-                });
-                // The consumed bytes were debited above so the abort cannot reset
-                // the total budget. This member remains uninspected because its
-                // decompressed body was not seen in full.
-            }
-            MemberStream::BudgetExceeded { kind, consumed } => {
-                total_uncompressed = total_uncompressed.saturating_add(consumed);
-                // We hit either the per-member cap or the remaining-total budget
-                // mid-stream. For a native member we still want to give B7 a
-                // streaming view rather than nothing, bounded by what budget is
-                // left after debiting the bytes we just consumed.
-                let file_kind = classify_member(&member_label);
-                if file_kind == ArtifactFileKind::NativeModule {
-                    let left = limits
-                        .max_total_uncompressed
-                        .saturating_sub(total_uncompressed);
-                    let (handoff, view_consumed, crc_failed) =
-                        stream_native_view(&mut archive, meta.index, location.clone(), left);
-                    total_uncompressed = total_uncompressed.saturating_add(view_consumed);
-                    if crc_failed {
-                        // A CRC failure on the streaming-view path is the SAME structural
-                        // fault as on the buffered path (stream_member's CrcFailed): REJECT
-                        // the wheel via a CrcMismatch violation. Without this, a native
-                        // module larger than the per-member cap would be a size-gated escape
-                        // hatch from the CRC-rejection path the rest of the reader enforces.
-                        violations.push(ArchiveViolation::CrcMismatch {
-                            member: meta.raw_name.clone(),
-                        });
-                    } else {
-                        if let Some(h) = handoff {
-                            visitor.on_native_member(h);
-                        }
-                        // NativeTruncated UNCONDITIONALLY (for the budget-truncation case),
-                        // matching the declared-oversized path: a native member reaching this
-                        // arm was truncated whether or not a streaming handoff was produced
-                        // (handoff is None when the total budget is already exhausted). A B8
-                        // consumer enumerating NativeTruncated gaps must see EVERY
-                        // under-analyzed native module.
-                        inspection.coverage.gaps.push(CoverageGap {
-                            location: location.clone(),
-                            kind: CoverageGapKind::NativeTruncated,
-                            sha256: None,
-                        });
-                    }
-                }
-                if total_uncompressed >= limits.max_total_uncompressed {
-                    total_budget_hit = true;
-                }
-                inspection.coverage.gaps.push(CoverageGap {
-                    location,
-                    kind,
-                    sha256: None,
-                });
-                if kind == CoverageGapKind::TotalBytesCapped {
-                    total_budget_hit = true;
-                }
-            }
-            MemberStream::IoError { consumed } => {
-                total_uncompressed = total_uncompressed.saturating_add(consumed);
-                if total_uncompressed >= limits.max_total_uncompressed {
-                    total_budget_hit = true;
-                }
-                inspection.coverage.gaps.push(CoverageGap {
-                    location,
-                    kind: CoverageGapKind::Unreadable,
-                    sha256: None,
-                });
-            }
+            MemberStream::Stopped(reason) => Some(reason),
+            MemberStream::ByteLimit => None,
+        };
+
+        // One probe can cross both ceilings and the ratio bound at once.
+        // Preserve each distinct reason even when this is the last member.
+        let mut gap = |kind| {
+            inspection.coverage.gaps.push(CoverageGap {
+                location: location.clone(),
+                kind,
+                sha256: None,
+            })
+        };
+        if native && (over_member || over_total) {
+            gap(CoverageGapKind::NativeTruncated);
+        }
+        if over_member {
+            gap(CoverageGapKind::MemberTooLarge);
+        }
+        if over_total {
+            gap(CoverageGapKind::TotalBytesCapped);
+        }
+        if let Some(reason) = stop {
+            gap(reason);
         }
     }
 
@@ -1526,205 +1447,95 @@ fn is_text_member_of_interest(kind: ArtifactFileKind, member: &str) -> bool {
     }
 }
 
-/// The result of streaming one member's bytes under the budgets. EVERY variant
-/// reports `consumed`: the REAL uncompressed bytes the decompressor produced for
-/// this member before the stream finished or was aborted. The caller debits
-/// `consumed` against the shared total-uncompressed budget in EVERY arm, so an
-/// aborted member (ratio bomb, budget hit, CRC failure, I/O error) still counts
-/// the work it forced, and the total budget can never be bypassed by aborting.
 enum MemberStream {
-    /// The whole member was read within budget; its bytes and SHA-256. `consumed`
-    /// equals `bytes.len()`.
     Complete {
         bytes: Vec<u8>,
         sha256: String,
-        consumed: u64,
     },
-    /// The member's CRC-32 did not validate (corruption / tampering). `consumed`
-    /// is the bytes decompressed before the failing final read.
-    CrcFailed { consumed: u64 },
-    /// The member's real streamed bytes blew past the compression-ratio limit.
-    /// `consumed` is the bytes read up to and including the chunk that tripped it.
-    RatioExceeded { consumed: u64 },
-    /// A byte budget (per-member cap or remaining total) was hit mid-stream; the
-    /// gap kind to record. `consumed` is the bytes read up to the abort.
-    BudgetExceeded {
-        kind: CoverageGapKind,
-        consumed: u64,
+    NativeView {
+        sha256: String,
+        header_window: Vec<u8>,
+        printable_strings: Vec<String>,
     },
-    /// A non-CRC I/O error occurred while reading. `consumed` is the bytes read
-    /// before the error.
-    IoError { consumed: u64 },
+    CrcFailed,
+    ByteLimit,
+    Stopped(CoverageGapKind),
 }
 
-/// Stream one member's decompressed bytes, enforcing BOTH the per-member byte cap
-/// (`member_cap`) and the remaining-total budget (`remaining_total`), plus the
-/// compression ratio against `compressed_size`, and detecting a CRC failure (the
-/// zip reader validates CRC as the stream completes). Reads in bounded 64 KiB
-/// chunks so memory stays bounded regardless of the DECLARED size, and aborts the
-/// moment a bound or the ratio is exceeded (never buffering past the limit). When
-/// a byte bound is hit, the reported gap kind names the BINDING constraint
-/// (`MemberTooLarge` when the per-member cap bound first, else `TotalBytesCapped`).
-fn stream_member<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    index: usize,
-    member_cap: u64,
+/// Return the real decompressed byte count on every exit. An oversized native
+/// member continues on the same decoder, CRC, ratio counter and hash. Only
+/// verified EOF may produce a handoff; a bounded prefix is never a whole file.
+fn stream_member(
+    mut file: impl Read,
+    limits: &ArchiveLimits,
     remaining_total: u64,
     read_counter: &AtomicU64,
-    max_ratio: u64,
-) -> MemberStream {
-    let mut file = match archive.by_index(index) {
-        Ok(f) => f,
-        Err(e) => {
-            // An UnsupportedArchive here would mean an undecodable method slipped
-            // past the pre-check; treat any open error as I/O. Nothing was read.
-            let _ = e;
-            return MemberStream::IoError { consumed: 0 };
-        }
-    };
-
+    native: bool,
+) -> (u64, MemberStream) {
     let mut hasher = Sha256::new();
-    let mut bytes: Vec<u8> = Vec::new();
+    let mut bytes = Vec::new();
+    let mut printable = None;
     let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    // Snapshot the underlying-reader byte counter now that the member is open, so the delta
-    // measures the COMPRESSED bytes this member actually consumes. The central-directory
-    // `compressed_size` is attacker-controlled (inflating it would push the threshold to
-    // u64::MAX and disable the guard), so the ratio is computed against this real consumed
-    // count, incrementally, in the loop below.
+    let mut total = 0u64;
     let compressed_before = read_counter.load(Ordering::Relaxed);
-    // The binding byte bound and the gap kind that names it.
-    let (byte_bound, bound_kind) = if member_cap <= remaining_total {
-        (member_cap, CoverageGapKind::MemberTooLarge)
-    } else {
-        (remaining_total, CoverageGapKind::TotalBytesCapped)
-    };
+    let max_ratio = limits.max_compression_ratio.max(1);
+    let mut bound = limits.max_member_uncompressed.min(remaining_total);
 
     loop {
-        let n = match file.read(&mut buf) {
+        // At a limit, distinguish exact EOF from one more byte without
+        // inflating the rest of a chunk or trusting the declared size.
+        let probe = bound.saturating_sub(total).saturating_add(1);
+        let len = probe.min(buf.len() as u64) as usize;
+        let n = match file.read(&mut buf[..len]) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) => {
-                // The zip reader surfaces a CRC mismatch as an InvalidData error
-                // while finalizing the member; classify any InvalidData raised
-                // here as a CRC failure (the decompression completed and the
-                // checksum did not validate), independent of the exact message.
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    return MemberStream::CrcFailed { consumed: total };
-                }
-                return MemberStream::IoError { consumed: total };
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return (total, MemberStream::CrcFailed);
             }
+            Err(_) => return (total, MemberStream::Stopped(CoverageGapKind::Unreadable)),
         };
         total = total.saturating_add(n as u64);
-        // Compression-ratio guard against the REAL consumed compressed bytes: once any
-        // compressed bytes have been read, abort the moment decompressed output exceeds
-        // consumed * max_ratio. This catches a bomb after a bounded prefix instead of
-        // decompressing it all the way to the per-member byte cap, and classifies it as
-        // CompressionRatioExceeded rather than MemberTooLarge.
-        let compressed_so_far = read_counter
+        let compressed = read_counter
             .load(Ordering::Relaxed)
             .saturating_sub(compressed_before);
-        if compressed_so_far > 0 && total > compressed_so_far.saturating_mul(max_ratio.max(1)) {
-            return MemberStream::RatioExceeded { consumed: total };
+        if compressed > 0 && total > compressed.saturating_mul(max_ratio) {
+            return (
+                total,
+                MemberStream::Stopped(CoverageGapKind::CompressionRatioExceeded),
+            );
         }
-        if total > byte_bound {
-            return MemberStream::BudgetExceeded {
-                kind: bound_kind,
-                consumed: total,
-            };
-        }
-        hasher.update(&buf[..n]);
-        bytes.extend_from_slice(&buf[..n]);
-    }
-
-    let digest = hasher.finalize();
-    let sha256: String = hex::encode(digest);
-    MemberStream::Complete {
-        bytes,
-        sha256,
-        consumed: total,
-    }
-}
-
-/// Produce a [`NativeMemberHandoff::Streaming`] view for a native member too large
-/// to buffer: stream the whole member for its SHA-256, keep the leading header
-/// window and a bounded set of printable strings, but never buffer the whole body.
-/// A streaming view exists PRECISELY for a member larger than the per-member
-/// analysis cap, so it is NOT bounded by `max_member_uncompressed`.
-///
-/// Returns the streaming view (or `None` on an open/read failure or a member that
-/// blows the budget) ALONG WITH the REAL bytes this call consumed (so the caller
-/// debits them against the shared total-uncompressed budget) and a `crc_failed` bool
-/// that is `true` ONLY when the member's decompression failed its CRC. The streamed
-/// bytes are bounded by `remaining_budget`: the caller passes the total budget LEFT
-/// (not the full total budget), so N oversized native members can never each read the
-/// whole budget. `remaining_budget` of 0 reads nothing and returns `(None, 0, false)`.
-fn stream_native_view<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    index: usize,
-    location: SubjectLocation,
-    remaining_budget: u64,
-) -> (Option<NativeMemberHandoff>, u64, bool) {
-    // Bound the streamed work to whatever of the total budget remains. The declared
-    // size is attacker-controlled, so a member that lies small still cannot read
-    // past `remaining_budget` real bytes here, and the bytes read are debited so
-    // the next member sees a smaller budget.
-    let cap = remaining_budget;
-    // No budget left: read nothing (not even one chunk) so the total budget, once
-    // exhausted, halts further native streaming entirely.
-    if cap == 0 {
-        return (None, 0, false);
-    }
-    let mut file = match archive.by_index(index) {
-        Ok(f) => f,
-        Err(_) => return (None, 0, false),
-    };
-
-    let mut hasher = Sha256::new();
-    let mut header_window: Vec<u8> = Vec::new();
-    let mut printable = PrintableScanner::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            // A CRC mismatch surfaces as InvalidData while the zip reader finalizes the
-            // member; report it (crc_failed = true) so the caller REJECTS the wheel rather
-            // than downgrading it to a coverage gap. Any other I/O error gives up the view
-            // WITHOUT claiming a CRC fault. Either way the bytes read are still debited.
-            Err(e) => {
-                let crc_failed = e.kind() == std::io::ErrorKind::InvalidData;
-                return (None, total, crc_failed);
+        if total > bound {
+            if !native || total > remaining_total {
+                return (total, MemberStream::ByteLimit);
             }
-        };
-        total = total.saturating_add(n as u64);
-        if total > cap {
-            // The member blows the remaining budget (or the per-member cap): give
-            // up the view rather than read unbounded, and report what we consumed.
-            return (None, total, false);
+            let mut scanner = PrintableScanner::new();
+            scanner.feed(&bytes);
+            bytes.truncate(NATIVE_HEADER_WINDOW_BYTES as usize);
+            bytes.shrink_to(NATIVE_HEADER_WINDOW_BYTES as usize);
+            printable = Some(scanner);
+            bound = remaining_total;
         }
-        hasher.update(&buf[..n]);
-        if (header_window.len() as u64) < NATIVE_HEADER_WINDOW_BYTES {
-            let want = (NATIVE_HEADER_WINDOW_BYTES - header_window.len() as u64) as usize;
-            let take = want.min(n);
-            header_window.extend_from_slice(&buf[..take]);
+        let chunk = &buf[..n];
+        hasher.update(chunk);
+        if let Some(scanner) = &mut printable {
+            scanner.feed(chunk);
+            let space = NATIVE_HEADER_WINDOW_BYTES as usize - bytes.len();
+            bytes.extend_from_slice(&chunk[..space.min(n)]);
+        } else {
+            bytes.extend_from_slice(chunk);
         }
-        printable.feed(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let sha256: String = hex::encode(digest);
-    (
-        Some(NativeMemberHandoff::Streaming {
-            location,
+
+    let sha256 = hex::encode(hasher.finalize());
+    let result = match printable {
+        Some(scanner) => MemberStream::NativeView {
             sha256,
-            size: total,
-            header_window,
-            printable_strings: printable.finish(),
-        }),
-        total,
-        false,
-    )
+            header_window: bytes,
+            printable_strings: scanner.finish(),
+        },
+        None => MemberStream::Complete { bytes, sha256 },
+    };
+    (total, result)
 }
 
 /// A bounded scanner extracting printable-ASCII runs (length >= 4) from a stream,
@@ -2366,8 +2177,8 @@ mod tests {
 
     #[test]
     fn oversized_native_member_with_bad_crc_is_rejected_not_truncated() {
-        // A native module LARGER than the per-member cap is read by stream_native_view (the
-        // streaming-view path). If its bytes fail CRC (tampered on a mirror without updating
+        // A native module larger than the per-member cap changes to a streaming
+        // view. If its bytes fail CRC (tampered on a mirror without updating
         // the CRC), it must be REJECTED as a CrcMismatch - the same as the buffered path -
         // NOT silently Accepted with a NativeTruncated gap (a size-gated CRC escape hatch).
         let mut native_body = Vec::new();
@@ -2390,20 +2201,25 @@ mod tests {
             max_total_uncompressed: 1024 * 1024, // 1 MiB: the view reads the member fully
             ..ArchiveLimits::default()
         };
-        struct NoopVisitor;
-        impl MemberVisitor for NoopVisitor {}
+        let mut visitor = CollectingVisitor::default();
         let outcome = read_wheel(
             Cursor::new(bytes),
             "demo-1.0-py3-none-any.whl",
             &sha,
             &limits,
-            &mut NoopVisitor,
+            &mut visitor,
         );
         assert_rejected_with(
             &outcome,
             "CRC mismatch on an oversized native member",
             |v| matches!(v, ArchiveViolation::CrcMismatch { member } if member.contains("_big.abi3.so")),
         );
+        let ArchiveOutcome::Rejected { partial, .. } = outcome else {
+            panic!("corrupt native member was accepted");
+        };
+        assert!(visitor.native.is_empty() && partial.files.is_empty());
+        assert_eq!(partial.coverage.members_inspected, 0);
+        assert!(partial.coverage.gaps.iter().all(|g| g.sha256.is_none()));
     }
 
     #[test]
@@ -3017,21 +2833,15 @@ mod tests {
     #[test]
     fn lie_about_size_is_aborted_at_the_real_byte_budget() {
         // The DECLARED (central directory) uncompressed size is attacker-controlled.
-        // A hostile member lies SMALL in its header so the declared-size pre-check
-        // waves it through, then streams huge. Our budget is enforced on REAL
-        // streamed bytes inside `stream_member`, so it must still be aborted. We
-        // build a real 1 MiB member, then patch its declared uncompressed size to a
-        // tiny value (100) in the central directory so the pre-check passes and the
-        // REAL-byte budget is the only thing that can catch it.
+        // A hostile member declares 100 bytes but streams 1 MiB. The reader
+        // must abort on actual output, independently of that declaration.
         let real = vec![b'z'; 1024 * 1024]; // 1 MiB actual content
         let mut bytes = ZipBuilder::new().stored("demo/liar.bin", &real).build();
         set_central_dir_uncompressed_size(&mut bytes, 100); // the lie
 
         let sha = sha256_hex(&bytes);
         let limits = ArchiveLimits {
-            // The per-member cap is generous (so the DECLARED-size pre-check, which
-            // sees the lie of 100, passes), but the REMAINING-TOTAL budget is tiny,
-            // so the real-byte streaming guard binds and aborts the member.
+            // The remaining-total budget binds before the member limit.
             max_member_uncompressed: 512 * 1024, // > the declared lie (100), < real 1 MiB
             max_total_uncompressed: 4096,        // the real streamed bytes blow past this
             max_compression_ratio: 1_000_000_000, // never let the ratio be the trigger
@@ -3239,9 +3049,7 @@ mod tests {
             .build();
         let sha = sha256_hex(&bytes);
         let limits = ArchiveLimits {
-            // Below the member size so it cannot be buffered, but the per-member
-            // analysis cap is also below so it is a coverage gap; the native view
-            // is produced from the BudgetExceeded path.
+            // Force the switch from a full buffer to the bounded native view.
             max_member_uncompressed: 1024,
             max_total_uncompressed: 512 * 1024 * 1024,
             max_compression_ratio: 1_000_000,
@@ -3292,6 +3100,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_view_accounts_for_simultaneous_limits_and_exact_eof() {
+        let body = b"0123456789abcdef";
+        let bytes = ZipBuilder::new().stored("demo/mod.so", body).build();
+        let sha = sha256_hex(&bytes);
+        let digest = sha256_hex(body);
+        for (member, total) in [(8, 8), (8, 15), (8, 16), (15, 16), (16, 15), (16, 16)] {
+            let limits = ArchiveLimits {
+                max_member_uncompressed: member,
+                max_total_uncompressed: total,
+                ..ArchiveLimits::default()
+            };
+            let mut visitor = CollectingVisitor::default();
+            let ArchiveOutcome::Accepted(inspection) =
+                read_wheel(Cursor::new(&bytes), "demo.zip", &sha, &limits, &mut visitor)
+            else {
+                panic!("a byte limit is not a structural rejection")
+            };
+            let has = |kind| inspection.coverage.gaps.iter().any(|gap| gap.kind == kind);
+            assert_eq!(
+                has(CoverageGapKind::NativeTruncated),
+                member < 16 || total < 16
+            );
+            assert_eq!(has(CoverageGapKind::MemberTooLarge), member < 16);
+            assert_eq!(has(CoverageGapKind::TotalBytesCapped), total < 16);
+            assert_eq!(inspection.coverage.members_total, 1);
+            assert_eq!(inspection.coverage.members_enumerated, 1);
+            assert_eq!(
+                inspection.coverage.members_inspected,
+                usize::from(member == 16 && total == 16)
+            );
+            if total < 16 {
+                // Even if the probe returned the last byte, EOF (and the CRC)
+                // was never checked. There must be no usable member digest.
+                assert!(visitor.native.is_empty() && inspection.files.is_empty());
+                assert!(inspection.coverage.gaps.iter().all(|g| g.sha256.is_none()));
+                continue;
+            }
+            let [file] = inspection.files.as_slice() else {
+                panic!("expected one verified member identity");
+            };
+            assert_eq!(
+                file.location,
+                SubjectLocation::member("demo.zip", "demo/mod.so")
+            );
+            assert_eq!(file.kind, ArtifactFileKind::NativeModule);
+            assert_eq!(file.size, 16);
+            assert_eq!(file.sha256, digest);
+            match visitor.native.as_slice() {
+                [NativeMemberHandoff::Buffered { bytes, sha256, .. }] => {
+                    assert_eq!(member, 16);
+                    assert_eq!(bytes, body);
+                    assert_eq!(sha256, &digest);
+                }
+                [NativeMemberHandoff::Streaming {
+                    size,
+                    sha256,
+                    header_window,
+                    printable_strings,
+                    ..
+                }] => {
+                    assert!(member < 16);
+                    assert_eq!(*size, file.size);
+                    assert_eq!(sha256, &digest);
+                    assert_eq!(header_window, body);
+                    assert_eq!(printable_strings, &["0123456789abcdef"]);
+                }
+                other => panic!("unexpected handoffs: {other:?}"),
+            }
+        }
+    }
+
     /// A visitor that sums the REAL streamed bytes the reader reported across all
     /// native handoffs (the `Streaming.size`, or the `Buffered` body length), so a
     /// test can assert the total decompression the reader performed is bounded.
@@ -3337,9 +3217,7 @@ mod tests {
             b = b.file(&format!("demo/_ext{i}.abi3.so"), &body);
         }
         let mut bytes = b.build();
-        // Patch every member's DECLARED uncompressed size to 150 KiB (> the 100 KiB
-        // per-member cap) so each takes the over-declared-cap native path. The REAL
-        // streamed bytes (100 KiB) still govern what `stream_native_view` reads.
+        // The inflated declaration must not force a streaming handoff.
         set_central_dir_uncompressed_size(&mut bytes, 150 * 1024);
         let sha = sha256_hex(&bytes);
 

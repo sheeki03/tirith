@@ -459,6 +459,12 @@ impl ContextSet {
         declared.iter().any(|c| self.contains(*c))
     }
 
+    /// Apply the same declaration clamp when the compiler already computed
+    /// satisfiability for its diagnostics.
+    pub(crate) fn resolve_declared(self, declared: &[ScanContext]) -> Vec<ScanContext> {
+        Self::from_contexts(declared).intersect(self).to_contexts()
+    }
+
     /// The contexts in this set, in stable order (exec, paste, file). Used by
     /// [`compile_rules`](crate::rules::custom::compile_rules) to store a DSL
     /// rule's CLAMPED runtime contexts.
@@ -609,9 +615,8 @@ pub fn satisfiable_contexts(clause: &WhenClause) -> ContextSet {
     }
 }
 
-/// The SINGLE context-resolution model shared by every DSL consumer (round-15
-/// coherence): [`compile_rules`](crate::rules::custom::compile_rules), `policy
-/// validate`, and `rule validate` all call this rather than re-deriving contexts.
+/// Resolve runtime contexts for `policy validate` and `rule validate`. The
+/// compiler uses the same declaration clamp with its already-computed set.
 ///
 /// Returns `declared ∩ satisfiable_contexts(clause)`. `compile_rules` stores this
 /// clamped set as the rule's runtime contexts, so the clause is only ever
@@ -623,10 +628,7 @@ pub fn satisfiable_contexts(clause: &WhenClause) -> ContextSet {
 /// Does NOT pre-screen the unsatisfiable / unsupported-predicate cases; callers
 /// report those with dedicated messages first.
 pub fn resolve_runtime_contexts(declared: &[ScanContext], clause: &WhenClause) -> Vec<ScanContext> {
-    let satisfiable = satisfiable_contexts(clause);
-    ContextSet::from_contexts(declared)
-        .intersect(satisfiable)
-        .to_contexts()
+    satisfiable_contexts(clause).resolve_declared(declared)
 }
 
 /// Scan a clause tree for a predicate that parses but can NEVER match because no
@@ -674,15 +676,13 @@ pub fn validate_regexes(clause: &WhenClause) -> Result<(), String> {
 fn check_regex(field: &str, pattern: &str) -> Result<(), String> {
     // Cap measured in CHARACTERS, not UTF-8 bytes (round-26) — mirrors the
     // char-count cap in `rules::custom::compile_rules`.
-    if pattern.chars().count() > 1024 {
+    let length = pattern.chars().count();
+    if length > 1024 {
         return Err(format!(
-            "{field}: regex too long ({} chars, max 1024)",
-            pattern.chars().count()
+            "{field}: regex too long ({length} chars, max 1024)"
         ));
     }
-    Regex::new(pattern)
-        .map(|_| ())
-        .map_err(|e| format!("{field}: invalid regex: {e}"))
+    with_cached_regex(pattern, |_| ()).map_err(|e| format!("{field}: invalid regex: {e}"))
 }
 
 const MAX_CACHED_REGEXES: usize = 128;
@@ -701,28 +701,24 @@ thread_local! {
     static REGEX_CACHE: RefCell<RegexCache> = RefCell::new(RegexCache::default());
 }
 
-/// Return a cheap clone while `pat` remains in this thread's cache; compile it
-/// again after eviction without changing match semantics.
-/// `None` if it fails to compile (validated patterns never hit that path).
-fn cached_regex(pat: &str) -> Option<Regex> {
+/// Validation and matching share a compiled regex, never any policy decision
+/// or input facts. A rejected pattern cannot evict a previously valid entry.
+fn with_cached_regex<T>(pat: &str, apply: impl FnOnce(&Regex) -> T) -> Result<T, regex::Error> {
     REGEX_CACHE.with(|cache| {
         if let Some(re) = cache.borrow().patterns.get(pat) {
-            return Some(re.clone());
+            return Ok(apply(re));
         }
-        match Regex::new(pat) {
-            Ok(re) => {
-                let mut cache = cache.borrow_mut();
-                if cache.patterns.len() == MAX_CACHED_REGEXES {
-                    if let Some(oldest) = cache.insertion_order.pop_front() {
-                        cache.patterns.remove(&oldest);
-                    }
-                }
-                cache.insertion_order.push_back(pat.to_string());
-                cache.patterns.insert(pat.to_string(), re.clone());
-                Some(re)
+        let re = Regex::new(pat)?;
+        let result = apply(&re);
+        let mut cache = cache.borrow_mut();
+        if cache.patterns.len() == MAX_CACHED_REGEXES {
+            if let Some(oldest) = cache.insertion_order.pop_front() {
+                cache.patterns.remove(&oldest);
             }
-            Err(_) => None,
         }
+        cache.insertion_order.push_back(pat.to_string());
+        cache.patterns.insert(pat.to_string(), re);
+        Ok(result)
     })
 }
 
@@ -750,10 +746,10 @@ pub fn evaluate(clause: &WhenClause, ctx: &DslEvalContext) -> bool {
             let h = h.to_lowercase();
             ctx.urls.iter().any(|u| u.host.eq_ignore_ascii_case(&h))
         }
-        WhenClause::UrlHostMatches(pat) => match cached_regex(pat) {
-            Some(re) => ctx.urls.iter().any(|u| re.is_match(u.host)),
-            None => false,
-        },
+        WhenClause::UrlHostMatches(pat) => {
+            with_cached_regex(pat, |re| ctx.urls.iter().any(|u| re.is_match(u.host)))
+                .unwrap_or(false)
+        }
         WhenClause::UrlScheme(s) => ctx.urls.iter().any(|u| u.scheme.eq_ignore_ascii_case(s)),
         WhenClause::UrlReputation(rep) => ctx.urls.iter().any(|u| u.reputation == *rep),
         WhenClause::UrlDomainNotIn(domains) => {
@@ -770,16 +766,15 @@ pub fn evaluate(clause: &WhenClause, ctx: &DslEvalContext) -> bool {
                 .iter()
                 .any(|p| normalize_ecosystem(&p.ecosystem) == e)
         }
-        WhenClause::PackageNameMatches(pat) => match cached_regex(pat) {
+        WhenClause::PackageNameMatches(pat) => with_cached_regex(pat, |re| {
             // `canonical_package_name` preserves case for npm/Go/Maven/RubyGems,
             // so also match the lowercased spelling: a rule written `^left-pad$`
             // must keep matching a `Left-Pad` install.
-            Some(re) => ctx
-                .packages
+            ctx.packages
                 .iter()
-                .any(|p| re.is_match(p.name) || re.is_match(&p.name.to_lowercase())),
-            None => false,
-        },
+                .any(|p| re.is_match(p.name) || re.is_match(&p.name.to_lowercase()))
+        })
+        .unwrap_or(false),
         WhenClause::PackageReputation(rep) => ctx.packages.iter().any(|p| match rep {
             Reputation::Malicious => p.reputation == PkgReputation::Malicious,
             Reputation::Known => p.reputation == PkgReputation::Known,
@@ -789,10 +784,9 @@ pub fn evaluate(clause: &WhenClause, ctx: &DslEvalContext) -> bool {
             }
         }),
 
-        WhenClause::FilePathMatches(pat) => match (&ctx.file_path, cached_regex(pat)) {
-            (Some(path), Some(re)) => re.is_match(path),
-            _ => false,
-        },
+        WhenClause::FilePathMatches(pat) => ctx
+            .file_path
+            .is_some_and(|path| with_cached_regex(pat, |re| re.is_match(path)).unwrap_or(false)),
 
         WhenClause::AgentKind(k) => ctx.agent_kind.is_some_and(|a| a.eq_ignore_ascii_case(k)),
         WhenClause::McpTool(t) => ctx.mcp_tool.is_some_and(|m| m.eq_ignore_ascii_case(t)),
@@ -1193,7 +1187,7 @@ any:
 
         // Invalid patterns neither evict a valid entry nor become cache entries.
         let before = REGEX_CACHE.with(|cache| cache.borrow().insertion_order.clone());
-        assert!(cached_regex("(").is_none());
+        assert!(with_cached_regex("(", |_| ()).is_err());
         REGEX_CACHE.with(|cache| assert_eq!(cache.borrow().insertion_order, before));
 
         assert!(evaluate(&WhenClause::FilePathMatches(first.into()), &ctx));
@@ -1264,7 +1258,7 @@ any:
 
                 // Evict every pattern above between the first and second pass.
                 for i in 0..MAX_CACHED_REGEXES {
-                    assert!(cached_regex(&format!("^cache-churn-{i}$")).is_some());
+                    assert!(with_cached_regex(&format!("^cache-churn-{i}$"), |_| ()).is_ok());
                 }
             }
         }

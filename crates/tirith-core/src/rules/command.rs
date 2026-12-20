@@ -79,12 +79,8 @@ const SUDO_VALUE_LONG_FLAGS: &[&str] = &[
 
 const TIME_VALUE_LONG_FLAGS: &[&str] = &["--format", "--output"];
 
-/// `env` flags that consume a following value. `-S` / `--split-string` are
-/// handled separately (their value is a command string). Shared by every env path.
-const ENV_VALUE_SHORT_FLAGS: &[&str] = &["-u", "-C", "-a"];
-
 pub(crate) const MAX_ENV_SPLIT_STRING_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_ENV_SPLIT_ARGV: usize = 4096;
+const MAX_ENV_SPLIT_ARGV: usize = 4096;
 
 /// A bounded parser for GNU `env -S`'s split-string mini-language.  This is
 /// intentionally separate from shell tokenization: the outer shell consumes
@@ -167,7 +163,7 @@ fn reject_env_split_expansion(
 /// modeled exactly enough for command-boundary enforcement.  Expansion and
 /// malformed/unsupported syntax fail closed instead of falling back to the
 /// ordinary shell word splitter.
-pub(crate) fn parse_env_split_string(payload: &str) -> Result<Vec<String>, EnvSplitStringError> {
+fn parse_env_split_string(payload: &str) -> Result<Vec<String>, EnvSplitStringError> {
     if payload.len() > MAX_ENV_SPLIT_STRING_BYTES {
         return Err(EnvSplitStringError::LimitExceeded);
     }
@@ -1270,7 +1266,7 @@ fn check_depth(
         check_vet_not_configured(&segments, cwd, &mut findings);
     }
 
-    check_env_var_in_command(&segments, &mut findings);
+    check_env_var_in_command(&segments, shell, &mut findings);
     check_network_destination(&segments, shell, &mut findings);
     check_base64_decode_execute(&segments, shell, &mut findings);
     if analyze_flow {
@@ -1547,93 +1543,164 @@ pub fn extract_command_facts(input: &str, shell: ShellType) -> CommandFacts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EnvSplitStringOperand<'a> {
-    Attached(&'a str),
-    NextArg,
-}
-
-/// Classify an `env` short-option cluster containing `-S`. `env -S` consumes
-/// either the remainder of its option token or, when `S` is last, the next argv.
-/// Value-taking options reached first (`-u`/`-C`/`-a`) instead consume the rest
-/// of the cluster, so `-uSfoo` is an unset-variable value rather than a split
-/// string. Unknown preceding options stay unresolved rather than being treated
-/// as harmless booleans.
-///
-/// Scanned LEFT-TO-RIGHT because a value-taking option ([`ENV_VALUE_SHORT_FLAGS`]:
-/// `-u`/`-C`/`-a`) reached BEFORE `S` consumes the rest of the cluster as its value,
-/// so `-uSfoo` is `-u` value `Sfoo` (NOT split-string) ⇒ return `None`
-/// (CodeRabbit M13 PR #132 round-23).
-fn env_split_string_operand(normalized: &str) -> Option<EnvSplitStringOperand<'_>> {
-    // Single leading dash only; `--…` never attaches the value after S.
-    if !normalized.starts_with('-') || normalized.starts_with("--") {
-        return None;
-    }
-    let flags = &normalized[1..];
-    // `env`'s value-taking short options, from the shared flag table.
-    let value_taking: Vec<char> = ENV_VALUE_SHORT_FLAGS
-        .iter()
-        .filter_map(|f| f.strip_prefix('-').and_then(|s| s.chars().next()))
-        .collect();
-    for (offset, ch) in flags.char_indices() {
-        if ch == 'S' {
-            let suffix = &flags[offset + ch.len_utf8()..];
-            return Some(if suffix.is_empty() {
-                EnvSplitStringOperand::NextArg
-            } else {
-                EnvSplitStringOperand::Attached(suffix)
-            });
-        }
-        if value_taking.contains(&ch) {
-            // This option consumes the rest of the cluster — no split-string here.
-            return None;
-        }
-        if !matches!(ch, 'i' | '0' | 'v') {
-            return None;
-        }
-    }
-    None
-}
-
-/// Return only the attached-payload form used by the legacy resolver tests.
-/// Bare or trailing `-S` consumes the next argv and has no attached payload.
-#[cfg(test)]
-fn attached_env_split_string_command(normalized: &str) -> Option<&str> {
-    match env_split_string_operand(normalized) {
-        Some(EnvSplitStringOperand::Attached(payload)) => Some(payload),
-        Some(EnvSplitStringOperand::NextArg) | None => None,
-    }
-}
-
-/// `true` when a single-dash `env` short-flag cluster ENDS with a value-taking
-/// option (`-u`/`-C`/`-a` from [`ENV_VALUE_SHORT_FLAGS`]) whose value is the NEXT argv
-/// (advance by 2). Scans left-to-right for the FIRST value-taking option: not
-/// found (all-boolean `-iv`) ⇒ false; last char (`-iu`) ⇒ true; not last
-/// (`-uSfoo` = `-u` value `Sfoo`) ⇒ false (attached value, advance by 1).
-///
-/// Callers must consult [`env_split_string_operand`] FIRST (a split-string
-/// operand is handled by its dedicated arm). `--…` and bare `-` ⇒ false.
-fn env_short_cluster_consumes_next_argv(normalized: &str) -> bool {
-    if !normalized.starts_with('-') || normalized.starts_with("--") || normalized == "-" {
-        return false;
-    }
-    let flags = &normalized[1..];
-    let value_taking: Vec<char> = ENV_VALUE_SHORT_FLAGS
-        .iter()
-        .filter_map(|f| f.strip_prefix('-').and_then(|s| s.chars().next()))
-        .collect();
-    for (offset, ch) in flags.char_indices() {
-        if value_taking.contains(&ch) {
-            // Next-argv only when this option is the cluster's final char.
-            return offset + ch.len_utf8() == flags.len();
-        }
-    }
-    false
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WrapperDisposition {
     Execute(usize),
     Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvValue {
+    Unset,
+    Chdir,
+    Data,
+    Split,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvOption<'a> {
+    Flag,
+    Terminal,
+    Value(EnvValue, Option<&'a str>),
+}
+
+/// The first value-taking short flag owns the rest of the cluster, or the
+/// next word. In particular, `-iPS` selects path `S`, not a split string.
+fn env_option<'a>(
+    word: &'a str,
+    sink: &mut EnvWrapperSink<'_>,
+) -> Result<EnvOption<'a>, EnvSplitStringError> {
+    use EnvOption::{Flag, Terminal, Value};
+    use EnvValue::{Chdir, Data, Split, Unset};
+
+    if word.starts_with("--") {
+        let (name, attached) = word
+            .split_once('=')
+            .map_or((word, None), |(name, value)| (name, Some(value)));
+        return Ok(match name {
+            "--help" | "--version" if attached.is_none() => Terminal,
+            "--ignore-environment" if attached.is_none() => {
+                sink.clear();
+                Flag
+            }
+            "--null" | "--debug" | "--list-signal-handling" if attached.is_none() => Flag,
+            // Signal lists are optional, and only accepted after `=`.
+            "--block-signal" | "--default-signal" | "--ignore-signal" => Flag,
+            "--unset" => Value(Unset, attached),
+            "--chdir" => Value(Chdir, attached),
+            "--argv0" => Value(Data, attached),
+            "--split-string" => Value(Split, attached),
+            _ => return Err(EnvSplitStringError::Malformed),
+        });
+    }
+
+    let flags = word
+        .strip_prefix('-')
+        .ok_or(EnvSplitStringError::Malformed)?;
+    for (offset, flag) in flags.char_indices() {
+        let role = match flag {
+            'i' => {
+                sink.clear();
+                continue;
+            }
+            '0' | 'v' => continue,
+            'u' => Unset,
+            'C' => Chdir,
+            'a' | 'P' => Data, // GNU argv[0] or BSD alternate search path
+            'S' => Split,
+            _ => return Err(EnvSplitStringError::Malformed),
+        };
+        let suffix = &flags[offset + flag.len_utf8()..];
+        return Ok(Value(role, (!suffix.is_empty()).then_some(suffix)));
+    }
+    Ok(Flag)
+}
+
+enum EnvEnd<'a> {
+    Done(WrapperDisposition),
+    Split {
+        payload: String,
+        trailing: &'a [String],
+    },
+}
+
+/// Parse one env prefix, stopping *before* the child or at the first `-S`.
+/// All consumers, including strict resolution, see the same operand roles.
+/// A first assignment ends option processing, but `--` does not end assignments.
+fn env_prefix<'a>(
+    args: &'a [String],
+    shell: ShellType,
+    sink: &mut EnvWrapperSink<'_>,
+) -> Result<EnvEnd<'a>, EnvSplitStringError> {
+    let mut index = 0;
+    let mut options = true;
+    while let Some(raw) = args.get(index) {
+        if is_assignment_redirection(raw, shell) {
+            break;
+        }
+        let word = normalize_shell_token(raw, shell);
+        if tokenize::is_env_wrapper_assignment(&word) {
+            sink.assignment(raw, &word, shell);
+            options = false;
+            index += 1;
+            continue;
+        }
+        if !options || !word.starts_with('-') {
+            return Ok(EnvEnd::Done(WrapperDisposition::Execute(index)));
+        }
+        index += 1;
+        if matches!(word.as_str(), "--" | "-") {
+            if word == "-" {
+                sink.clear();
+            }
+            options = false;
+            continue;
+        }
+        let (role, attached) = match env_option(&word, sink)? {
+            EnvOption::Flag => continue,
+            EnvOption::Terminal => return Ok(EnvEnd::Done(WrapperDisposition::Terminal)),
+            EnvOption::Value(role, attached) => (role, attached),
+        };
+        let value = if let Some(value) = attached {
+            if value.is_empty() && role != EnvValue::Split {
+                return Err(EnvSplitStringError::Malformed);
+            }
+            value
+        } else {
+            let value = args
+                .get(index)
+                .filter(|arg| !is_assignment_redirection(arg, shell))
+                .ok_or(EnvSplitStringError::Malformed)?;
+            index += 1;
+            value
+        };
+        match role {
+            EnvValue::Unset => sink.unset(value, attached.is_some(), shell),
+            EnvValue::Chdir => sink.chdir(value, shell),
+            EnvValue::Data => {}
+            EnvValue::Split => {
+                // An expandable outer word cannot be reinterpreted as static
+                // argv by env's second-stage grammar.
+                let source = if attached.is_some() {
+                    raw.as_str()
+                } else {
+                    value
+                };
+                if !command_word_is_statically_bound(source, shell) {
+                    return Err(EnvSplitStringError::DynamicExpansion);
+                }
+                let payload = if attached.is_some() {
+                    value.to_owned()
+                } else {
+                    normalize_shell_token(value, shell)
+                };
+                return Ok(EnvEnd::Split {
+                    payload,
+                    trailing: &args[index..],
+                });
+            }
+        }
+    }
+    Ok(EnvEnd::Done(WrapperDisposition::Terminal))
 }
 
 /// Whether `base` delegates execution to another command whose identity must be
@@ -1687,6 +1754,22 @@ fn wrapper_disposition(
     args: &[String],
     shell: ShellType,
 ) -> Result<WrapperDisposition, EffectiveCommandError> {
+    wrapper_disposition_with_sink(wrapper, args, shell, &mut EnvWrapperSink::Boundary)
+}
+
+fn wrapper_disposition_with_sink(
+    wrapper: &str,
+    args: &[String],
+    shell: ShellType,
+    sink: &mut EnvWrapperSink<'_>,
+) -> Result<WrapperDisposition, EffectiveCommandError> {
+    if wrapper == "env" {
+        return match env_prefix(args, shell, sink) {
+            Ok(EnvEnd::Done(disposition)) => Ok(disposition),
+            // The split-aware resolver must unwrap this before positional slicing.
+            _ => Err(EffectiveCommandError::MissingOrAmbiguousCommand),
+        };
+    }
     if shell == ShellType::PowerShell && wrapper == "&" {
         args.first()
             .map(|arg| normalize_shell_token(arg, shell))
@@ -1696,31 +1779,35 @@ fn wrapper_disposition(
     }
 
     let mut idx = 0;
-    while idx < args.len() {
-        let normalized = normalize_shell_token(args[idx].trim(), shell);
-        // `env` sets any `NAME=VALUE` operand, whatever the name (see
-        // `tokenize::is_env_wrapper_assignment`); sudo's are shell names.
-        let assignment = |word: &str| match wrapper {
-            "env" => tokenize::is_env_wrapper_assignment(word),
-            "sudo" => tokenize::is_env_assignment(word),
-            _ => false,
-        };
-        if normalized == "--" {
-            idx += 1;
-            while idx < args.len() && assignment(&normalize_shell_token(&args[idx], shell)) {
-                idx += 1;
-            }
-            return Ok(if idx < args.len() {
-                WrapperDisposition::Execute(idx)
-            } else {
-                WrapperDisposition::Terminal
-            });
-        }
-        if assignment(&normalized) {
+    let mut options = true;
+    let mut sudo_assignments = Vec::new();
+    while let Some(raw) = args.get(idx) {
+        let word = if wrapper == "sudo" { raw } else { raw.trim() };
+        let normalized = normalize_shell_token(word, shell);
+        if options && normalized == "--" {
+            options = false;
             idx += 1;
             continue;
         }
-        if !normalized.starts_with('-') || normalized == "-" {
+        if wrapper == "sudo" && tokenize::is_env_assignment(&normalized) {
+            // A prompt (-p) can also look like an assignment. Commit only
+            // actual sudo assignments and only after locating the child.
+            if matches!(
+                sink,
+                EnvWrapperSink::Findings(_) | EnvWrapperSink::Effective(_)
+            ) {
+                sudo_assignments.push((raw.as_str(), normalized));
+            }
+            idx += 1;
+            continue;
+        }
+        if !options || !normalized.starts_with('-') || normalized == "-" {
+            if wrapper == "sudo" && is_assignment_redirection(raw, shell) {
+                return Ok(WrapperDisposition::Terminal);
+            }
+            for (raw, word) in sudo_assignments {
+                sink.assignment(raw, &word, shell);
+            }
             return Ok(WrapperDisposition::Execute(idx));
         }
 
@@ -1758,18 +1845,6 @@ fn wrapper_disposition(
                             "--version",
                         ],
                     ),
-                    "env" => (
-                        &["--unset", "--chdir", "--argv0"],
-                        &[
-                            "--ignore-environment",
-                            "--null",
-                            "--debug",
-                            "--block-signal",
-                            "--default-signal",
-                            "--ignore-signal",
-                        ],
-                        &["--help", "--version"],
-                    ),
                     "time" => (
                         TIME_VALUE_LONG_FLAGS,
                         &["--append", "--portability", "--quiet", "--verbose"],
@@ -1799,13 +1874,7 @@ fn wrapper_disposition(
                 continue;
             }
             if boolean_options.contains(&name)
-                && (attached.is_none()
-                    || (wrapper == "env"
-                        && matches!(
-                            name,
-                            "--block-signal" | "--default-signal" | "--ignore-signal"
-                        ))
-                    || (wrapper == "sudo" && name == "--preserve-env"))
+                && (attached.is_none() || (wrapper == "sudo" && name == "--preserve-env"))
             {
                 idx += 1;
                 continue;
@@ -1826,13 +1895,6 @@ fn wrapper_disposition(
                 &['a', 'u'],
                 &['L', 'n', 's'],
                 &['C'],
-                idx + 1 < args.len(),
-            )?,
-            "env" => parse_short_wrapper_option(
-                &normalized,
-                &['u', 'C', 'a'],
-                &['i', '0', 'v'],
-                &[],
                 idx + 1 < args.len(),
             )?,
             "command" => parse_short_wrapper_option(
@@ -2043,7 +2105,7 @@ fn bounded_command_analysis_input(input: &str) -> (&str, bool) {
     (input.get(..end).unwrap_or_default(), true)
 }
 
-fn bounded_command_analysis_segments(
+pub(super) fn bounded_command_analysis_segments(
     input: &str,
     shell: ShellType,
 ) -> (&str, Vec<tokenize::Segment>, bool) {
@@ -2104,19 +2166,6 @@ fn record_environment_assignment(
     }
 }
 
-/// [`record_environment_assignment`] for an `env` operand, whose name need
-/// not be an identifier (see [`tokenize::is_env_wrapper_assignment`]).
-fn record_env_wrapper_assignment(
-    environment: &mut EffectiveEnvironment,
-    assignment: &str,
-    shell: ShellType,
-) {
-    let normalized = normalize_shell_token(assignment, shell);
-    if tokenize::is_env_wrapper_assignment(&normalized) {
-        record_normalized_environment_assignment(environment, &normalized, shell);
-    }
-}
-
 fn record_normalized_environment_assignment(
     environment: &mut EffectiveEnvironment,
     normalized: &str,
@@ -2138,15 +2187,11 @@ fn record_normalized_environment_assignment(
     );
 }
 
-fn record_environment_cwd(
-    environment: &mut EffectiveEnvironment,
-    value: Option<&str>,
-    shell: ShellType,
-) {
-    let Some(value) = value.filter(|value| command_word_is_statically_bound(value, shell)) else {
+fn record_environment_cwd(environment: &mut EffectiveEnvironment, value: &str, shell: ShellType) {
+    if !command_word_is_statically_bound(value, shell) {
         environment.cwd = Some(EffectiveEnvironmentValue::Unresolved);
         return;
-    };
+    }
     let value = normalize_shell_token(value, shell);
     if value.is_empty() {
         environment.cwd = Some(EffectiveEnvironmentValue::Unresolved);
@@ -2171,192 +2216,124 @@ fn record_environment_cwd(
     });
 }
 
-fn collect_env_wrapper_environment(
-    args: &[String],
-    shell: ShellType,
-    environment: &mut EffectiveEnvironment,
-) {
-    collect_env_wrapper_environment_depth(args, shell, environment, 0);
+/// The effective environment is last-write-wins, but command findings must
+/// inspect every assignment, including one followed by a clear. Both use the
+/// same bounded option and split-string walk, never the child utility's data.
+enum EnvWrapperSink<'a> {
+    Boundary,
+    Effective(&'a mut EffectiveEnvironment),
+    Findings(&'a mut Vec<Finding>),
+    Credential {
+        var: &'a str,
+        secret: &'a str,
+        matched: bool,
+    },
 }
 
-fn collect_env_wrapper_environment_depth(
+impl EnvWrapperSink<'_> {
+    fn clear(&mut self) {
+        if let Self::Effective(environment) = self {
+            environment.clear_ambient = true;
+            environment.values.clear();
+        }
+    }
+
+    fn unset(&mut self, value: &str, attached: bool, shell: ShellType) {
+        if let Self::Effective(environment) = self {
+            let name = if attached {
+                value.to_owned()
+            } else {
+                normalize_shell_token(value, shell)
+            };
+            environment
+                .values
+                .insert(name, EffectiveEnvironmentValue::Unset);
+        }
+    }
+
+    fn chdir(&mut self, value: &str, shell: ShellType) {
+        if let Self::Effective(environment) = self {
+            record_environment_cwd(environment, value, shell);
+        }
+    }
+
+    fn assignment(&mut self, raw: &str, word: &str, shell: ShellType) {
+        match self {
+            Self::Boundary => {}
+            Self::Effective(environment) => {
+                record_normalized_environment_assignment(environment, word, shell);
+            }
+            Self::Findings(findings) => check_env_assignment(raw, word, shell, findings),
+            Self::Credential {
+                var,
+                secret,
+                matched,
+            } => {
+                if let Some((name, value)) = word.split_once('=') {
+                    let raw_value = raw.split_once('=').map_or(value, |(_, value)| value);
+                    *matched |= name == *var
+                        && raw_value.contains(*secret)
+                        && matches!(
+                            classify_env_var(name, raw_value),
+                            Some((RuleId::SensitiveEnvExport, ..))
+                        );
+                }
+            }
+        }
+    }
+}
+
+/// Inspect each env layer, not the final environment. A wrapper may be
+/// followed only at its proven command index, never by searching child data
+/// for another `env`. Consuming a split string also consumes a depth slot.
+fn visit_env_assignments(
+    wrapper: &str,
     args: &[String],
     shell: ShellType,
-    environment: &mut EffectiveEnvironment,
+    sink: &mut EnvWrapperSink<'_>,
     depth: usize,
 ) {
     if depth >= MAX_WRAPPER_DEPTH {
         return;
     }
-    let collect_split =
-        |payload: &str, trailing: &[String], environment: &mut EffectiveEnvironment| {
-            let Ok(mut words) = parse_env_split_string(payload) else {
-                return;
-            };
-            if words.len().saturating_add(trailing.len()) > MAX_ENV_SPLIT_ARGV {
-                return;
-            }
-            words.extend_from_slice(trailing);
-            collect_env_wrapper_environment_depth(&words, shell, environment, depth + 1);
-        };
-    let mut idx = 0;
-    while idx < args.len() {
-        let arg = normalize_shell_token(&args[idx], shell);
-        if arg == "--" {
-            idx += 1;
-            while idx < args.len() {
-                let assignment = normalize_shell_token(&args[idx], shell);
-                if !tokenize::is_env_wrapper_assignment(&assignment) {
+    let index = if wrapper == "env" {
+        match env_prefix(args, shell, sink) {
+            Ok(EnvEnd::Done(WrapperDisposition::Execute(index))) => index,
+            Ok(EnvEnd::Split { payload, trailing })
+                if matches!(sink, EnvWrapperSink::Findings(_)) =>
+            {
+                let Ok(words) = env_split_argv(&payload, trailing, shell, None) else {
                     return;
-                }
-                record_env_wrapper_assignment(environment, &assignment, shell);
-                idx += 1;
+                };
+                visit_env_assignments("env", &words, shell, sink, depth + 1);
+                return;
             }
+            // Never suppress a credential based on second-stage argv.
+            _ => return,
+        }
+    } else {
+        let Ok(WrapperDisposition::Execute(index)) =
+            wrapper_disposition_with_sink(wrapper, args, shell, sink)
+        else {
             return;
-        }
-        if tokenize::is_env_wrapper_assignment(&arg) {
-            record_env_wrapper_assignment(environment, &arg, shell);
-            idx += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            let (name, attached) = arg
-                .split_once('=')
-                .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
-            match name {
-                "--ignore-environment" => {
-                    environment.clear_ambient = true;
-                    environment.values.clear();
-                    idx += 1;
-                }
-                "--unset" => {
-                    let value = attached.or_else(|| {
-                        idx += 1;
-                        args.get(idx).map(String::as_str)
-                    });
-                    if let Some(name) = value.map(|value| normalize_shell_token(value, shell)) {
-                        environment
-                            .values
-                            .insert(name, EffectiveEnvironmentValue::Unset);
-                    }
-                    idx += 1;
-                }
-                "--chdir" => {
-                    let value = attached.or_else(|| args.get(idx + 1).map(String::as_str));
-                    record_environment_cwd(environment, value, shell);
-                    idx += if attached.is_some() { 1 } else { 2 };
-                }
-                "--argv0" => idx += if attached.is_some() { 1 } else { 2 },
-                "--split-string" => {
-                    if let Some(payload) = attached {
-                        collect_split(payload, &args[idx + 1..], environment);
-                    } else if let Some(payload) = args.get(idx + 1) {
-                        let payload = normalize_shell_token(payload, shell);
-                        collect_split(&payload, &args[idx + 2..], environment);
-                    }
-                    return;
-                }
-                "--block-signal" | "--default-signal" | "--ignore-signal" | "--null"
-                | "--debug" => idx += 1,
-                _ => return,
-            }
-            continue;
-        }
-        if arg.starts_with('-') && arg != "-" {
-            let flags = &arg[1..];
-            let mut consumed_next = false;
-            for (offset, option) in flags.char_indices() {
-                match option {
-                    'i' => {
-                        environment.clear_ambient = true;
-                        environment.values.clear();
-                    }
-                    'u' => {
-                        let attached = &flags[offset + option.len_utf8()..];
-                        let name = if attached.is_empty() {
-                            consumed_next = true;
-                            args.get(idx + 1)
-                                .map(|value| normalize_shell_token(value, shell))
-                        } else {
-                            Some(attached.to_string())
-                        };
-                        if let Some(name) = name {
-                            environment
-                                .values
-                                .insert(name, EffectiveEnvironmentValue::Unset);
-                        }
-                        break;
-                    }
-                    'C' => {
-                        let attached = &flags[offset + option.len_utf8()..];
-                        let value = if attached.is_empty() {
-                            consumed_next = true;
-                            args.get(idx + 1).map(String::as_str)
-                        } else {
-                            Some(attached)
-                        };
-                        record_environment_cwd(environment, value, shell);
-                        break;
-                    }
-                    'a' => {
-                        consumed_next = offset + option.len_utf8() == flags.len();
-                        break;
-                    }
-                    'S' => {
-                        let attached = &flags[offset + option.len_utf8()..];
-                        if attached.is_empty() {
-                            if let Some(payload) = args.get(idx + 1) {
-                                let payload = normalize_shell_token(payload, shell);
-                                collect_split(&payload, &args[idx + 2..], environment);
-                            }
-                        } else {
-                            collect_split(attached, &args[idx + 1..], environment);
-                        }
-                        return;
-                    }
-                    '0' | 'v' => {}
-                    _ => return,
-                }
-            }
-            idx += if consumed_next { 2 } else { 1 };
-            continue;
-        }
-        return;
-    }
-}
-
-fn collect_wrapper_environment(
-    wrapper: &str,
-    args: &[String],
-    shell: ShellType,
-    environment: &mut EffectiveEnvironment,
-) {
-    if wrapper == "env" {
-        collect_env_wrapper_environment(args, shell, environment);
-    } else if wrapper == "sudo" {
-        if let Ok(WrapperDisposition::Execute(command_index)) =
-            wrapper_disposition(wrapper, args, shell)
-        {
-            for assignment in &args[..command_index] {
-                if tokenize::is_env_assignment(&normalize_shell_token(assignment, shell)) {
-                    record_environment_assignment(environment, assignment, shell);
-                }
-            }
-        }
-    } else if wrapper == "exec" && exec_wrapper_clears_environment(args, shell) {
-        environment.clear_ambient = true;
-        environment.values.clear();
+        };
+        index
+    };
+    let child = &args[index];
+    let base = if shell == ShellType::Posix {
+        assignment_command_base(child, shell)
+    } else {
+        normalize_cmd_base(child, shell)
+    };
+    if is_execution_wrapper(&base, shell) && command_name_is_statically_bound(child, shell) {
+        visit_env_assignments(&base, &args[index + 1..], shell, sink, depth + 1);
     }
 }
 
 fn exec_wrapper_clears_environment(args: &[String], shell: ShellType) -> bool {
-    let Ok(WrapperDisposition::Execute(command_index)) = wrapper_disposition("exec", args, shell)
-    else {
-        return false;
-    };
     let mut index = 0usize;
     let mut clears = false;
-    while index < command_index {
+    while index < args.len() {
         let argument = normalize_shell_token(&args[index], shell);
         if argument == "--" {
             break;
@@ -2385,52 +2362,47 @@ fn exec_wrapper_clears_environment(args: &[String], shell: ShellType) -> bool {
     clears
 }
 
-fn env_wrapper_changes_cwd(args: &[String], shell: ShellType) -> bool {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = normalize_shell_token(&args[index], shell);
-        if tokenize::is_env_wrapper_assignment(&arg) {
-            index += 1;
-            continue;
-        }
-        if arg == "--" {
-            return false;
-        }
-        if arg == "--chdir" || arg.starts_with("--chdir=") {
-            return true;
-        }
-        if arg.starts_with("--") {
-            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-            index +=
-                if matches!(name, "--unset" | "--argv0" | "--split-string") && !arg.contains('=') {
-                    2
-                } else {
-                    1
-                };
-            continue;
-        }
-        if arg.starts_with('-') && arg != "-" {
-            let flags = &arg[1..];
-            let mut consumes_next = false;
-            for (offset, option) in flags.char_indices() {
-                if option == 'C' {
-                    return true;
-                }
-                if matches!(option, 'u' | 'a' | 'S') {
-                    consumes_next = offset + option.len_utf8() == flags.len();
-                    break;
-                }
-            }
-            index += if consumes_next { 2 } else { 1 };
-            continue;
-        }
-        return false;
+/// Recover wrapper argv before redirection targets move. The ordinary POSIX
+/// splitter can separate a substitution at spaces or join words after an
+/// escaped ANSI-C apostrophe. The executable-body scan still reports shell
+/// disagreement independently of this argv reading.
+fn env_substitution_args(
+    segment: &tokenize::Segment,
+    shell: ShellType,
+) -> Result<Option<Vec<String>>, EffectiveCommandError> {
+    let raw = &segment.raw;
+    if shell != ShellType::Posix
+        || raw.starts_with(ENV_SPLIT_DATAFLOW_LITERAL_PREFIX)
+        || !raw.contains(['$', '`'])
+    {
+        return Ok(None);
     }
-    false
-}
-
-fn wrapper_changes_execution_context(wrapper: &str, args: &[String], shell: ShellType) -> bool {
-    matches!(wrapper, "sudo" | "doas") || (wrapper == "env" && env_wrapper_changes_cwd(args, shell))
+    let escaped_quotes = if raw.contains("\\'") {
+        // The assignment visitor can enter without the resolver's budget check.
+        if raw.len() > MAX_COMMAND_ANALYSIS_SEGMENT_BYTES {
+            return Err(EffectiveCommandError::WorkBudgetExceeded);
+        }
+        tokenize::posix_readings(raw).ansi_c_escaped_quotes
+    } else {
+        Vec::new()
+    };
+    if escaped_quotes.is_empty() && !raw.contains("$(") && !raw.contains('`') {
+        return Ok(None);
+    }
+    let words = split_posix_words_bounded(raw, PosixWordView::EnvArgv(&escaped_quotes))
+        .map_err(|_| EffectiveCommandError::MissingOrAmbiguousCommand)?;
+    let (command, args) = tokenize::posix_command_and_args(words);
+    if command != segment.command {
+        return Err(EffectiveCommandError::MissingOrAmbiguousCommand);
+    }
+    if args.len() >= MAX_COMMAND_ANALYSIS_TOKENS_PER_SEGMENT
+        || args
+            .iter()
+            .any(|arg| arg.len() > MAX_COMMAND_NORMALIZED_TOKEN_BYTES)
+    {
+        return Err(EffectiveCommandError::WorkBudgetExceeded);
+    }
+    Ok(Some(args))
 }
 
 /// Resolve a segment to the command and argv the shell wrapper chain executes.
@@ -2523,18 +2495,32 @@ fn resolve_effective_command_with_environment(
         }
         saw_sudo |= base == "sudo";
         privileged_context_changed |= matches!(base.as_str(), "sudo" | "doas");
-        execution_context_changed |= wrapper_changes_execution_context(&base, &current.args, shell);
-        collect_wrapper_environment(&base, &current.args, shell, &mut environment);
-
-        if base == "env" {
-            if let Some(inner) = unwrap_env_split_string_segment(&current, shell)
-                .map_err(|_| EffectiveCommandError::MissingOrAmbiguousCommand)?
-            {
-                current = inner;
-                continue;
+        if matches!(base.as_str(), "env" | "sudo") {
+            if let Some(args) = env_substitution_args(&current, shell)? {
+                current.args = args;
             }
         }
-        match wrapper_disposition(&base, &current.args, shell)? {
+        let mut sink = EnvWrapperSink::Effective(&mut environment);
+        let disposition = if base == "env" {
+            match env_prefix(&current.args, shell, &mut sink)
+                .map_err(|_| EffectiveCommandError::MissingOrAmbiguousCommand)?
+            {
+                EnvEnd::Done(disposition) => {
+                    execution_context_changed |= environment.cwd.is_some();
+                    disposition
+                }
+                EnvEnd::Split { payload, trailing } => {
+                    current = env_split_payload_segment(&payload, trailing, shell, &mut sink)
+                        .map_err(|_| EffectiveCommandError::MissingOrAmbiguousCommand)?;
+                    execution_context_changed |= environment.cwd.is_some();
+                    continue;
+                }
+            }
+        } else {
+            execution_context_changed |= privileged_context_changed;
+            wrapper_disposition_with_sink(&base, &current.args, shell, &mut sink)?
+        };
+        match disposition {
             WrapperDisposition::Terminal => {
                 return Ok(EffectiveCommand {
                     segment: current,
@@ -2545,6 +2531,11 @@ fn resolve_effective_command_with_environment(
                 });
             }
             WrapperDisposition::Execute(index) => {
+                if base == "exec" && exec_wrapper_clears_environment(&current.args[..index], shell)
+                {
+                    environment.clear_ambient = true;
+                    environment.values.clear();
+                }
                 let command = current
                     .args
                     .get(index)
@@ -3090,22 +3081,10 @@ fn resolve_interpreter_from_env_split(
         *exhausted = true;
         return None;
     }
-    let inner = env_split_payload_segment(command, trailing_args, shell).ok()?;
+    let inner =
+        env_split_payload_segment(command, trailing_args, shell, &mut EnvWrapperSink::Boundary)
+            .ok()?;
     resolve_interpreter_name_depth_tracking(&inner, shell, depth - 1, exhausted)
-}
-
-fn literal_outer_env_split_word(
-    raw: &str,
-    shell: ShellType,
-) -> Result<String, EnvSplitStringError> {
-    // The outer shell expands this argv word before `env -S` sees it. Preserve
-    // that boundary explicitly: only a statically bound outer word may enter
-    // env's second-stage grammar as literal text. `$()` protected by an outer
-    // single quote is literal here; the same spelling in an expandable outer
-    // word remains a typed dynamic failure.
-    command_word_is_statically_bound(raw, shell)
-        .then(|| normalize_shell_token(raw.trim(), shell))
-        .ok_or(EnvSplitStringError::DynamicExpansion)
 }
 
 fn unwrap_env_split_string_segment(
@@ -3119,121 +3098,102 @@ fn unwrap_env_split_string_segment(
         return Ok(None);
     }
 
-    let value_short_flags = ["-u", "-C", "-a"];
-    let value_long_flags = [
-        "--unset",
-        "--chdir",
-        "--argv0",
-        "--block-signal",
-        "--default-signal",
-        "--ignore-signal",
-    ];
-
-    let args = &seg.args;
-    let mut idx = 0;
-    while idx < args.len() {
-        let normalized = normalize_shell_token(args[idx].trim(), shell);
-        if normalized == "--split-string" {
-            let command = args.get(idx + 1).ok_or(EnvSplitStringError::Malformed)?;
-            let command = literal_outer_env_split_word(command, shell)?;
-            return env_split_payload_segment(&command, &args[idx + 2..], shell).map(Some);
+    let mut sink = EnvWrapperSink::Boundary;
+    match env_prefix(&seg.args, shell, &mut sink)? {
+        EnvEnd::Done(_) => Ok(None),
+        EnvEnd::Split { payload, trailing } => {
+            env_split_payload_segment(&payload, trailing, shell, &mut sink).map(Some)
         }
-        if let Some(val) = normalized.strip_prefix("--split-string=") {
-            literal_outer_env_split_word(&args[idx], shell)?;
-            return env_split_payload_segment(val, &args[idx + 1..], shell).map(Some);
-        }
-        match env_split_string_operand(&normalized) {
-            Some(EnvSplitStringOperand::Attached(command)) => {
-                literal_outer_env_split_word(&args[idx], shell)?;
-                return env_split_payload_segment(command, &args[idx + 1..], shell).map(Some);
-            }
-            Some(EnvSplitStringOperand::NextArg) => {
-                let command = args.get(idx + 1).ok_or(EnvSplitStringError::Malformed)?;
-                let command = literal_outer_env_split_word(command, shell)?;
-                return env_split_payload_segment(&command, &args[idx + 2..], shell).map(Some);
-            }
-            None => {}
-        }
-        if normalized == "--" {
-            return Ok(None);
-        }
-        if normalized.starts_with("--") {
-            if value_long_flags.iter().any(|f| normalized == *f) {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-        if normalized.starts_with('-') {
-            // Value/clustered-value flag consumes next token, else advance 1
-            // (CodeRabbit M13 PR #132 round-25, mirroring round-24).
-            if value_short_flags.iter().any(|f| normalized == *f)
-                || env_short_cluster_consumes_next_argv(&normalized)
-            {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-        if normalized.contains('=') {
-            idx += 1;
-            continue;
-        }
-        return Ok(None);
     }
-    Ok(None)
+}
+
+/// Split words are literal argv, but the next wrapper reads shell spellings.
+/// Protect syntax left by -S in both views; trailing outer arguments still
+/// carry their original quoting and live expansions.
+pub(super) fn env_split_argv(
+    payload: &str,
+    trailing: &[String],
+    shell: ShellType,
+    raw_words: Option<&mut Vec<String>>,
+) -> Result<Vec<String>, EnvSplitStringError> {
+    let mut words = parse_env_split_string(payload)?;
+    if words.len().saturating_add(trailing.len()) > MAX_ENV_SPLIT_ARGV {
+        return Err(EnvSplitStringError::LimitExceeded);
+    }
+    if let Some(raw) = raw_words {
+        raw.reserve(words.len() + trailing.len());
+        raw.extend(words.iter().map(|word| quote_posix_dataflow_literal(word)));
+        raw.extend_from_slice(trailing);
+    }
+    for word in &mut words {
+        match shell {
+            ShellType::Posix
+                if word.contains(['\'', '"', '\\', '$', '`', '*', '?', '[', '{'])
+                    || word.starts_with(['~', '='])
+                    || is_assignment_redirection(word, shell) =>
+            {
+                *word = quote_posix_dataflow_literal(word);
+            }
+            ShellType::Fish
+                if word.contains(['\'', '"', '\\', '$', '('])
+                    || is_assignment_redirection(word, shell) =>
+            {
+                *word = format!("'{}'", word.replace('\\', "\\\\").replace('\'', "\\'"));
+            }
+            ShellType::PowerShell if word.contains(['\'', '"', '`', '$']) => {
+                *word = format!("'{}'", word.replace('\'', "''"));
+            }
+            ShellType::Cmd if word.contains(['"', '^']) => {
+                *word = word.replace('^', "^^").replace('"', "^\"");
+            }
+            _ => {}
+        }
+    }
+    words.extend_from_slice(trailing);
+    Ok(words)
 }
 
 fn env_split_payload_segment(
     payload: &str,
     trailing_args: &[String],
     shell: ShellType,
+    sink: &mut EnvWrapperSink<'_>,
 ) -> Result<tokenize::Segment, EnvSplitStringError> {
-    let mut words = parse_env_split_string(payload)?;
-    if words.len().saturating_add(trailing_args.len()) > MAX_ENV_SPLIT_ARGV {
-        return Err(EnvSplitStringError::LimitExceeded);
-    }
-    // Words produced by `env -S` are literal argv bytes. Quote that portion in
-    // the synthetic raw view so later shell-aware dataflow parsing cannot
-    // reinterpret `$()`, backticks, or redirections. Trailing outer-shell args
-    // retain their original spelling because their expansions are live.
-    let mut raw_words = words
-        .iter()
-        .map(|word| quote_posix_dataflow_literal(word))
-        .collect::<Vec<_>>();
-    raw_words.extend_from_slice(trailing_args);
-    words.extend_from_slice(trailing_args);
+    let mut raw_words = Vec::new();
+    let words = env_split_argv(payload, trailing_args, shell, Some(&mut raw_words))?;
     // `env -S` re-enters env's own option/assignment grammar. Resolve ordinary
     // options/assignments immediately; retain one synthetic env layer only for
     // a nested split-string, which the bounded outer resolver peels next.
-    let synthetic = tokenize::Segment {
-        raw: format!(
-            "{ENV_SPLIT_DATAFLOW_LITERAL_PREFIX}{}",
-            std::iter::once(quote_posix_dataflow_literal("env"))
-                .chain(raw_words.iter().cloned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-        command: Some("env".to_string()),
-        args: words,
-        preceding_separator: None,
-        byte_range: 0..0,
-    };
-    match wrapper_disposition("env", &synthetic.args, shell) {
-        Ok(WrapperDisposition::Execute(index)) => Ok(tokenize::Segment {
-            raw: format!(
-                "{ENV_SPLIT_DATAFLOW_LITERAL_PREFIX}{}",
-                raw_words[index..].join(" ")
-            ),
-            command: synthetic.args.get(index).cloned(),
-            args: synthetic.args[index + 1..].to_vec(),
+    let Ok(WrapperDisposition::Execute(index)) = wrapper_disposition("env", &words, shell) else {
+        // The outer resolver will process this layer, including its effects.
+        let mut raw = format!("{ENV_SPLIT_DATAFLOW_LITERAL_PREFIX}'env'");
+        for word in raw_words {
+            raw.push(' ');
+            raw.push_str(&word);
+        }
+        return Ok(tokenize::Segment {
+            raw,
+            command: Some("env".to_string()),
+            args: words,
             preceding_separator: None,
             byte_range: 0..0,
-        }),
-        Ok(WrapperDisposition::Terminal) | Err(_) => Ok(synthetic),
+        });
+    };
+    if matches!(sink, EnvWrapperSink::Effective(_)) {
+        // Only a collapsed layer needs to hand off its effects here.
+        env_prefix(&words[..index], shell, sink)?;
     }
+    let mut argv = words.into_iter().skip(index);
+    Ok(tokenize::Segment {
+        raw: format!(
+            "{ENV_SPLIT_DATAFLOW_LITERAL_PREFIX}{}",
+            raw_words[index..].join(" ")
+        ),
+        command: argv.next(),
+        args: argv.collect(),
+        preceding_separator: None,
+        byte_range: 0..0,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -3471,118 +3431,18 @@ fn resolve_step_env<'a>(
     depth: usize,
     exhausted: &mut bool,
 ) -> ResolveStep<'a> {
-    let value_short_flags = ["-u", "-C"];
-    let value_long_flags = [
-        "--unset",
-        "--chdir",
-        "--split-string",
-        "--block-signal",
-        "--default-signal",
-        "--ignore-signal",
-    ];
-
-    let mut idx = 0;
-    while idx < args.len() {
-        let raw = args[idx].trim();
-        let normalized = normalize_shell_token(raw, shell);
-        // `--` ends options; remaining args are the command.
-        if normalized == "--" {
-            return ResolveStep::Next {
-                parser: ResolverParser::Generic,
-                args: &args[(idx + 1).min(args.len())..],
-                inspected: idx + 1,
-            };
-        }
-        if normalized.starts_with("--") {
-            // --split-string value is a command string; resolve it through the
-            // full interpreter resolver so a wrapped payload leader resolves (round-23).
-            if normalized == "--split-string" {
-                let Some(payload) = args.get(idx + 1) else {
-                    return ResolveStep::Stop;
-                };
-                let payload = normalize_shell_token(payload, shell);
-                return resolve_interpreter_from_env_split(
-                    &payload,
-                    &args[idx + 2..],
-                    shell,
-                    depth,
-                    exhausted,
-                )
-                .map_or(ResolveStep::Stop, ResolveStep::Found);
-            }
-            if let Some(val) = normalized.strip_prefix("--split-string=") {
-                return resolve_interpreter_from_env_split(
-                    val,
-                    &args[idx + 1..],
-                    shell,
-                    depth,
-                    exhausted,
-                )
-                .map_or(ResolveStep::Stop, ResolveStep::Found);
-            }
-            if value_long_flags.iter().any(|f| normalized == *f) {
-                idx += 2;
-                continue;
-            }
-            if let Some((key, _)) = normalized.split_once('=') {
-                if value_long_flags.contains(&key) {
-                    idx += 1;
-                    continue;
-                }
-            }
-            // Unknown long flag: treat as boolean.
-            idx += 1;
-            continue;
-        }
-        match env_split_string_operand(&normalized) {
-            Some(EnvSplitStringOperand::Attached(command)) => {
-                return resolve_interpreter_from_env_split(
-                    command,
-                    &args[idx + 1..],
-                    shell,
-                    depth,
-                    exhausted,
-                )
-                .map_or(ResolveStep::Stop, ResolveStep::Found);
-            }
-            Some(EnvSplitStringOperand::NextArg) => {
-                let Some(command) = args.get(idx + 1) else {
-                    return ResolveStep::Stop;
-                };
-                let command = normalize_shell_token(command, shell);
-                return resolve_interpreter_from_env_split(
-                    &command,
-                    &args[idx + 2..],
-                    shell,
-                    depth,
-                    exhausted,
-                )
-                .map_or(ResolveStep::Stop, ResolveStep::Found);
-            }
-            None => {}
-        }
-        if normalized.starts_with('-') {
-            // Value/clustered-value flag consumes next token, else advance 1 (round-24).
-            if value_short_flags.iter().any(|f| normalized == *f)
-                || env_short_cluster_consumes_next_argv(&normalized)
-            {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-        if normalized.contains('=') {
-            idx += 1;
-            continue;
-        }
-        return ResolveStep::Next {
+    match env_prefix(args, shell, &mut EnvWrapperSink::Boundary) {
+        Ok(EnvEnd::Done(WrapperDisposition::Execute(index))) => ResolveStep::Next {
             parser: ResolverParser::Generic,
-            args: &args[idx..],
-            inspected: idx + 1,
-        };
+            args: &args[index..],
+            inspected: index + 1,
+        },
+        Ok(EnvEnd::Split { payload, trailing }) => {
+            resolve_interpreter_from_env_split(&payload, trailing, shell, depth, exhausted)
+                .map_or(ResolveStep::Stop, ResolveStep::Found)
+        }
+        _ => ResolveStep::Stop,
     }
-    ResolveStep::Stop
 }
 
 fn resolve_step_wrapper<'a>(
@@ -4842,6 +4702,16 @@ fn segment_is_literal_unset(seg: &tokenize::Segment, shell: ShellType) -> bool {
             .all(|arg| command_word_is_statically_bound(arg, shell) && !arg.contains('='))
 }
 
+pub(crate) fn pipe_rule_id(source: &str) -> RuleId {
+    match source {
+        "curl" => RuleId::CurlPipeShell,
+        "wget" => RuleId::WgetPipeShell,
+        "http" | "https" => RuleId::HttpiePipeShell,
+        "xh" => RuleId::XhPipeShell,
+        _ => RuleId::PipeToInterpreter,
+    }
+}
+
 fn check_pipe_to_interpreter(
     segments: &[tokenize::Segment],
     shell: ShellType,
@@ -4873,7 +4743,6 @@ fn check_pipe_to_interpreter(
                     let source = &segments[source_index];
                     let source_cmd_ref = source.command.as_deref().unwrap_or("unknown");
                     let source_base = normalize_cmd_base(source_cmd_ref, shell);
-                    let source_label = source_base.clone();
 
                     // Issue #136: a DIRECT `python -c <body>` or `python -m
                     // json.tool` whose program only reads stdin as DATA is a
@@ -4900,25 +4769,15 @@ fn check_pipe_to_interpreter(
                         continue;
                     }
 
-                    let rule_id = match source_base.as_str() {
-                        "curl" => RuleId::CurlPipeShell,
-                        "wget" => RuleId::WgetPipeShell,
-                        "http" | "https" => RuleId::HttpiePipeShell,
-                        "xh" => RuleId::XhPipeShell,
-                        _ => RuleId::PipeToInterpreter,
-                    };
+                    let rule_id = pipe_rule_id(&source_base);
 
                     let display_cmd = seg.command.as_deref().unwrap_or(&interpreter);
 
                     // Fetch sources keep the stronger "downloaded content" wording;
                     // for a local (non-fetch) producer that would overclaim, since
                     // the piped bytes may be data rather than code (issue #136).
-                    let base_desc = if is_url_fetch_command(&source_base) {
-                        format!(
-                            "Command pipes output from '{source_label}' directly to \
-                             interpreter '{interpreter}'. Downloaded content will be \
-                             executed without inspection."
-                        )
+                    let description = if is_url_fetch_command(&source_base) {
+                        crate::output::fetch_pipe_description(&source_base, &interpreter)
                     } else {
                         format!(
                             "Command pipes local output into interpreter \
@@ -4926,18 +4785,6 @@ fn check_pipe_to_interpreter(
                              piped content; write it to a file and inspect it first \
                              when the content may be code."
                         )
-                    };
-
-                    let description = if is_url_fetch_command(&source_base) {
-                        format!(
-                            "{base_desc}\n  Safer: run `tirith check --suggest -- <command>`; \
-                             Tirith emits a typed capsule command only when it can prove the \
-                             URL, interpreter, argv, and stdin semantics. Otherwise download \
-                             into a private location and review the exact bytes before \
-                             execution."
-                        )
-                    } else {
-                        base_desc
                     };
 
                     let pipeline = segments[source_index..=i]
@@ -5049,15 +4896,8 @@ fn check_fish_source_psub_download(
         else {
             continue;
         };
-        let rule_id = match producer.as_str() {
-            "curl" => RuleId::CurlPipeShell,
-            "wget" => RuleId::WgetPipeShell,
-            "http" | "https" => RuleId::HttpiePipeShell,
-            "xh" => RuleId::XhPipeShell,
-            _ => RuleId::PipeToInterpreter,
-        };
         findings.push(Finding {
-            rule_id,
+            rule_id: pipe_rule_id(&producer),
             severity: Severity::High,
             title: format!("Downloaded script sourced through psub: {producer}"),
             description: "The command sources a `psub` temporary file filled with downloaded \
@@ -5644,32 +5484,163 @@ fn check_vet_not_configured(
     });
 }
 
-fn check_env_var_in_command(segments: &[tokenize::Segment], findings: &mut Vec<Finding>) {
+/// Quote removal can prove a clear; expansion, even a substitution whose
+/// output looks predictable, cannot. Never trim the value: a space is a path.
+fn literal_posix_word_equals(raw: &str, expected: &str) -> bool {
+    if !raw.contains(['\'', '"', '\\']) {
+        return raw == expected;
+    }
+    let word = parse_posix_shell_word(raw);
+    word.complete
+        && !word.dynamic_expansion
+        && word.substitutions.is_empty()
+        && word.literal == expected
+}
+
+fn check_env_assignment(raw: &str, word: &str, shell: ShellType, findings: &mut Vec<Finding>) {
+    let Some((name, value)) = word.split_once('=') else {
+        return;
+    };
+    // Parse the whole word: in env 'LD_LIBRARY_PATH=""' the double quotes
+    // belong to the value. Retain the original value for redacted evidence.
+    if shell == ShellType::Posix
+        && name == "LD_LIBRARY_PATH"
+        && literal_posix_word_equals(raw, "LD_LIBRARY_PATH=")
+    {
+        return;
+    }
+    let raw_value = raw.split_once('=').map_or(value, |(_, value)| value);
+    emit_env_finding(name, raw_value, findings);
+}
+
+/// POSIX and fish tokenization put every redirection (and any separate
+/// target) after argv. Stop at the first one: a filename is not an assignment.
+fn is_assignment_redirection(raw: &str, shell: ShellType) -> bool {
+    match shell {
+        ShellType::Posix => crate::escalation::shell_redirection_token(raw).is_some(),
+        ShellType::Fish => crate::escalation::fish_redirection_token(raw).is_some(),
+        _ => false,
+    }
+}
+
+fn visit_export_assignments(args: &[String], shell: ShellType, sink: &mut EnvWrapperSink<'_>) {
+    for raw in args {
+        if is_assignment_redirection(raw, shell) {
+            break;
+        }
+        let normalized;
+        let word = if shell == ShellType::Posix && raw.contains(['\'', '"', '\\']) {
+            normalized = normalize_shell_token(raw, shell);
+            normalized.as_str()
+        } else {
+            raw
+        };
+        sink.assignment(raw, word, shell);
+    }
+}
+
+pub(super) fn export_assignment_is_argument(
+    args: &[String],
+    shell: ShellType,
+    var: &str,
+    secret: &str,
+) -> bool {
+    let mut sink = EnvWrapperSink::Credential {
+        var,
+        secret,
+        matched: false,
+    };
+    visit_export_assignments(args, shell, &mut sink);
+    matches!(sink, EnvWrapperSink::Credential { matched: true, .. })
+}
+
+/// An argv word such as `'env printf'` names one command, not a wrapper
+/// followed by another command. Do not split it again after quote removal.
+fn assignment_command_base(cmd: &str, shell: ShellType) -> String {
+    let normalized;
+    let cmd = if shell == ShellType::Posix && cmd.contains(['\'', '"', '\\']) {
+        normalized = normalize_shell_token(cmd, shell);
+        normalized.as_str()
+    } else {
+        cmd
+    };
+    cmd.rsplit('/').next().unwrap_or(cmd).to_lowercase()
+}
+
+fn visit_wrapped_assignments(
+    segment: &tokenize::Segment,
+    wrapper: &str,
+    shell: ShellType,
+    sink: &mut EnvWrapperSink<'_>,
+) {
+    let Ok(restored) = env_substitution_args(segment, shell) else {
+        return;
+    };
+    let args = restored.as_deref().unwrap_or(&segment.args);
+    visit_env_assignments(wrapper, args, shell, sink, 0);
+}
+
+pub(super) fn env_assignment_precedes_command(
+    segment: &tokenize::Segment,
+    shell: ShellType,
+    var: &str,
+    secret: &str,
+) -> bool {
+    if !segment
+        .command
+        .as_deref()
+        .is_some_and(|cmd| assignment_command_base(cmd, shell) == "env")
+    {
+        return false;
+    }
+    let mut sink = EnvWrapperSink::Credential {
+        var,
+        secret,
+        matched: false,
+    };
+    visit_wrapped_assignments(segment, "env", shell, &mut sink);
+    matches!(sink, EnvWrapperSink::Credential { matched: true, .. })
+}
+
+fn check_env_var_in_command(
+    segments: &[tokenize::Segment],
+    shell: ShellType,
+    findings: &mut Vec<Finding>,
+) {
     for segment in segments {
-        let Some(ref cmd) = segment.command else {
+        // The tokenizer removes assignments before the command from argv.
+        // Inspect each loader assignment, not the final environment map: a
+        // later clear must not erase an earlier dangerous assignment.
+        if shell == ShellType::Posix && segment.raw.contains("LD_") {
+            let (prefix, _, _) = tokenize::leading_env_assignments_bounded(
+                &segment.raw,
+                MAX_COMMAND_ANALYSIS_TOKENS_PER_SEGMENT,
+                MAX_COMMAND_NORMALIZED_TOKEN_BYTES,
+            );
+            for (name, value) in prefix {
+                if CODE_INJECTION_VARS.contains(&name.as_str())
+                    && !(name == "LD_LIBRARY_PATH" && literal_posix_word_equals(&value, ""))
+                {
+                    emit_env_finding(&name, &value, findings);
+                }
+            }
+        }
+        let Some(cmd) = &segment.command else {
             continue;
         };
-        let cmd_base = cmd.rsplit('/').next().unwrap_or(cmd).to_lowercase();
-
+        let cmd_base = assignment_command_base(cmd, shell);
         match cmd_base.as_str() {
-            "export" => {
-                for arg in &segment.args {
-                    if let Some((var_name, value)) = arg.split_once('=') {
-                        emit_env_finding(var_name.trim(), value, findings);
-                    }
-                }
-            }
-            "env" => {
-                for arg in &segment.args {
-                    let trimmed = arg.trim();
-                    if trimmed.starts_with('-') {
-                        continue;
-                    }
-                    if let Some((var_name, value)) = trimmed.split_once('=') {
-                        emit_env_finding(var_name.trim(), value, findings);
-                    }
-                }
-            }
+            "export" => visit_export_assignments(
+                &segment.args,
+                shell,
+                &mut EnvWrapperSink::Findings(findings),
+            ),
+            base if is_execution_wrapper(base, shell) => visit_wrapped_assignments(
+                segment,
+                base,
+                shell,
+                &mut EnvWrapperSink::Findings(findings),
+            ),
             "set" => {
                 // Fish: set [-gx] VAR_NAME value...
                 let mut var_name: Option<&str> = None;
@@ -5728,10 +5699,9 @@ fn redact_env_value(val: &str) -> String {
 const METADATA_ENDPOINTS: &[&str] = &["169.254.169.254", "100.100.100.200"];
 
 fn check_host_for_network_issues(arg: &str, client: &str, findings: &mut Vec<Finding>) {
-    let host = if client == "curl" {
-        crate::extract::curl_destination_host(arg)
-    } else {
-        extract_host_from_arg(arg)
+    let host = match client {
+        "curl" | "wget" => extract_client_destination_host(client, arg),
+        _ => extract_host_from_arg(arg),
     };
     let Some(host) = host else {
         return;
@@ -5960,6 +5930,13 @@ fn check_network_destination(
             continue;
         }
 
+        if cmd_base == "wget" {
+            for operand in url_fetch_destination_operands(&cmd_base, &args, shell) {
+                check_host_for_network_issues(&operand.text, &cmd_base, findings);
+            }
+            continue;
+        }
+
         for arg in &args {
             let trimmed = arg.trim().trim_matches(|c: char| c == '\'' || c == '"');
             if trimmed.starts_with('-') {
@@ -6124,13 +6101,14 @@ fn is_source_command(cmd: &str) -> bool {
 }
 
 /// All URL-fetching commands (union of POSIX + PowerShell).
-fn is_url_fetch_command(cmd: &str) -> bool {
+pub(crate) fn is_url_fetch_command(cmd: &str) -> bool {
     POSIX_FETCH_COMMANDS.contains(&cmd) || POWERSHELL_FETCH_COMMANDS.contains(&cmd)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchOptionValueKind {
     Destination,
+    WgetInput,
     HttpieProxy,
     CurlConnectTo,
     CurlResolve,
@@ -6288,7 +6266,6 @@ const WGET_NON_DESTINATION_VALUE_OPTIONS: &[&str] = &[
     "--accept",
     "--accept-regex",
     "--append-output",
-    "--base",
     "--bind-address",
     "--body-data",
     "--body-file",
@@ -6310,7 +6287,6 @@ const WGET_NON_DESTINATION_VALUE_OPTIONS: &[&str] = &[
     "--header",
     "--http-password",
     "--http-user",
-    "--input-file",
     "--limit-rate",
     "--local-encoding",
     "--max-redirect",
@@ -6339,6 +6315,61 @@ const WGET_NON_DESTINATION_VALUE_OPTIONS: &[&str] = &[
     "--waitretry",
     "--warc-file",
 ];
+
+const GIT_CLONE_NON_DESTINATION_VALUE_OPTIONS: &[&str] = &[
+    "--branch",
+    "--config",
+    "--depth",
+    "--filter",
+    "--jobs",
+    "--origin",
+    "--ref-format",
+    "--reference",
+    "--reference-if-able",
+    "--revision",
+    "--separate-git-dir",
+    "--server-option",
+    "--shallow-exclude",
+    "--shallow-since",
+    "--template",
+    "--upload-pack",
+];
+
+const GIT_CLONE_SHORT_SWITCHES: &str = "46lnqsv";
+
+fn known_git_clone_switch(token: &str) -> bool {
+    if token.starts_with("--") {
+        return matches!(
+            token,
+            "--bare"
+                | "--dissociate"
+                | "--ipv4"
+                | "--ipv6"
+                | "--local"
+                | "--mirror"
+                | "--no-checkout"
+                | "--no-hardlinks"
+                | "--no-local"
+                | "--no-single-branch"
+                | "--no-tags"
+                | "--progress"
+                | "--quiet"
+                | "--recurse-submodules"
+                | "--recursive"
+                | "--remote-submodules"
+                | "--shallow-submodules"
+                | "--shared"
+                | "--single-branch"
+                | "--sparse"
+                | "--verbose"
+        );
+    }
+    token.strip_prefix('-').is_some_and(|flags| {
+        flags
+            .chars()
+            .all(|flag| GIT_CLONE_SHORT_SWITCHES.contains(flag))
+    })
+}
 
 fn split_attached_option(token: &str, delimiter: char) -> (&str, Option<&str>) {
     token
@@ -6443,25 +6474,48 @@ fn fetch_option_value<'a>(command: &str, token: &'a str) -> Option<FetchOptionVa
             }
             None
         }
-        "wget" => {
-            let (name, attached) = split_attached_option(token, '=');
-            if WGET_NON_DESTINATION_VALUE_OPTIONS.contains(&name) {
-                return Some(FetchOptionValue {
-                    kind: FetchOptionValueKind::NonDestination,
-                    attached,
-                });
+        "wget" | "git clone" => {
+            if token.starts_with("--") {
+                let (name, attached) = split_attached_option(token, '=');
+                let kind = match (command, name) {
+                    ("wget", "--base") | ("git clone", "--bundle-uri") => {
+                        FetchOptionValueKind::Destination
+                    }
+                    ("wget", "--input-file") => FetchOptionValueKind::WgetInput,
+                    ("wget", _) if WGET_NON_DESTINATION_VALUE_OPTIONS.contains(&name) => {
+                        FetchOptionValueKind::NonDestination
+                    }
+                    ("git clone", _) if GIT_CLONE_NON_DESTINATION_VALUE_OPTIONS.contains(&name) => {
+                        FetchOptionValueKind::NonDestination
+                    }
+                    _ => return None,
+                };
+                return Some(FetchOptionValue { kind, attached });
             }
-            let options = token
-                .strip_prefix('-')
-                .filter(|options| !options.is_empty() && !options.starts_with('-'))?;
+
+            // Only known switches may precede a value-taking letter. The
+            // first such letter owns the entire suffix: -qt 3 vs -At URL.
+            let options = token.strip_prefix('-')?;
             for (offset, option) in options.char_indices() {
-                if !['O', 'P', 'Q', 'T', 'U', 'a', 'e', 'i', 'o', 't', 'w'].contains(&option) {
-                    continue;
-                }
+                let kind = match command {
+                    "wget" => match option {
+                        'B' => FetchOptionValueKind::Destination,
+                        'i' => FetchOptionValueKind::WgetInput,
+                        _ if "ADIOPQRTUXaelotw".contains(option) => {
+                            FetchOptionValueKind::NonDestination
+                        }
+                        _ if "46EFHKLNSVbcdhkmnpqrvx".contains(option) => continue,
+                        _ => return None,
+                    },
+                    _ if "bcjou".contains(option) => FetchOptionValueKind::NonDestination,
+                    _ if GIT_CLONE_SHORT_SWITCHES.contains(option) => continue,
+                    _ => return None,
+                };
                 let suffix = &options[offset + option.len_utf8()..];
                 return Some(FetchOptionValue {
-                    kind: FetchOptionValueKind::NonDestination,
-                    attached: (!suffix.is_empty()).then_some(suffix),
+                    kind,
+                    attached: (!suffix.is_empty())
+                        .then(|| suffix.strip_prefix('=').unwrap_or(suffix)),
                 });
             }
             None
@@ -6605,6 +6659,13 @@ fn push_fetch_option_destinations(
     };
     match kind {
         FetchOptionValueKind::Destination => push(value),
+        // wget -i can fetch a remote input document. A local list or stdin
+        // is not a destination, even when its filename looks like a host.
+        FetchOptionValueKind::WgetInput => {
+            if value.contains("://") {
+                push(value);
+            }
+        }
         FetchOptionValueKind::HttpieProxy => push(httpie_proxy_peer(value)),
         FetchOptionValueKind::CurlConnectTo if include_mapped_peers => {
             if let Some(peer) = curl_connect_to_peer(value) {
@@ -6626,7 +6687,7 @@ pub(crate) fn curl_url_operands(args: &[String], shell: ShellType) -> Vec<FetchD
     fetch_destination_operands("curl", args, shell, false)
 }
 
-fn url_fetch_destination_operands(
+pub(crate) fn url_fetch_destination_operands(
     command: &str,
     args: &[String],
     shell: ShellType,
@@ -6640,6 +6701,11 @@ fn fetch_destination_operands(
     shell: ShellType,
     include_mapped_peers: bool,
 ) -> Vec<FetchDestination> {
+    enum ClonePositional {
+        Repository,
+        Directory,
+    }
+    let mut clone_position = (command == "git clone").then_some(ClonePositional::Repository);
     let mut destinations = Vec::new();
     let mut pending = None;
     let mut options_terminated = false;
@@ -6664,9 +6730,14 @@ fn fetch_destination_operands(
 
     // A redirection (`> 'report[1].json'`, `2>err.log`, `< in.txt`) and its
     // target belong to the shell: the client never reads them as operands.
-    for arg in &crate::escalation::args_without_redirections(args) {
+    let argv = crate::escalation::args_without_redirections(args);
+    for (index, arg) in argv.iter().enumerate() {
+        let option = pending.take();
+        if matches!(option, Some((FetchOptionValueKind::NonDestination, _))) {
+            continue;
+        }
         let normalized = normalize_shell_token(arg, shell);
-        if let Some((kind, curl_variables)) = pending.take() {
+        if let Some((kind, curl_variables)) = option {
             let (value, curl_variables) = expand(&normalized, curl_variables);
             push_fetch_option_destinations(
                 &mut destinations,
@@ -6681,17 +6752,20 @@ fn fetch_destination_operands(
             options_terminated = true;
             continue;
         }
+        let parameter;
         let option_spelling =
             if shell == ShellType::PowerShell && POWERSHELL_FETCH_COMMANDS.contains(&command) {
-                normalize_powershell_parameter_token(arg, shell)
+                parameter = normalize_powershell_parameter_token(arg, shell);
+                parameter.as_str()
             } else {
-                normalized.clone()
+                normalized.as_str()
             };
         if !options_terminated && option_spelling.starts_with('-') && option_spelling != "-" {
-            if let Some(option) = fetch_option_value(command, &option_spelling) {
+            if let Some(option) = fetch_option_value(command, option_spelling) {
                 let curl_variables =
                     command == "curl" && option_spelling.starts_with(CURL_EXPAND_OPTION_PREFIX);
                 match (option.kind, option.attached) {
+                    (FetchOptionValueKind::NonDestination, Some(_)) => {}
                     (kind, Some(value)) if !value.is_empty() => {
                         let (value, curl_variables) = expand(value, curl_variables);
                         push_fetch_option_destinations(
@@ -6705,8 +6779,28 @@ fn fetch_destination_operands(
                     (_, Some(_)) => {}
                     (kind, None) => pending = Some((kind, curl_variables)),
                 }
+            } else if clone_position.is_some() && !known_git_clone_switch(option_spelling) {
+                // An unknown option might own the apparent repository.
+                clone_position = None;
             }
             continue;
+        }
+        // `clone <repository> [<directory>]`: only the second positional
+        // can be excluded. Option URLs such as --bundle-uri never advance
+        // this state. Check for expansions only when about to exclude a word.
+        match clone_position.take() {
+            // After `--`, even an option spelling occupies the repository slot.
+            Some(ClonePositional::Repository) => {
+                clone_position = Some(ClonePositional::Directory);
+            }
+            Some(ClonePositional::Directory)
+                if argv[..=index]
+                    .iter()
+                    .all(|word| command_word_is_statically_bound(word, shell)) =>
+            {
+                continue;
+            }
+            _ => {}
         }
         destinations.push(FetchDestination {
             text: normalized,
@@ -6905,6 +6999,30 @@ pub fn check_network_policy(
         work_budget_reported = true;
     }
 
+    // Policy filters URL evidence independently. Equal hosts can have
+    // different allowed paths, and equal spellings can have different client
+    // readings. Keep the first denial for each (operand, host) pair.
+    let mut denied = BTreeSet::new();
+    let mut report = |findings: &mut Vec<Finding>, raw: String, host: String, subject: &str| {
+        let identity = (raw, host);
+        if denied.contains(&identity) {
+            return;
+        }
+        let (raw, host) = &identity;
+        findings.push(Finding {
+            rule_id: RuleId::CommandNetworkDeny,
+            severity: Severity::Critical,
+            title: format!("Network destination denied by policy: {host}"),
+            description: format!("{subject} accesses {host}, which is on the network deny list"),
+            evidence: vec![Evidence::Url { raw: raw.clone() }],
+            human_view: None,
+            agent_view: None,
+            mitre_id: None,
+            custom_rule_id: None,
+        });
+        denied.insert(identity);
+    };
+
     for segment in &segments {
         // Resolve through the same bounded execution-wrapper parser used by the
         // command rules. `exec` and `nohup` are real execution wrappers too.
@@ -6951,6 +7069,10 @@ pub fn check_network_policy(
             continue;
         }
 
+        let is_denied = |host: &String| {
+            !matches_client_network_list(&cmd_base, host, allow, NetworkListUse::Allow)
+                && matches_client_network_list(&cmd_base, host, deny, NetworkListUse::Deny)
+        };
         if is_url_fetch_command(&cmd_base) {
             let mut budget = crate::extract::MAX_CURL_GLOB_EXPANSIONS_PER_COMMAND;
             let globbing = cmd_base == "curl" && curl_globbing_enabled(resolved_args, shell);
@@ -6958,45 +7080,22 @@ pub fn check_network_policy(
                 // A curl URL glob reaches every host it expands to: the
                 // operand is denied if any of them is denied and not allowed,
                 // so the allow list admits it only if it covers each of them.
-                let hosts: Vec<String> = match (cmd_base == "curl")
-                    .then(|| curl_operand_hosts(globbing, &destination, &mut budget))
-                {
-                    Some(CurlOperandHosts::Unreadable) => {
-                        // Its hosts are unknown: report it and go on, so a
-                        // denied destination after it is still found.
+                let host = match curl_operand_hosts(globbing, &destination, &mut budget) {
+                    CurlOperandHosts::Unreadable => {
                         findings.push(curl_glob_unreadable_finding(&destination.text));
                         continue;
                     }
-                    Some(CurlOperandHosts::Expanded(expansions)) => expansions
+                    CurlOperandHosts::Expanded(expansions) => expansions
                         .iter()
                         .filter_map(|expansion| extract_client_destination_host("curl", expansion))
-                        .collect(),
-                    Some(CurlOperandHosts::Plain) | None => {
+                        .find(is_denied),
+                    CurlOperandHosts::Plain => {
                         extract_client_destination_host(&cmd_base, &destination.text)
-                            .into_iter()
-                            .collect()
+                            .filter(is_denied)
                     }
                 };
-                if let Some(host) = hosts.iter().find(|host| {
-                    !matches_client_network_list(&cmd_base, host, allow, NetworkListUse::Allow)
-                        && matches_client_network_list(&cmd_base, host, deny, NetworkListUse::Deny)
-                }) {
-                    findings.push(Finding {
-                        rule_id: RuleId::CommandNetworkDeny,
-                        severity: Severity::Critical,
-                        title: format!("Network destination denied by policy: {host}"),
-                        description: format!(
-                            "Command accesses {host}, which is on the network deny list"
-                        ),
-                        evidence: vec![Evidence::Url {
-                            raw: destination.text,
-                        }],
-                        human_view: None,
-                        agent_view: None,
-                        mitre_id: None,
-                        custom_rule_id: None,
-                    });
-                    return findings;
+                if let Some(host) = host {
+                    report(&mut findings, destination.text, host, "Command");
                 }
             }
             continue;
@@ -7011,27 +7110,8 @@ pub fn check_network_policy(
                 continue;
             }
             if let Some(spec) = crate::extract::parse_scp_remote_spec(trimmed, shell) {
-                let host = spec.host;
-                if matches_client_network_list(&cmd_base, &host, allow, NetworkListUse::Allow) {
-                    continue;
-                }
-                if matches_client_network_list(&cmd_base, &host, deny, NetworkListUse::Deny) {
-                    findings.push(Finding {
-                        rule_id: RuleId::CommandNetworkDeny,
-                        severity: Severity::Critical,
-                        title: format!("Network destination denied by policy: {host}"),
-                        description: format!(
-                            "scp/rsync accesses {host}, which is on the network deny list"
-                        ),
-                        evidence: vec![Evidence::Url {
-                            raw: trimmed.to_string(),
-                        }],
-                        human_view: None,
-                        agent_view: None,
-                        mitre_id: None,
-                        custom_rule_id: None,
-                    });
-                    return findings;
+                if is_denied(&spec.host) {
+                    report(&mut findings, trimmed.to_string(), spec.host, "scp/rsync");
                 }
             }
         }
@@ -8840,7 +8920,11 @@ const MAX_SHELL_DATAFLOW_WORDS: usize = 4096;
 const ENV_SPLIT_DATAFLOW_LITERAL_PREFIX: &str = "__tirith_env_split_literal_v1__ ";
 
 fn quote_posix_dataflow_literal(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
+    if word.contains('\'') {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    } else {
+        format!("'{word}'")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8927,30 +9011,43 @@ struct ParsedSubstitution {
     body: String,
 }
 
+#[derive(Clone, Copy)]
+enum PosixWordView<'a> {
+    Dataflow,
+    EnvArgv(&'a [usize]),
+}
+
 fn split_posix_dataflow_words(input: &str) -> Result<Vec<String>, ()> {
+    split_posix_words_bounded(input, PosixWordView::Dataflow)
+}
+
+fn split_posix_words_bounded(input: &str, view: PosixWordView<'_>) -> Result<Vec<String>, ()> {
     if input.len() > MAX_SHELL_DATAFLOW_WORD_BYTES.saturating_mul(4) {
         return Err(());
     }
-    let chars = input.chars().collect::<Vec<_>>();
+    let env_argv = matches!(view, PosixWordView::EnvArgv(_));
+    let mut escaped_quotes = match view {
+        PosixWordView::EnvArgv(offsets) => offsets,
+        PosixWordView::Dataflow => &[][..],
+    }
+    .iter()
+    .copied()
+    .peekable();
+    let mut chars = input.char_indices().peekable();
     let mut words = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut quote = None;
     let mut escaped = false;
     let mut substitution_depth = 0usize;
     let mut backticks = false;
-    let mut index = 0usize;
-    while index < chars.len() {
-        let character = chars[index];
-        if escaped {
-            current.push(character);
+    let mut resume_double_quote = [false; MAX_SHELL_SUBSTITUTION_DEPTH];
+    while let Some((offset, character)) = chars.next() {
+        if (character == '\'' && escaped_quotes.next_if_eq(&offset).is_some()) || escaped {
             escaped = false;
-            index += 1;
             continue;
         }
         if character == '\\' && quote != Some('\'') {
-            current.push(character);
             escaped = true;
-            index += 1;
             continue;
         }
         if character == '\'' && quote != Some('"') && !backticks {
@@ -8959,60 +9056,70 @@ fn split_posix_dataflow_words(input: &str) -> Result<Vec<String>, ()> {
             } else {
                 Some('\'')
             };
-            current.push(character);
-            index += 1;
             continue;
         }
         if character == '"' && quote != Some('\'') && !backticks {
             quote = if quote == Some('"') { None } else { Some('"') };
-            current.push(character);
-            index += 1;
             continue;
         }
         if character == '`' && quote != Some('\'') {
             backticks = !backticks;
-            current.push(character);
-            index += 1;
             continue;
         }
         if quote != Some('\'')
             && !backticks
             && character == '$'
-            && chars.get(index + 1) == Some(&'(')
+            && chars.next_if(|(_, next)| *next == '(').is_some()
         {
             substitution_depth += 1;
             if substitution_depth > MAX_SHELL_SUBSTITUTION_DEPTH {
                 return Err(());
             }
-            current.push('$');
-            current.push('(');
-            index += 2;
+            // In an argv word, `$(` suspends surrounding double quotes.
+            // The enclosed command's own quoted parentheses are data.
+            if env_argv {
+                resume_double_quote[substitution_depth - 1] = quote.take().is_some();
+            }
             continue;
         }
-        if substitution_depth > 0 && quote != Some('\'') && !backticks {
+        let structural = if env_argv {
+            quote.is_none()
+        } else {
+            quote != Some('\'')
+        };
+        if substitution_depth > 0 && structural && !backticks {
             if character == '(' {
                 substitution_depth += 1;
+                if env_argv && substitution_depth > MAX_SHELL_SUBSTITUTION_DEPTH {
+                    return Err(());
+                }
             } else if character == ')' {
                 substitution_depth -= 1;
+                if env_argv && std::mem::take(&mut resume_double_quote[substitution_depth]) {
+                    quote = Some('"');
+                }
             }
         }
-        if character.is_whitespace() && quote.is_none() && !backticks && substitution_depth == 0 {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+        let separator = if env_argv {
+            matches!(character, ' ' | '\t')
+        } else {
+            character.is_whitespace()
+        };
+        if separator && quote.is_none() && !backticks && substitution_depth == 0 {
+            if start < offset {
+                words.push(input[start..offset].to_owned());
                 if words.len() > MAX_SHELL_DATAFLOW_WORDS {
                     return Err(());
                 }
             }
-        } else {
-            current.push(character);
+            start = offset + character.len_utf8();
         }
-        index += 1;
     }
     if escaped || quote.is_some() || backticks || substitution_depth != 0 {
         return Err(());
     }
-    if !current.is_empty() {
-        words.push(current);
+    if start < input.len() {
+        words.push(input[start..].to_owned());
     }
     Ok(words)
 }
@@ -18826,6 +18933,8 @@ mod tests {
             "env -C /tmp git commit -m test",
             "env -iC/tmp npm install",
             "env --chdir=/tmp git commit -m test",
+            "env -iP /usr/bin --list-signal-handling -C /tmp git commit -m test",
+            "env -S '-C /tmp git commit -m test'",
             r#"env -S "env -C /tmp git commit -m test""#,
         ] {
             assert!(
@@ -18845,6 +18954,8 @@ mod tests {
             "git commit -m test",
             "env -i git commit -m test",
             "env -u Cfoo git commit -m test",
+            "env -P/Config git commit -m test",
+            "env -ivP -C git commit -m test",
             "command npm install",
         ] {
             assert!(
@@ -19385,49 +19496,45 @@ mod tests {
 
     #[test]
     fn test_attached_env_split_string_skips_value_taking_short_opts() {
-        // CodeRabbit M13 PR #132 round-23 F1: a value-taking short option (`-u`/`-C`)
-        // reached before `S` consumes the rest of the cluster, so `-uSfoo` is `-u`
-        // value `Sfoo` (not split-string) ⇒ None.
-        for input in ["-uSfoo", "-CSbar", "-uS", "-CS", "-uSbash -c id"] {
+        for (input, expected) in [
+            ("-uSfoo", EnvOption::Value(EnvValue::Unset, Some("Sfoo"))),
+            ("-CSbar", EnvOption::Value(EnvValue::Chdir, Some("Sbar"))),
+            ("-uS", EnvOption::Value(EnvValue::Unset, Some("S"))),
+            ("-CS", EnvOption::Value(EnvValue::Chdir, Some("S"))),
+            (
+                "-uSbash -c id",
+                EnvOption::Value(EnvValue::Unset, Some("Sbash -c id")),
+            ),
+            (
+                "-S'sudo bash'",
+                EnvOption::Value(EnvValue::Split, Some("'sudo bash'")),
+            ),
+            (
+                "-Ssudo bash",
+                EnvOption::Value(EnvValue::Split, Some("sudo bash")),
+            ),
+            ("-aS", EnvOption::Value(EnvValue::Data, Some("S"))),
+            ("-iPS", EnvOption::Value(EnvValue::Data, Some("S"))),
+            ("-S", EnvOption::Value(EnvValue::Split, None)),
+            ("-iSbash", EnvOption::Value(EnvValue::Split, Some("bash"))),
+            (
+                "-vS'sudo bash'",
+                EnvOption::Value(EnvValue::Split, Some("'sudo bash'")),
+            ),
+            (
+                "--split-string=bash",
+                EnvOption::Value(EnvValue::Split, Some("bash")),
+            ),
+            ("--unset", EnvOption::Value(EnvValue::Unset, None)),
+            ("--chdir", EnvOption::Value(EnvValue::Chdir, None)),
+            ("--split-string", EnvOption::Value(EnvValue::Split, None)),
+        ] {
             assert_eq!(
-                attached_env_split_string_command(input),
-                None,
-                "value-taking short opt before S must NOT be read as split-string: {input:?}"
+                env_option(input, &mut EnvWrapperSink::Boundary),
+                Ok(expected),
+                "{input}"
             );
         }
-
-        // A real attached/combined split-string returns the suffix after `S`;
-        // bare `-S` (empty suffix) returns None.
-        assert_eq!(
-            attached_env_split_string_command("-S'sudo bash'"),
-            Some("'sudo bash'"),
-            "attached -S must return the suffix payload"
-        );
-        assert_eq!(
-            attached_env_split_string_command("-vS'sudo bash'"),
-            Some("'sudo bash'"),
-            "combined -vS must return the suffix after S"
-        );
-        assert_eq!(
-            attached_env_split_string_command("-iSbash"),
-            Some("bash"),
-            "combined -iS must return the suffix after S"
-        );
-        assert_eq!(
-            attached_env_split_string_command("-Ssudo bash"),
-            Some("sudo bash"),
-            "attached -S with unquoted suffix returns the suffix"
-        );
-        assert_eq!(
-            attached_env_split_string_command("-S"),
-            None,
-            "bare -S (empty suffix) is the separate-arg form, returns None"
-        );
-        // `--` long flags never attach via S.
-        assert_eq!(
-            attached_env_split_string_command("--split-string=bash"),
-            None
-        );
 
         // End-to-end: `env -uSfoo bash` resolves to the positional `bash` (`-u`
         // unsets `Sfoo`), not a bogus `Sfoo` payload; uses_sudo stays false.
@@ -19445,41 +19552,40 @@ mod tests {
 
     #[test]
     fn test_env_short_cluster_consumes_next_argv() {
-        // CodeRabbit M13 PR #132 round-24: a clustered env short flag ending in a
-        // value-taking option (`-u`/`-C`) takes the next argv (advance 2); round-23
-        // only handled exact `-u`/`-C`, missing `-iu`/`-iC`.
-
-        // Value flag as the FINAL char ⇒ consumes next argv.
-        for tok in ["-iu", "-iC", "-viu", "-0iu", "-iiu", "-iC", "-u", "-C"] {
-            assert!(
-                env_short_cluster_consumes_next_argv(tok),
-                "{tok:?} ends in a value-taking short flag ⇒ next argv is its value"
-            );
-        }
-
-        // Boolean-only clusters ⇒ no next-argv consume.
-        for tok in ["-i", "-v", "-0", "-iv", "-vi", "-i0v", "-"] {
-            assert!(
-                !env_short_cluster_consumes_next_argv(tok),
-                "{tok:?} is all boolean flags ⇒ no next-argv consume"
-            );
-        }
-
-        // Value-taking option NOT last ⇒ value is attached, no next-argv consume.
         for tok in [
-            "-uSfoo", "-CSbar", "-uS", "-CS", "-Cu", "-ux", "-Cdir", "-uXC",
+            "-iu", "-iC", "-viu", "-0iu", "-iiu", "-ia", "-u", "-C", "-P", "-ivP",
         ] {
-            assert!(
-                !env_short_cluster_consumes_next_argv(tok),
-                "{tok:?} has an attached value ⇒ no next-argv consume"
+            let args = [tok.to_owned(), "value".to_owned(), "printf".to_owned()];
+            assert_eq!(
+                wrapper_disposition("env", &args, ShellType::Posix),
+                Ok(WrapperDisposition::Execute(2)),
+                "{tok}: the separate option value is not the command"
             );
         }
-
-        // Long flags and bare `-` are never clusters.
-        for tok in ["--unset", "--chdir", "--split-string", "-", ""] {
-            assert!(
-                !env_short_cluster_consumes_next_argv(tok),
-                "{tok:?} is not a single-dash short-flag cluster"
+        for tok in [
+            "-i",
+            "-v",
+            "-0",
+            "-iv",
+            "-vi",
+            "-i0v",
+            "-",
+            "-uSfoo",
+            "-CSbar",
+            "-uS",
+            "-CS",
+            "-Cu",
+            "-ux",
+            "-Cdir",
+            "-uXC",
+            "-iP/usr/bin",
+            "-aS",
+        ] {
+            let args = [tok.to_owned(), "printf".to_owned()];
+            assert_eq!(
+                wrapper_disposition("env", &args, ShellType::Posix),
+                Ok(WrapperDisposition::Execute(1)),
+                "{tok}: a flag or attached value must not consume the command"
             );
         }
     }
@@ -19562,6 +19668,69 @@ mod tests {
         assert!(
             !extract_command_facts("env -iv bash", ShellType::Posix).uses_sudo,
             "boolean cluster -iv bash carries no sudo"
+        );
+    }
+
+    #[test]
+    fn env_argv_keeps_ansi_c_escapes_and_literal_substitution_markers() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let shell = ShellType::Posix;
+        for (input, literal) in [
+            (r"env X=$'a\'b' printf '%s' '$(literal)'", "'$(literal)'"),
+            (r"env X=$'é\'b' printf '%s' '`two words`'", "'`two words`'"),
+        ] {
+            let segments = tokenize::tokenize(input, shell);
+            let effective = resolve_effective_segment(&segments[0], shell).unwrap();
+            assert_eq!(effective.command.as_deref(), Some("printf"), "{input}");
+            assert_eq!(effective.args, ["'%s'", literal], "{input}");
+            assert!(check_network_policy(input, shell, &["denied.example".into()], &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn nested_env_split_preserves_literal_argv_and_outer_arguments() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let nested = r#"env -S '-S "printf \"a b\""' "outer arg""#;
+        for (shell, input) in [
+            (ShellType::Posix, nested),
+            (ShellType::Fish, nested),
+            (ShellType::PowerShell, nested),
+            (
+                ShellType::Cmd,
+                r#"env -S "-S 'printf \"a b\"'" "outer arg""#,
+            ),
+            (
+                ShellType::Posix,
+                r#"env -S 'env -S "printf \"a b\""' "outer arg""#,
+            ),
+            (
+                ShellType::Posix,
+                r#"env -S '--split-string="printf \"a b\""' "outer arg""#,
+            ),
+        ] {
+            let segments = tokenize::tokenize(input, shell);
+            let effective = resolve_effective_segment(&segments[0], shell).unwrap();
+            assert_eq!(effective.command.as_deref(), Some("printf"), "{input}");
+            assert_eq!(
+                effective.args,
+                ["a b", "\"outer arg\""],
+                "{shell:?}: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn sudo_environment_ignores_option_values_and_keeps_the_last_assignment() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let input = "env sudo -p NAME=prompt -- X=first X=second printf X=data";
+        let segments = tokenize::tokenize(input, ShellType::Posix);
+        let effective = resolve_effective_command(&segments[0], ShellType::Posix).unwrap();
+        assert_eq!(effective.segment.command.as_deref(), Some("printf"));
+        assert_eq!(effective.segment.args, ["X=data"]);
+        assert_eq!(effective.environment.values.len(), 1);
+        assert_eq!(
+            effective.environment.values["X"],
+            EffectiveEnvironmentValue::Set("second".into())
         );
     }
 
@@ -19663,11 +19832,8 @@ mod tests {
 
     #[test]
     fn test_env_clustered_value_flag_before_split_string_unwrap() {
-        // CodeRabbit M13 PR #132 round-25: the fifth env peel site
-        // (`unwrap_env_split_string_segment`) now also consults
-        // `env_short_cluster_consumes_next_argv`, so a clustered value flag before
-        // a `-S` payload no longer swallows the `-S` token. Both assertions below
-        // depend on the peeler directly (a NON-sudo payload isolates this site).
+        // A clustered value flag before a `-S` payload must not swallow
+        // the `-S` token. A non-sudo payload isolates the split-string peeler.
 
         // (a) Direct: the peeler skips the cluster's value and unwraps the `-S` payload.
         for (input, want_leader) in [
@@ -20012,9 +20178,7 @@ mod tests {
             "nested env -S payload's inner sudo must be detected: {nested_pipe:?}"
         );
 
-        // (2) Direct coverage of the nested and triple-nested forms (only the `-S`
-        // spelling for nested: the `--split-string=` long form flattens inner quotes
-        // during normalization, an orthogonal tokenization quirk).
+        // (2) Direct coverage of the nested and triple-nested forms.
         let resolve = |input: &str| {
             let segs = tokenize::tokenize(input, ShellType::Posix);
             resolve_interpreter_name(&segs[0], ShellType::Posix)

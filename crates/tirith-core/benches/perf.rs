@@ -3,17 +3,25 @@
 //! Targets: Tier 1 exit (no URL) p50 < 0.5ms / p95 < 2ms; full analysis
 //! p50 < 3ms / p95 < 5ms. End-to-end hook latency is covered by shell tests.
 //!
-//! Every benchmark named here also has an ABSOLUTE ceiling in
+//! Every default benchmark here also has an ABSOLUTE ceiling in
 //! `benches/budgets.txt`, enforced by `scripts/check-bench-budgets.sh` in CI.
 //! A relative-only gate cannot answer "is this fast enough", only "is this
 //! slower than last week", and eight consecutive 14% regressions are invisible
 //! to it.
+//!
+//! Separate, opt-in engine diagnostics (cases in `tests/evaluation_cost.rs`):
+//! `TIRITH_BENCH_EVALUATION=custom cargo bench -p tirith-core --bench perf -- 'evaluation/regex'`.
+//! Do not register these in the budgeted group: even a Criterion name filter
+//! runs unrelated setup, including analysis against the caller's environment.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use std::collections::BTreeSet;
 use tirith_core::engine::{self, AnalysisContext};
 use tirith_core::extract::{self, ScanContext};
 use tirith_core::tokenize::ShellType;
+
+#[path = "../tests/evaluation_cost.rs"]
+mod evaluation_cost;
 
 /// A context with everything optional left off, so a benchmark measures the
 /// analysis rather than the caller's setup.
@@ -517,4 +525,21 @@ criterion_group!(
     bench_effect_inference,
     bench_projection_serialization,
 );
-criterion_main!(benches);
+
+fn selected_benchmarks() {
+    let Some(profile) = evaluation_cost::selected() else {
+        return benches();
+    };
+    let mut criterion = Criterion::default()
+        .without_plots()
+        .sample_size(10)
+        .warm_up_time(std::time::Duration::from_millis(100))
+        .measurement_time(std::time::Duration::from_millis(250))
+        .nresamples(10_000)
+        .configure_from_args();
+    evaluation_cost::run(&profile, |name, work| {
+        criterion.bench_function(name, |b| b.iter(&mut *work));
+    });
+}
+
+criterion_main!(selected_benchmarks);

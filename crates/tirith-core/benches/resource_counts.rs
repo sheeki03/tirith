@@ -7,6 +7,9 @@
 //! (one-time initialization) and the largest later sample must stay at or below
 //! their `allocation_requests` (allocation + zeroed allocation + reallocation
 //! calls) and `requested_bytes` ceilings. Timings are reported, never gated.
+//!
+//! Warm, unbudgeted diagnostics only (JSON lines on stdout):
+//! `TIRITH_BENCH_EVALUATION=policy cargo bench -p tirith-core --bench resource_counts -- --samples 3`.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -19,6 +22,9 @@ use tirith_core::engine::{self, AnalysisContext};
 use tirith_core::extract::{self, ScanContext};
 use tirith_core::history::{HistoryFilter, HistoryReader};
 use tirith_core::tokenize::ShellType;
+
+#[path = "../tests/evaluation_cost.rs"]
+mod evaluation_cost;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Counts {
@@ -282,6 +288,23 @@ fn main() {
         }
     }
     assert!((3..=100).contains(&samples), "samples must be in 3..=100");
+    if let Some(profile) = evaluation_cost::selected() {
+        assert!(
+            ceilings.is_none() && output.is_none(),
+            "evaluation diagnostics cannot produce or check a ceiling report"
+        );
+        evaluation_cost::run(&profile, |name, mut work| {
+            for index in 0..samples {
+                let reading = sample(&mut work);
+                let row = serde_json::json!({
+                    "measurement_kind": "warm_core_thread_allocation_diagnostic",
+                    "name": name, "index": index, "sample": reading,
+                });
+                println!("{row}");
+            }
+        });
+        return;
+    }
     let output = std::path::absolute(output.expect("--output is required"))
         .expect("resolve output before entering the disposable fixture");
     // Read the committed ceilings before the fixture changes the working state.

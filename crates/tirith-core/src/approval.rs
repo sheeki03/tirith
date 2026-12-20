@@ -56,67 +56,96 @@ pub struct ApprovalMetadata {
 /// `Some(ApprovalMetadata)` if a verdict triggers any policy approval rule.
 /// This policy gate applies at every supported execution boundary. A caller
 /// without an interactive approval channel must refuse pending approval.
+///
+/// Use the resolved policy and unfiltered findings. Each finding/rule pair
+/// contributes at most once. Retain the strictest fallback and longest wait
+/// independently (zero is indefinite); no match means no *additional* gate.
+/// The prompt names the strictest fallback's longest-waiting cause, keeping
+/// the first finding on an exact tie.
+/// This is a read-only reduction, not a prompt, timer or grant. Only exact
+/// policy tokens grant a permissive fallback; all other spellings mean block.
 pub fn check_approval(verdict: &Verdict, policy: &Policy) -> Option<ApprovalMetadata> {
     if policy.approval_rules.is_empty() {
         return None;
     }
 
-    let mut combined: Option<ApprovalMetadata> = None;
-    for finding in &verdict.findings {
-        let finding_rule_str = finding.rule_id.to_string();
-        for approval_rule in &policy.approval_rules {
-            if approval_rule_matches(&finding_rule_str, approval_rule) {
-                let description = if finding.description.is_empty() {
-                    finding.title.clone()
-                } else {
-                    finding.description.clone()
-                };
-                let candidate = ApprovalMetadata {
-                    requires_approval: true,
-                    timeout_secs: approval_rule.timeout_secs,
-                    fallback: approval_rule.fallback.clone(),
-                    rule_id: finding_rule_str.clone(),
-                    description: sanitize_description(&description),
-                };
-                match &mut combined {
-                    None => combined = Some(candidate),
-                    Some(current) => {
-                        let current_rank = fallback_rank(&current.fallback);
-                        let candidate_rank = fallback_rank(&candidate.fallback);
-                        let candidate_has_stricter_timeout = current.timeout_secs != 0
-                            && (candidate.timeout_secs == 0
-                                || candidate.timeout_secs > current.timeout_secs);
-                        if candidate_rank > current_rank
-                            || (candidate_rank == current_rank && candidate_has_stricter_timeout)
-                        {
-                            current.rule_id = candidate.rule_id.clone();
-                            current.description = candidate.description.clone();
-                        }
-                        if candidate_rank > current_rank {
-                            current.fallback = candidate.fallback;
-                        }
-                        current.timeout_secs =
-                            if current.timeout_secs == 0 || candidate.timeout_secs == 0 {
-                                0
-                            } else {
-                                current.timeout_secs.max(candidate.timeout_secs)
-                            };
-                    }
-                }
-            }
+    // Keep the cause borrowed until the reduction is complete. Only the
+    // selected finding needs a sanitized description for the prompt.
+    let mut matches = matching_rules(verdict, policy);
+    let (mut cause, first) = matches.next()?;
+    let mut fallback = fallback_rank(&first.fallback);
+    let mut cause_timeout = first.timeout_secs;
+    let mut timeout_secs = cause_timeout;
+    for (finding, rule) in matches {
+        let candidate = fallback_rank(&rule.fallback);
+        if candidate > fallback
+            || (candidate == fallback && waits_longer(rule.timeout_secs, cause_timeout))
+        {
+            cause = finding;
+            fallback = candidate;
+            cause_timeout = rule.timeout_secs;
+        }
+        if waits_longer(rule.timeout_secs, timeout_secs) {
+            timeout_secs = rule.timeout_secs;
         }
     }
-
-    combined
+    let description = if cause.description.is_empty() {
+        &cause.title
+    } else {
+        &cause.description
+    };
+    Some(ApprovalMetadata {
+        requires_approval: true,
+        timeout_secs,
+        fallback: fallback.as_str().into(),
+        rule_id: cause.rule_id.to_string(),
+        description: sanitize_description(description),
+    })
 }
 
-fn fallback_rank(value: &str) -> u8 {
+fn waits_longer(candidate: u64, current: u64) -> bool {
+    current != 0 && (candidate == 0 || candidate > current)
+}
+
+/// A denial only needs the first match, while a prompt must compose them all.
+pub(crate) fn matching_rules<'a>(
+    verdict: &'a Verdict,
+    policy: &'a Policy,
+) -> impl Iterator<Item = (&'a crate::verdict::Finding, &'a ApprovalRule)> {
+    verdict.findings.iter().flat_map(move |finding| {
+        let id = finding.rule_id.to_string();
+        policy
+            .approval_rules
+            .iter()
+            .filter(move |rule| rule.rule_ids.contains(&id))
+            .map(move |rule| (finding, rule))
+    })
+}
+
+/// Ordered from least to most restrictive. Classify and publish the same
+/// exact tokens: never trim or case-fold a malformed value into permission.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fallback {
+    Allow,
+    Warn,
+    Block,
+}
+
+fn fallback_rank(value: &str) -> Fallback {
     match value {
-        "allow" => 0,
-        "warn" => 1,
-        // Unknown values are interpreted fail-closed by the execution surface;
-        // rank them with block so merging cannot replace them with permission.
-        _ => 2,
+        "allow" => Fallback::Allow,
+        "warn" => Fallback::Warn,
+        _ => Fallback::Block,
+    }
+}
+
+impl Fallback {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Warn => "warn",
+            Self::Block => "block",
+        }
     }
 }
 
@@ -125,14 +154,26 @@ fn fallback_rank(value: &str) -> u8 {
 /// Approval contracts compose monotonically. In particular, a generic approval
 /// rule must not replace an engine-native Web3 `fallback=block` contract with an
 /// allow/warn fallback merely because its finding was encountered first.
+///
+/// Supply a requirement from [`check_approval`], not a user's response. Missing
+/// fallback or timeout on a pending verdict compares as block or indefinite,
+/// respectively. Only a stricter fallback changes the existing cause. Only
+/// approval fields may change; action and acknowledgement remain independent.
 pub fn apply_approval(verdict: &mut Verdict, metadata: &ApprovalMetadata) {
     if verdict.requires_approval == Some(true) {
         let existing_fallback = verdict.approval_fallback.as_deref().unwrap_or("block");
         let new_is_stricter = fallback_rank(&metadata.fallback) > fallback_rank(existing_fallback);
-        if new_is_stricter {
-            verdict.approval_fallback = Some(metadata.fallback.clone());
+        let fallback = if new_is_stricter {
             verdict.approval_rule = Some(metadata.rule_id.clone());
             verdict.approval_description = Some(metadata.description.clone());
+            fallback_rank(&metadata.fallback)
+        } else {
+            // Even a tie may retain malformed metadata from an earlier source.
+            fallback_rank(existing_fallback)
+        }
+        .as_str();
+        if existing_fallback != fallback {
+            verdict.approval_fallback = Some(fallback.into());
         }
 
         // Zero is an unbounded wait and therefore never reaches a permissive
@@ -149,7 +190,7 @@ pub fn apply_approval(verdict: &mut Verdict, metadata: &ApprovalMetadata) {
     }
     verdict.requires_approval = Some(metadata.requires_approval);
     verdict.approval_timeout_secs = Some(metadata.timeout_secs);
-    verdict.approval_fallback = Some(metadata.fallback.clone());
+    verdict.approval_fallback = Some(fallback_rank(&metadata.fallback).as_str().into());
     verdict.approval_rule = Some(metadata.rule_id.clone());
     verdict.approval_description = Some(metadata.description.clone());
 }
@@ -157,6 +198,8 @@ pub fn apply_approval(verdict: &mut Verdict, metadata: &ApprovalMetadata) {
 /// Write approval metadata to a secure temp file and return its path. The file
 /// is persisted (not auto-deleted) so shell hooks can read it after tirith exits.
 /// Per ADR-7: O_EXCL + O_CREAT, mode 0600 on Unix, `.keep()` before return.
+/// This publishes a request, never proof of a response. The caller must
+/// refuse on write/flush/persist failure; stale-file cleanup is best effort.
 pub fn write_approval_file(metadata: &ApprovalMetadata) -> Result<PathBuf, std::io::Error> {
     cleanup_stale_temp_files();
     let mut tmp = tempfile::Builder::new()
@@ -184,7 +227,7 @@ pub fn write_approval_file(metadata: &ApprovalMetadata) -> Result<PathBuf, std::
     writeln!(
         tmp,
         "TIRITH_APPROVAL_FALLBACK={}",
-        sanitize_fallback(&metadata.fallback)
+        fallback_rank(&metadata.fallback).as_str()
     )?;
     writeln!(
         tmp,
@@ -256,11 +299,6 @@ pub fn write_warn_ack_file(
     Ok(path)
 }
 
-/// Check if a finding's rule_id string matches an approval rule.
-fn approval_rule_matches(rule_id_str: &str, approval_rule: &ApprovalRule) -> bool {
-    approval_rule.rule_ids.iter().any(|r| r == rule_id_str)
-}
-
 /// Sanitize a description per ADR-7: allowlist `[A-Za-z0-9 .,_:/()\-']`,
 /// collapse consecutive spaces, cap at 200 bytes (truncated with `...`).
 pub fn sanitize_description(input: &str) -> String {
@@ -301,18 +339,6 @@ pub fn sanitize_description(input: &str) -> String {
     }
 
     result
-}
-
-/// Sanitize the approval fallback per ADR-7: only "block"/"warn"/"allow" are
-/// valid; anything else (newlines, `=`, shell metachars) defaults to "block"
-/// (fail-closed).
-fn sanitize_fallback(input: &str) -> &'static str {
-    match input.trim().to_lowercase().as_str() {
-        "block" => "block",
-        "warn" => "warn",
-        "allow" => "allow",
-        _ => "block",
-    }
 }
 
 /// Sanitize a rule_id to `[a-z_]+`, max 64 chars.
@@ -507,20 +533,83 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_fallback() {
-        assert_eq!(sanitize_fallback("block"), "block");
-        assert_eq!(sanitize_fallback("warn"), "warn");
-        assert_eq!(sanitize_fallback("allow"), "allow");
-        assert_eq!(sanitize_fallback("BLOCK"), "block");
-        assert_eq!(sanitize_fallback("  warn  "), "warn");
-        // Malicious values default to "block" (fail-closed).
-        assert_eq!(sanitize_fallback("block\nINJECTED=yes"), "block");
-        assert_eq!(
-            sanitize_fallback("allow\r\nTIRITH_REQUIRES_APPROVAL=no"),
-            "block"
-        );
-        assert_eq!(sanitize_fallback(""), "block");
-        assert_eq!(sanitize_fallback("invalid"), "block");
+    fn approval_cause_tracks_fallback_then_wait_in_finding_order() {
+        let mut verdict = make_verdict(RuleId::RawIpUrl, Severity::Medium);
+        let mut second = make_verdict(RuleId::ShortenedUrl, Severity::Medium);
+        second.findings[0].description.clear();
+        second.findings[0].title = "Review redirect".into();
+        verdict.findings.extend(second.findings);
+        let mut policy = make_policy_with_approval(&["raw_ip_url"]);
+        policy.approval_rules.push(ApprovalRule {
+            rule_ids: vec!["shortened_url".into()],
+            timeout_secs: 0,
+            fallback: "block".into(),
+        });
+        let longer = check_approval(&verdict, &policy).unwrap();
+        assert_eq!(longer.rule_id, "shortened_url");
+        assert_eq!(longer.description, "Review redirect");
+        policy.approval_rules[0].timeout_secs = 0;
+        let tied = check_approval(&verdict, &policy).unwrap();
+        assert_eq!(tied.rule_id, "raw_ip_url");
+        policy.approval_rules[0].fallback = "allow".into();
+        policy.approval_rules[1].timeout_secs = 1;
+        let stricter = check_approval(&verdict, &policy).unwrap();
+        assert_eq!(stricter.rule_id, "shortened_url");
+        assert_eq!(stricter.timeout_secs, 0);
+        assert_eq!(stricter.fallback, "block");
+
+        // The allow rule still supplies the overall wait, but only the two
+        // block rules compete for the prompt.
+        let mut third = make_verdict(RuleId::CurlPipeShell, Severity::High);
+        third.findings[0].description = "Review script".into();
+        verdict.findings.extend(third.findings);
+        policy.approval_rules.push(ApprovalRule {
+            rule_ids: vec!["curl_pipe_shell".into()],
+            timeout_secs: 30,
+            fallback: "block".into(),
+        });
+        for allow_wait in [0, 60] {
+            policy.approval_rules[0].timeout_secs = allow_wait;
+            let combined = check_approval(&verdict, &policy).unwrap();
+            assert_eq!(combined.rule_id, "curl_pipe_shell");
+            assert_eq!(combined.description, "Review script");
+            assert_eq!(combined.fallback, "block");
+            assert_eq!(combined.timeout_secs, allow_wait);
+        }
+    }
+
+    #[test]
+    fn policy_validation_and_approval_require_exact_fallbacks() {
+        use crate::policy_validate::{validate, IssueLevel};
+
+        let verdict = make_verdict(RuleId::RawIpUrl, Severity::Medium);
+        for (token, expected) in [
+            ("allow", Some("allow")),
+            ("warn", Some("warn")),
+            ("block", Some("block")),
+            ("Allow", None),
+            ("Warn", None),
+            (" warn ", None),
+        ] {
+            let yaml = format!(
+                "approval_rules:\n  - rule_ids: [raw_ip_url]\n    timeout_secs: 5\n    fallback: '{token}'\n"
+            );
+            let issues = validate(&yaml);
+            assert_eq!(
+                issues.iter().any(|issue| issue.level == IssueLevel::Error
+                    && issue.field.as_deref() == Some("approval_rules[0].fallback")),
+                expected.is_none(),
+                "{token:?}: {issues:?}"
+            );
+
+            // The runtime still loads the rest of a policy with an invalid
+            // fallback. It must keep the approval gate and block on timeout.
+            let policy = Policy::try_parse_yaml(&yaml).unwrap();
+            let metadata = check_approval(&verdict, &policy).unwrap();
+            assert!(metadata.requires_approval);
+            assert_eq!(metadata.timeout_secs, 5);
+            assert_eq!(metadata.fallback, expected.unwrap_or("block"), "{token:?}");
+        }
     }
 
     #[test]
@@ -571,6 +660,176 @@ mod tests {
             verdict.approval_description.as_deref(),
             Some("Web3 policy approval")
         );
+    }
+
+    #[test]
+    fn pending_approval_with_incomplete_metadata_stays_restrictive() {
+        let mut policy = make_policy_with_approval(&["raw_ip_url"]);
+        policy.approval_rules[0].fallback = "warn".into();
+        for (fallback, wait, expected, seconds) in [
+            (None, None, "block", 0),
+            (None, Some(1), "block", 30),
+            (Some("invalid"), Some(31), "block", 31),
+            (Some("ALLOW"), Some(3), "block", 30),
+            (Some(" warn "), Some(0), "block", 0),
+            (Some("allow"), None, "warn", 0),
+            (Some("allow"), Some(0), "warn", 0),
+            (Some("allow"), Some(1), "warn", 30),
+        ] {
+            let mut verdict = make_verdict(RuleId::RawIpUrl, Severity::Medium);
+            verdict.action = Action::WarnAck;
+            verdict.requires_approval = Some(true);
+            verdict.approval_fallback = fallback.map(str::to_owned);
+            verdict.approval_timeout_secs = wait;
+            let incoming = check_approval(&verdict, &policy).unwrap();
+            apply_approval(&mut verdict, &incoming);
+
+            let merged = verdict.approval_fallback.as_deref().unwrap_or("block");
+            assert_eq!(
+                (
+                    verdict.action,
+                    verdict.requires_approval,
+                    merged,
+                    verdict.approval_timeout_secs,
+                ),
+                (Action::WarnAck, Some(true), expected, Some(seconds)),
+                "prior fallback={fallback:?} wait={wait:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_fallback_cannot_displace_block_in_approval_file() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = make_verdict(RuleId::RawIpUrl, Severity::Medium);
+        verdict.action = Action::Warn;
+        // Observe the hook protocol, not the in-memory spelling or rank.
+        for (left, right, expected) in [
+            ("allow", "allow", "allow"),
+            ("allow", "warn", "warn"),
+            ("block", "ALLOW", "block"),
+            ("ALLOW", "block", "block"),
+            (" warn ", "allow", "block"),
+            ("warn", "allow\n", "block"),
+        ] {
+            let policy = Policy {
+                approval_rules: [left, right]
+                    .map(|fallback| ApprovalRule {
+                        rule_ids: vec!["raw_ip_url".into()],
+                        timeout_secs: 1,
+                        fallback: fallback.into(),
+                    })
+                    .into(),
+                ..Policy::default()
+            };
+            let combined = check_approval(&verdict, &policy).unwrap();
+            assert_eq!(
+                combined.fallback, expected,
+                "fallback pair ({left}, {right})"
+            );
+            let path = write_approval_file(&combined).unwrap();
+            let content = std::fs::read_to_string(&path);
+            std::fs::remove_file(path).unwrap();
+            let content = content.unwrap();
+            assert!(content
+                .lines()
+                .any(|line| line == "TIRITH_REQUIRES_APPROVAL=yes"));
+            assert!(
+                content
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("TIRITH_APPROVAL_FALLBACK="))
+                    .eq([expected]),
+                "fallback pair ({left}, {right}): {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_writer_does_not_authorize_sanitized_metadata() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        // The CLI can reconstruct this metadata from a verdict without
+        // calling check_approval, so exercise the writer independently.
+        for fallback in [
+            "Allow",
+            " warn ",
+            "allow\n",
+            "WARN",
+            "",
+            "invalid",
+            "block\nINJECTED=yes",
+            "allow\r\nTIRITH_REQUIRES_APPROVAL=no",
+        ] {
+            let metadata = ApprovalMetadata {
+                requires_approval: true,
+                timeout_secs: 7,
+                fallback: fallback.into(),
+                rule_id: "raw_ip_url".into(),
+                description: "Review".into(),
+            };
+            let path = write_approval_file(&metadata).unwrap();
+            let content = std::fs::read_to_string(&path);
+            std::fs::remove_file(path).unwrap();
+            let content = content.unwrap();
+            assert!(content
+                .lines()
+                .filter_map(|line| line.strip_prefix("TIRITH_APPROVAL_FALLBACK="))
+                .eq(["block"]));
+            assert!(!content.contains("INJECTED="));
+            assert!(content
+                .lines()
+                .filter_map(|line| line.strip_prefix("TIRITH_REQUIRES_APPROVAL="))
+                .eq(["yes"]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runner_refuses_missing_acknowledgement_and_independent_pending_approval() {
+        use crate::escalation::CallerContext;
+        use crate::execution_state::prepare_execution;
+        use crate::tokenize::ShellType;
+
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let mut raw = make_verdict(RuleId::RawIpUrl, Severity::Medium);
+        raw.action = Action::Warn;
+        for (approval, acknowledged, refusal) in [
+            (false, false, Some("acknowledgement")),
+            (false, true, None),
+            (true, false, Some("acknowledgement")),
+            (true, true, Some("approval")),
+        ] {
+            let mut policy = if approval {
+                make_policy_with_approval(&["raw_ip_url"])
+            } else {
+                Policy::default()
+            };
+            policy.strict_warn = true;
+            let prepared = prepare_execution(
+                &raw,
+                &policy,
+                "printf reviewed",
+                "approval_ack",
+                CallerContext::Cli,
+                ShellType::Posix,
+                Duration::from_secs(30),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(prepared.requires_warn_ack());
+            assert_eq!(
+                prepared.verdict().requires_approval,
+                approval.then_some(true)
+            );
+            let displayed = prepared.verdict().clone();
+            let result = prepared.bind_runner_confirmation(&displayed, acknowledged);
+            if let Some(reason) = refusal {
+                let error = result.expect_err("missing independent interaction");
+                assert!(error.contains(reason), "{error}");
+            } else {
+                let draft = result.unwrap().into_authorizable_draft().unwrap();
+                assert!(draft.interaction_is_resolved());
+            }
+        }
     }
 
     #[test]

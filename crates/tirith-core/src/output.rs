@@ -5,16 +5,107 @@ use crate::verdict::{Action, Evidence, Finding, RuleId, Verdict};
 
 const SCHEMA_VERSION: u32 = 3;
 
+/// The command rule and human renderer share one template. Its serialized
+/// form is part of the JSON contract; only the renderer owns terminal rows.
+struct FetchPipe<'a> {
+    source: &'a str,
+    interpreter: &'a str,
+}
+
+impl<'a> FetchPipe<'a> {
+    const SEPARATOR: &'static str = "\n  ";
+    const GUIDANCE: &'static str = "Safer: run `tirith check --suggest -- <command>`; \
+        Tirith emits a typed capsule command only when it can prove the \
+        URL, interpreter, argv, and stdin semantics. Otherwise download \
+        into a private location and review the exact bytes before execution.";
+
+    fn parts(&self) -> [&'a str; 7] {
+        [
+            "Command pipes output from '",
+            self.source,
+            "' directly to interpreter '",
+            self.interpreter,
+            "'. Downloaded content will be executed without inspection.",
+            Self::SEPARATOR,
+            Self::GUIDANCE,
+        ]
+    }
+
+    fn from_finding(raw: &'a Finding, projected: &Finding) -> Option<Self> {
+        use crate::rules::command::{is_url_fetch_command, pipe_rule_id, INTERPRETERS};
+
+        let description = raw.description.as_str();
+        if !description.ends_with(Self::GUIDANCE)
+            || raw.rule_id != projected.rule_id
+            || raw.description != projected.description
+        {
+            return None;
+        }
+
+        // Keep the engine's note in the displayed summary. Only one exact
+        // probe prefix may precede the template, and only for validation.
+        let mut remaining = description
+            .strip_prefix(crate::interactive_comments::PROBE_FINDING_NOTE)
+            .unwrap_or(description);
+
+        // Finding is public data. The quoted words are candidates only: both
+        // slots must be canonical and the entire template must match exactly.
+        let mut quoted = remaining.split('\'');
+        let pipe = Self {
+            source: quoted.nth(1)?,
+            interpreter: quoted.nth(1)?,
+        };
+        if !is_url_fetch_command(pipe.source)
+            || pipe_rule_id(pipe.source) != raw.rule_id
+            // GNU parallel with no command runs each input line as a command.
+            || !(INTERPRETERS.contains(&pipe.interpreter) || pipe.interpreter == "parallel")
+        {
+            return None;
+        }
+        for part in pipe.parts() {
+            remaining = remaining.strip_prefix(part)?;
+        }
+        remaining.is_empty().then_some(pipe)
+    }
+}
+
+pub(crate) fn fetch_pipe_description(source: &str, interpreter: &str) -> String {
+    FetchPipe {
+        source,
+        interpreter,
+    }
+    .parts()
+    .concat()
+}
+
+/// Escape layout only after whole-field DLP. U+2028 and U+2029 break lines
+/// in some viewers despite not being classified as control characters.
+fn escape_human_layout(value: String) -> String {
+    if !value.contains(['\r', '\n', '\t', '\u{2028}', '\u{2029}']) {
+        return value;
+    }
+    let mut line = String::with_capacity(value.len() + 3);
+    for ch in value.chars() {
+        match ch {
+            '\r' => line.push_str("\\r"),
+            '\n' => line.push_str("\\n"),
+            '\t' => line.push_str("\\t"),
+            '\u{2028}' => line.push_str("\\u2028"),
+            '\u{2029}' => line.push_str("\\u2029"),
+            _ => line.push(ch),
+        }
+    }
+    line
+}
+
 /// Strip terminal-control bytes from an untrusted finding field before it is
 /// written to a terminal. `finding.description` embeds the offending URL/payload
 /// verbatim (engine.rs), so a blocklisted URL carrying ANSI/OSC/zero-width could
 /// otherwise repaint the user's terminal at warn time. Reuses the MCP filter's
 /// scrubber so both surfaces sanitize identically.
 fn sanitize_field(s: &str, compiled: &crate::redact::CompiledCustomPatterns) -> String {
-    crate::redact::redact_sanitize_redact_with_compiled(s, compiled)
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
+    let text = crate::redact::redact_sanitize_redact_with_compiled(s, compiled);
+    escape_human_layout(text)
 }
 
 /// Redact custom DLP patterns and render an untrusted dynamic value as one
@@ -29,10 +120,7 @@ pub fn sanitize_human_field_with_compiled(
     s: &str,
     compiled: &crate::redact::CompiledCustomPatterns,
 ) -> String {
-    crate::redact::redact_sanitize_redact_with_compiled(s, compiled)
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
+    sanitize_field(s, compiled)
 }
 
 /// Streaming final-byte cap for human output. Rendering continues after the
@@ -461,18 +549,79 @@ fn write_analysis_coverage_note(verdict: &Verdict, mut w: impl Write) -> std::io
     Ok(())
 }
 
+/// Pair bounded findings with their original fields. Neither projection
+/// (e.g. stripping an escape sequence) nor redaction may manufacture layout.
+struct HumanVerdict<'a> {
+    original: &'a Verdict,
+    display: Verdict,
+    retained: Option<Vec<usize>>,
+    trusted_guidance: [bool; crate::verdict::MAX_PRESENTED_FINDINGS],
+}
+
+impl<'a> HumanVerdict<'a> {
+    fn new(
+        original: &'a Verdict,
+        compiled: &crate::redact::CompiledCustomPatterns,
+    ) -> std::io::Result<Self> {
+        let mut display = project_verdict(original)?;
+        crate::redact::redact_verdict_with_compiled(&mut display, compiled);
+        let retained = (original.findings.len() > crate::verdict::MAX_PRESENTED_FINDINGS)
+            .then(|| crate::verdict::retained_finding_indices_for_output(&original.findings));
+        let mut view = Self {
+            original,
+            display: project_verdict(&display)?,
+            retained,
+            trusted_guidance: [false; crate::verdict::MAX_PRESENTED_FINDINGS],
+        };
+
+        // A genuine probe can exceed the description budget. Validate the
+        // complete field now, recording only layout permission by display slot.
+        for index in 0..view.trusted_guidance.len() {
+            let Some(source) = view.original_index(index) else {
+                break;
+            };
+            let raw = &original.findings[source];
+            let projected = &view.display.findings[source];
+            view.trusted_guidance[index] = FetchPipe::from_finding(raw, projected).is_some();
+        }
+        crate::verdict::bound_verdict_for_output(&mut view.display);
+        Ok(view)
+    }
+
+    fn original_index(&self, index: usize) -> Option<usize> {
+        match &self.retained {
+            Some(indices) => indices.get(index).copied(), // no source for the omission marker
+            None => (index < self.original.findings.len()).then_some(index),
+        }
+    }
+
+    fn write_description(
+        &self,
+        index: usize,
+        compiled: &crate::redact::CompiledCustomPatterns,
+        mut w: impl Write,
+    ) -> std::io::Result<()> {
+        let finding = &self.display.findings[index];
+        let text =
+            crate::redact::redact_sanitize_redact_with_compiled(&finding.description, compiled);
+        // Never restore omitted bytes or split a field changed by final DLP.
+        if self.trusted_guidance[index] && text == finding.description {
+            if let Some((summary, guidance)) = text.split_once(FetchPipe::SEPARATOR) {
+                return writeln!(w, "    {summary}\n    {guidance}");
+            }
+        }
+        writeln!(w, "    {}", escape_human_layout(text))
+    }
+}
+
 fn write_human_color_into(
     verdict: &Verdict,
     warn_only: bool,
     compiled: &crate::redact::CompiledCustomPatterns,
     mut w: impl Write,
 ) -> std::io::Result<()> {
-    let original_verdict = verdict;
-    let mut display = project_verdict(verdict)?;
-    crate::redact::redact_verdict_with_compiled(&mut display, compiled);
-    let mut display = project_verdict(&display)?;
-    crate::verdict::bound_verdict_for_output(&mut display);
-    let verdict = &display;
+    let view = HumanVerdict::new(verdict, compiled)?;
+    let verdict = &view.display;
     if verdict.findings.is_empty() {
         return Ok(());
     }
@@ -489,9 +638,9 @@ fn write_human_color_into(
         writeln!(w, "tirith: {action_str}")?;
     }
 
-    write_analysis_coverage_note(original_verdict, &mut w)?;
+    write_analysis_coverage_note(view.original, &mut w)?;
 
-    for finding in &verdict.findings {
+    for (index, finding) in verdict.findings.iter().enumerate() {
         let sev = crate::style::severity_label(&finding.severity, crate::style::Stream::Stderr);
 
         writeln!(
@@ -501,7 +650,7 @@ fn write_human_color_into(
             finding.rule_id,
             sanitize_field(&finding.title, compiled)
         )?;
-        writeln!(w, "    {}", sanitize_field(&finding.description, compiled))?;
+        view.write_description(index, compiled, &mut w)?;
 
         for evidence in &finding.evidence {
             if let Evidence::HomoglyphAnalysis {
@@ -548,7 +697,7 @@ fn write_human_color_into(
     }
 
     if verdict.action == Action::Block {
-        write_block_advisories(verdict, original_verdict, compiled, &mut w)?;
+        write_block_advisories(&view, compiled, &mut w)?;
     }
 
     if verdict.action == Action::Block && verdict.bypass_available {
@@ -614,11 +763,12 @@ fn is_destructive_or_fetch_pipe(r: RuleId) -> bool {
 /// Both lines are part of the BLOCK verdict the user must see — unconditional,
 /// never gated on a quiet flag.
 fn write_block_advisories(
-    verdict: &Verdict,
-    original_verdict: &Verdict,
+    view: &HumanVerdict<'_>,
     compiled: &crate::redact::CompiledCustomPatterns,
     mut w: impl Write,
 ) -> std::io::Result<()> {
+    let verdict = &view.display;
+    let original_verdict = view.original;
     // 14c — summarize the destructive/fetch-pipe findings already in the verdict.
     let destructive_count = verdict
         .findings
@@ -636,9 +786,10 @@ fn write_block_advisories(
     // yield a trust hint. Pair the displayed finding with its original raw
     // source by index so omitted evidence can never create an invisible allow
     // command and a pre-redacted placeholder can never become a trust target.
-    let retained_indices =
-        crate::verdict::retained_finding_indices_for_output(&original_verdict.findings);
-    for (original_index, displayed) in retained_indices.into_iter().zip(verdict.findings.iter()) {
+    for (index, displayed) in verdict.findings.iter().enumerate() {
+        let Some(original_index) = view.original_index(index) else {
+            continue;
+        };
         let finding = &original_verdict.findings[original_index];
         if finding.severity < crate::verdict::Severity::High || displayed.rule_id != finding.rule_id
         {
@@ -904,10 +1055,8 @@ pub fn write_safe_suggestions(
 fn sanitize_suggestion_line(value: &str, custom_patterns: &[String]) -> String {
     let redacted = crate::redact::redact_with_custom(value, custom_patterns);
     let projected = project_public_text(&redacted);
-    crate::redact::redact_sanitize_redact(&projected, custom_patterns)
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
+    let text = crate::redact::redact_sanitize_redact(&projected, custom_patterns);
+    escape_human_layout(text)
 }
 
 /// Write human-readable output without ANSI colors.
@@ -931,12 +1080,8 @@ fn write_human_no_color_into(
     compiled: &crate::redact::CompiledCustomPatterns,
     mut w: impl Write,
 ) -> std::io::Result<()> {
-    let original_verdict = verdict;
-    let mut display = project_verdict(verdict)?;
-    crate::redact::redact_verdict_with_compiled(&mut display, compiled);
-    let mut display = project_verdict(&display)?;
-    crate::verdict::bound_verdict_for_output(&mut display);
-    let verdict = &display;
+    let view = HumanVerdict::new(verdict, compiled)?;
+    let verdict = &view.display;
     if verdict.findings.is_empty() {
         return Ok(());
     }
@@ -953,9 +1098,9 @@ fn write_human_no_color_into(
         writeln!(w, "tirith: {action_str}")?;
     }
 
-    write_analysis_coverage_note(original_verdict, &mut w)?;
+    write_analysis_coverage_note(view.original, &mut w)?;
 
-    for finding in &verdict.findings {
+    for (index, finding) in verdict.findings.iter().enumerate() {
         writeln!(
             w,
             "  [{}] {} — {}",
@@ -963,7 +1108,7 @@ fn write_human_no_color_into(
             finding.rule_id,
             sanitize_field(&finding.title, compiled)
         )?;
-        writeln!(w, "    {}", sanitize_field(&finding.description, compiled))?;
+        view.write_description(index, compiled, &mut w)?;
 
         for evidence in &finding.evidence {
             if let Evidence::HomoglyphAnalysis {
@@ -1001,7 +1146,7 @@ fn write_human_no_color_into(
     }
 
     if verdict.action == Action::Block {
-        write_block_advisories(verdict, original_verdict, compiled, &mut w)?;
+        write_block_advisories(&view, compiled, &mut w)?;
     }
 
     if verdict.action == Action::Block && verdict.bypass_available {
@@ -2314,6 +2459,241 @@ mod tests {
             write_human_no_color_into(verdict, warn_only, &compiled, &mut output).unwrap();
         }
         String::from_utf8(output).unwrap()
+    }
+
+    fn powershell_pipe(input: &str) -> Verdict {
+        let findings = crate::rules::command::check(
+            input,
+            crate::tokenize::ShellType::PowerShell,
+            None,
+            crate::extract::ScanContext::Exec,
+        );
+        let verdict = Verdict::from_findings(findings, 3, Timings::default());
+        assert_eq!(verdict.action, Action::Block);
+        assert_eq!(verdict.findings[0].rule_id, RuleId::PipeToInterpreter);
+        verdict
+    }
+
+    const FETCH_PIPE: &str = "iwr https://example.test/install.ps1 | iex";
+
+    // An identical-looking separator in another field is data.
+    #[test]
+    fn issue_295_regression_fetch_guidance_has_a_physical_row() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = powershell_pipe(FETCH_PIPE);
+        verdict.escalation_reason = Some("理由\n  Safer: supplied".into());
+        for color in [false, true] {
+            let out = render_decision(&verdict, false, color);
+            assert!(out
+                .lines()
+                .next()
+                .unwrap()
+                .contains(r"理由\n  Safer: supplied"));
+            let mut rows = out.lines().map(str::trim_start);
+            let description = rows
+                .find(|row| row.starts_with("Command pipes output"))
+                .unwrap();
+            assert!(description.ends_with("without inspection."), "{out:?}");
+            let safer = rows.next().unwrap();
+            assert!(
+                safer.starts_with("Safer: run `tirith check --suggest -- <command>`"),
+                "{out:?}"
+            );
+            assert!(rows.next().unwrap().contains("Fix:"));
+            assert!(!out.contains(r"\n  Safer: run"));
+        }
+    }
+
+    #[test]
+    fn issue_295_local_pipe_does_not_gain_fetch_guidance() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let verdict = powershell_pipe("Write-Output sample | iex");
+        for color in [false, true] {
+            let out = render_decision(&verdict, false, color);
+            assert!(out.contains("Command pipes local output into interpreter"));
+            assert!(!out.contains("Safer:"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn issue_295_forged_separators_remain_data_even_on_the_fetch_rule() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = powershell_pipe(FETCH_PIPE);
+        let finding = &mut verdict.findings[0];
+        // Retain the genuine rule, evidence and complete advice suffix. Neither
+        // a rule ID nor a matching suffix authenticates arbitrary public text.
+        finding.description = format!(
+            "界e\u{301}\x1b[31mA\x1b[0m\u{009b}32mB\u{200b}\u{202e}\rC\tD\
+             \n  Safer: supplied\r\n    Fix: supplied\\n  Safer: literal {}",
+            finding.description
+        );
+        for color in [false, true] {
+            let out = render_decision(&verdict, false, color);
+            let row = out.lines().find(|row| row.contains("界")).unwrap();
+            assert!(
+                row.contains("界e\u{301}ABC\\tD\\n  Safer: supplied"),
+                "{row:?}"
+            );
+            assert!(
+                row.contains(r"\r\n    Fix: supplied\n  Safer: literal"),
+                "{row:?}"
+            );
+            assert!(row.contains(r"inspection.\n  Safer: run"), "{row:?}");
+            assert!(!row.chars().any(char::is_control));
+            assert!(!out
+                .lines()
+                .any(|line| line.trim_start().starts_with("Safer:")));
+        }
+    }
+
+    #[test]
+    fn issue_295_only_an_intact_matching_fetch_template_can_create_a_row() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = powershell_pipe(FETCH_PIPE);
+        let description = &verdict.findings[0].description;
+        let note = crate::interactive_comments::PROBE_FINDING_NOTE;
+        for altered in [
+            format!("{note}{note}{description}"),
+            format!("{}{description}", note.trim_end()),
+            format!("{note}\u{200b}{description}"),
+            format!("{note}{}", description.replace("iex", "unknown")),
+            description.replace("iwr", "cat"),
+            description.replace("iwr", "curl"),
+            description.replace("iex", "unknown"),
+            // Only the resolver's canonical interpreter can occupy this slot.
+            // Raw sink spellings and embedded separators are not layout.
+            description.replace("iex", "."),
+            description.replace("iex", "source"),
+            description.replace("iex", "python3.12"),
+            description.replace("iex", "python3\n  Safer: supplied"),
+            description.replace("iwr", "iw\u{200b}r"),
+            description.replace("Safer:", "Safe\x1b[31mr:"),
+            format!("{description} extra"),
+        ] {
+            verdict.findings[0].description = altered;
+            let out = render_decision(&verdict, true, false);
+            assert!(out.starts_with("tirith: DETECTED"), "{out:?}");
+            assert!(out.contains(r"inspection.\n  Safer:"), "{out:?}");
+            assert!(!out
+                .lines()
+                .any(|line| line.trim_start().starts_with("Safer:")));
+        }
+    }
+
+    #[test]
+    fn issue_295_truncated_probe_guidance_follows_the_retained_finding() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = block_verdict_with_evidence(RuleId::CurlPipeShell, Vec::new());
+        let mut forged = verdict.findings[0].clone();
+        forged.description = "Untrusted\n  Safer: supplied".into();
+
+        // The first genuine row is dropped, moving an untrusted row into
+        // its slot. The last genuine row survives by priority.
+        verdict.findings[0].description = format!(
+            "{}{}",
+            crate::interactive_comments::PROBE_FINDING_NOTE,
+            fetch_pipe_description("curl", "parallel")
+        );
+        verdict.findings[0].severity = Severity::Low;
+        verdict
+            .findings
+            .resize(crate::verdict::MAX_PRESENTED_FINDINGS, forged);
+        let mut retained = verdict.findings[0].clone();
+        retained.severity = Severity::Critical;
+        verdict.findings.push(retained);
+
+        for color in [false, true] {
+            let out = render_decision(&verdict, false, color);
+            assert!(out.contains(r"Untrusted\n  Safer: supplied"));
+            let mut rows = out.lines().filter(|row| row.starts_with("    Safer:"));
+            let guidance = rows.next().unwrap();
+            assert!(guidance.starts_with("    Safer: run `tirith check --suggest"));
+            assert!(guidance.ends_with("bytes before execution…"));
+            assert!(rows.next().is_none());
+        }
+    }
+
+    #[test]
+    fn issue_295_omitted_or_redacted_probe_suffix_cannot_authorize_layout() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = block_verdict_with_evidence(RuleId::CurlPipeShell, Vec::new());
+        let full = format!(
+            "{}{}",
+            crate::interactive_comments::PROBE_FINDING_NOTE,
+            fetch_pipe_description("curl", "parallel")
+        );
+        // The period is the first omitted byte. A wide character in place
+        // of "n." straddles the cut; the last pattern matches only after it.
+        let prefix = full.strip_suffix("n.").unwrap();
+        for (suffix, pattern, ending) in [
+            ("界", None, "executio…"),
+            ("n. extra", None, "execution…"),
+            ("n.\u{200b}", None, "execution…"),
+            ("n.", Some(r"\.\z"), "execution…"),
+            ("n.", Some("execution…"), "[REDACTED:custom]"),
+        ] {
+            verdict.findings[0].description = format!("{prefix}{suffix}");
+            let patterns = pattern.map(str::to_owned);
+            let mut bytes = Vec::new();
+            write_human_no_color(&verdict, false, patterns.as_slice(), &mut bytes).unwrap();
+            let out = String::from_utf8(bytes).unwrap();
+            assert!(
+                out.lines().any(|line| {
+                    line.contains(r"inspection.\n  Safer: run") && line.ends_with(ending)
+                }),
+                "{out:?}"
+            );
+            assert!(!out
+                .lines()
+                .any(|line| line.trim_start().starts_with("Safer:")));
+        }
+    }
+
+    #[test]
+    fn issue_295_regression_unicode_separators_cannot_start_human_rows() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = powershell_pipe(FETCH_PIPE);
+        let data = "左\u{2028}  Safer: supplied\u{2029}    Fix: 右";
+        verdict.findings[0].description = data.into();
+        let mut json = Vec::new();
+        write_json(&verdict, &[], &mut json).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["findings"][0]["description"], data);
+
+        for color in [false, true] {
+            let out = render_decision(&verdict, false, color);
+            assert!(!out.contains(['\u{2028}', '\u{2029}']), "{out:?}");
+            assert!(out
+                .lines()
+                .any(|row| row.contains('左') && row.contains('右')));
+        }
+    }
+
+    #[test]
+    fn issue_295_layout_cannot_bypass_redaction_across_the_break() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let verdict = powershell_pipe(FETCH_PIPE);
+        let patterns = [r"inspection\.\n  Safer: run `tirith check --suggest -- <command>`".into()];
+        let mut bytes = Vec::new();
+        write_human_no_color(&verdict, false, &patterns, &mut bytes).unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(out.contains("without [REDACTED:custom]; Tirith emits"));
+        assert!(!out.contains("`tirith check --suggest -- <command>`"));
+    }
+
+    #[test]
+    fn issue_295_probe_note_and_guidance_remain_one_redaction_field() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut verdict = powershell_pipe(FETCH_PIPE);
+        let note = crate::interactive_comments::PROBE_FINDING_NOTE;
+        let description = &mut verdict.findings[0].description;
+        description.insert_str(0, note);
+        let patterns = [r"off\): Command pipes output [^\n]*\n  Safer: run".into()];
+        let mut bytes = Vec::new();
+        write_human_no_color(&verdict, false, &patterns, &mut bytes).unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(out.contains("`interactive_comments` [REDACTED:custom] `tirith check --suggest"));
+        assert!(!out.contains("Safer:"), "{out:?}");
     }
 
     #[test]
