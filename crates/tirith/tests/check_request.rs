@@ -1,0 +1,525 @@
+//! Exercise check dispatch and the state observed by its real callers.
+
+use std::fs;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+use tirith_test_support::GlobalStateGuard;
+
+const WARNING: &str = "custom_rules:
+  - id: review
+    pattern: '^echo review$'
+    title: Review requested
+    severity: medium
+    context: [exec]
+";
+
+fn fixture() -> GlobalStateGuard {
+    let state = GlobalStateGuard::new().unwrap();
+    fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+    let config = tirith_core::policy::config_dir().unwrap();
+    assert!(config.starts_with(&state.roots().root));
+    fs::create_dir_all(config).unwrap();
+    state
+}
+
+fn tirith(state: &GlobalStateGuard) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tirith"));
+    state
+        .apply_to_command(&mut cmd)
+        .env_remove("TIRITH_POLICY_ROOT")
+        .env("TIRITH_OFFLINE", "1")
+        .env("TIRITH_LOG", "1")
+        .stdin(Stdio::null());
+    cmd
+}
+
+#[test]
+fn scan_ci_distinguishes_target_findings_from_unavailable_caller_profiles() {
+    let state = fixture();
+    let caller = &state.roots().cwd;
+    fs::create_dir_all(caller.join(".tirith")).unwrap();
+    fs::write(
+        caller.join(".tirith/policy.yaml"),
+        "schema_version: 1\ninternal_package_names: broken\n",
+    )
+    .unwrap();
+    let project = caller.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join("note.txt"), "A\u{fe0f}").unwrap();
+
+    for (args, location, below_threshold) in [
+        (["--", "project/note.txt"], "", 2),
+        (["--file", "project/note.txt"], "", 2),
+        (["--", "project"], "/files/0", 0),
+    ] {
+        let scan = |profile: bool, expected| {
+            let mut command = tirith(&state);
+            command.args(["scan", "--ci", "--fail-on", "critical", "--format", "json"]);
+            if profile {
+                command.args(["--profile", "review"]);
+            }
+            let output = command.args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+
+        // Without a profile only the target supplies scan authority.
+        let ordinary = scan(false, below_threshold);
+        assert_eq!(ordinary["analysis_incomplete"], false);
+        let file = ordinary.pointer(location).unwrap();
+        assert!(file["findings"].as_array().unwrap().iter().any(|finding| {
+            finding["rule_id"] == "variation_selector" && finding["severity"] == "MEDIUM"
+        }));
+
+        // The requested profile needs the caller's policy. Its absence is a
+        // CI failure even though the refusal itself is below Critical.
+        let refused = scan(true, 1);
+        assert_eq!(refused["analysis_incomplete"], true);
+        let file = refused.pointer(location).unwrap();
+        assert_eq!(file["path"], "");
+        assert_eq!(file["findings"][0]["rule_id"], "analysis_incomplete");
+        assert_eq!(file["findings"][0]["severity"], "HIGH");
+        assert_eq!(file["findings"][0]["evidence"], json!([]));
+    }
+}
+
+#[test]
+fn startup_keeps_clap_errors_and_literal_command_operands_separate() {
+    let state = fixture();
+    let help = tirith(&state).args(["check", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(std::str::from_utf8(&help.stdout)
+        .unwrap()
+        .contains("--approval-check"));
+
+    let bad = tirith(&state)
+        .args(["check", "--json", "--not-a-check-flag", "--", "printf ok"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert!(std::str::from_utf8(&bad.stderr)
+        .unwrap()
+        .contains("--not-a-check-flag"));
+
+    let command = "--help __capsule-child -- --quiet 'two words' ''";
+    fs::write(
+        tirith_core::policy::config_dir()
+            .unwrap()
+            .join("policy.yaml"),
+        WARNING.replace("'^echo review$'", &format!("\"^{command}$\"")),
+    )
+    .unwrap();
+    let literal = tirith(&state)
+        .args([
+            "--quiet",
+            "check",
+            "--no-daemon",
+            "--json",
+            "--",
+            "--help",
+            "__capsule-child",
+            "--",
+            "--quiet",
+            "two words",
+            "",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(literal.status.code(), Some(2));
+    let verdict: Value = serde_json::from_slice(&literal.stdout).unwrap();
+    assert_eq!(verdict["findings"][0]["custom_rule_id"], "review");
+    let path = tirith_core::audit::audit_log_path().unwrap();
+    let entry: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(entry["command_redacted"], command);
+    assert_eq!(entry["action"], "Warn");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_preserves_non_utf8_path_bytes_but_rejects_non_utf8_commands() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let state = fixture();
+    let raw = OsStr::from_bytes(b"directory-\xff");
+    // Only the lossy spelling exists. Entering it reaches frame parsing;
+    // trying the original bytes must stop at the failed chdir instead.
+    let lossy: &str = &raw.to_string_lossy();
+    fs::create_dir(state.roots().cwd.join(lossy)).unwrap();
+    let consume = |dir: &OsStr| {
+        tirith(&state)
+            .args([
+                "__execution-receipt",
+                "consume",
+                "--channel",
+                "zsh",
+                "--cwd",
+            ])
+            .arg(dir)
+            .output()
+            .unwrap()
+    };
+    let entered = consume(OsStr::new(lossy));
+    assert_eq!(entered.status.code(), Some(1));
+    assert!(std::str::from_utf8(&entered.stderr)
+        .unwrap()
+        .contains("command separator"));
+    let absent = consume(raw);
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(absent.stdout.is_empty() && absent.stderr.is_empty());
+
+    let command = tirith(&state)
+        .args(["check", "--json", "--"])
+        .arg(raw)
+        .output()
+        .unwrap();
+    assert_eq!(command.status.code(), Some(2));
+    assert!(command.stdout.is_empty());
+    assert!(std::str::from_utf8(&command.stderr)
+        .unwrap()
+        .contains("UTF-8"));
+}
+
+#[test]
+fn startup_routes_capsule_child_before_clap_help() {
+    let state = fixture();
+    // Neither invocation can name a target. In the launcher grammar --help
+    // occupies the spec slot; it must never turn a refusal into CLI success.
+    for (args, reason) in [
+        (&["__capsule-child", "--help"][..], "missing `--` separator"),
+        (
+            &["__capsule-child", "{}", "--"][..],
+            "missing program after `--`",
+        ),
+    ] {
+        let output = tirith(&state).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(error.starts_with("tirith __capsule-child: ") && error.contains(reason));
+    }
+}
+
+#[test]
+fn startup_prefers_an_explicit_hook_even_if_its_version_is_unknown() {
+    let state = fixture();
+    let hooks = state.roots().cwd.join("external");
+    fs::create_dir_all(hooks.join("lib")).unwrap();
+    let hook = hooks.join("lib/zsh-hook.zsh");
+    fs::write(&hook, "# external hook\n").unwrap();
+    let data = tirith_core::policy::data_dir().unwrap().join("shell");
+    let result = tirith(&state)
+        .env("TIRITH_SHELL_DIR", &hooks)
+        .args(["init", "--shell", "zsh"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let script = std::str::from_utf8(&result.stdout).unwrap();
+    assert!(script.contains("_TIRITH_INIT_VERSION='unknown'"));
+    assert!(script.contains("external") && script.contains("zsh-hook.zsh"));
+    assert_eq!(fs::read(hook).unwrap(), b"# external hook\n");
+    assert!(!data.try_exists().unwrap());
+}
+
+#[test]
+fn native_origin_scopes_warning_history_and_audit_unless_session_is_explicit() {
+    let state = fixture();
+    fs::write(
+        tirith_core::policy::config_dir()
+            .unwrap()
+            .join("policy.yaml"),
+        format!(
+            "{WARNING}escalation:
+  - trigger: repeat_count
+    rule_ids: [custom_rule_match]
+    threshold: 2
+    action: block
+"
+        ),
+    )
+    .unwrap();
+    let direct = tirith(&state)
+        .args(["check", "--no-daemon", "--json", "--", "echo review"])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(2), "{direct:?}");
+    let path = tirith_core::audit::audit_log_path().unwrap();
+    let cli: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(cli["action"], "Warn");
+    let cli_session = cli["session_id"].as_str().unwrap();
+
+    let native = |cmd: &mut Command| {
+        let mut child = cmd
+            .args(["agent", "codex-pre-tool-use"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let event = json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": { "command": "echo review" }
+        });
+        writeln!(child.stdin.take().unwrap(), "{event}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // The first call must not inherit the CLI warning. Changing the ambient
+    // integration must not reset Codex's own count on the second call.
+    let first = native(&mut tirith(&state));
+    assert!(first["systemMessage"].as_str().unwrap().contains("warning"));
+    assert!(first.get("hookSpecificOutput").is_none());
+    let second = native(tirith(&state).env("TIRITH_INTEGRATION", "other-agent"));
+    assert_eq!(second["hookSpecificOutput"]["permissionDecision"], "deny");
+    let deferred = native(
+        tirith(&state)
+            .env("TIRITH_SESSION_ID", cli_session)
+            .env("TIRITH_DEFER", "1"),
+    );
+    assert_eq!(deferred["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let log = fs::read_to_string(&path).unwrap();
+    let rows: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5);
+    let codex_session = rows[1]["session_id"].as_str().unwrap();
+    assert_ne!(codex_session, cli_session);
+    assert_eq!(rows[2]["session_id"], codex_session);
+    assert_eq!(rows[3]["session_id"], cli_session);
+    assert_eq!(rows[4]["session_id"], cli_session);
+    assert_eq!(rows[4]["event"], "deferred_block");
+    for (entry, action) in rows[1..4].iter().zip(["Warn", "Block", "Block"]) {
+        assert_eq!(entry["agent_origin"]["tool"], "codex");
+        assert_eq!(entry["action"], action);
+        assert_eq!(entry["raw_action"], "Warn");
+        assert_eq!(entry["command_redacted"], "[agent command withheld]");
+    }
+    for (session, preview) in [
+        (cli_session, "echo review"),
+        (codex_session, "[agent command withheld]"),
+    ] {
+        let history = tirith_core::session_warnings::load(session);
+        assert_eq!(history.events.len(), 1);
+        assert_eq!(history.events[0].command_redacted, preview);
+        assert_eq!(history.escalation_events.len(), 1);
+    }
+    let why = tirith(&state).args(["why", "--json"]).output().unwrap();
+    let trigger: Value = serde_json::from_slice(&why.stdout).unwrap();
+    assert_eq!(trigger["command_redacted"], "echo review");
+    assert!(tirith_core::audit::verify_audit_log(&path, None).ok);
+}
+
+#[test]
+fn legacy_powershell_approval_keeps_strict_ack_separate() {
+    let state = fixture();
+    for (policy_strict, cli_strict, expected) in
+        [(false, false, 2), (true, false, 3), (false, true, 3)]
+    {
+        fs::write(
+            tirith_core::policy::config_dir()
+                .unwrap()
+                .join("policy.yaml"),
+            format!(
+                "{WARNING}strict_warn: {policy_strict}
+approval_rules:
+  - rule_ids: [custom_rule_match]
+    timeout_secs: 7
+    fallback: warn
+"
+            ),
+        )
+        .unwrap();
+        let output = tirith(&state)
+            .args([
+                "check",
+                "--approval-check",
+                "--non-interactive",
+                "--interactive",
+                "--shell",
+                "powershell",
+            ])
+            .args(cli_strict.then_some("--strict-warn"))
+            .args(["--", "echo review"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let mut paths = std::str::from_utf8(&output.stdout).unwrap().lines();
+        let mut next_record = || {
+            let path = std::path::Path::new(paths.next().unwrap());
+            assert!(path.starts_with(&state.roots().temp));
+            fs::read_to_string(path).unwrap()
+        };
+        let approval = next_record();
+        assert!(approval.contains("TIRITH_REQUIRES_APPROVAL=yes\n"));
+        assert!(approval.contains("TIRITH_APPROVAL_TIMEOUT=7\n"));
+        assert!(approval.contains("TIRITH_APPROVAL_FALLBACK=warn\n"));
+        if expected == 3 {
+            let ack = next_record();
+            assert!(ack.contains("TIRITH_WARN_ACK_REQUIRED=yes\n"));
+            assert!(ack.contains("TIRITH_WARN_ACK_FINDINGS=1\n"));
+            assert!(ack.contains("TIRITH_WARN_ACK_MAX_SEVERITY=MEDIUM\n"));
+        }
+        assert!(paths.next().is_none());
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+#[test]
+fn withheld_daemon_triggers_retire_stale_trust_and_keep_a_private_checkpoint() {
+    use std::io::BufRead as _;
+    use std::time::{Duration, Instant};
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Keep the shared socket path short enough for Darwin. Only the server
+    // recognizes the move and knows the corresponding DLP marker.
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut state = fixture();
+    state.set_env("XDG_STATE_HOME", root.path().join("state"));
+    fs::write(state.roots().cwd.join("sample"), "original").unwrap();
+    let home = root.path().join("server");
+    let config = home.join(".config");
+    let policy = config.join("tirith/policy.yaml");
+    fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    fs::write(
+        &policy,
+        "dlp_custom_patterns: ['daemonmarker']
+custom_rules:
+  - id: daemon-move
+    pattern: '^mv sample daemonmarker$'
+    title: Review requested
+    severity: medium
+    context: [exec]
+",
+    )
+    .unwrap();
+    let mut server = Daemon(
+        tirith(&state)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .args(["daemon", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = tirith_core::policy::state_dir()
+        .unwrap()
+        .join("daemon.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(server.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline, "daemon did not bind");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Warm the real server outside the client's five-second request window.
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let timeout = Some(Duration::from_secs(10));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    let warm = json!({
+        "command": "check", "input": "echo ready", "cwd": state.roots().cwd,
+        "offline": true, "shell": "posix"
+    });
+    writeln!(stream, "{warm}").unwrap();
+    let mut answer = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut answer)
+        .unwrap();
+    let warm: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(warm["policy_path_used"], policy.to_str().unwrap());
+    assert_eq!(warm["raw_action"], "Allow");
+
+    let run = |args: &[&str], code| {
+        let output = tirith(&state).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let seed = || {
+        run(
+            &[
+                "check",
+                "--no-daemon",
+                "--json",
+                "--",
+                "curl http://old.example/file",
+            ],
+            1,
+        );
+        let suggestion = run(&["trust", "from-last-trigger"], 0);
+        assert!(suggestion.contains("http://old.example/file"));
+        assert!(suggestion.contains("--rule plain_http_to_sink"));
+    };
+    let no_target = || {
+        assert!(run(&["why", "--json"], 1).is_empty());
+        assert!(run(&["trust", "from-last-trigger"], 0).is_empty());
+        assert!(run(&["trust", "from-last-trigger", "--apply"], 0).is_empty());
+    };
+    seed();
+    run(&["check", "--json", "--", "echo ready"], 0);
+    assert!(run(&["why", "--json"], 0).contains("http://old.example/file"));
+    let warning = run(
+        &[
+            "check",
+            "--interactive",
+            "--json",
+            "--",
+            "mv sample daemonmarker",
+        ],
+        2,
+    );
+    let warning: Value = serde_json::from_str(&warning).unwrap();
+    assert_eq!(warning["policy_path_used"], policy.to_str().unwrap());
+    assert_eq!(warning["findings"][0]["custom_rule_id"], "daemon-move");
+    no_target();
+    let checkpoints = tirith_core::checkpoint::list().unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    let snapshot = &checkpoints[0];
+    assert_eq!(
+        snapshot.trigger_command.as_deref(),
+        Some("[command withheld]")
+    );
+    assert!(snapshot.total_bytes >= 8);
+    let metadata = tirith_core::checkpoint::checkpoints_dir()
+        .join(&snapshot.id)
+        .join("meta.json");
+    assert!(!fs::read_to_string(metadata)
+        .unwrap()
+        .contains("daemonmarker"));
+
+    // A later ordinary trigger must still be actionable. The previous --apply
+    // must not have granted it. Local policy refusal must also retire it.
+    seed();
+    let client_policy = tirith_core::policy::config_dir()
+        .unwrap()
+        .join("policy.yaml");
+    fs::write(
+        &client_policy,
+        "schema_version: 1\ninternal_package_names: broken\n",
+    )
+    .unwrap();
+    let refusal = run(&["check", "--json", "--", "echo ready"], 1);
+    let refusal: Value = serde_json::from_str(&refusal).unwrap();
+    assert_eq!(refusal["policy_path_used"], "fail-closed");
+    no_target();
+    fs::remove_file(client_policy).unwrap();
+    seed();
+}

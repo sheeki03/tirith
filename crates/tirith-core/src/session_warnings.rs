@@ -1326,8 +1326,8 @@ pub fn record_typed_event(session_id: &str, mut event: crate::event_buffer::Type
 /// those events or changing presentation de-duplication state.
 ///
 /// This is the enforcement-time view used before a caller knows whether the
-/// current command will execute. Every matching hit is returned, including one
-/// whose signature was already surfaced: [`SessionWarnings::surfaced_correlations`]
+/// current command will execute. Every match involving that command is returned,
+/// even on a retry: [`SessionWarnings::surfaced_correlations`]
 /// is a presentation/accounting de-duplication mechanism and must never suppress
 /// a blocking decision. The session lock keeps this read consistent with a
 /// concurrent confirmed-execution append.
@@ -1341,10 +1341,11 @@ pub fn correlate_session_with_provisional(
 
     let now = chrono::Utc::now().to_rfc3339();
     with_session_locked_result(session_id, false, |session| {
-        let mut events: Vec<crate::event_buffer::TypedEvent> =
-            session.typed_events.iter().cloned().collect();
-        events.extend_from_slice(provisional_events);
-        crate::event_buffer::correlate(&events, &now)
+        crate::event_buffer::correlate_with_history(
+            session.typed_events.iter(),
+            provisional_events,
+            &now,
+        )
     })
     .unwrap_or_default()
 }

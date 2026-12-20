@@ -6,7 +6,11 @@ use tirith_test_support::GlobalStateGuard;
 const WARNING_COMMAND: &str =
     "curl https://example.com/address/0x1234567890abcdef1234567890abcdef12345678";
 const CLEAN_COMMAND: &str = "printf clean";
-const CRITICAL_COMMAND: &str = "printf '%s' '-----BEGIN RSA PRIVATE KEY-----'";
+// The body encodes "ABCDEFGHIJKL", not key material.
+const CRITICAL_COMMAND: &str = concat!(
+    "printf '%s' '-----BEGIN RSA PRIVATE KEY-----",
+    "\\nQUJDREVGR0hJSktM\\n-----END RSA PRIVATE KEY-----'",
+);
 const BASE_POLICY: &str = "paranoia: 4\n";
 const STRICT_WARN_POLICY: &str = "paranoia: 4\nstrict_warn: true\n";
 const APPROVAL_POLICY: &str = "paranoia: 4\napproval_rules:\n  - rule_ids: [web3_address_in_url]\n    timeout_secs: 1\n    fallback: allow\n";
@@ -192,6 +196,20 @@ fn check(state: &GlobalStateGuard, command: &str) -> (CheckedCommand, Value) {
     check_with_env(state, command, &[])
 }
 
+fn critical_block(state: &GlobalStateGuard) -> CheckedCommand {
+    let (response, verdict) = check(state, CRITICAL_COMMAND);
+    assert_eq!(response.status, 1, "{verdict}");
+    assert_eq!(verdict["action"], "block", "{verdict}");
+    assert_eq!(verdict["requires_approval"], false, "{verdict}");
+    assert!(verdict["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["rule_id"] == "private_key_exposed"
+            && finding["severity"] == "CRITICAL"));
+    response
+}
+
 fn check_with_env(
     state: &GlobalStateGuard,
     command: &str,
@@ -359,15 +377,7 @@ fn exercise_host(host: &str) {
             .any(|finding| finding["rule_id"] == "web3_address_in_url"
                 && finding["severity"] == "LOW")
     );
-    let (critical_response, critical) = check(&state, CRITICAL_COMMAND);
-    assert_eq!(critical_response.status, 1, "{critical}");
-    assert_eq!(critical["action"], "block", "{critical}");
-    assert_eq!(critical["requires_approval"], false, "{critical}");
-    assert!(critical["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|finding| finding["severity"] == "CRITICAL"));
+    let critical_response = critical_block(&state);
     for tool in tools {
         for fail_open in [false, true] {
             assert!(callback(
@@ -911,8 +921,7 @@ fn typed_callbacks_deny_an_oversized_block_response_even_when_failing_open() {
         return;
     }
     write_user_policy(BASE_POLICY);
-    let (critical_response, critical) = check(&state, CRITICAL_COMMAND);
-    assert_eq!(critical_response.status, 1, "{critical}");
+    let critical_response = critical_block(&state);
     let fixture = tempfile::tempdir().unwrap();
     // ~1.3 MB exceeds Node's 1 MiB default buffer but fits the adapters'
     // limit, so the verdict is read. Past 16 MiB Node stops the checker and

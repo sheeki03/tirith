@@ -13,6 +13,10 @@ const LIMIT: u64 = 256 * 1024;
 const SCHEMA: u32 = 2;
 use super::lifecycle::STATE_CONTRACT_VERSION;
 
+// This binary still reads contract 1. The reverse is not true: replacement
+// requires a reader for STATE_CONTRACT_VERSION, not just a shared older one.
+const STATE_CONTRACT_READ_VERSIONS: &[u32] = &[1, 2];
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
@@ -91,7 +95,7 @@ impl Document {
             mcp_lock_authorize_versions: vec![tirith_core::mcp_lock::MCP_LOCK_FORMAT_VERSION],
             legacy_trust_read_versions: vec![1],
             scoped_grant_read_versions: vec![tirith_core::trust_grants::STORE_VERSION],
-            state_contract_versions: vec![STATE_CONTRACT_VERSION],
+            state_contract_versions: STATE_CONTRACT_READ_VERSIONS.to_vec(),
             targets: BTreeMap::new(),
         }
     }
@@ -505,7 +509,8 @@ mod tests {
     fn candidates_must_read_the_current_state_contract() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let current = Document::current();
-        assert_eq!(current.state_contract_versions, [STATE_CONTRACT_VERSION]);
+        assert_eq!(current.state_contract_versions, [1, 2]);
+        current.validate().unwrap();
         assert!(preview(&current, "fixture", vec![])
             .require_compatible()
             .is_ok());
@@ -516,7 +521,12 @@ mod tests {
         assert!(preview(&newer, "fixture", vec![])
             .require_compatible()
             .is_ok());
-        for readers in [vec![], vec![STATE_CONTRACT_VERSION + 1]] {
+        for readers in [
+            vec![],
+            vec![1],
+            vec![1, 3],
+            vec![STATE_CONTRACT_VERSION + 1],
+        ] {
             let mut other = current.clone();
             other.state_contract_versions = readers.clone();
             assert!(
@@ -534,9 +544,9 @@ mod tests {
             .remove("state_contract_versions");
         assert!(serde_json::from_value::<Document>(missing).is_err());
         for invalid in [
-            serde_json::json!([0]),
-            serde_json::json!([1, 1]),
-            serde_json::json!(vec![1; 33]),
+            serde_json::json!([0, 2]),
+            serde_json::json!([1, 2, 2]),
+            serde_json::json!((1..=33).collect::<Vec<_>>()),
         ] {
             let mut raw = serde_json::to_value(&current).unwrap();
             raw["state_contract_versions"] = invalid;
@@ -557,7 +567,7 @@ mod tests {
         let contract = super::super::lifecycle::PersistedFormats::current();
         // Keep an independent assertion for the receipt format transition:
         // deriving every expectation from readers() would miss a stale contract.
-        assert_eq!(contract.shell_execution_receipt, [3, 4]);
+        assert_eq!(contract.shell_execution_receipt, [3, 4, 5, 6]);
         for (surface, supported) in contract.readers() {
             assert!(!supported.is_empty(), "{surface} has no declared readers");
             let mut cases: Vec<_> = supported
@@ -567,7 +577,7 @@ mod tests {
             // Include schema 1 explicitly: it is valid for several older stores
             // but is never a readable shell execution receipt format.
             cases.extend(
-                [0, 1, 2, 5, 99, u32::MAX]
+                [0, 1, 2, 5, 6, 7, 99, u32::MAX]
                     .into_iter()
                     .filter(|version| !supported.contains(version))
                     .map(|version| (Some(version), "declared_local_unverified", false)),
@@ -766,6 +776,44 @@ mod tests {
         assert!(preview(&document, "fixture", vec![])
             .require_compatible()
             .is_err());
+    }
+
+    #[test]
+    fn contract_one_rollback_cannot_strand_offline_receipts() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("tirith");
+        let sha = "a".repeat(64);
+        // Even an identical package version cannot supply a missing reader.
+        let mut document = Document::current();
+        document.state_contract_versions = vec![1];
+        let receipt = RollbackReceipt {
+            schema_version: 1,
+            kind: "captured_running_binary_compatibility".into(),
+            binary_sha256: sha.clone(),
+            document,
+        };
+        let path = receipt_path(&binary, &sha).unwrap();
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let rollback = VerifiedRollback::load(&binary, &sha).unwrap();
+        for version in [5, 6] {
+            let check = preview(
+                &rollback.document,
+                "captured_previous_running_binary_contract",
+                vec![super::super::lifecycle::FormatFact {
+                    surface: "shell_execution_receipt",
+                    declared_version: Some(version),
+                    state: "declared_local_unverified",
+                }],
+            );
+            assert!(!check.compatible);
+            assert!(check
+                .require_compatible()
+                .unwrap_err()
+                .contains("does not read persisted-state contract 2"));
+        }
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

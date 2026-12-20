@@ -417,6 +417,135 @@ pub(crate) struct OperationCoverage {
 }
 
 impl Journal {
+    /// Repository cleanup is narrower than an ordinary owned-block rebase.
+    /// Prove the exact direct installation, not merely a marker, a target
+    /// in the operation inventory, or an executable with a familiar name.
+    fn owns_powershell_install(
+        &self,
+        selection: &super::shell_service::ShellPrecondition,
+        profile: &crate::cli::shell_target::ProfileTarget,
+        text: &str,
+        undo: bool,
+    ) -> Result<bool, String> {
+        let [step] = self.steps.as_slice() else {
+            return Ok(false);
+        };
+        if self.kind != OperationKind::SetupShell
+            || self.no_op
+            || !self
+                .shell_precondition
+                .as_ref()
+                .is_some_and(|installed| installed.is_powershell_install_for(selection))
+            || !step.activation
+            || step.target != profile.path
+            || step.scope_root != profile.scope
+            || step.scope_identity.anchor != profile.scope
+            || step.scope_identity.device_inode.is_none()
+            || !(step.state == StepState::Applied
+                || (undo && step.state == StepState::Compensating))
+        {
+            return Ok(false);
+        }
+        step.scope_identity.validate()?;
+        // A crash may leave a completed deletion in the compensating state.
+        // Reconcile only the exact document pinned when undo began.
+        let installed = if undo && step.state == StepState::Compensating {
+            let Some(document) = &step.undo_document else {
+                return Ok(false);
+            };
+            if Some(text) != document.after.as_deref()
+                && Some(text) != document.compensation.as_deref()
+            {
+                return Ok(false);
+            }
+            let Some(after) = document.after.as_deref() else {
+                return Ok(false);
+            };
+            after
+        } else {
+            text
+        };
+        let blocks = super::shell_profile::hook_blocks(installed)?;
+        let &[(start, end)] = blocks.as_slice() else {
+            return Ok(false);
+        };
+        let request_matches = |edit, original: Option<&str>, possibly_absent| {
+            let request = [RequestedChange {
+                target: step.target.clone(),
+                scope_root: step.scope_root.clone(),
+                activation: step.activation,
+                description: step.description.clone(),
+                edit,
+            }];
+            let matches = |before: Option<&str>| -> Result<bool, String> {
+                let preimages = std::collections::BTreeMap::from([(&step.target, before)]);
+                Ok(change_request_digest(
+                    self.kind,
+                    &self.operator,
+                    &self.client_version,
+                    &request,
+                    &preimages,
+                    &self.shell_precondition,
+                )? == self.request_digest)
+            };
+            // A new block alone can have replaced either a missing file or
+            // an existing empty one. Only the original request distinguishes them.
+            Ok::<_, String>(matches(original)? || (possibly_absent && matches(None)?))
+        };
+        match &step.edit {
+            OwnedEdit::WholeFile {
+                before,
+                after,
+                executable: false,
+            } if installed == after => {
+                // Whole-file undo of a repair could restore startup code.
+                // Only an append (including its owned separator) is deletion.
+                let prefix = &installed[..start];
+                let original = before.as_deref().unwrap_or_default();
+                if undo
+                    && (end != installed.len()
+                        || (prefix != original && prefix.strip_suffix('\n') != Some(original)))
+                {
+                    return Ok(false);
+                }
+                request_matches(Edit::WholeFile(after.clone()), before.as_deref(), false)
+            }
+            OwnedEdit::ShellHook {
+                before,
+                after: Some(block),
+            } if &installed[start..end] == block && (!undo || before.is_none()) => {
+                // ShellHook stores only the owned span. The private request
+                // digest also binds the original *whole* profile. Reverse
+                // exactly one replacement or append to recover that input.
+                let edit = Edit::ShellHook {
+                    block: Some(block.clone()),
+                };
+                if let Some(old) = before {
+                    let mut original = installed.to_owned();
+                    original.replace_range(start..end, old);
+                    request_matches(edit, Some(&original), false)
+                } else {
+                    Ok(end == installed.len()
+                        && request_matches(edit, Some(&installed[..start]), start == 0)?)
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn validate_shell_undo(&self) -> Result<(), String> {
+        if let Some(selection) = &self.shell_precondition {
+            selection.validate_undo(|profile| {
+                let Some(text) = fs_helpers::read_to_string_scoped(&profile.path, &profile.scope)?
+                else {
+                    return Ok(false);
+                };
+                self.owns_powershell_install(selection, profile, &text, true)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Recovery is a property of the finished apply or undo only: every
     /// publication rewrites its step's flag, and Pending steps never carry it.
     fn recovery(&self) -> bool {
@@ -476,6 +605,19 @@ fn digest(value: &impl Serialize) -> Result<String, String> {
     canonical.sort_all_objects();
     let bytes = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     Ok(tirith_core::util::sha256_hex(&bytes))
+}
+
+// The exact request binding is shared with read-only PowerShell enrollment
+// checks. Borrowed preimages serialize identically to the original owned map.
+fn change_request_digest(
+    kind: OperationKind,
+    operator: &str,
+    version: &str,
+    requests: &[RequestedChange],
+    preimages: &impl Serialize,
+    shell: &Option<super::shell_service::ShellPrecondition>,
+) -> Result<String, String> {
+    digest(&(kind, operator, version, requests, preimages, shell))
 }
 
 fn is_false(value: &bool) -> bool {
@@ -678,6 +820,40 @@ impl MutationService {
             &record.policy_identity,
         )?;
         Ok(record)
+    }
+
+    /// Search only the existing bounded private inventory. Its public rows
+    /// are lookup hints, never evidence. Reopen the exact journal under the
+    /// current operator's private state root at every publication boundary.
+    pub(super) fn owns_powershell_install(
+        &self,
+        selection: &super::shell_service::ShellPrecondition,
+        profile: &crate::cli::shell_target::ProfileTarget,
+        text: &str,
+        enrollment: &OnceLock<String>,
+    ) -> Result<bool, String> {
+        let matches = |id: &str| -> Result<bool, String> {
+            let record = self.read(id)?;
+            Ok(record.state == JobState::Completed
+                && record.undo_external_authorization.is_none()
+                && record.owns_powershell_install(selection, profile, text, false)?)
+        };
+        if let Some(id) = enrollment.get() {
+            return matches(id);
+        }
+        for status in self.recent_statuses(50)?.operations {
+            if status.kind == OperationKind::SetupShell
+                && status.state == JobState::Completed
+                && status.steps.iter().any(|step| step.target == profile.path)
+                && matches(&status.operation_id)?
+            {
+                enrollment
+                    .set(status.operation_id)
+                    .map_err(|_| "PowerShell removal enrollment changed")?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A bounded, read-only inventory for a reopened browser. Persisted Running
@@ -916,14 +1092,14 @@ impl MutationService {
         }
         let path = self.path(operation_id)?;
         let request_digest = bind_digest(
-            digest(&(
+            change_request_digest(
                 kind,
                 &self.operator,
                 env!("CARGO_PKG_VERSION"),
                 &requests,
                 expected_documents,
                 &shell_precondition,
-            ))?,
+            )?,
             no_op,
             policy,
             &impact_review,
@@ -1529,9 +1705,7 @@ impl MutationService {
                 }
             }
             Phase::Undo => {
-                if let Some(precondition) = &record.shell_precondition {
-                    precondition.validate_undo().map_err(refresh)?;
-                }
+                record.validate_shell_undo().map_err(refresh)?;
                 if matches!(
                     record.state,
                     JobState::CancelRequested | JobState::Cancelled
@@ -1657,9 +1831,7 @@ impl MutationService {
             .is_some()
             .then(|| policy.refresh_runtime());
         let initial_policy = refreshed.as_ref().unwrap_or(policy);
-        if let Some(precondition) = &record.shell_precondition {
-            precondition.validate_undo().map_err(refresh)?;
-        }
+        record.validate_shell_undo().map_err(refresh)?;
         initial_policy.revalidate_for_mutation().map_err(refresh)?;
         if record.resolution_cwd.as_deref() != initial_policy.resolution_cwd() {
             return Err(refresh("policy resolution scope changed"));

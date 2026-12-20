@@ -5,12 +5,8 @@
 
 # Guard against double-loading (session-local only).
 # If inherited from environment (exported by attacker/parent), ignore it.
-if [[ -n "$_TIRITH_ZSH_LOADED" ]]; then
-  if [[ "${(t)_TIRITH_ZSH_LOADED}" == *export* ]]; then
-    unset _TIRITH_ZSH_LOADED  # Inherited from env — ignore and load fresh
-  else
-    return  # Set in this session — genuine double-source guard
-  fi
+if [[ -n "${_TIRITH_ZSH_LOADED:-}" && "${(t)_TIRITH_ZSH_LOADED}" != *export* ]]; then
+  return  # Set in this session — genuine double-source guard
 fi
 # A source-level always scope restores the caller option on early return and
 # interrupt as well as success. Explicit public exports remain intentional.
@@ -19,7 +15,15 @@ _TIRITH_INIT_ALLEXPORT="${options[allexport]}"
 {
 builtin unsetopt allexport
 builtin typeset +x _TIRITH_INIT_ALLEXPORT
+# An empty inherited marker still carries its export attribute.
+builtin unset _TIRITH_ZSH_LOADED
 _TIRITH_ZSH_LOADED=1
+
+# Only this live shell can own a registration or unfinished receipt. Clear
+# inherited values and export attributes before even the session-ID probe.
+builtin unset _TIRITH_UNRESOLVED_RECEIPT _TIRITH_UNRESOLVED_RECEIPT_CWD \
+  _TIRITH_RECEIPT_INSTANCE _TIRITH_RECEIPT_REGISTER_ERROR \
+  _TIRITH_RECEIPT_SHELL_PID _TIRITH_RECEIPT_FAMILY
 
 # A fresh load must not retain an inherited or failed integration label.
 unset TIRITH_INTEGRATION_VERSION TIRITH_INTEGRATION_SHELL
@@ -85,10 +89,8 @@ _tirith_resolve_helper() {
 _TIRITH_MKTEMP_BIN="$(_tirith_resolve_helper mktemp /usr/bin/mktemp /bin/mktemp)" || _TIRITH_MKTEMP_BIN=""
 _TIRITH_RM_BIN="$(_tirith_resolve_helper rm /bin/rm /usr/bin/rm)" || _TIRITH_RM_BIN=""
 _TIRITH_WC_BIN="$(_tirith_resolve_helper wc /usr/bin/wc /bin/wc)" || _TIRITH_WC_BIN=""
-_TIRITH_ENV_BIN="$(_tirith_resolve_helper env /usr/bin/env /bin/env)" || _TIRITH_ENV_BIN=""
 _TIRITH_V3_HELPERS_READY=1
-for _tirith_helper in "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN" \
-  "$_TIRITH_ENV_BIN"; do
+for _tirith_helper in "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN"; do
   [[ "$_tirith_helper" == /* && -f "$_tirith_helper" && -x "$_tirith_helper" ]] \
     || _TIRITH_V3_HELPERS_READY=0
 done
@@ -111,8 +113,6 @@ fi
 # degraded status instead of misparsing the hidden flag. Registration itself
 # happens further down, after the capture-file helpers are defined.
 _TIRITH_RECEIPT_PROTOCOL=0
-# Discard inherited export attributes before creating the private shell capability.
-unset _TIRITH_RECEIPT_INSTANCE
 _TIRITH_RECEIPT_INSTANCE=""
 _TIRITH_RECEIPT_REGISTER_ERROR=""
 _TIRITH_RECEIPT_SHELL_PID="$$"
@@ -166,24 +166,24 @@ _tirith_escape_preview() {
 # a successful operation also retires the receipt inside the same call.
 _tirith_receipt_call() {
   builtin setopt localoptions noxtrace noallexport
-  local -h +x action="$1" token="$2" original_cwd="$3" expected="$4"
+  local -h +x action="$1" token="$2" original_cwd="$3" expected="${4-}"
   [[ $_TIRITH_V3_HELPERS_READY -eq 1 && -n "$token" && -n "$original_cwd" ]] \
     || return 1
   case "$action" in
     consume)
-      builtin printf '%s\n%s' "$token" "$expected" | command "$_TIRITH_ENV_BIN" \
+      builtin printf '%s\n%s' "$token" "$expected" | \
         _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
         _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
         _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
-        "$_TIRITH_BIN" __execution-receipt consume --cwd "$original_cwd" --channel zsh \
+        command "$_TIRITH_BIN" __execution-receipt consume --cwd "$original_cwd" --channel zsh \
         >/dev/null
       ;;
     discard|reconcile)
-      builtin printf '%s' "$token" | command "$_TIRITH_ENV_BIN" \
+      builtin printf '%s' "$token" | \
         _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
         _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
         _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
-        "$_TIRITH_BIN" __execution-receipt "$action" --cwd "$original_cwd" --channel zsh \
+        command "$_TIRITH_BIN" __execution-receipt "$action" --cwd "$original_cwd" --channel zsh \
         >/dev/null 2>&1
       ;;
     *) return 1 ;;
@@ -193,7 +193,7 @@ _tirith_receipt_call() {
 _tirith_unresolved_receipt_cleanup() {
   builtin setopt localoptions noxtrace noallexport
   local -h +x token="${_TIRITH_UNRESOLVED_RECEIPT:-}"
-  local original_cwd="${_TIRITH_UNRESOLVED_RECEIPT_CWD:-}"
+  local -h +x original_cwd="${_TIRITH_UNRESOLVED_RECEIPT_CWD:-}"
   [[ -n "$token" ]] || return 0
   if _tirith_receipt_call reconcile "$token" "$original_cwd" \
      || _tirith_receipt_call discard "$token" "$original_cwd"; then
@@ -212,34 +212,87 @@ _tirith_receipt_discard_or_retain() {
   fi
   if [[ -z "${_TIRITH_UNRESOLVED_RECEIPT:-}" ]]; then
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT="$token"
-    _TIRITH_UNRESOLVED_RECEIPT_CWD="$original_cwd"
+    builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT_CWD="$original_cwd"
   fi
   return 1
 }
 
+# Print one private pathname, or assign one or two caller-local destinations.
+# One umask subshell owns both mktemps. Zsh preserves NUL, so each response
+# has an exact boundary and the final marker preserves even trailing LFs.
 _tirith_v3_new_capture_file() {
+  builtin setopt localoptions casematch noksharrays
   [[ "$_TIRITH_MKTEMP_BIN" == /* && "$_TIRITH_RM_BIN" == /* ]] || return 1
-  local file
-  file="$(umask 077; command "$_TIRITH_MKTEMP_BIN")" || return 1
-  if [[ -z "$file" || ! -f "$file" || -L "$file" || ! -O "$file" ]]; then
-    [[ -n "$file" ]] && command "$_TIRITH_RM_BIN" -f -- "$file" 2>/dev/null
-    return 1
+  local -h +x base="${TMPDIR:-/tmp}" batch frame file suffix create_rc=0 wanted=1 i
+  [[ "$base" == /* && "$base" != *[$'\r\n']* && -d "$base" ]] || return 1
+  local -h +x prefix="${base%/}/tmp"
+  (( $# != 2 )) || wanted=2
+  batch="$(
+    builtin umask 077 || exit 1
+    for ((i=0; i<wanted; i++)); do
+      (( i == 0 )) || builtin printf '\000' || exit 1
+      command "$_TIRITH_MKTEMP_BIN" "${prefix}XXXXXXXX" 2>/dev/null || create_rc=$?
+      builtin printf . || exit 1
+      (( create_rc == 0 )) || exit "$create_rc"
+    done
+  )" || create_rc=$?
+  local -ha +x frames=("${(@0)batch}") captures=()
+  (( ${#frames[@]} == wanted )) || create_rc=1
+  for frame in "${frames[@]}"; do
+    file="${frame%.}"
+    file="${file%%$'\n'*}"
+    suffix="${file#"$prefix"}"
+    [[ "$file" == "$prefix"* && ${#suffix} -eq 8 && "$suffix" != *[^a-zA-Z0-9_]* ]] || continue
+    # Keep only names safe to unlink, including a rejected symlink itself.
+    if [[ -L "$file" ]]; then
+      create_rc=1
+    elif [[ ! -f "$file" || ! -O "$file" || -s "$file" ]]; then
+      continue
+    elif [[ "$frame" != "$file"$'\n.' || ! -r "$file" || ! -w "$file" ]]; then
+      create_rc=1
+    fi
+    captures+=("$file")
+  done
+  if [[ $create_rc -eq 0 && ${#captures[@]} -eq $wanted \
+        && ( $wanted -eq 1 || ! "${captures[1]}" -ef "${captures[2]}" ) ]]; then
+    if (( ! $# )); then
+      builtin print -r -- "${captures[1]}" && return 0
+    elif builtin printf -v "$1" '%s' "${captures[1]}" \
+         && { (( wanted == 1 )) || builtin printf -v "$2" '%s' "${captures[2]}"; }; then
+      return 0
+    fi
   fi
-  print -r -- "$file"
+  if (( ${#captures[@]} )); then
+    command "$_TIRITH_RM_BIN" -f -- "${captures[@]}" >/dev/null 2>&1
+  fi
+  return 1
 }
 
 _tirith_v3_remove_capture_files() {
   [[ "$_TIRITH_RM_BIN" == /* && "$#" -gt 0 ]] || return 1
-  command "$_TIRITH_RM_BIN" -f -- "$@"
+  command "$_TIRITH_RM_BIN" -f -- "$@" || return 1
+  local file
+  for file in "$@"; do
+    [[ ! -e "$file" && ! -L "$file" ]] || return 1
+  done
 }
 
 _tirith_v3_cleanup_registration_files() {
+  local -a captures=()
   local file
   for file in "$@"; do
-    [[ -n "$file" ]] || continue
-    _tirith_v3_remove_capture_files "$file" >/dev/null 2>&1 || :
+    [[ -z "$file" ]] || captures+=("$file")
   done
-  return 0
+  (( ! ${#captures} )) || _tirith_v3_remove_capture_files "${captures[@]}" >/dev/null 2>&1
+}
+
+# Match wc's two ASCII fields and one final LF at both registration and
+# submission. The marker preserves trailing LFs; a failed wc cannot add it.
+_tirith_v3_counts_match() {
+  builtin setopt localoptions extendedglob
+  local -h +x counts
+  counts="$(LC_ALL=C command "$_TIRITH_WC_BIN" -lc 2>/dev/null <"$1" && builtin printf .)" || return 1
+  [[ "$counts" == [$' \t']#"$2"[$' \t']##"$3"[$' \t']#$'\n.' ]]
 }
 
 # Protocol-v3 registration. The Rust side binds the receipt capability to its
@@ -257,34 +310,41 @@ _TIRITH_REGISTER_TRACE=0
 if [[ -o xtrace ]]; then builtin unsetopt xtrace; _TIRITH_REGISTER_TRACE=1; fi
 if [[ -o interactive ]] \
    && [[ $_TIRITH_V3_HELPERS_READY -eq 1 ]] \
-   && [[ "$(command "$_TIRITH_BIN" __execution-receipt capability --require-cwd 2>/dev/null)" == "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3" ]]; then
-  _tirith_register_out="$(_tirith_v3_new_capture_file)" || _tirith_register_out=""
-  _tirith_register_err="$(_tirith_v3_new_capture_file)" || _tirith_register_err=""
-  if [[ -n "$_tirith_register_out" && -n "$_tirith_register_err" ]]; then
+   && _tirith_probe="$(command "$_TIRITH_BIN" __execution-receipt capability --require-cwd 2>/dev/null && builtin printf .)" \
+   && builtin test "$_tirith_probe" = $'TIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n.'; then
+  _tirith_register_out=""
+  _tirith_register_err=""
+  if _tirith_v3_new_capture_file _tirith_register_out _tirith_register_err; then
     # Keep a rejected registration inside an explicit condition so a user's
     # ERR_EXIT setting cannot abort hook initialization before we record the
     # rejection and fall back honestly. The files already exist, so force the
     # redirects through a user's NOCLOBBER setting.
-    if command "$_TIRITH_BIN" __execution-receipt register \
+    # The binary may fail after writing the bearer. Require success and
+    # exactly one 64-byte lowercase hex line, never just a usable prefix.
+    if ! command "$_TIRITH_BIN" __execution-receipt register \
          --family zsh --shell-pid "$_TIRITH_RECEIPT_SHELL_PID" \
          >|"$_tirith_register_out" 2>|"$_tirith_register_err"; then
-      :
-    fi
-    _TIRITH_RECEIPT_INSTANCE="$(<"$_tirith_register_out")"
-    _TIRITH_RECEIPT_INSTANCE="${_TIRITH_RECEIPT_INSTANCE%%$'\n'*}"
-    if [[ ${#_TIRITH_RECEIPT_INSTANCE} -eq 64 && "$_TIRITH_RECEIPT_INSTANCE" != *[^0-9a-f]* ]]; then
+      IFS= builtin read -r _TIRITH_RECEIPT_REGISTER_ERROR <"$_tirith_register_err" || :
+      _TIRITH_RECEIPT_REGISTER_ERROR="${_TIRITH_RECEIPT_REGISTER_ERROR:0:512}"
+      [[ -n "$_TIRITH_RECEIPT_REGISTER_ERROR" ]] \
+        || _TIRITH_RECEIPT_REGISTER_ERROR="tirith: shell receipt registration failed without a diagnostic"
+    elif _tirith_v3_counts_match "$_tirith_register_out" 1 65 \
+         && IFS= builtin read -r _TIRITH_RECEIPT_INSTANCE <"$_tirith_register_out" \
+         && [[ ${#_TIRITH_RECEIPT_INSTANCE} -eq 64 && "$_TIRITH_RECEIPT_INSTANCE" != *[^0-9a-f]* ]]; then
       _TIRITH_RECEIPT_PROTOCOL=3
     else
       _TIRITH_RECEIPT_INSTANCE=""
-      _TIRITH_RECEIPT_REGISTER_ERROR="$(<"$_tirith_register_err")"
-      _TIRITH_RECEIPT_REGISTER_ERROR="${_TIRITH_RECEIPT_REGISTER_ERROR%%$'\n'*}"
+      _TIRITH_RECEIPT_REGISTER_ERROR="tirith: invalid protocol-v3 registration response"
     fi
-    _tirith_v3_cleanup_registration_files "$_tirith_register_out" "$_tirith_register_err"
-  else
-    _tirith_v3_cleanup_registration_files "$_tirith_register_out" "$_tirith_register_err"
+  fi
+  if ! _tirith_v3_cleanup_registration_files "$_tirith_register_out" "$_tirith_register_err"; then
+    _TIRITH_RECEIPT_PROTOCOL=0
+    _TIRITH_RECEIPT_INSTANCE=""
+    _TIRITH_RECEIPT_REGISTER_ERROR="tirith: shell receipt registration capture cleanup failed"
   fi
   unset _tirith_register_out _tirith_register_err
 fi
+unset _tirith_probe
 
 
 if [[ $_TIRITH_REGISTER_TRACE == 1 ]]; then
@@ -411,44 +471,50 @@ _tirith_accept_line() {
   local errfile=""
   local -h +x approval_path="" warn_ack_path="" receipt_token=""
   local -h +x check_stdout="" rc=1 output=""
+  local -ha +x check_args=(--approval-check --non-interactive --interactive --shell posix)
+  [[ $_TIRITH_RECEIPT_PROTOCOL -ne 3 ]] || check_args+=(--execution-receipt zsh)
+  check_args+=(-- "$buf")
   if [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 ]]; then
     local outfile="" receipt_cwd="$PWD"
-    if ! errfile="$(_tirith_v3_new_capture_file)" \
-       || ! outfile="$(_tirith_v3_new_capture_file)"; then
+    if ! _tirith_v3_new_capture_file errfile outfile; then
       [[ -n "$errfile" ]] && _tirith_v3_remove_capture_files "$errfile" >/dev/null 2>&1
       _tirith_output "tirith: secure execution-receipt capture unavailable; command blocked. tirith: recovery: open a separate terminal with zsh -f, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."
       BUFFER=""
       zle send-break
       return
     fi
+    rc=0
     if [[ "$buf" == "_tirith_verification_probe "* ]]; then
       local -h +x verification_capture="$(_tirith_verification_state)"
-    _TIRITH_VERIFICATION_CAPTURE=1 _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
-      _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
-      _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
-      _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
-      command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
-      --execution-receipt zsh -- "$buf" >"$outfile" 2>"$errfile" <<<"$verification_capture"
+      _TIRITH_VERIFICATION_CAPTURE=1 _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+        _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
+        _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
+        _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
+        command "$_TIRITH_BIN" check "${check_args[@]}" >"$outfile" 2>"$errfile" <<<"$verification_capture" || rc=$?
     else
-    _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
-      _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
-      _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
-      _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
-      command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
-      --execution-receipt zsh -- "$buf" >"$outfile" 2>"$errfile"
+      _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+        _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
+        _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
+        _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
+        command "$_TIRITH_BIN" check "${check_args[@]}" >"$outfile" 2>"$errfile" || rc=$?
     fi
-    rc=$?
-    output=$(<"$errfile")
+    if [[ ! -f "$errfile" || -L "$errfile" || ! -O "$errfile" ]] || ! output=$(<"$errfile"); then
+      rc=125
+    fi
 
     local -h +x receipt_prefix="TIRITH_EXECUTION_RECEIPT=" receipt_line="" candidate_token=""
-    local stdout_bytes stdout_lines expected_bytes first_line_status=1 frame_valid=0
-    stdout_bytes=$(LC_ALL=C command "$_TIRITH_WC_BIN" -c <"$outfile" 2>/dev/null)
-    stdout_bytes="${stdout_bytes//[[:space:]]/}"
-    stdout_lines=$(LC_ALL=C command "$_TIRITH_WC_BIN" -l <"$outfile" 2>/dev/null)
-    stdout_lines="${stdout_lines//[[:space:]]/}"
-    expected_bytes=$((${#receipt_prefix} + 65))
-    IFS= read -r receipt_line <"$outfile"
-    first_line_status=$?
+    local first_line_status=1 counts_valid=0
+    builtin setopt casematch
+    if [[ -f "$outfile" && ! -L "$outfile" && -O "$outfile" ]]; then
+      if [[ $rc -eq 1 ]]; then
+        _tirith_v3_counts_match "$outfile" 0 0 && [[ ! -s "$outfile" ]] && counts_valid=1
+      else
+        _tirith_v3_counts_match "$outfile" 1 90 && counts_valid=1
+      fi
+      if IFS= builtin read -r receipt_line <"$outfile"; then
+        first_line_status=0
+      fi
+    fi
     if [[ "$receipt_line" == "${receipt_prefix}"* ]]; then
       candidate_token="${receipt_line#${receipt_prefix}}"
       if [[ ${#candidate_token} -eq 64 && "$candidate_token" != *[^0-9a-f]* ]]; then
@@ -456,22 +522,17 @@ _tirith_accept_line() {
       fi
     fi
 
-    if { [[ $rc -eq 0 ]] || [[ $rc -eq 2 ]]; } \
-       && [[ $first_line_status -eq 0 ]] \
-       && [[ "$stdout_bytes" == "$expected_bytes" ]] \
-       && [[ "$stdout_lines" == "1" ]] \
-       && [[ -n "$receipt_token" ]] \
-       && [[ "$receipt_line" == "${receipt_prefix}${receipt_token}" ]]; then
-      frame_valid=1
-    fi
-
-    if [[ $frame_valid -eq 1 ]]; then
-      if ! _tirith_v3_remove_capture_files "$outfile" "$errfile"; then
-        _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1
-        _tirith_output "tirith: execution-receipt capture cleanup failed; command blocked"
-        zle redisplay
-        return
+    if ! _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1; then
+      if [[ -n "$receipt_token" ]]; then
+        _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1 || :
       fi
+      _tirith_output "tirith: execution-receipt capture cleanup failed; command blocked"
+      zle redisplay
+      return
+    fi
+    if [[ ( $rc -eq 0 || $rc -eq 2 ) && $counts_valid -eq 1 \
+          && $first_line_status -eq 0 && -n "$receipt_token" \
+          && "$receipt_line" == "${receipt_prefix}${receipt_token}" ]]; then
       if [[ "$BUFFER" != "$buf" ]]; then
         _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1
         _tirith_output "tirith: command changed before receipt commit; command not executed — press Enter for a fresh check"
@@ -506,8 +567,7 @@ _tirith_accept_line() {
       return
     fi
 
-    if [[ $rc -eq 1 && "$stdout_bytes" == "0" ]]; then
-      _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
+    if [[ $rc -eq 1 && $counts_valid -eq 1 ]]; then
       local -h +x v3_blocked_buf=$(_tirith_escape_preview "$buf")
       _tirith_output ""
       _tirith_output "command> $v3_blocked_buf"
@@ -519,9 +579,9 @@ _tirith_accept_line() {
 
     # Any other status/stdout pairing is a malformed v3 frame. If its first
     # line contains a syntactically valid token, retire it before blocking.
-    [[ -n "$receipt_token" ]] \
-      && _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1
-    _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
+    if [[ -n "$receipt_token" ]]; then
+      _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1 || :
+    fi
     local -h +x v3_malformed_buf=$(_tirith_escape_preview "$buf")
     _tirith_output ""
     _tirith_output "command> $v3_malformed_buf"
@@ -534,18 +594,23 @@ _tirith_accept_line() {
 
   # Legacy protocol-off behavior: stdout is the approval metadata path(s), and
   # the shell retains ownership of the historical prompt/fallback workflow.
-  if ! errfile="$(_tirith_v3_new_capture_file)"; then
+  if ! _tirith_v3_new_capture_file errfile; then
     _tirith_output "tirith: secure preflight capture unavailable; command blocked. tirith: recovery: open a separate terminal with zsh -f, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."
     BUFFER=""
     zle send-break
     return
   fi
+  rc=0
   check_stdout=$(_TIRITH_HOOK=1 _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
-    command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
-    -- "$buf" 2>"$errfile")
-  rc=$?
-  output=$(<"$errfile")
-  _tirith_v3_remove_capture_files "$errfile" >/dev/null 2>&1
+    command "$_TIRITH_BIN" check "${check_args[@]}" 2>"$errfile") || rc=$?
+  local read_failed=0
+  [[ -f "$errfile" && ! -L "$errfile" && -O "$errfile" ]] && output=$(<"$errfile") || read_failed=1
+  if ! _tirith_v3_remove_capture_files "$errfile" >/dev/null 2>&1 || (( read_failed )); then
+    _tirith_output "tirith: secure preflight capture cleanup failed; command blocked"
+    BUFFER=""
+    zle send-break
+    return
+  fi
 
   approval_path="$check_stdout"
   if [[ $rc -eq 3 ]]; then
@@ -667,7 +732,7 @@ _tirith_bracketed_paste() {
   if [[ -n "$pasted" ]]; then
     # Pipe pasted content to tirith paste, use temp file to prevent tty leakage
     local -h +x tmpfile="" output="" rc=1
-    if ! tmpfile="$(_tirith_v3_new_capture_file)"; then
+    if ! _tirith_v3_new_capture_file tmpfile; then
       BUFFER="$old_buffer"
       CURSOR=$old_cursor
       _tirith_output "tirith: secure paste capture unavailable; paste blocked for safety. tirith: recovery: open a separate terminal with zsh -f, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."
@@ -735,8 +800,8 @@ fi
 # surface tirith's live protection level in their prompt (see
 # docs/prompt-status.md). tirith prints NOTHING per-prompt — it only sets the
 # variable; wiring it into a prompt is opt-in. The zsh hook overrides the
-# accept-line widget, which can abort a blocked command, so its protection
-# level is always `blocks`; zsh has no runtime-degrade path. Interactive-only,
+# accept-line widget, which can abort a blocked command. Without strict
+# receipts the hook reports `degraded` at startup. Interactive-only,
 # so a non-interactive `source` (a script, `zsh -c`) sets no status var —
 # conformance invariant (g).
 #
@@ -751,10 +816,17 @@ if [[ -o interactive ]]; then
   else
     TIRITH_STATUS="degraded"
     _tirith_output "tirith: execution receipts unavailable; shell protection is running in legacy mode"
-    [[ -n "${_TIRITH_RECEIPT_REGISTER_ERROR:-}" ]] \
-      && _tirith_output "$_TIRITH_RECEIPT_REGISTER_ERROR"
+    if [[ -n "$_TIRITH_RECEIPT_REGISTER_ERROR" ]]; then
+      _tirith_output "$_TIRITH_RECEIPT_REGISTER_ERROR"
+      if builtin test "$_TIRITH_RECEIPT_REGISTER_ERROR" = "tirith: failed to register shell receipt hook: shell hook process already has a protocol-v3 registration"; then
+        _tirith_output "  Open a new terminal or start a child shell; exec and re-sourcing cannot restore receipts."
+      else
+        _tirith_output "  Fix the reported cause before retrying registration in a new shell."
+      fi
+    fi
   fi
 fi
+unset _TIRITH_RECEIPT_REGISTER_ERROR
 
 # Sample loaded definitions and native bindings in memory for explicit probes.
 # Include the sampler/helper bodies so redefinition invalidates the challenge.

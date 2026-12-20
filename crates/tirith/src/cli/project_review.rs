@@ -27,6 +27,9 @@ fn project_root(cwd: Option<&str>) -> Result<PathBuf, String> {
 
 fn present(report: &ProjectReview, scope: &Path) -> Result<Value, String> {
     let snapshot = EffectivePolicySnapshot::resolve(scope.to_str(), ResolutionMode::LocalOnly);
+    if snapshot.policy.effective_unavailable() {
+        return Err("effective policy is unavailable; project report withheld".into());
+    }
     let patterns = captured_policy_dlp_patterns_or(&snapshot.policy.dlp_custom_patterns);
     let compiled = tirith_core::redact::CompiledCustomPatterns::new_silent(&patterns);
     let mut value = report.projection(&patterns)?;
@@ -50,7 +53,11 @@ pub(crate) fn inspect_retained(
     let root = project_root(cwd)?;
     let _capture = PolicyDiagnosticCapture::start();
     let policy = EffectivePolicySnapshot::resolve(root.to_str(), ResolutionMode::LocalOnly);
-    let db = tirith_core::threatdb::ThreatDb::cached();
+    let db = if policy.policy.effective_unavailable() {
+        None
+    } else {
+        tirith_core::threatdb::ThreatDb::cached()
+    };
     let report = ProjectReview::capture(&root, paths, &policy.policy, db.as_deref())?;
     if anchor.is_some_and(|anchor| !report.shares_retained_root(anchor)) {
         return Err("The service project directory changed; reopen the dashboard.".into());
@@ -168,14 +175,66 @@ pub fn run(paths: Vec<String>, json_output: bool) -> i32 {
             }
         }
         Err(error) => {
-            eprintln!(
-                "tirith review: {}",
-                tirith_core::redact::redact_sanitize_redact(
-                    &error,
-                    &captured_policy_dlp_patterns_or(&[])
-                )
+            let error = tirith_core::redact::redact_sanitize_redact(
+                &error,
+                &captured_policy_dlp_patterns_or(&[]),
             );
+            if json_output {
+                super::write_json_stdout(
+                    &json!({
+                        "schema_version": 1, "kind": "project_review_error",
+                        "status": "refused", "message": error, "analysis_incomplete": true,
+                        "executed": false, "execution_permitted": false,
+                        "coverage": {
+                            "registry_network": "not_requested",
+                            "executed_hooks_mcp_or_project_tooling": false,
+                            "runtime_behavior": "unavailable"
+                        }
+                    }),
+                    "tirith review: cannot write project review error",
+                );
+            } else {
+                eprintln!("tirith review: {error}");
+            }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_current_policy_withholds_retained_observations() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.remove_env("SUDO_USER");
+        state.remove_env("SUDO_UID");
+        let root = state.roots().cwd.canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let policy_dir = root.join(".tirith");
+        std::fs::create_dir(&policy_dir).unwrap();
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"private-server":{"command":"private-command"}}}"#,
+        )
+        .unwrap();
+        let _capture = PolicyDiagnosticCapture::start();
+        let policy = EffectivePolicySnapshot::resolve(root.to_str(), ResolutionMode::LocalOnly);
+        let report =
+            ProjectReview::capture(&root, &[".mcp.json".into()], &policy.policy, None).unwrap();
+        assert_eq!(
+            present(&report, &root).unwrap()["files"][0]["servers"][0]["name"],
+            "private-server"
+        );
+
+        std::fs::write(
+            policy_dir.join("policy.yaml"),
+            "package_policy: {internal_package_names: [{ecosystem: npm}]}\n",
+        )
+        .unwrap();
+        let error = present(&report, &root).unwrap_err();
+        assert!(error.contains("effective policy is unavailable"), "{error}");
+        assert!(!error.contains("private-server"));
     }
 }

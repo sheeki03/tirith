@@ -2862,6 +2862,14 @@ pub fn run_gateway_with_options(
             .and_then(|p| p.to_str().map(String::from))
             .as_deref(),
     );
+    // The replacement policy has no profile. Treating that as an unset
+    // preference could launch an upstream without required containment.
+    if core_policy.effective_unavailable() {
+        eprintln!(
+            "tirith gateway: effective policy is unavailable; no upstream process was started"
+        );
+        return 1;
+    }
     let gateway_profile = core_policy.gateway_profile;
     if gateway_profile.is_some() {
         eprintln!("tirith gateway: secure profile active (hardened minimums enforced)");

@@ -182,7 +182,12 @@ fn run_fix(yes: bool) -> i32 {
         }
     }
 
-    if let Some(tdb) = gather_threat_db_info() {
+    // Resolve after any starter policy or setup changes. As in gather_info,
+    // checking freshness is local; only a confirmed download may go online.
+    let stale_hours = tirith_core::policy::Policy::discover_partial(None)
+        .threat_intel
+        .auto_update_hours;
+    if let Some(tdb) = gather_threat_db_info(stale_hours) {
         if !tdb.installed || tdb.stale || tdb.signature_valid == Some(false) || tdb.error.is_some()
         {
             let reason = if !tdb.installed {
@@ -1447,7 +1452,7 @@ struct DetectionGapInfo {
 /// verdict with `raw_rule_ids`, computes the multiset diff (raw minus effective)
 /// to find rules paranoia filtering suppressed; legacy records lacking
 /// `raw_rule_ids` are counted but skipped in the delta.
-fn check_detection_gaps() -> Option<DetectionGapInfo> {
+fn check_detection_gaps(current_paranoia: u8) -> Option<DetectionGapInfo> {
     let data_dir = tirith_core::policy::data_dir()?;
     let log_path = data_dir.join("log.jsonl");
     if !log_path.exists() {
@@ -1539,12 +1544,6 @@ fn check_detection_gaps() -> Option<DetectionGapInfo> {
     let mut hidden_top_rules: Vec<(String, usize)> = hidden_rule_counts.into_iter().collect();
     hidden_top_rules.sort_by_key(|r| std::cmp::Reverse(r.1));
     hidden_top_rules.truncate(5);
-
-    // discover_partial is local-only so doctor never triggers a network fetch.
-    let cwd = std::env::current_dir().ok();
-    let cwd_str = cwd.as_ref().and_then(|p| p.to_str());
-    let policy = tirith_core::policy::Policy::discover_partial(cwd_str);
-    let current_paranoia = policy.paranoia;
 
     Some(DetectionGapInfo {
         audit_history_truncated: read_result.truncated,
@@ -1831,9 +1830,12 @@ fn gather_info() -> DoctorInfo {
     let policy_root_env = std::env::var("TIRITH_POLICY_ROOT").ok();
 
     let shadow_binaries = super::find_shadow_binaries();
-    let detection_gaps = check_detection_gaps();
-    let threat_db = gather_threat_db_info();
-    let baseline = gather_baseline_info();
+    // All three readouts describe the same local policy. An installed threat
+    // database must not turn a diagnostic into a remote fetch and cache write.
+    let policy = tirith_core::policy::Policy::discover_partial(None);
+    let detection_gaps = check_detection_gaps(policy.paranoia);
+    let threat_db = gather_threat_db_info(policy.threat_intel.auto_update_hours);
+    let baseline = gather_baseline_info(policy.baseline_enabled);
 
     // Cached bash enter-mode delivery verdict (issue #111). Read-only here —
     // written by the self-test; this just surfaces it.
@@ -1926,8 +1928,7 @@ fn gather_info() -> DoctorInfo {
 
 /// M10 ch5 — read the anomaly-baseline status (store + `baseline_enabled`
 /// flag; no writes, no env mutation).
-fn gather_baseline_info() -> BaselineDoctorInfo {
-    let enabled = tirith_core::policy::Policy::discover_partial(None).baseline_enabled;
+fn gather_baseline_info(enabled: bool) -> BaselineDoctorInfo {
     let total = tirith_core::baseline::entry_count();
     BaselineDoctorInfo {
         enabled,
@@ -1936,7 +1937,7 @@ fn gather_baseline_info() -> BaselineDoctorInfo {
     }
 }
 
-fn gather_threat_db_info() -> Option<ThreatDbDoctorInfo> {
+fn gather_threat_db_info(stale_hours: u64) -> Option<ThreatDbDoctorInfo> {
     use tirith_core::threatdb::ThreatDb;
 
     let db_path = ThreatDb::default_path()?;
@@ -1968,8 +1969,6 @@ fn gather_threat_db_info() -> Option<ThreatDbDoctorInfo> {
                 + stats.typosquat_count
                 + stats.popular_count;
 
-            let policy = tirith_core::policy::Policy::discover(None);
-            let stale_hours = policy.threat_intel.auto_update_hours;
             let is_stale = if stale_hours == 0 {
                 false
             } else {

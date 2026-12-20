@@ -2,9 +2,11 @@
 //! chooses a shell and action; this module derives every path and payload.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tirith_core::policy_snapshot::{EffectivePolicySnapshot, ResolutionMode};
 use tirith_core::trusted_child::TrustedExecutable;
 
@@ -12,10 +14,11 @@ use super::change_plan::{
     Edit, MutationService, OperationKind, OperationStatus, PlanRequest, RequestedChange,
 };
 use super::shell_profile::{
-    has_executable_tirith_init, hook_blocks, shell_quote, without_blocks, BEGIN_MARKER as BEGIN,
-    END_MARKER as END,
+    has_executable_tirith_init, hook_blocks, powershell_activation, shell_quote, without_blocks,
+    PowerShellActivation, BEGIN_MARKER as BEGIN, END_MARKER as END,
 };
 use crate::cli::control::identity::BinaryIdentity;
+use crate::cli::init::powershell_path_literal;
 use crate::cli::shell_target::{self, ProfileTarget, ShellTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +33,10 @@ pub(crate) enum ShellKind {
 }
 
 impl ShellKind {
+    fn is_powershell(self) -> bool {
+        matches!(self, Self::Powershell | Self::Pwsh)
+    }
+
     pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
             "bash" => Ok(Self::Bash),
@@ -221,7 +228,70 @@ impl ShellPrecondition {
         })
     }
 
-    fn validate_selection(&self) -> Result<(), String> {
+    pub(super) fn is_powershell_install_for(&self, selected: &Self) -> bool {
+        self.shell.is_powershell()
+            && self.shell == selected.shell
+            && self.home == selected.home
+            && self.uid == selected.uid
+            && self.profiles == selected.profiles
+            && matches!(self.inputs.as_slice(), [image] if image.executable)
+    }
+
+    fn validate_personal_profiles(
+        &self,
+        current: &ShellTarget,
+        removal_authorized: impl FnOnce(&ProfileTarget) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        if !self.shell.is_powershell() {
+            return Ok(());
+        }
+        const REFUSE: &str = "refusing to edit a PowerShell profile in a repository without proof of the original personal installation and exact removal";
+        let [expected] = self.profiles.as_slice() else {
+            return Err("cannot verify personal PowerShell profile scope".into());
+        };
+        let mut repository = false;
+        for dir in expected.path.ancestors().skip(1) {
+            match std::fs::symlink_metadata(dir.join(".git")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("cannot verify personal PowerShell profile scope".into()),
+                Ok(meta) => {
+                    // Never extend cleanup authority to a checkout enclosing
+                    // HOME, a redirected arbitrary root or a linked .git.
+                    if !(meta.is_dir() || meta.is_file())
+                        || expected.scope != self.home
+                        || !dir.starts_with(&self.home)
+                    {
+                        return Err(REFUSE.into());
+                    }
+                    repository = true;
+                }
+            }
+        }
+        if repository {
+            let [profile] = current.profiles.as_slice() else {
+                return Err(REFUSE.into());
+            };
+            // A checkout cannot supply its own proof by redirecting the
+            // operation store into version-controlled content.
+            let operations = tirith_core::policy::state_dir()
+                .ok_or(REFUSE)?
+                .join("operations")
+                .canonicalize()
+                .map_err(|_| REFUSE)?;
+            for dir in operations.ancestors() {
+                match std::fs::symlink_metadata(dir.join(".git")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(REFUSE.into()),
+                }
+            }
+            if !expected.matches(profile) || !removal_authorized(profile)? {
+                return Err(REFUSE.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_selection(&self, enrollment: &OnceLock<String>) -> Result<(), String> {
         let current = shell_target::resolve_for_shell(self.shell.name())?;
         shell_target::require_personal_writer(&current)?;
         if current.operator_home != self.home
@@ -235,11 +305,29 @@ impl ShellPrecondition {
         {
             return Err("shell profile selection or operator changed; refresh the plan".into());
         }
-        Ok(())
+        self.validate_personal_profiles(&current, |profile| {
+            // Installing, repairing and even approving an already-present
+            // activation always require a non-repository destination.
+            if !self.inputs.is_empty() {
+                return Ok(false);
+            }
+            let Some(text) =
+                super::fs_helpers::read_to_string_scoped(&profile.path, &profile.scope)?
+            else {
+                return Ok(true); // nothing to remove
+            };
+            match hook_blocks(&text)?.as_slice() {
+                [] => Ok(true),
+                [_] => MutationService::current()?
+                    .owns_powershell_install(self, profile, &text, enrollment),
+                _ => Ok(false),
+            }
+        })
     }
 
     pub(crate) fn retain(&self) -> Result<RetainedShellInputs, String> {
-        self.validate_selection()?;
+        let enrollment = OnceLock::new();
+        self.validate_selection(&enrollment)?;
         let mut inputs = Vec::with_capacity(self.inputs.len());
         for expected in &self.inputs {
             let held = HeldShellInput::capture(&expected.invocation, expected.executable)?;
@@ -253,12 +341,16 @@ impl ShellPrecondition {
         let retained = RetainedShellInputs {
             expected: self.clone(),
             inputs,
+            enrollment,
         };
         retained.revalidate()?;
         Ok(retained)
     }
 
-    pub(crate) fn validate_undo(&self) -> Result<(), String> {
+    pub(super) fn validate_undo(
+        &self,
+        removal_authorized: impl FnOnce(&ProfileTarget) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let current = shell_target::resolve_for_shell(self.shell.name())?;
         shell_target::require_personal_writer(&current)?;
         if current.operator_home != self.home || current.operator_uid != self.uid {
@@ -267,6 +359,28 @@ impl ShellPrecondition {
         // Compensation restores captured bytes in the original held scopes.
         // An executable upgrade or newly selected startup file does not grant
         // authority over other paths; each old owned postimage is still checked.
+        self.validate_personal_profiles(&current, removal_authorized)?;
+        if self.shell.is_powershell() && !self.inputs.is_empty() {
+            // A rebased undo must not remove a block now quoted as user data.
+            // Do not require the old executable to still exist for compensation.
+            self.validate_powershell_profiles(None)?;
+        }
+        Ok(())
+    }
+
+    fn validate_powershell_profiles(&self, executable: Option<&str>) -> Result<(), String> {
+        for profile in &self.profiles {
+            let Some(text) =
+                super::fs_helpers::read_to_string_scoped(&profile.path, &profile.scope)?
+            else {
+                continue;
+            };
+            let blocks = hook_blocks(&text)?;
+            let activation = powershell_activation(&text, &blocks, executable)?;
+            if executable.is_some() && activation != PowerShellActivation::Absent {
+                return Err("manual PowerShell activation appeared; refresh the plan".into());
+            }
+        }
         Ok(())
     }
 }
@@ -276,6 +390,9 @@ impl ShellPrecondition {
 pub(crate) struct RetainedShellInputs {
     expected: ShellPrecondition,
     inputs: Vec<HeldShellInput>,
+    // Only the lookup key is cached. Every authorization reads the private
+    // record again and checks scope, operator and exact installed bytes.
+    enrollment: OnceLock<String>,
 }
 
 impl RetainedShellInputs {
@@ -283,11 +400,16 @@ impl RetainedShellInputs {
         Ok(Self {
             expected: ShellPrecondition::capture(target)?,
             inputs: Vec::new(),
+            enrollment: OnceLock::new(),
         })
     }
 
     fn capture_input(&mut self, path: &Path, executable: bool) -> Result<(), String> {
-        let input = HeldShellInput::capture(path, executable)?;
+        let input = if executable && self.expected.shell.is_powershell() {
+            powershell_image(path)?
+        } else {
+            HeldShellInput::capture(path, executable)?
+        };
         self.expected.inputs.push(input.expected.clone());
         self.inputs.push(input);
         Ok(())
@@ -297,11 +419,20 @@ impl RetainedShellInputs {
         if expected != &self.expected {
             return Err("retained shell inputs do not belong to this immutable operation".into());
         }
-        self.revalidate()
+        self.revalidate()?;
+        // A ShellHook edit can rebase over unrelated user edits. A newly
+        // added manual source is *not* unrelated. Check again under the
+        // publication authorization, including after journal replay. Removal
+        // has no executable input and must leave manual commands alone.
+        if expected.shell.is_powershell() && !expected.inputs.is_empty() {
+            let executable = powershell_path_literal(&expected.inputs[0].invocation)?;
+            expected.validate_powershell_profiles(Some(&executable))?;
+        }
+        Ok(())
     }
 
     fn revalidate(&self) -> Result<(), String> {
-        self.expected.validate_selection()?;
+        self.expected.validate_selection(&self.enrollment)?;
         for input in &self.inputs {
             input.revalidate()?;
         }
@@ -408,7 +539,9 @@ impl PreparedShell {
                 let binary =
                     binary.ok_or("shell setup requires the validated running executable")?;
                 prepared.retained.capture_input(Path::new(binary), true)?;
-                let line = if *shell == ShellKind::Nushell {
+                let line = if shell.is_powershell() {
+                    powershell_init_line(*shell, &prepared.retained.expected.inputs[0])?
+                } else if *shell == ShellKind::Nushell {
                     prepared.prepare_nushell_source()?
                 } else {
                     init_line(*shell, binary)
@@ -426,17 +559,20 @@ impl PreparedShell {
             let before = super::fs_helpers::read_to_string_scoped(&profile.path, &profile.scope)?;
             prepared.prepare_profile(profile, before, desired.as_deref())?;
         }
-        if !prepared.profiles.is_empty()
-            && prepared
-                .profiles
-                .iter()
-                .all(|profile| profile.ownership == "manual")
-        {
+        if prepared.manual_only() {
             prepared.steps.clear();
             prepared.changed = false;
         }
         prepared.retained.revalidate()?;
         Ok(prepared)
+    }
+
+    pub(super) fn manual_only(&self) -> bool {
+        !self.profiles.is_empty()
+            && self
+                .profiles
+                .iter()
+                .all(|profile| profile.ownership == "manual")
     }
 
     fn prepare_profile(
@@ -446,8 +582,52 @@ impl PreparedShell {
         desired: Option<&str>,
     ) -> Result<(), String> {
         let original = before.as_deref().unwrap_or_default();
-        let blocks = hook_blocks(original)?;
-        let manual = blocks.is_empty() && has_executable_tirith_init(original);
+        let mut blocks = hook_blocks(original)?;
+        let shell = self.intent.change.shell();
+        let manual = if shell.is_powershell() {
+            let executable = self
+                .retained
+                .expected
+                .inputs
+                .first()
+                .map(|image| powershell_path_literal(&image.invocation))
+                .transpose()?;
+            let activation = powershell_activation(original, &blocks, executable.as_deref())?;
+            let present = activation != PowerShellActivation::Absent;
+            if let Some(executable) = executable.as_deref().filter(|_| present) {
+                if !blocks.is_empty() || !activation.matches(executable, shell.name()) {
+                    return Err("manual PowerShell activation is ambiguous, uses another executable or shell, or coexists with a managed block. No profile changes made. Review and remove old manual init commands before running setup again, even with --force".into());
+                }
+            }
+            present && blocks.is_empty()
+        } else {
+            blocks.is_empty() && has_executable_tirith_init(original)
+        };
+        // A marker alone cannot distinguish our separator from the last LF
+        // of a later personal edit. Bind it to the exact unterminated prefix
+        // and never renew that claim over new personal bytes during repair.
+        let new_pin;
+        let lf_pin = if !shell.is_powershell() || manual {
+            None
+        } else if let Some(&(start, end)) = blocks.first() {
+            original[start..end]
+                .lines()
+                .nth(1)
+                .and_then(|line| line.strip_prefix(OWNED_LF))
+                .filter(|pin| pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        } else if desired.is_some() && !original.is_empty() && !original.ends_with('\n') {
+            new_pin = format!("{:x}", Sha256::digest(original.as_bytes()));
+            Some(new_pin.as_str())
+        } else {
+            None
+        };
+        let marked;
+        let desired = if let (Some(block), Some(pin)) = (desired, lf_pin) {
+            marked = block.replacen('\n', &format!("\n{OWNED_LF}{pin}\n"), 1);
+            Some(marked.as_str())
+        } else {
+            desired
+        };
         let action;
         let edit;
         match &self.intent.change {
@@ -471,11 +651,16 @@ impl PreparedShell {
                     self.changed = true;
                     edit = Some(
                         if blocks.len() <= 1
+                            && lf_pin.is_none()
                             && blocks.iter().all(|&(start, end)| {
                                 original[start..end].lines().next() == Some(BEGIN)
                             })
                         {
                             PreparedEdit::Hook(Some(desired.into()))
+                        } else if shell.is_powershell() && !blocks.is_empty() {
+                            let mut output = without_blocks(original, &blocks);
+                            output.insert_str(blocks[0].0, desired);
+                            PreparedEdit::Whole(output)
                         } else {
                             // Duplicate/future-version blocks have ambiguous relative
                             // placement. Bind the whole original for conservative
@@ -501,15 +686,26 @@ impl PreparedShell {
                 } else {
                     action = "remove";
                     self.changed = true;
-                    edit = Some(
-                        if blocks.len() == 1
-                            && original[blocks[0].0..blocks[0].1].lines().next() == Some(BEGIN)
-                        {
-                            PreparedEdit::Hook(None)
-                        } else {
-                            PreparedEdit::Whole(without_blocks(original, &blocks))
-                        },
-                    );
+                    edit = Some(if shell.is_powershell() {
+                        if let (Some(pin), [(start, end)]) = (lf_pin, blocks.as_mut_slice()) {
+                            if *end == original.len()
+                                && original[..*start].strip_suffix('\n').is_some_and(|prefix| {
+                                    !prefix.is_empty()
+                                        && !prefix.ends_with('\n')
+                                        && format!("{:x}", Sha256::digest(prefix.as_bytes())) == pin
+                                })
+                            {
+                                *start -= 1;
+                            }
+                        }
+                        PreparedEdit::Whole(without_blocks(original, &blocks))
+                    } else if blocks.len() == 1
+                        && original[blocks[0].0..blocks[0].1].lines().next() == Some(BEGIN)
+                    {
+                        PreparedEdit::Hook(None)
+                    } else {
+                        PreparedEdit::Whole(without_blocks(original, &blocks))
+                    });
                 }
             }
         }
@@ -653,14 +849,147 @@ fn path_text(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| "shell activation path is not valid UTF-8".into())
 }
 
+const OWNED_LF: &str = "# tirith-hook: added preceding LF; prefix-sha256=";
+
+/// A Scoop shim is not the running image. Derive the stable junction from
+/// the installation itself, never from a shim, an environment root or PATH.
+/// A stale version may not take ownership after `current` moves or vanishes.
+fn powershell_image(binary: &Path) -> Result<HeldShellInput, String> {
+    fn scoop_root(path: &Path) -> Option<&Path> {
+        let root = path.parent()?.parent()?;
+        let file = path.file_name()?.to_str()?;
+        let app = root.file_name()?.to_str()?;
+        let apps = root.parent()?.file_name()?.to_str()?;
+        (file.eq_ignore_ascii_case("tirith.exe")
+            && app.eq_ignore_ascii_case("tirith")
+            && apps.eq_ignore_ascii_case("apps"))
+        .then_some(root)
+    }
+
+    let canonical = binary
+        .canonicalize()
+        .map_err(|_| "PowerShell activation executable is unavailable")?;
+    let root = scoop_root(binary).or_else(|| scoop_root(&canonical));
+    let current;
+    let invocation: &Path = if let Some(root) = root {
+        if canonical.parent().and_then(Path::parent) != root.canonicalize().ok().as_deref() {
+            return Err("Scoop current points outside this Tirith installation".into());
+        }
+        current = root.join("current").join("tirith.exe");
+        &current
+    } else {
+        binary
+    };
+    let image = HeldShellInput::capture(invocation, true)?;
+    if image.expected.canonical != canonical {
+        return Err("PowerShell activation selection changed; run setup from the verified current installation".into());
+    }
+    Ok(image)
+}
+
+/// Process.Start reopens a pathname, not the handle we hashed. Instead, pin
+/// the complete bundled hook in the reviewed profile. The stable name is a
+/// selection check only; the hook receives the physical executable. Base64
+/// keeps UTF-8 hook data out of the profile's grammar and PS 5.1 code page.
+fn powershell_init_line(shell: ShellKind, image: &PinnedFile) -> Result<String, String> {
+    use base64::Engine as _;
+
+    let invocation = powershell_path_literal(&image.invocation)?;
+    let physical = powershell_path_literal(&image.canonical)?;
+    let digest = &image.digest;
+    let name = shell.name();
+    let handoff = crate::cli::init::integration_handoff(name, env!("CARGO_PKG_VERSION"));
+    let cleanup = crate::cli::init::integration_handoff_cleanup(name);
+    let hook = crate::assets::POWERSHELL_HOOK.as_bytes();
+    let hook_digest = Sha256::digest(hook);
+    let payload = base64::engine::general_purpose::STANDARD.encode(hook);
+    Ok(format!(
+        r#"& {{
+    $physical = {physical}
+    $invocation = {invocation}
+    $file = $hash = $null
+    try {{
+        # Resolve each link, including a junction in a parent directory.
+        # Resolve-Path alone preserves junctions; PS 5.1 lacks ResolveLinkTarget.
+        $resolve = {{
+            param([string]$path, [int]$links)
+            $sep = [IO.Path]::DirectorySeparatorChar
+            for ($hop = 0; $hop -le $links; $hop++) {{
+                $path = $path.Replace([IO.Path]::AltDirectorySeparatorChar, $sep)
+                $dir = [IO.Path]::GetPathRoot($path)
+                if (-not $dir -or ($sep -eq '\' -and $dir -notmatch '^[a-z]:\\$')) {{ throw 'Invalid root' }}
+                $parts = $path.Substring($dir.Length).Split($sep)
+                for ($i = 0; $i -lt $parts.Length; $i++) {{
+                    $part = $parts[$i]
+                    if (-not $part -or $part -ceq '.') {{ continue }}
+                    if ($part -ceq '..') {{
+                        $dir = [IO.Path]::GetDirectoryName($dir)
+                        if (-not $dir) {{ throw 'Invalid parent' }}
+                        continue
+                    }}
+                    $next = [IO.Path]::Combine($dir, $part)
+                    if ([IO.File]::GetAttributes($next) -band [IO.FileAttributes]::ReparsePoint) {{
+                        if ($hop -eq $links) {{ throw 'Unexpected link' }}
+                        $target = @((Microsoft.PowerShell.Management\Get-Item -LiteralPath $next -Force -ErrorAction Stop).Target)
+                        if ($target.Count -ne 1 -or [string]::IsNullOrWhiteSpace($target[0])) {{ throw 'Unknown link' }}
+                        $tail = [string]::Join([string]$sep, $parts, $i + 1, $parts.Length - $i - 1)
+                        $path = [IO.Path]::Combine($dir, $target[0], $tail)
+                        break
+                    }}
+                    $dir = $next
+                }}
+                if ($i -eq $parts.Length) {{ return $dir }}
+            }}
+        }}
+        if (-not [string]::Equals((& $resolve $physical 0), $physical, [StringComparison]::Ordinal)) {{
+            throw 'Tirith executable moved'
+        }}
+        $before = [IO.FileInfo]::new($physical)
+        if ($before.Length -gt 512MB) {{ throw 'Tirith executable too large' }}
+        $file = [IO.File]::OpenRead($physical)
+        $hash = [Security.Cryptography.SHA256]::Create()
+        if ($file.Length -ne $before.Length -or [BitConverter]::ToString($hash.ComputeHash($file)).Replace('-', '') -ne '{digest}') {{
+            throw 'Tirith executable changed'
+        }}
+        $bytes = [Convert]::FromBase64String('{payload}')
+        if ([BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '') -ne '{hook_digest:x}') {{
+            throw 'Tirith hook changed'
+        }}
+        $hook = [scriptblock]::Create([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
+        $selected = & $resolve $invocation 40
+        $app = $ExecutionContext.InvokeCommand.GetCommand($physical, [System.Management.Automation.CommandTypes]::Application)
+        $now = [IO.FileInfo]::new($physical)
+        if (-not [string]::Equals($selected, $physical, [StringComparison]::Ordinal) -or
+            $null -eq $app -or -not [string]::Equals($app.Path, $physical, [StringComparison]::Ordinal) -or
+            $now.Length -ne $before.Length -or $now.LastWriteTimeUtc -ne $before.LastWriteTimeUtc -or
+            $now.CreationTimeUtc -ne $before.CreationTimeUtc) {{
+            throw 'Tirith selection changed'
+        }}
+        {handoff}
+        try {{
+            . $hook -TirithExecutable $physical
+        }} finally {{ {cleanup} }}
+    }} catch {{
+        if (-not $ExecutionContext.SessionState.PSVariable.GetValue('global:_TIRITH_PS_LOADED')) {{
+            $global:_TIRITH_PS_LOADED = $false
+            $global:TIRITH_STATUS = 'off'
+            $env:TIRITH_INTEGRATION_VERSION = $null
+            $env:TIRITH_INTEGRATION_SHELL = $null
+        }}
+        [Console]::Error.WriteLine('tirith: activation refused. Verify the installation, then run setup shell --shell {name} --force using its absolute executable.')
+    }} finally {{
+        if ($hash) {{ $hash.Dispose() }}
+        if ($file) {{ $file.Dispose() }}
+    }}
+}}"#
+    ))
+}
+
 fn init_line(shell: ShellKind, binary: &str) -> String {
     let name = shell.name();
     let executable = shell_quote(binary, name);
     match shell {
         ShellKind::Fish => format!("{executable} init --shell fish | source"),
-        ShellKind::Powershell | ShellKind::Pwsh => {
-            format!("Invoke-Expression (& {executable} init --shell {name})")
-        }
         _ => format!("eval \"$({executable} init --shell {name})\""),
     }
 }
@@ -700,8 +1029,9 @@ pub(crate) fn run_cli(shell: Option<&str>, remove: bool, force: bool, dry_run: b
             return super::shell_profile::remove_shell_hook(shell.name(), dry_run);
         }
         let prepared = PreparedShell::capture(ShellChange::Install { shell, force }, None)?;
+        let manual = prepared.manual_only();
         super::shell_profile::apply_prepared_shell(prepared, dry_run)?;
-        if !dry_run {
+        if !dry_run && !manual {
             eprintln!("tirith: open a fresh {} session to activate the configuration; current interception remains unverified", shell.name());
         }
         Ok(())
@@ -809,6 +1139,18 @@ pub(crate) fn inspect(shell: ShellKind, cwd: Option<&str>) -> Result<Value, Stri
             let state = match result {
                 Ok(Some(text)) => match hook_blocks(&text) {
                     Err(_) => "malformed-managed-markers",
+                    Ok(blocks) if shell.is_powershell() => {
+                        match powershell_activation(&text, &blocks, None) {
+                            Ok(PowerShellActivation::Absent) if blocks.is_empty() => "absent",
+                            Ok(PowerShellActivation::Absent) if blocks.len() == 1 => {
+                                "managed-block-present-unverified"
+                            }
+                            Ok(PowerShellActivation::Manual(_)) if blocks.is_empty() => {
+                                "manual-activation-present-unverified"
+                            }
+                            _ => "ambiguous-activation",
+                        }
+                    }
                     Ok(blocks) if !blocks.is_empty() => "managed-block-present-unverified",
                     Ok(_) if has_executable_tirith_init(&text) => {
                         "manual-activation-present-unverified"
@@ -934,6 +1276,687 @@ mod tests {
                 manual
             );
         });
+    }
+
+    // These are identity inputs, never launched. Identical bytes in two
+    // version directories still represent different reviewed selections.
+    fn fixture_executable(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn powershell_scoop_current_retarget_and_cleanup_invalidate_retained_activation() {
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let app = state.roots().home.join("Scoop Root/apps/tirith");
+        let current = app.join("current");
+        let invocation = current.join("tirith.exe");
+        let versions = ["0.4.2", "0.5.0"];
+        for version in versions {
+            fixture_executable(&app.join(version).join("tirith.exe"), b"inert image");
+        }
+
+        let mut previous: Option<HeldShellInput> = None;
+        for version in [versions[0], versions[1], versions[0]] {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(app.join(version), &current).unwrap();
+            #[cfg(windows)]
+            {
+                // A directory junction, not a privileged Windows symlink.
+                // Only fixed relative names reach cmd; the fixture is its cwd.
+                let cmd =
+                    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+                let result = state
+                    .apply_to_command(&mut std::process::Command::new(cmd))
+                    .current_dir(&app)
+                    .args(["/d", "/c", "mklink", "/J", "current", version])
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+            }
+            if let Some(held) = previous {
+                assert!(held.revalidate().is_err(), "stale selection on {version}");
+            }
+            let selected = app.join(version).join("tirith.exe");
+            let held = powershell_image(&selected).unwrap();
+            assert_eq!(held.expected.invocation, invocation);
+            assert_eq!(held.expected.canonical, selected.canonicalize().unwrap());
+            let stale = versions.into_iter().find(|v| *v != version).unwrap();
+            assert!(powershell_image(&app.join(stale).join("tirith.exe")).is_err());
+            held.revalidate().unwrap();
+            previous = Some(held);
+            #[cfg(unix)]
+            std::fs::remove_file(&current).unwrap();
+            #[cfg(windows)]
+            std::fs::remove_dir(&current).unwrap();
+        }
+        assert!(previous.unwrap().revalidate().is_err());
+        assert!(HeldShellInput::capture(&invocation, true).is_err());
+        assert!(powershell_image(&app.join(versions[0]).join("tirith.exe")).is_err());
+    }
+
+    // Windows resolves Documents through the Known Folder API, even with
+    // HOME redirected. Only drive actual profile transactions under Unix XDG.
+    #[cfg(unix)]
+    mod powershell {
+        use super::super::super::change_plan::JobState;
+        use super::*;
+        use std::fs;
+        use tirith_test_support::GlobalStateGuard;
+
+        fn fixture() -> (GlobalStateGuard, PathBuf, PathBuf) {
+            let mut state = GlobalStateGuard::new().unwrap();
+            state.remove_env("SUDO_UID");
+            state.remove_env("ZDOTDIR");
+            state.set_env("TIRITH_OFFLINE", "1");
+            let binary = state.roots().home.join("O'Brien $Tools/tirith.exe");
+            fixture_executable(&binary, b"image A");
+            let profile = state
+                .roots()
+                .xdg_config
+                .join("powershell/Microsoft.PowerShell_profile.ps1");
+            fs::create_dir_all(profile.parent().unwrap()).unwrap();
+            (state, binary, profile)
+        }
+
+        fn capture(binary: &Path, force: bool) -> Result<PreparedShell, String> {
+            PreparedShell::capture_with_binary(
+                ShellChange::Install {
+                    shell: ShellKind::Pwsh,
+                    force,
+                },
+                None,
+                binary.to_str(),
+            )
+        }
+
+        fn plan(binary: &Path) -> (String, EffectivePolicySnapshot) {
+            let prepared = capture(binary, false).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            assert!(!prepared.plan(&id).unwrap().unwrap().no_op);
+            (id, prepared.snapshot)
+        }
+
+        #[test]
+        fn exact_manual_activation_is_unverified_and_wrong_host_is_refused() {
+            let (_state, binary, profile) = fixture();
+            let executable = powershell_path_literal(&binary).unwrap();
+            let manual = format!(
+                "# personal\r\nInvoke-Expression (& {executable} init --shell pwsh | Out-String)\r\n"
+            );
+            fs::write(&profile, &manual).unwrap();
+            let prepared = capture(&binary, true).unwrap();
+            assert!(prepared.manual_only());
+            assert!(!prepared.changed);
+            assert_eq!(prepared.projection()["verified_blocking"], false);
+            assert_eq!(fs::read_to_string(&profile).unwrap(), manual);
+            let wrong = manual.replace("--shell pwsh", "--shell powershell");
+            fs::write(&profile, &wrong).unwrap();
+            assert!(capture(&binary, true).is_err());
+            assert_eq!(fs::read_to_string(&profile).unwrap(), wrong);
+        }
+
+        #[test]
+        fn manual_path_mismatch_and_multiple_sources_refuse_without_changes() {
+            let (_state, binary, profile) = fixture();
+            for manual in [
+                "Invoke-Expression (& tirith init)",
+                "iex (& '/opt/other/tirith' init --shell pwsh | Out-String)",
+                "& $launcher init --shell pwsh | Out-String | iex",
+                r#"$launcher = 'C:\Tools\tirith.exe'; iex "$(& $launcher init --shell pwsh | Out-String)""#,
+                "iex (& tirith init); iex (& tirith init)",
+                ". '/opt/old/powershell-hook.ps1'",
+            ] {
+                let text = format!("\u{feff}# keep\r\n{manual}\r\n# end");
+                fs::write(&profile, &text).unwrap();
+                for force in [false, true] {
+                    let Err(error) = capture(&binary, force) else {
+                        panic!("accepted manual command: {manual}");
+                    };
+                    assert!(error.contains("manual"), "{error}");
+                    assert_eq!(fs::read_to_string(&profile).unwrap(), text);
+                }
+            }
+        }
+
+        #[test]
+        fn quoted_or_nested_markers_refuse_repair_and_removal_without_changing_bytes() {
+            let (_state, binary, profile) = fixture();
+            let sample = format!("{BEGIN}\n# personal sample\n{END}\n");
+            let real = format!("{BEGIN}\n& 'C:\\Old\\tirith.exe' init --shell pwsh\n{END}\n");
+            for prefix in [
+                format!("$sample = @'\nit's text\n{sample}it's text\n'@\n"),
+                format!("$sample = @\"\n\"example\n{sample}\"example\n\"@\n"),
+                format!("$sample = \"escaped `\" quote\n{sample}end\"\n"),
+                format!("$sample = “personal example\n{sample}end”\n"),
+                format!("<# outer <# inner #>\n{sample}#>\n"),
+                format!("function Example {{\n{sample}}}\n"),
+                format!("Write-Output `\n{sample}"),
+                format!("{BEGIN}\n$sample = @'\n{END}\n'@\n"),
+            ] {
+                let text = format!("\u{feff}{prefix}{real}").replace('\n', "\r\n");
+                fs::write(&profile, &text).unwrap();
+                let report = inspect(ShellKind::Pwsh, None).unwrap();
+                assert_eq!(report["profiles"][0]["state"], "ambiguous-activation");
+                let repair = capture(&binary, true).and_then(|prepared| {
+                    super::super::super::shell_profile::apply_prepared_shell(prepared, false)
+                });
+                assert!(repair.unwrap_err().contains("PowerShell"));
+                assert_eq!(fs::read_to_string(&profile).unwrap(), text);
+                assert!(
+                    super::super::super::shell_profile::remove_shell_hook("pwsh", false)
+                        .unwrap_err()
+                        .contains("PowerShell")
+                );
+                assert_eq!(fs::read_to_string(&profile).unwrap(), text);
+            }
+        }
+
+        #[test]
+        fn undo_refuses_a_managed_block_moved_into_personal_example_text() {
+            let (_state, binary, profile) = fixture();
+            let (id, snapshot) = plan(&binary);
+            let service = MutationService::current().unwrap();
+            assert_eq!(
+                service.apply(&id, &snapshot).unwrap().state,
+                JobState::Completed
+            );
+            let block = fs::read_to_string(&profile).unwrap();
+            let text = format!("$example = @'\nit's text\n{block}it's text\n'@\n");
+            fs::write(&profile, &text).unwrap();
+            let error = service.undo(&id, &snapshot.refresh_runtime()).unwrap_err();
+            assert!(error.contains("PowerShell"), "{error}");
+            assert_eq!(fs::read_to_string(&profile).unwrap(), text);
+        }
+
+        #[test]
+        fn variable_dot_source_conflicts_at_capture_and_publication() {
+            let (_state, binary, profile) = fixture();
+            let (id, snapshot) = plan(&binary);
+            let manual = "$hook = 'my scripts/load.ps1'\r\n. $hook -TirithExecutable $exe\r\n";
+            fs::write(&profile, manual).unwrap();
+            for force in [false, true] {
+                assert!(capture(&binary, force).is_err());
+            }
+            let result = MutationService::current()
+                .unwrap()
+                .apply(&id, &snapshot)
+                .unwrap();
+            assert_eq!(result.state, JobState::RefreshRequired);
+            assert_eq!(fs::read_to_string(&profile).unwrap(), manual);
+        }
+
+        #[test]
+        fn computed_launchers_use_the_next_argument_not_the_rest_of_the_line() {
+            let (_state, binary, profile) = fixture();
+            for manual in [
+                "& (Join-Path $HOME 'bin/tirith') 'init' --shell pwsh | Out-String | Invoke-Expression",
+                "& (Join-Path (Get-Location) 'bin/tirith') `\r\n '--quiet' `\r\n \"init\" --shell pwsh | iex",
+                "& (\n Join-Path $HOME 'bin/tirith'\n) <# argument #> init --shell pwsh | iex",
+            ] {
+                fs::write(&profile, manual).unwrap();
+                let report = inspect(ShellKind::Pwsh, None).unwrap();
+                assert_eq!(
+                    report["profiles"][0]["state"],
+                    "manual-activation-present-unverified"
+                );
+                assert!(capture(&binary, true).is_err());
+                assert_eq!(fs::read_to_string(&profile).unwrap(), manual);
+            }
+            let theme = "& (Join-Path $HOME 'theme.ps1') # initialize theme\n";
+            fs::write(&profile, theme).unwrap();
+            let report = inspect(ShellKind::Pwsh, None).unwrap();
+            assert_eq!(report["profiles"][0]["state"], "absent");
+            let prepared = capture(&binary, false).unwrap();
+            super::super::super::shell_profile::apply_prepared_shell(prepared, false).unwrap();
+            let installed = fs::read_to_string(&profile).unwrap();
+            assert!(installed.starts_with(theme));
+            assert_eq!(hook_blocks(&installed).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn renamed_executable_is_recognized_at_capture_and_publication() {
+            let (_state, binary, profile) = fixture();
+            let renamed = binary.with_file_name("tirith-next");
+            fs::rename(&binary, &renamed).unwrap();
+            let (id, snapshot) = plan(&renamed);
+            let executable = powershell_path_literal(&renamed).unwrap();
+            let manual = format!(
+                "\u{feff}Invoke-Expression (& {executable} init --shell pwsh | Out-String)"
+            );
+            fs::write(&profile, &manual).unwrap();
+            let prepared = capture(&renamed, true).unwrap();
+            assert!(prepared.manual_only());
+            assert!(!prepared.changed);
+            let result = MutationService::current()
+                .unwrap()
+                .apply(&id, &snapshot)
+                .unwrap();
+            assert_eq!(result.state, JobState::RefreshRequired);
+            assert_eq!(fs::read_to_string(&profile).unwrap(), manual);
+
+            let other = manual.replace("tirith-next", "other-tool");
+            fs::write(&profile, &other).unwrap();
+            assert!(capture(&renamed, false).unwrap().changed);
+            assert_eq!(fs::read_to_string(&profile).unwrap(), other);
+        }
+
+        #[test]
+        fn profile_scope_becoming_a_repository_refuses_before_publication() {
+            let (state, binary, profile) = fixture();
+            let (id, snapshot) = plan(&binary);
+            fs::create_dir(state.roots().xdg_config.join(".git")).unwrap();
+            let status = MutationService::current()
+                .unwrap()
+                .apply(&id, &snapshot)
+                .unwrap();
+            assert_eq!(status.state, JobState::RefreshRequired);
+            assert!(!profile.exists());
+        }
+
+        #[test]
+        fn repository_cleanup_requires_the_original_profile_and_private_install() {
+            let (mut state, binary, profile) = fixture();
+            let personal = "\u{feff}# personal\r\n";
+            fs::write(&profile, personal).unwrap();
+            let (id, snapshot) = plan(&binary);
+            let service = MutationService::current().unwrap();
+            assert_eq!(
+                service.apply(&id, &snapshot).unwrap().state,
+                JobState::Completed
+            );
+            let installed = fs::read_to_string(&profile).unwrap();
+            let config = state.roots().xdg_config.clone();
+            fs::create_dir(config.join(".git")).unwrap();
+            let remove = || super::super::super::shell_profile::remove_shell_hook("pwsh", false);
+
+            // Same path and owned block, but not the enrolled document.
+            let substituted = installed.replace("# personal", "# substituted");
+            fs::write(&profile, &substituted).unwrap();
+            assert!(remove().is_err());
+            assert!(service.undo(&id, &snapshot.refresh_runtime()).is_err());
+            assert_eq!(fs::read_to_string(&profile).unwrap(), substituted);
+            let saved = config.join("other.ps1");
+            fs::write(&saved, &installed).unwrap();
+            fs::remove_file(&profile).unwrap();
+            std::os::unix::fs::symlink(&saved, &profile).unwrap();
+            assert!(remove().is_err());
+            assert!(service.undo(&id, &snapshot.refresh_runtime()).is_err());
+            assert_eq!(fs::read_to_string(&saved).unwrap(), installed);
+            fs::remove_file(&profile).unwrap();
+            fs::rename(&saved, &profile).unwrap();
+
+            let inherited = state.roots().home.join("inherited");
+            let other = inherited.join("powershell/Microsoft.PowerShell_profile.ps1");
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::create_dir(inherited.join(".git")).unwrap();
+            fs::write(&other, &installed).unwrap();
+            state.set_env("XDG_CONFIG_HOME", &inherited);
+            assert!(remove().is_err());
+            assert!(service.undo(&id, &snapshot.refresh_runtime()).is_err());
+            assert_eq!(fs::read_to_string(&other).unwrap(), installed);
+            assert_eq!(fs::read_to_string(&profile).unwrap(), installed);
+            state.set_env("XDG_CONFIG_HOME", &config);
+
+            // The profile and state must not both come from the checkout.
+            let private = state.roots().xdg_state.clone();
+            let redirected = config.join("state");
+            fs::rename(&private, &redirected).unwrap();
+            state.set_env("XDG_STATE_HOME", &redirected);
+            assert!(remove().is_err());
+            assert_eq!(fs::read_to_string(&profile).unwrap(), installed);
+            fs::rename(&redirected, &private).unwrap();
+            state.set_env("XDG_STATE_HOME", &private);
+            fs::remove_file(&binary).unwrap();
+            assert_eq!(
+                service
+                    .undo(&id, &snapshot.refresh_runtime())
+                    .unwrap()
+                    .state,
+                JobState::Undone
+            );
+            assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+
+            // An undone enrollment cannot authorize even a byte-identical copy.
+            fs::write(&profile, &installed).unwrap();
+            assert!(remove().is_err());
+            assert_eq!(fs::read_to_string(&profile).unwrap(), installed);
+        }
+
+        #[test]
+        fn repository_cleanup_never_restores_a_replaced_activation() {
+            let (state, binary, profile) = fixture();
+            let old = format!("# user\n{BEGIN}\n& 'old/tirith' init\n{END}\n");
+            fs::write(&profile, &old).unwrap();
+            let repair = capture(&binary, true).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            repair.plan(&id).unwrap();
+            let service = MutationService::current().unwrap();
+            assert_eq!(
+                service.apply(&id, &repair.snapshot).unwrap().state,
+                JobState::Completed
+            );
+            let installed = fs::read_to_string(&profile).unwrap();
+            fs::create_dir(state.roots().xdg_config.join(".git")).unwrap();
+            assert!(service
+                .undo(&id, &repair.snapshot.refresh_runtime())
+                .is_err());
+            assert_eq!(fs::read_to_string(&profile).unwrap(), installed);
+            super::super::super::shell_profile::remove_shell_hook("pwsh", false).unwrap();
+            assert_eq!(fs::read_to_string(&profile).unwrap(), "# user\n");
+        }
+
+        #[test]
+        fn scoop_switch_requires_new_authorization_and_removal_survives_cleanup() {
+            let (state, _, profile) = fixture();
+            let app = state.roots().home.join("Scoop/apps/tirith");
+            let current = app.join("current");
+            let personal = "\u{feff}$theme = '青'\r\n# no final newline";
+            fs::write(&profile, personal).unwrap();
+            for version in ["0.4.2", "0.5.0"] {
+                fixture_executable(&app.join(version).join("tirith.exe"), version.as_bytes());
+            }
+            let mut previous = None;
+            for version in ["0.4.2", "0.5.0", "0.4.2"] {
+                let binary = app.join(version).join("tirith.exe");
+                std::os::unix::fs::symlink(app.join(version), &current).unwrap();
+                if let Some(before) = previous {
+                    assert!(capture(&binary, false).is_err());
+                    assert_eq!(fs::read_to_string(&profile).unwrap(), before);
+                }
+                let prepared = capture(&binary, true).unwrap();
+                super::super::super::shell_profile::apply_prepared_shell(prepared, false).unwrap();
+                let installed = fs::read_to_string(&profile).unwrap();
+                assert_eq!(hook_blocks(&installed).unwrap().len(), 1);
+                assert!(!capture(&binary, false).unwrap().changed);
+                previous = Some(installed);
+                fs::remove_file(&current).unwrap();
+            }
+            super::super::super::shell_profile::remove_shell_hook("pwsh", false).unwrap();
+            assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+        }
+
+        #[test]
+        fn byte_identical_scoop_retarget_requires_explicit_repair() {
+            let (state, _, profile) = fixture();
+            let app = state.roots().home.join("Scoop/apps/tirith");
+            let current = app.join("current");
+            let first = app.join("first/tirith.exe");
+            let second = app.join("second/tirith.exe");
+            for image in [&first, &second] {
+                fixture_executable(image, b"same image");
+            }
+            std::os::unix::fs::symlink("first", &current).unwrap();
+            let install = capture(&first, false).unwrap();
+            super::super::super::shell_profile::apply_prepared_shell(install, false).unwrap();
+            let approved = fs::read(&profile).unwrap();
+            fs::remove_file(&current).unwrap();
+            std::os::unix::fs::symlink("second", &current).unwrap();
+            assert!(capture(&first, true).is_err());
+            assert!(capture(&second, false).is_err());
+            assert_eq!(fs::read(&profile).unwrap(), approved);
+            let repair = capture(&second, true).unwrap();
+            super::super::super::shell_profile::apply_prepared_shell(repair, false).unwrap();
+            assert!(!capture(&second, false).unwrap().changed);
+            fs::remove_file(&current).unwrap();
+            std::os::unix::fs::symlink("first", &current).unwrap();
+            assert!(capture(&first, false).is_err());
+        }
+
+        #[test]
+        fn remove_after_crlf_edit_preserves_personal_boundaries_even_after_repair() {
+            let (_state, binary, profile) = fixture();
+            let personal = "\u{feff}$theme = '青'\r\n# no final newline";
+            fs::write(&profile, personal).unwrap();
+            let (id, snapshot) = plan(&binary);
+            let service = MutationService::current().unwrap();
+            assert_eq!(
+                service.apply(&id, &snapshot).unwrap().state,
+                JobState::Completed
+            );
+            let installed = fs::read_to_string(&profile).unwrap();
+            let [(start, _)] = hook_blocks(&installed).unwrap()[..] else {
+                panic!("expected one managed block");
+            };
+            let block = &installed[start..];
+            for (prefix, repair) in [
+                (format!("{personal}\n# new personal line\r\n"), false),
+                (format!("{personal}\n# new personal line\n"), false),
+                (format!("{personal}\r\n"), true),
+                (format!("{}\n", personal.replace('青', "白")), true),
+            ] {
+                fs::write(&profile, format!("{prefix}{block}")).unwrap();
+                assert!(!capture(&binary, false).unwrap().changed);
+                if repair {
+                    fixture_executable(&binary, b"image B");
+                    let updated = capture(&binary, true).unwrap();
+                    super::super::super::shell_profile::apply_prepared_shell(updated, false)
+                        .unwrap();
+                    fixture_executable(&binary, b"image A");
+                }
+                super::super::super::shell_profile::remove_shell_hook("pwsh", false).unwrap();
+                assert_eq!(fs::read_to_string(&profile).unwrap(), prefix);
+            }
+            fs::write(&profile, installed).unwrap();
+            super::super::super::shell_profile::remove_shell_hook("pwsh", false).unwrap();
+            assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+        }
+
+        #[test]
+        fn unbound_legacy_separator_marker_cannot_claim_a_personal_newline() {
+            let (_state, _, profile) = fixture();
+            let personal = "# personal\r\n# another line\r\n";
+            let old = format!("{personal}{BEGIN}\n# tirith-hook: added preceding LF\n{END}\n");
+            fs::write(&profile, old).unwrap();
+            super::super::super::shell_profile::remove_shell_hook("pwsh", false).unwrap();
+            assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+        }
+
+        #[test]
+        #[ignore = "requires TIRITH_NATIVE_PROFILE_EXECUTABLE pointing to pwsh"]
+        fn native_startup_rejects_failed_mixed_missing_and_replaced_images() {
+            use base64::Engine as _;
+
+            let (mut state, binary, profile) = fixture();
+            let host = PathBuf::from(std::env::var_os("TIRITH_NATIVE_PROFILE_EXECUTABLE").unwrap());
+            assert!(host.is_absolute());
+            state.set_env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+            state.set_env("POWERSHELL_UPDATECHECK", "Off");
+            state.set_env("PATH", binary.parent().unwrap());
+            let shadow = b"#!/bin/sh\n: > untrusted-launch\nexit 1\n";
+            fixture_executable(&binary.with_file_name("tirith"), shadow);
+            let observe = |refused: bool| {
+                let output = state
+                    .apply_to_command(&mut std::process::Command::new(&host))
+                    .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+                    .arg(&profile)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout.as_slice(), b"off");
+                let errors = String::from_utf8_lossy(&output.stderr);
+                if refused {
+                    assert!(errors.contains("activation refused"), "{errors}");
+                } else {
+                    assert!(errors.is_empty(), "{errors}");
+                }
+                assert!(!state.roots().cwd.join("untrusted-launch").exists());
+            };
+            // Even a clean, complete stdout stream from the selected name
+            // is no longer executable input. Startup must not launch it.
+            for tail in ["exit 1", "echo diagnostic >&2", "exit 0"] {
+                let script = format!(
+                    "#!/bin/sh\n: > untrusted-launch\nprintf '%s\\n' '$global:TIRITH_STATUS = \"loaded\"' '$global:TIRITH_STATUS += \"-both-lines\"'\n{tail}\n"
+                );
+                fixture_executable(&binary, script.as_bytes());
+                let image = powershell_image(&binary).unwrap();
+                let line = powershell_init_line(ShellKind::Pwsh, &image.expected).unwrap();
+                fs::write(
+                    &profile,
+                    format!("{line}\n[Console]::Out.Write($global:TIRITH_STATUS)\n"),
+                )
+                .unwrap();
+                observe(false);
+            }
+            let approved = fs::read_to_string(&profile).unwrap();
+            let encoder = base64::engine::general_purpose::STANDARD;
+            let original = encoder.encode(crate::assets::POWERSHELL_HOOK);
+            let changed = encoder.encode("$global:TIRITH_STATUS = 'unexpected'");
+            fs::write(&profile, approved.replace(&original, &changed)).unwrap();
+            observe(true);
+            fs::write(&profile, approved).unwrap();
+            fs::remove_file(&binary).unwrap();
+            observe(true);
+            fixture_executable(&binary, shadow);
+            observe(true);
+        }
+
+        #[test]
+        fn moved_or_replaced_executable_refuses_replay_but_allows_undo() {
+            let (_state, binary, profile) = fixture();
+            let original = "\u{feff}# personal profile\r\n$theme = '青'\r\n";
+            fs::write(&profile, original).unwrap();
+            let service = MutationService::current().unwrap();
+            let moved = binary.with_file_name("moved.exe");
+            for replace in [false, true] {
+                let (id, snapshot) = plan(&binary);
+                fs::rename(&binary, &moved).unwrap();
+                if replace {
+                    fixture_executable(&binary, b"image B");
+                }
+                assert_eq!(
+                    service.apply(&id, &snapshot).unwrap().state,
+                    JobState::RefreshRequired
+                );
+                assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+                fs::rename(&moved, &binary).unwrap();
+            }
+            let (id, snapshot) = plan(&binary);
+            assert_eq!(
+                service.apply(&id, &snapshot).unwrap().state,
+                JobState::Completed
+            );
+            let installed = fs::read_to_string(&profile).unwrap();
+            assert_eq!(hook_blocks(&installed).unwrap().len(), 1);
+            let extra = "# unrelated edit after setup";
+            fs::write(&profile, format!("{installed}{extra}")).unwrap();
+            fs::rename(&binary, &moved).unwrap();
+            assert_eq!(
+                service
+                    .undo(&id, &snapshot.refresh_runtime())
+                    .unwrap()
+                    .state,
+                JobState::Undone
+            );
+            assert_eq!(
+                fs::read_to_string(&profile).unwrap(),
+                format!("{original}{extra}")
+            );
+        }
+
+        #[test]
+        fn red_296_manual_activation_arriving_after_review_prevents_a_second_source() {
+            let (_state, binary, profile) = fixture();
+            let (id, snapshot) = plan(&binary);
+            let manual = format!(
+                "# user-owned\r\nInvoke-Expression (& '{}' init --shell pwsh | Out-String)\r\n",
+                binary.to_str().unwrap().replace('\'', "''")
+            );
+            fs::write(&profile, &manual).unwrap();
+            let result = MutationService::current()
+                .unwrap()
+                .apply(&id, &snapshot)
+                .unwrap();
+            assert_eq!(fs::read_to_string(&profile).unwrap(), manual);
+            assert_eq!(result.state, JobState::RefreshRequired);
+        }
+
+        #[test]
+        fn red_296_mixed_managed_and_path_sources_are_not_reported_current() {
+            let (_state, binary, profile) = fixture();
+            let (id, snapshot) = plan(&binary);
+            assert_eq!(
+                MutationService::current()
+                    .unwrap()
+                    .apply(&id, &snapshot)
+                    .unwrap()
+                    .state,
+                JobState::Completed
+            );
+            let installed = fs::read_to_string(&profile).unwrap();
+            let mixed = format!("{installed}Invoke-Expression (& tirith init)\r\n");
+            fs::write(&profile, &mixed).unwrap();
+            for force in [false, true] {
+                let result = capture(&binary, force).and_then(|prepared| {
+                    super::super::super::shell_profile::apply_prepared_shell(prepared, false)
+                });
+                assert!(result.is_err(), "accepted a second, PATH-selected source");
+                assert_eq!(fs::read_to_string(&profile).unwrap(), mixed);
+            }
+        }
+
+        #[test]
+        fn red_296_undo_restores_a_profile_without_a_final_newline() {
+            let (_state, binary, profile) = fixture();
+            let original = "\u{feff}$theme = '青'\r\n# no final newline";
+            fs::write(&profile, original).unwrap();
+            let (id, snapshot) = plan(&binary);
+            let service = MutationService::current().unwrap();
+            assert_eq!(
+                service.apply(&id, &snapshot).unwrap().state,
+                JobState::Completed
+            );
+            assert_eq!(
+                service
+                    .undo(&id, &snapshot.refresh_runtime())
+                    .unwrap()
+                    .state,
+                JobState::Undone
+            );
+            assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+        }
+
+        #[test]
+        fn duplicate_managed_sources_require_repair_and_undo_restores_the_preimage() {
+            let (_state, binary, profile) = fixture();
+            let block = format!(
+                "{BEGIN}\r\nInvoke-Expression (& 'C:\\Old\\tirith.exe' init --shell pwsh)\r\n{END}\r\n"
+            );
+            let before = format!("# first\r\n{block}$theme = '青'\r\n{block}# last\r\n");
+            fs::write(&profile, &before).unwrap();
+            assert!(capture(&binary, false).is_err());
+            assert_eq!(fs::read_to_string(&profile).unwrap(), before);
+            let prepared = capture(&binary, true).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            prepared.plan(&id).unwrap().unwrap();
+            let service = MutationService::current().unwrap();
+            assert_eq!(
+                service.apply(&id, &prepared.snapshot).unwrap().state,
+                JobState::Completed
+            );
+            let repaired = fs::read_to_string(&profile).unwrap();
+            let blocks = hook_blocks(&repaired).unwrap();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(
+                without_blocks(&repaired, &blocks),
+                "# first\r\n$theme = '青'\r\n# last\r\n"
+            );
+            assert!(!capture(&binary, false).unwrap().changed);
+            assert_eq!(
+                service
+                    .undo(&id, &prepared.snapshot.refresh_runtime())
+                    .unwrap()
+                    .state,
+                JobState::Undone
+            );
+            assert_eq!(fs::read_to_string(&profile).unwrap(), before);
+        }
     }
 
     #[cfg(unix)]

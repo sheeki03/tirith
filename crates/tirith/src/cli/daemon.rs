@@ -292,6 +292,11 @@ fn peer_euid(_fd: std::os::unix::io::RawFd) -> Option<u32> {
     None
 }
 
+// Legacy daemons reject unknown verbs before bypass or policy discovery.
+// Their `check` can fetch remote policy even with `offline: true`.
+#[cfg(unix)]
+const OFFLINE_CHECK: &str = "check_offline";
+
 /// Wire protocol: one DaemonRequest per newline-delimited JSON line.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DaemonRequest {
@@ -306,13 +311,9 @@ pub struct DaemonRequest {
     /// Client-side TIRITH=0 bypass request from the invoking env.
     #[serde(default)]
     pub bypass_requested: bool,
-    /// Client-side offline decision (`--offline` flag OR `TIRITH_OFFLINE` in
-    /// the invoking shell). The persistent daemon outlives any single
-    /// invocation, so the env var set by the CALLER cannot be read server-side
-    /// — it must ride the request. `#[serde(default)]` keeps the wire format
-    /// compatible in both directions: an old client omitting the field
-    /// deserializes as `false` (online, the historical behavior), and an old
-    /// server ignores the unknown field (serde's default) (repo-0373).
+    /// Older clients send `check` with this flag; omitting it means online.
+    /// `check_offline` requires offline policy and enrichment regardless of
+    /// this field or the daemon's startup environment.
     #[serde(default)]
     pub offline: bool,
     /// Client-side decision: the invoking shell has a non-empty
@@ -425,7 +426,7 @@ pub fn try_daemon_check(
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    let stream = UnixStream::connect(&sock).ok()?;
+    let mut stream = UnixStream::connect(&sock).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
@@ -436,18 +437,16 @@ pub fn try_daemon_check(
         .map(|v| v == "0")
         .unwrap_or(false);
 
+    let offline = offline || super::offline_env_active();
     let req = DaemonRequest {
-        command: "check".to_string(),
+        command: if offline { OFFLINE_CHECK } else { "check" }.into(),
         input: input.to_string(),
         context: "exec".to_string(),
         cwd: cwd.map(|s| s.to_string()),
         shell: Some(shell.to_string()),
         interactive,
         bypass_requested,
-        // The caller's `--offline` flag OR a truthy `TIRITH_OFFLINE` in the
-        // INVOKING shell both force offline analysis; the daemon's own env
-        // (set at server start) is deliberately irrelevant (repo-0373).
-        offline: offline || super::offline_env_active(),
+        offline,
         python_inspect_inherited: tirith_core::engine::python_inspect_env_active(),
         cdpath_inherited: Some(tirith_core::engine::cdpath_env_active()),
         interactive_comments,
@@ -456,15 +455,20 @@ pub fn try_daemon_check(
     let mut payload = serde_json::to_string(&req).ok()?;
     payload.push('\n');
 
-    let mut stream_w = stream.try_clone().ok()?;
-    stream_w.write_all(payload.as_bytes()).ok()?;
-    stream_w.flush().ok()?;
+    stream.write_all(payload.as_bytes()).ok()?;
+    stream.flush().ok()?;
 
     let reader = BufReader::new(stream);
     let mut line = String::new();
     reader.take(1024 * 1024).read_line(&mut line).ok()?;
 
-    serde_json::from_str::<DaemonResponse>(line.trim()).ok()
+    let response: DaemonResponse = serde_json::from_str(line.trim()).ok()?;
+    if offline && response.error.is_some() {
+        // Never retry as `check`: the caller will analyze under its offline scope.
+        eprintln!("tirith: daemon rejected offline check — falling back to local analysis");
+        return None;
+    }
+    Some(response)
 }
 
 #[cfg(not(unix))]
@@ -480,17 +484,7 @@ pub fn try_daemon_check(
 }
 
 #[cfg(unix)]
-fn handle_request(req: &DaemonRequest) -> DaemonResponse {
-    handle_request_with_analysis(req, engine::analyze_returning_policy)
-}
-
-#[cfg(unix)]
-fn handle_request_with_analysis(
-    req: &DaemonRequest,
-    analyze: impl FnOnce(
-        &AnalysisContext,
-    ) -> (tirith_core::verdict::Verdict, tirith_core::policy::Policy),
-) -> DaemonResponse {
+fn handle_request(mut req: DaemonRequest) -> DaemonResponse {
     let empty_resp = |error: Option<String>, code: i32| DaemonResponse {
         action: Action::Allow,
         findings: vec![],
@@ -513,14 +507,27 @@ fn handle_request_with_analysis(
         interactive_comments_read: false,
     };
 
-    if req.command == "ping" {
-        return empty_resp(None, 0);
+    match req.command.as_str() {
+        "ping" => return empty_resp(None, 0),
+        "check" => {}
+        OFFLINE_CHECK => req.offline = true,
+        other => return empty_resp(Some(format!("unknown command: {other}")), 1),
     }
 
-    if req.command != "check" {
-        return empty_resp(Some(format!("unknown command: {}", req.command)), 1);
-    }
+    // Install and restore on the blocking worker, before even the bypass
+    // policy lookup. Enrichment uses the same normalized request decision.
+    tirith_core::policy::with_check_offline(req.offline, || {
+        handle_request_with_analysis(req, engine::analyze_returning_policy)
+    })
+}
 
+#[cfg(unix)]
+fn handle_request_with_analysis(
+    req: DaemonRequest,
+    analyze: impl FnOnce(
+        &AnalysisContext,
+    ) -> (tirith_core::verdict::Verdict, tirith_core::policy::Policy),
+) -> DaemonResponse {
     let shell_type = req
         .shell
         .as_deref()
@@ -573,12 +580,12 @@ fn handle_request_with_analysis(
     }
 
     let ctx = AnalysisContext {
-        input: req.input.clone(),
+        input: req.input,
         shell: shell_type,
         scan_context: scan_ctx,
         raw_bytes: None,
         interactive: req.interactive,
-        cwd: req.cwd.clone(),
+        cwd: req.cwd,
         file_path: None,
         repo_root: None,
         is_config_override: false,
@@ -600,7 +607,7 @@ fn handle_request_with_analysis(
     // (#284).
     if !verdict.bypass_honored {
         let mut late_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
-            &req.input,
+            &ctx.input,
             ctx.interactive_comments_reading().as_deref(),
             shell_type,
             &policy.threat_intel,
@@ -625,7 +632,7 @@ fn handle_request_with_analysis(
             let network_findings = enrich_with_network_checks(
                 &mut verdict.findings,
                 &late_findings,
-                &tirith_core::extract::extract_urls(&req.input, shell_type),
+                &tirith_core::extract::extract_urls(&ctx.input, shell_type),
             );
             late_findings.extend(network_findings);
         }
@@ -956,7 +963,7 @@ fn run_server(sock: &std::path::Path, pid: &std::path::Path) -> i32 {
                                     Ok(req) => {
                                         // Engine + network checks block — offload so
                                         // the accept loop stays responsive.
-                                        tokio::task::spawn_blocking(move || handle_request(&req))
+                                        tokio::task::spawn_blocking(move || handle_request(req))
                                             .await
                                             .unwrap_or_else(|_| DaemonResponse {
                                                 action: Action::Allow, findings: vec![], exit_code: 1,
@@ -1486,6 +1493,50 @@ mod tests {
         assert!(back.offline);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn offline_verb_and_legacy_flag_guard_policy_before_bypass() {
+        let mut global = GlobalStateGuard::new().expect("isolated daemon policy state");
+        global.set_env("TIRITH_SERVER_URL", "https://127.0.0.1:9");
+        global.set_env("TIRITH_API_KEY", "fixture-only");
+        global.set_env("TIRITH_OFFLINE", "0");
+        global.remove_env("TIRITH");
+        let policy_dir = global.roots().policy.join(".tirith");
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::write(
+            policy_dir.join("policy.yaml"),
+            "policy_fetch_fail_mode: closed\nallow_bypass_env_noninteractive: true\n",
+        )
+        .unwrap();
+
+        let capture = tirith_core::policy::PolicyDiagnosticCapture::start();
+        for (command, field) in [
+            ("check", Some(true)),
+            ("check_offline", Some(false)),
+            ("check_offline", None),
+        ] {
+            let mut wire = serde_json::json!({
+                "command": command,
+                "input": "echo ready",
+                "bypass_requested": true,
+            });
+            if let Some(flag) = field {
+                wire["offline"] = flag.into();
+            }
+            let response = super::handle_request(serde_json::from_value(wire).unwrap());
+            assert_eq!(response.action, Action::Block);
+            assert_eq!(response.policy_path_used.as_deref(), Some("fail-closed"));
+            assert!(!response.bypass_honored);
+            let diagnostics = capture.drain();
+            assert!(diagnostics
+                .iter()
+                .any(|line| line.contains("offline check skipped remote policy fetch")));
+            assert!(!diagnostics
+                .iter()
+                .any(|line| line.contains("remote policy fetch failed")));
+        }
+    }
+
     /// repo-0373: with `offline = true` the server must skip ALL HTTP/DNS
     /// enrichment — no short-URL resolution ("— resolves to:") and no DNS
     /// blocklist findings — even though the command references a shortened
@@ -1510,7 +1561,7 @@ mod tests {
             cdpath_inherited: Some(false),
             interactive_comments: true,
         };
-        let resp = super::handle_request(&req);
+        let resp = super::handle_request(req);
         let mut disclosed_package_skip = false;
         for f in resp
             .findings
@@ -1546,7 +1597,7 @@ mod tests {
         let _global = GlobalStateGuard::new().expect("isolated daemon policy state");
         let fires = |wire: &str| {
             let req: super::DaemonRequest = serde_json::from_str(wire).expect("deserialize");
-            let resp = super::handle_request(&req);
+            let resp = super::handle_request(req);
             resp.findings
                 .iter()
                 .chain(resp.raw_findings.as_deref().unwrap_or(&[]).iter())
@@ -1586,7 +1637,7 @@ mod tests {
                 let wire = format!("{{{base}{fields}}}");
                 let req: super::DaemonRequest = serde_json::from_str(&wire).expect("deserialize");
                 let mut seen = None;
-                super::handle_request_with_analysis(&req, |ctx| {
+                super::handle_request_with_analysis(req, |ctx| {
                     seen = Some(ctx.cdpath_inherited);
                     tirith_core::engine::analyze_returning_policy(ctx)
                 });
@@ -1624,7 +1675,7 @@ mod tests {
             let wire = format!("{{{base}{fields}}}");
             let req: super::DaemonRequest = serde_json::from_str(&wire).expect("deserialize");
             let mut seen = None;
-            let response = super::handle_request_with_analysis(&req, |ctx| {
+            let response = super::handle_request_with_analysis(req, |ctx| {
                 seen = Some(ctx.interactive_comments);
                 tirith_core::engine::analyze_returning_policy(ctx)
             });
@@ -1669,29 +1720,32 @@ mod tests {
         .unwrap();
         global.set_env("TIRITH_POLICY_ROOT", &org_root);
 
-        let req = super::DaemonRequest {
-            command: "check".to_string(),
-            input: "pip install tirith-daemon-override-fixture==9.9.9".to_string(),
-            context: "exec".to_string(),
-            cwd: Some(project.display().to_string()),
-            shell: Some("posix".to_string()),
-            interactive: false,
-            bypass_requested: false,
-            offline: true,
-            python_inspect_inherited: false,
-            cdpath_inherited: Some(false),
-            interactive_comments: true,
-        };
-        let resp = super::handle_request(&req);
-        let runtime = resp
-            .raw_findings
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .find(|finding| finding.description.contains("skipped by offline mode"))
-            .expect("offline runtime finding");
-        assert_eq!(runtime.severity, tirith_core::verdict::Severity::Critical);
-        assert_eq!(resp.action, Action::Block);
+        // Either the legacy field or the verb alone must force cache-only enrichment.
+        for (command, offline) in [("check", true), ("check_offline", false)] {
+            let req = super::DaemonRequest {
+                command: command.to_string(),
+                input: "pip install tirith-daemon-override-fixture==9.9.9".to_string(),
+                context: "exec".to_string(),
+                cwd: Some(project.display().to_string()),
+                shell: Some("posix".to_string()),
+                interactive: false,
+                bypass_requested: false,
+                offline,
+                python_inspect_inherited: false,
+                cdpath_inherited: Some(false),
+                interactive_comments: true,
+            };
+            let resp = super::handle_request(req);
+            let runtime = resp
+                .raw_findings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|finding| finding.description.contains("skipped by offline mode"))
+                .expect("offline runtime finding");
+            assert_eq!(runtime.severity, tirith_core::verdict::Severity::Critical);
+            assert_eq!(resp.action, Action::Block);
+        }
     }
 
     #[cfg(unix)]
@@ -1720,7 +1774,7 @@ mod tests {
             interactive_comments: true,
         };
 
-        let response = super::handle_request_with_analysis(&req, |ctx| {
+        let response = super::handle_request_with_analysis(req, |ctx| {
             let analyzed = tirith_core::engine::analyze_returning_policy(ctx);
             assert_eq!(
                 analyzed

@@ -2,15 +2,18 @@
 //! runs the same update code as `tirith threatdb update`.
 use std::path::{Path, PathBuf};
 
+use ed25519_dalek::VerifyingKey;
 use tirith_core::policy_snapshot::{EffectivePolicySnapshot, ResolutionMode};
-use tirith_core::threatdb::ThreatDb;
+use tirith_core::threatdb::{ThreatDb, ThreatDbCache};
+
+use super::{PrimaryError, UpdateOutcome};
 
 use crate::cli::control::identity::DirectoryIdentity;
 use crate::cli::setup::fs_helpers;
 
-pub(super) enum Candidate {
+enum Candidate<'a> {
     Index {
-        index: super::IndexV2,
+        index: &'a super::IndexV2,
         selected_format: u32,
     },
     Legacy {
@@ -26,16 +29,14 @@ struct Asset<'a> {
     size: u64,
 }
 
-impl Candidate {
-    fn asset(&self) -> Result<Asset<'_>, String> {
+impl Candidate<'_> {
+    fn asset(&self, key: &VerifyingKey) -> Result<Asset<'_>, String> {
         match self {
             Self::Index {
                 index,
                 selected_format,
             } => {
-                let key = ed25519_dalek::VerifyingKey::from_bytes(super::VERIFY_KEY_BYTES)
-                    .map_err(|_| "invalid embedded verification key")?;
-                index.verify_signature_with_key(&key)?;
+                index.verify_signature_with_key(key)?;
                 let asset = index
                     .select_asset(env!("CARGO_PKG_VERSION"))
                     .ok_or("prepared index no longer has a compatible asset")?;
@@ -51,7 +52,7 @@ impl Candidate {
                 })
             }
             Self::Legacy { manifest } => {
-                manifest.verify_signature()?;
+                manifest.verify_signature_with_key(key)?;
                 if manifest.size == 0
                     || manifest.size > super::MAX_DB_SIZE
                     || manifest.sha256.len() != 64
@@ -71,60 +72,149 @@ impl Candidate {
     }
 }
 
-/// Network is explicit here; applying a Candidate never calls this selector.
-pub(super) fn resolve_candidate() -> Result<Candidate, String> {
-    match super::fetch_index_v2() {
-        Ok(Some(index)) => if let Some(asset) = index.select_asset(env!("CARGO_PKG_VERSION")) {
-            let selected_format = asset.format;
-            return Ok(Candidate::Index { index, selected_format });
-        },
-        Ok(None) => {},
-        Err(error) => eprintln!("tirith: signed index unavailable ({error}); checking independently signed legacy manifest"),
+/// Shared by the foreground, background and dashboard updaters. Only the
+/// foreground CLI can request rollback; discovery never conveys that grant.
+pub(super) struct PrimaryUpdate<'a> {
+    pub(super) cache: &'a ThreatDbCache,
+    pub(super) key: &'a VerifyingKey,
+    pub(super) force: bool,
+    pub(super) before_publish: &'a dyn Fn(bool) -> Result<(), String>,
+}
+
+impl PrimaryUpdate<'_> {
+    pub(super) fn run(
+        &self,
+        fetch_index: impl FnMut(&str) -> Result<Option<super::IndexV2>, String>,
+        fetch_legacy: impl FnMut(&str) -> Result<super::Manifest, String>,
+        mut download: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+    ) -> Result<UpdateOutcome, String> {
+        let index = match super::fetch_index_v2_with(fetch_index, self.key) {
+            Ok(index) => index,
+            Err(PrimaryError::Refused(error)) => return Err(error),
+            Err(PrimaryError::Unavailable(error)) => {
+                eprintln!("tirith: signed index unavailable ({error}); checking independently signed legacy manifest");
+                None
+            }
+        };
+        if let Some(index) = &index {
+            if let Some(asset) = index.select_asset(env!("CARGO_PKG_VERSION")) {
+                let candidate = Candidate::Index {
+                    index,
+                    selected_format: asset.format,
+                };
+                match self.apply_primary(&candidate, &mut download) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(PrimaryError::Refused(error)) => return Err(error),
+                    Err(PrimaryError::Unavailable(error)) => {
+                        eprintln!("tirith: selected index asset unavailable ({error}); trying independently signed legacy manifest");
+                    }
+                }
+            }
+        }
+
+        let manifest = super::fetch_manifest_with(fetch_legacy, self.key)?;
+        // Even when the selected asset failed, an authenticated index still
+        // commits to its legacy bytes for that generation.
+        if let Some(index) = index.filter(|index| index.sequence == manifest.version) {
+            if index.assets.iter().any(|asset| {
+                asset.format == 1
+                    && (asset.size != manifest.size || asset.sha256 != manifest.sha256)
+            }) {
+                return Err("threat DB equivocation between index and legacy manifest".into());
+            }
+        }
+        self.apply_primary(&Candidate::Legacy { manifest }, download)
+            .map_err(PrimaryError::into_message)
     }
-    resolve_legacy()
-}
 
-pub(super) fn resolve_legacy() -> Result<Candidate, String> {
-    let candidate = Candidate::Legacy {
-        manifest: super::fetch_manifest()?,
-    };
-    candidate.asset()?;
-    Ok(candidate)
-}
+    // Re-read after the guard or durable install. The supplemental overlay may
+    // have changed independently, but the selected primary must match exactly.
+    fn confirm_installed(&self, asset: &Asset<'_>) -> Result<(), PrimaryError> {
+        if !self.cache.accepted_for_update()?.is_some_and(|observed| {
+            observed.is_installed() && observed.primary().matches_primary(asset.size, asset.sha256)
+        }) {
+            return Err(PrimaryError::Refused(
+                "installed threat DB does not match the selected signed primary".into(),
+            ));
+        }
+        Ok(())
+    }
 
-/// Shared by the CLI and the dashboard refresh. All publication uses the exact
-/// signed asset; the dashboard never requests force.
-pub(super) fn apply_primary(
-    candidate: &Candidate,
-    force: bool,
-    before_publish: impl Fn(bool) -> Result<(), String>,
-) -> Result<super::UpdateOutcome, String> {
-    let asset = candidate.asset()?;
-    let current = ThreatDb::cached().map(|db| (db.build_sequence(), db.stats().format_version));
-    let needed = super::index_install_needed(asset.sequence, asset.format, current, force)?;
-    if !needed {
-        before_publish(false)?;
+    fn apply_primary(
+        &self,
+        candidate: &Candidate<'_>,
+        download: impl FnOnce(&str, u64) -> Result<Vec<u8>, String>,
+    ) -> Result<UpdateOutcome, PrimaryError> {
+        let asset = candidate.asset(self.key)?;
+        let accepted = self.cache.accepted_for_update()?;
+        let current = accepted.as_ref().map(|observed| observed.primary());
+        let generation = current.map(|db| (db.build_sequence(), db.stats().format_version));
+        if let Some(db) = current.filter(|db| db.build_sequence() == asset.sequence) {
+            let format = db.stats().format_version;
+            // The index commits to both formats. A same-sequence transition is
+            // legitimate, but must not contradict the already accepted format.
+            let conflict = match candidate {
+                Candidate::Index { index, .. } => index.assets.iter().any(|entry| {
+                    entry.format == format && !db.matches_primary(entry.size, &entry.sha256)
+                }),
+                Candidate::Legacy { .. } => {
+                    format == asset.format && !db.matches_primary(asset.size, asset.sha256)
+                }
+            };
+            if conflict {
+                return Err(PrimaryError::Refused(
+                    "threat DB equivocation: signed pointer conflicts with accepted primary".into(),
+                ));
+            }
+        }
+
+        let needed =
+            super::index_install_needed(asset.sequence, asset.format, generation, self.force)?;
+        let outcome = if !needed && accepted.as_ref().is_some_and(|entry| entry.is_installed()) {
+            (self.before_publish)(false)?;
+            self.confirm_installed(&asset)?;
+            UpdateOutcome::AlreadyCurrent
+        } else {
+            let bytes = download(asset.url, asset.size).map_err(PrimaryError::Unavailable)?;
+            if bytes.len() as u64 != asset.size
+                || tirith_core::util::sha256_hex(&bytes) != asset.sha256
+            {
+                return Err(PrimaryError::Unavailable(
+                    "downloaded ThreatDB differs from its exact signed size/checksum".into(),
+                ));
+            }
+            let installed = super::install_primary_db_checked(
+                bytes,
+                asset.format,
+                asset.sequence,
+                self.force,
+                accepted.as_ref(),
+                &|| {
+                    // A reload during download must not let a stale preflight
+                    // publish over a newly accepted generation.
+                    if self.cache.accepted_for_update()? != accepted {
+                        return Err("accepted threat DB changed before publication".into());
+                    }
+                    (self.before_publish)(true)
+                },
+            )?;
+            if asset.format == 1 {
+                super::retire_primary_v2()?;
+            }
+            if let Some(previous) = accepted.filter(|observed| {
+                self.force && observed.primary().build_sequence() > asset.sequence
+            }) {
+                self.cache
+                    .refresh_installed_rollback(previous, &installed)?;
+            } else {
+                drop(installed);
+                self.confirm_installed(&asset)?;
+            }
+            UpdateOutcome::Installed
+        };
         super::evidence::refresh(asset.url, asset.sequence, asset.format, asset.sha256);
-        return Ok(super::UpdateOutcome::AlreadyCurrent);
+        Ok(outcome)
     }
-    let bytes = super::download_url(asset.url, asset.size)?;
-    if bytes.len() as u64 != asset.size || tirith_core::util::sha256_hex(&bytes) != asset.sha256 {
-        return Err("downloaded ThreatDB differs from its exact signed size/checksum".into());
-    }
-    let equal_sequence_switch =
-        current.is_some_and(|(seq, format)| seq == asset.sequence && format != asset.format);
-    super::install_primary_db_checked(
-        bytes,
-        asset.format,
-        asset.sequence,
-        force || equal_sequence_switch,
-        &|| before_publish(true),
-    )?;
-    if asset.format == 1 {
-        super::retire_primary_v2()?;
-    }
-    super::evidence::refresh(asset.url, asset.sequence, asset.format, asset.sha256);
-    Ok(super::UpdateOutcome::Installed)
 }
 
 /// The canonical operator data directory and its four database paths. The
@@ -270,24 +360,50 @@ mod tests {
 
     #[test]
     fn unverifiable_candidate_is_refused_before_any_download() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let candidate = Candidate::Legacy {
-            manifest: super::super::Manifest {
-                sha256: "0".repeat(64),
-                size: 100,
-                url: "https://example.invalid/untrusted.dat".into(),
-                version: 1,
-                signature: "invalid".into(),
-            },
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let cache = ThreatDbCache::isolated();
+
+        let mut manifest: super::super::Manifest =
+            serde_json::from_str(include_str!("../../../../threatdb-manifest.json")).unwrap();
+        let signed = Candidate::Legacy {
+            manifest: manifest.clone(),
         };
-        assert!(candidate.asset().is_err());
+        let key = VerifyingKey::from_bytes(super::super::VERIFY_KEY_BYTES).unwrap();
+        let asset = signed.asset(&key).unwrap();
+        // Change only a signed field, keeping the signature correctly encoded.
+        manifest.version ^= 1;
+        let invalid = Candidate::Legacy { manifest };
+
         let calls = std::cell::Cell::new(0);
-        assert!(apply_primary(&candidate, false, |_| {
-            calls.set(calls.get() + 1);
-            Ok(())
-        })
-        .is_err());
+        let update = PrimaryUpdate {
+            cache: &cache,
+            key: &key,
+            force: false,
+            before_publish: &|_| panic!("neither candidate can reach publication"),
+        };
+        let apply = |candidate: &Candidate<'_>| {
+            update
+                .apply_primary(candidate, |url, size| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!((url, size), (asset.url, asset.size));
+                    Ok(Vec::new())
+                })
+                .unwrap_err()
+                .into_message()
+        };
+
+        let refusal = "manifest signature verification failed";
+        assert!(matches!(invalid.asset(&key), Err(reason) if reason == refusal));
+        assert_eq!(apply(&invalid), refusal);
         assert_eq!(calls.get(), 0);
+
+        // The pinned manifest must reach the same downloader. Its empty
+        // response fails the signed size check without fetching or installing.
+        assert_eq!(
+            apply(&signed),
+            "downloaded ThreatDB differs from its exact signed size/checksum"
+        );
+        assert_eq!(calls.get(), 1);
     }
 
     fn canonical_data_state() -> tirith_test_support::GlobalStateGuard {

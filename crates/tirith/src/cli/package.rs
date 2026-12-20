@@ -1116,6 +1116,22 @@ fn write_api_provenance_human(
         "  api signals: from the {} registry API",
         super::sanitize_for_human_output(&p.source, false)
     )?;
+    use tirith_core::osv_correlation::OsvLookupState;
+    let observed = p.osv_advisories.as_ref().map_or(0, Vec::len);
+    match &p.osv_state {
+        OsvLookupState::NotChecked => {}
+        OsvLookupState::Verified if observed == 0 => {
+            writeln!(w, "               - OSV: no advisories")?
+        }
+        OsvLookupState::Verified => {
+            writeln!(w, "               - OSV: {observed} advisory record(s)")?
+        }
+        OsvLookupState::Unavailable(reason) => writeln!(
+            w,
+            "               - OSV: incomplete ({observed} observed) — {}",
+            super::sanitize_for_human_output(reason, false)
+        )?,
+    }
     match p.package_age_days {
         Some(d) => writeln!(
             w,
@@ -1825,6 +1841,25 @@ mod tests {
     }
 
     #[test]
+    fn advisory_coverage_distinguishes_empty_failure_from_verified_empty() {
+        use tirith_core::osv_correlation::OsvLookupState;
+        let render = |osv_state| {
+            let mut buf = Vec::new();
+            let provenance = ApiProvenance {
+                osv_state,
+                ..Default::default()
+            };
+            write_api_provenance_human(&provenance, &mut buf).unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let failed = render(OsvLookupState::Unavailable("incomplete page".into()));
+        assert!(failed.contains("OSV: incomplete (0 observed)"));
+        assert!(!failed.contains("no advisories"));
+        assert!(render(OsvLookupState::Verified).contains("OSV: no advisories"));
+        assert!(!render(OsvLookupState::NotChecked).contains("OSV:"));
+    }
+
+    #[test]
     fn package_risk_human_output_sanitizes_every_untrusted_field() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use tirith_core::package_risk::{
@@ -1836,6 +1871,9 @@ mod tests {
         let provenance = ApiProvenance {
             source: format!("registry{injected}"),
             latest_version: Some(format!("9.9.9{injected}")),
+            osv_state: tirith_core::osv_correlation::OsvLookupState::Unavailable(format!(
+                "partial{injected}"
+            )),
             osv_advisories: Some(vec![OsvAdvisorySummary {
                 id: format!("GHSA{injected}"),
                 aliases: Vec::new(),
@@ -1904,6 +1942,7 @@ mod tests {
         assert!(out.contains("package"));
         assert!(out.contains("registry"));
         assert!(out.contains("GHSA"));
+        assert!(out.contains("OSV: incomplete (1 observed)"));
 
         let mut unavailable = breakdown.clone();
         unavailable.api_signals = ApiSignals::unavailable(format!("timeout{injected}"));
