@@ -1,0 +1,416 @@
+name: Security decision contracts
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      observations:
+        description: Independent inventory comparison, Linux decisions and retained Linux, macOS and Windows callers
+        value: ${{ toJSON(jobs) }}
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  INVENTORY: tests/fixtures/security/security-contracts.toml
+
+jobs:
+  fixtures:
+    name: Candidate checker and mutation runner regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -B .github/scripts/test-security-contracts.py
+      - run: python3 -IB scripts/test-contract-mutations-runner.py
+
+  base:
+    name: Pin one independent comparison base for all native hosts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.base.outputs.sha }}
+      mode: ${{ steps.base.outputs.mode }}
+      run_attempt: ${{ github.run_attempt }}
+    steps:
+      # Fetch all branches and the exact event object, including a fork PR's
+      # synthetic merge. This job only inspects Git objects, never candidate code.
+      - name: Check out the event revision with full main history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: history
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pin the prior reviewed revision and distinguish first introduction from deletion
+        id: base
+        working-directory: history
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.event.after }}
+          PUSH_DELETED: ${{ github.event.deleted }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse --is-shallow-repository) == false ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify 'HEAD^{commit}') == "$GITHUB_SHA" ]]
+          main=$(git show-ref --verify --hash refs/remotes/origin/main)
+          # Multiple best common ancestors do not identify a unique reviewed floor.
+          shared=$(git merge-base --all "$main" "$GITHUB_SHA")
+          [[ "$shared" =~ ^[0-9a-f]{40}$ ]]
+          history=$main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$PUSH_DELETED" == false && "$PUSH_HEAD" == "$GITHUB_SHA" ]]
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # A PR targeting another branch cannot designate its own trust root.
+            base=$main
+            if [[ "$GITHUB_BASE_REF" == main ]]; then base=$PR_BASE; fi
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            base=$PUSH_BASE
+            # Only the introducing main push may exclude its own new history.
+            if [[ "$main" == "$GITHUB_SHA" ]]; then history=$base; fi
+          else
+            # A reusable observation on a qualification branch has no trusted
+            # push.before. Use the same independent history as a dispatch.
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ||
+               ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/qualification/rust-[^/]+$ ) ]]
+            base=$shared
+            if [[ "$base" == "$GITHUB_SHA" ]]; then
+              base=$(git rev-parse --verify "$GITHUB_SHA^1")
+            fi
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$GITHUB_SHA" && $(git cat-file -t "$base") == commit ]]
+          git merge-base --is-ancestor "$base" "$main"
+          git merge-base --is-ancestor "$base" "$GITHUB_SHA"
+          mode=reviewed
+          entry=$(git ls-tree "$base" -- "$INVENTORY")
+          if [[ "$entry" != '100644 blob '* && "$entry" != '100755 blob '* ]]; then
+            # A stale base can predate an inventory already tracked on main.
+            prior=$(git rev-list --full-history -1 "$history" -- "$INVENTORY")
+            if [[ -n "$prior" || -n "$entry" ]]; then
+              echo '::error::Reviewed inventory missing or invalid; refusing to bootstrap again.'
+              exit 1
+            fi
+            mode=bootstrap
+            notice='Pre-review observations only. Independent maintainer review required; no release qualification.'
+            echo "::warning::$notice"
+            echo "$notice" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          printf 'sha=%s\nmode=%s\n' "$base" "$mode" >> "$GITHUB_OUTPUT"
+
+  decisions:
+    name: Native contract observations (${{ matrix.os }}, not release qualification)
+    needs: base
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    # A leg emits only its own key. No last-finishing leg can replace a sibling.
+    outputs:
+      Linux: ${{ steps.retained.outputs.Linux }}
+      macOS: ${{ steps.retained.outputs.macOS }}
+      Windows: ${{ steps.retained.outputs.Windows }}
+    env:
+      BASE_SHA: ${{ needs.base.outputs.sha }}
+      BASE_ATTEMPT: ${{ needs.base.outputs.run_attempt }}
+      MODE: ${{ needs.base.outputs.mode }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      # Bind the actual repository bytes, including on Windows.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      CARGO_PROFILE_TEST_DEBUG: 1
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_UPDATECHECK: 'Off'
+    steps:
+      - name: Require a comparison base from this attempt
+        id: attempt
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE_ATTEMPT" =~ ^[1-9][0-9]*$ || "$BASE_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo '::error::The comparison base is not from this attempt. Choose "Re-run all jobs" to refresh the base and all native observations together.'
+            exit 1
+          fi
+
+      - name: Check out the pinned comparison revision outside the candidate
+        timeout-minutes: 2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.base.outputs.sha }}
+          path: reviewed
+          persist-credentials: false
+      - name: Check out the exact event commit
+        timeout-minutes: 2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        timeout-minutes: 3
+        with:
+          toolchain: stable
+
+      - name: Provide the shells required by the session controls
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update
+              sudo apt-get install --yes fish zsh ;;
+            macOS)
+              brew install bash fish
+              prefix=$(brew --prefix)
+              export PATH="$prefix/bin:$PATH"
+              echo "$prefix/bin" >> "$GITHUB_PATH" ;;
+            Windows)
+              command -v powershell.exe
+              command -v pwsh
+              exit 0 ;;
+            *) exit 1 ;;
+          esac
+          for shell in bash fish zsh pwsh; do command -v "$shell"; done
+          bash --noprofile --norc -c '(( BASH_VERSINFO[0] >= 5 ))'
+
+      # At most 14 minutes of setup and 38 of production leave eight for
+      # partial upload and receipt validation, including with older runners.
+      - name: Compare reviewed criteria and exercise exact decisions, mutations and callers
+        id: observed
+        timeout-minutes: 38
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          SECONDS=0
+          reviewed="$GITHUB_WORKSPACE/reviewed"
+          evidence="$RUNNER_TEMP/security-contracts"
+          mkdir "$evidence"
+          hash=(sha256sum)
+          if [[ "$OSTYPE" == darwin* ]]; then hash=(shasum -a 256); fi
+          python=python3
+          platform=$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')
+          toolchain=$(rustc --version | tr -d '\r')
+          # Exact native caller totals in reviewed inventory versions 2, 3 and 4.
+          case "$RUNNER_OS:$RUNNER_ARCH:$platform" in
+            Linux:X64:x86_64-unknown-linux-gnu) counts=(64 186 243) ;;
+            macOS:ARM64:aarch64-apple-darwin) counts=(64 185 242) ;;
+            Windows:X64:x86_64-pc-windows-msvc) counts=(48 136 168); python=python ;;
+            *) exit 1 ;;
+          esac
+          digest() {
+            [[ -f "$1" && ! -L "$1" ]] || return 1
+            "${hash[@]}" < "$1" | cut -d ' ' -f1
+          }
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ &&
+             "$BASE_SHA" != "$GITHUB_SHA" && $(git -C "$reviewed" rev-parse HEAD) == "$BASE_SHA" ]]
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" && -f "$INVENTORY" && ! -L "$INVENTORY" ]]
+          git ls-files --error-unmatch -- "$INVENTORY" > /dev/null
+          git diff --quiet "$GITHUB_SHA" --
+          jq -n --arg base "$BASE_SHA" --arg source "$GITHUB_SHA" --arg mode "$MODE" \
+            '{base_sha: $base, source_sha: $source, mode: $mode}' > "$evidence/comparison.json"
+          case "$MODE" in
+            reviewed)
+              TRUSTED_ROOT=$reviewed
+              policy=(--base "$reviewed/$INVENTORY")
+              base_pin=$(digest "$reviewed/$INVENTORY")
+              # The reviewed floor, never a count supplied by the candidate.
+              floor=$(sed -En 's/^[[:space:]]*inventory_version[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*(#.*)?$/\1/p' "$reviewed/$INVENTORY")
+              runner_mode=()
+              expected=passed
+              comparison=(compare "${policy[@]}") ;;
+            bootstrap)
+              TRUSTED_ROOT=$PWD
+              policy=(--bootstrap)
+              base_pin=''
+              floor=4
+              runner_mode=(--bootstrap)
+              expected=incomplete
+              comparison=(bootstrap) ;;
+            *) exit 1 ;;
+          esac
+          [[ "$floor" =~ ^[234]$ ]]
+          checker="$TRUSTED_ROOT/.github/scripts/check-security-contracts.py"
+          runner="$TRUSTED_ROOT/scripts/test-contract-mutations.py"
+          checker_pin=$(digest "$checker")
+          lock_pin=$(digest Cargo.lock)
+          criteria=$("$python" -IB "$checker" "${comparison[@]}")
+
+          # One locked native build. The non-test tirith image used by integration
+          # callers is distinct from both bin test harnesses. Do not concatenate
+          # Cargo streams or retain paths, compiler diagnostics or raw test output.
+          target="$RUNNER_TEMP/decision-target"
+          messages="$RUNNER_TEMP/contract-build.jsonl"
+          mkdir "$target"
+          tests=(--test shell_session_identity --test powershell_activation)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            target=$(cygpath -aw "$target")
+          else
+            tests+=(--test shell_registration_recovery --test shell_conformance --test shell_helper_portability)
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            tests+=(--test security_decisions)
+            [[ -f "$runner" && ! -L "$runner" ]]
+          fi
+          CARGO_TARGET_DIR="$target" cargo test --locked -p tirith-core -p tirith \
+            --lib --bin tirith --bin tirith-threatdb-compile \
+            --test golden_fixtures --test c19_cross_cutting \
+            --test policy_migration_contract --test shell_false_positive_regressions \
+            --test codex_hook --test command_operand_contract --test cycle_reader_compatibility \
+            --test diagnostic_state --test key_material --test native_context --test offline_effect_contract \
+            --test receipt_privacy --test release_security --test remediation_layout \
+            "${tests[@]}" --no-run --message-format=json > "$messages"
+          git -C "$reviewed" diff --quiet "$BASE_SHA" --
+          export CARGO_NET_OFFLINE=true
+          identity=(--source-sha "$GITHUB_SHA" --workflow-sha "$WORKFLOW_SHA"
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --platform "$platform" --toolchain "$toolchain")
+          callers=(--scope callers "${policy[@]}" "${identity[@]}" --cargo-messages "$messages"
+            --target-dir "$target" --output-dir "$evidence/callers")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            binary=$(
+              jq -ern --arg manifest "$PWD/crates/tirith-core/Cargo.toml" '
+                  [inputs | select(.reason == "compiler-artifact" and .manifest_path == $manifest
+                    and .target.kind == ["test"] and .target.name == "security_decisions"
+                    and .profile.test == true and .executable != null) | .executable]
+                  | if length == 1 then .[0] else error("expected one security_decisions test executable") end' "$messages"
+            )
+            [[ -x "$binary" && $(realpath -e -- "$binary") == "$target/"* ]]
+            binary_pin=$(digest "$binary")
+            decisions=(--scope decisions "${policy[@]}" "${identity[@]}" --binary "$binary"
+              --binary-sha256 "$binary_pin" --output-dir "$evidence/decisions")
+          fi
+
+          # Each producer retains its own observations. Even a failed mutant
+          # report can explain a refusal; it must not suppress the direct run.
+          observe() {
+            local caller_rc=0 mutant_rc=null report_rc=null direct_rc=null write_rc=0 rc pin
+            "$python" -IB "$checker" run "${callers[@]}" || caller_rc=$?
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              local mutations="$evidence/mutations.json"
+              mutant_rc=0
+              # Reserve six minutes for direct observations and replay. An
+              # older pinned runner can ignore this without a CLI change.
+              local budget=$((32 * 60 - SECONDS))
+              TIRITH_MUTATION_BUDGET_SECONDS=$((budget > 0 ? budget : 0)) \
+                "$python" -IB "$runner" --report "$mutations" "${runner_mode[@]}" "${identity[@]}" || mutant_rc=$?
+              report_rc=1
+              if [[ -s "$mutations" ]] && pin=$(digest "$mutations"); then
+                decisions+=(--mutation-runner "$runner" --mutations "$mutations" --mutations-sha256 "$pin")
+                report_rc=0
+              fi
+              direct_rc=0
+              "$python" -IB "$checker" run "${decisions[@]}" || direct_rc=$?
+            fi
+            printf '{"callers":%s,"mutation_runner":%s,"mutation_report":%s,"decisions":%s}\n' \
+              "$caller_rc" "$mutant_rc" "$report_rc" "$direct_rc" > "$evidence/outcomes.json" || write_rc=$?
+            for rc in "$caller_rc" "$mutant_rc" "$report_rc" "$direct_rc" "$write_rc"; do
+              if [[ "$rc" != null && "$rc" != 0 ]]; then return "$rc"; fi
+            done
+          }
+          observe
+
+          # Reconstruct against the original build and identity. A partial
+          # floor never substitutes for the whole reviewed assignment.
+          direct=null
+          decisions_pin=''
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            decisions_pin=$(digest "$evidence/decisions/index.json")
+            direct=$("$python" -IB "$checker" verify "${decisions[@]}" --index-sha256 "$decisions_pin")
+          fi
+          callers_pin=$(digest "$evidence/callers/index.json")
+          consumers=$("$python" -IB "$checker" verify "${callers[@]}" --index-sha256 "$callers_pin")
+          git -C "$reviewed" diff --quiet "$BASE_SHA" --
+          git diff --quiet "$GITHUB_SHA" --
+          jq -en --arg expected "$expected" --arg platform "$platform" --arg toolchain "$toolchain" \
+            --argjson required "${counts[floor-2]}" --argjson criteria "$criteria" --argjson floor "$floor" \
+            --arg base "$base_pin" --arg checker "$checker_pin" --arg lock "$lock_pin" \
+            --argjson decisions "$direct" --argjson callers "$consumers" \
+            --arg dp "$decisions_pin" --arg cp "$callers_pin" '
+            def verified($scope; $pin; $status; $whole; $count):
+              .scope == $scope and .status == $status and .review_state == env.MODE and
+              .whole_host_scope == $whole and .index_sha256 == $pin and .platform == $platform and
+              .inventory_sha256 == $criteria.inventory_sha256 and .inventory_version == $criteria.inventory_version and
+              .base_inventory_sha256 == (if env.MODE == "bootstrap" then null else $base end) and
+              .checker_sha256 == $checker and .lock_sha256 == $lock and .toolchain == $toolchain and
+              .evidence_location == ($scope + "/index.json") and .expected == $count and
+              .exercised == $count and .source_sha == env.GITHUB_SHA and .workflow_sha == env.WORKFLOW_SHA and
+              (.run_id | tostring) == env.GITHUB_RUN_ID and (.run_attempt | tostring) == env.GITHUB_RUN_ATTEMPT;
+            ($criteria.unreviewed_callers // []) as $additions |
+            ($additions | length > 0) as $partial |
+            select(($callers | verified("callers"; $cp; (if $partial then "incomplete" else $expected end);
+                                        ($partial | not); $required)) and
+                   ($callers.unreviewed_callers // []) == $additions and
+                   (if $partial then env.MODE == "reviewed" and $callers.whole_reviewed_scope == true
+                    else $criteria.inventory_version == $floor end) and
+                   (if env.RUNNER_OS == "Linux" then
+                      ($decisions | verified("decisions"; $dp; $expected; true; 320)) and
+                      $dp != $cp and $decisions.version == $callers.version
+                    else $decisions == null end)) |
+            {schema_version:1, base_sha:env.BASE_SHA, mode:env.MODE, register_status:"incomplete", callers:$callers}
+            + (if $decisions then {decisions:$decisions} else {} end)
+          ' > "$evidence/index.json"
+          index_pin=$(digest "$evidence/index.json")
+          printf 'index_sha256=%s\n' "$index_pin" >> "$GITHUB_OUTPUT"
+
+      - name: Retain this host's observations, digests and partial failure evidence
+        id: keep
+        if: always() && steps.attempt.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: security-decisions-${{ runner.os }}-${{ needs.base.outputs.mode }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/security-contracts/**/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Export only observations with a current upload receipt
+        id: retained
+        env:
+          RECEIPT: ${{ toJSON(steps.keep.outputs) }}
+          INDEX_SHA256: ${{ steps.observed.outputs.index_sha256 }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/security-contracts"
+          hash=(sha256sum)
+          if [[ "$OSTYPE" == darwin* ]]; then hash=(shasum -a 256); fi
+          digest() {
+            [[ -f "$1" && ! -L "$1" ]] || return 1
+            "${hash[@]}" < "$1" | cut -d ' ' -f1
+          }
+          [[ "$INDEX_SHA256" =~ ^[0-9a-f]{64}$ && $(digest "$evidence/index.json") == "$INDEX_SHA256" ]]
+          cp=$(digest "$evidence/callers/index.json")
+          dp=''
+          if [[ "$RUNNER_OS" == Linux ]]; then dp=$(digest "$evidence/decisions/index.json"); fi
+          jq -er --argjson receipt "$RECEIPT" --arg cp "$cp" --arg dp "$dp" '
+            def digest: type == "string" and test("\\A[0-9a-f]{64}\\z") and (test("^0+$") | not);
+            $receipt["artifact-id"] as $id |
+            select(($id | type == "string" and test("\\A[1-9][0-9]{0,18}\\z")) and
+                   ($receipt["artifact-digest"] | digest) and
+                   $receipt["artifact-url"] == (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY +
+                     "/actions/runs/" + env.GITHUB_RUN_ID + "/artifacts/" + $id) and
+                   .base_sha == env.BASE_SHA and .mode == env.MODE and
+                   (.callers.run_attempt | tostring) == env.GITHUB_RUN_ATTEMPT and
+                   .callers.index_sha256 == $cp and ($cp | digest) and
+                   (if env.RUNNER_OS == "Linux" then .decisions.index_sha256 == $dp and
+                       (.decisions.run_attempt | tostring) == env.GITHUB_RUN_ATTEMPT and ($dp | digest) and $dp != $cp
+                    else (env.RUNNER_OS == "macOS" or env.RUNNER_OS == "Windows") and (has("decisions") | not) end)) |
+            ({base_sha, mode, run_attempt:env.GITHUB_RUN_ATTEMPT, upload:$receipt,
+              callers:.callers.status, callers_sha256:$cp} +
+             (.callers | {platform, inventory_version, inventory_sha256, base_inventory_sha256,
+                          checker_sha256, lock_sha256, version, expected, exercised}) +
+             (if env.RUNNER_OS == "Linux" then {status:.decisions.status, decisions_sha256:$dp} else {} end)) |
+            "\(env.RUNNER_OS)=\(tojson)"
+          ' "$evidence/index.json" >> "$GITHUB_OUTPUT"

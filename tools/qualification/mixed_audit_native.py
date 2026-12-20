@@ -101,6 +101,19 @@ class _BsdShortInfo(ctypes.Structure):
                 ("flags", "uid", "gid", "ruid", "rgid", "svuid", "svgid", "reserved")]
 
 
+class _FdInfo(ctypes.Structure):
+    # Darwin sys/proc_info.h: proc_fdinfo, returned by PROC_PIDLISTFDS.
+    _fields_ = [("fd", ctypes.c_int32), ("kind", ctypes.c_uint32)]
+
+
+class _VnodeFdInfo(ctypes.Structure):
+    # vnode_fdinfo: proc_fileinfo followed by vnode_info (starts with vinfo_stat).
+    # Only the open flags and the device/inode pair are needed.
+    _fields_ = [("flags", ctypes.c_uint32), ("rest_fileinfo", ctypes.c_byte * 20),
+                ("dev", ctypes.c_uint32), ("mode", ctypes.c_uint16), ("links", ctypes.c_uint16),
+                ("ino", ctypes.c_uint64), ("rest_vnode", ctypes.c_byte * 136)]
+
+
 _LIBPROC = None
 
 
@@ -112,7 +125,10 @@ def _darwin_proc():
         library.proc_listpids.restype = ctypes.c_int
         library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
         library.proc_pidinfo.restype = ctypes.c_int
-        require(ctypes.sizeof(_BsdShortInfo) == 64, "unsupported Darwin process-info ABI")
+        library.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        library.proc_pidfdinfo.restype = ctypes.c_int
+        require(ctypes.sizeof(_BsdShortInfo) == 64 and ctypes.sizeof(_FdInfo) == 8
+                and ctypes.sizeof(_VnodeFdInfo) == 176, "unsupported Darwin process-info ABI")
         _LIBPROC = library
     return _LIBPROC
 
@@ -376,6 +392,19 @@ def success(row):
         require(all(row["cleanup"].values()), f"{row['name']} cleanup incomplete: {row}")
 
 
+def check_append_deadline(row):
+    # An Allow verdict can exit zero even when the audit write failed.
+    require("audit append lock deadline reached" not in row["stderr"],
+            f"{row['name']}: audit append lock deadline reached")
+
+
+def append_success(row):
+    check_append_deadline(row)
+    success(row)
+    require("tirith: audit:" not in row["stderr"] and "audit append failed" not in row["stderr"],
+            f"append reported failure: {row['name']}: {row['stderr']}")
+
+
 def check_rows(body, signed, count=None):
     require(body.endswith(b"\n"), "audit log has no final newline")
     rows = [json.loads(line) for line in body.splitlines()]
@@ -403,6 +432,20 @@ def check_commands(rows, expected):
     commands = [row.get("command_redacted") for row in rows]
     require(len(commands) == len(expected) and sorted(commands) == sorted(expected),
             "missing, duplicated, or unexpected audit command records")
+
+
+def check_held_records(body, signed, retained=None):
+    expected = ["echo held-baseline"]
+    if retained is not None:
+        require(body.startswith(retained), "candidate changed the exact verified held-writer prefix")
+        expected.append("echo held-candidate-after")
+    rows = check_rows(body, signed, 1 + len(expected))
+    require([row.get("command_redacted") for row in rows[1:]] == expected,
+            "unexpected held-writer record order or command")
+    identities = [row.get("event_id") for row in rows[1:]]
+    require(all(isinstance(value, str) and value for value in identities)
+            and len(set(identities)) == len(identities), "missing or duplicate held-writer event identity")
+    return rows
 
 
 class Case:
@@ -436,9 +479,7 @@ class Case:
 
     def append(self, who, name):
         row = self.run(who, name, ["check", "--no-daemon", "--", "echo " + name])
-        success(row)
-        require("tirith: audit:" not in row["stderr"] and "audit append failed" not in row["stderr"],
-                f"append reported failure: {name}")
+        append_success(row)
         return row
 
     def snapshot(self):
@@ -454,20 +495,26 @@ class Case:
     def verify(self, expected):
         body = read_bytes(self.log)
         rows = check_rows(body, self.signed, expected)
-        for who in ("baseline", "candidate"):
-            verify_output(self.run(who, who + "-verify", ["audit", "verify"]), self.signed, len(rows))
+        self.verify_native(len(rows))
         return rows
 
-    def archive(self, operation_id, original, original_head):
+    def verify_native(self, count):
+        for who in ("baseline", "candidate"):
+            verify_output(self.run(who, who + "-verify", ["audit", "verify"]), self.signed, count)
+
+    def retained(self, operation_id, original, original_head):
         directory = self.log.parent / "audit-segments" / operation_id
+        require(stat.S_ISDIR(directory.parent.lstat().st_mode) and stat.S_ISDIR(directory.lstat().st_mode),
+                "archive directory is not a native directory")
         manifest = json.loads(read_bytes(directory / "manifest.json"))
         require(manifest["operation_id"] == operation_id, "archive operation mismatch")
+        require(manifest["schema_version"] == 1, "unsupported archive manifest")
         chunks = []
         total = 0
         require(0 < len(manifest["chunks"]) <= 32, "invalid chunk count")
         for index, chunk in enumerate(manifest["chunks"]):
             body = read_bytes(directory / f"{index:04}.chunk")
-            require(len(body) == chunk["bytes"] and sha(body) == chunk["sha256"], "chunk digest mismatch")
+            require(0 < len(body) == chunk["bytes"] and sha(body) == chunk["sha256"], "chunk digest mismatch")
             total += len(body)
             require(total <= len(original), "archive exceeds the exact original byte bound")
             chunks.append(body)
@@ -479,11 +526,16 @@ class Case:
         require(sha(original_head) == manifest["original_head_sha256"], "original head digest mismatch")
         checkpoint = read_bytes(directory / "checkpoint.json")
         require(sha(checkpoint) == manifest["checkpoint_sha256"], "checkpoint digest mismatch")
+        require(json.loads(checkpoint)["operation_id"] == operation_id, "checkpoint operation mismatch")
+        return manifest, archive
+
+    def archive(self, operation_id, original, original_head):
+        manifest, archive = self.retained(operation_id, original, original_head)
         active = check_rows(read_bytes(self.log), self.signed)[0]
         require(active["entry_type"] == "audit_rotation" and active["checkpoint_id"] == operation_id,
                 "new genesis is not tied to rotation")
         require(active["archived_log_sha256"] == sha(original), "genesis archive digest mismatch")
-        require(active["checkpoint_sha256"] == sha(checkpoint), "genesis checkpoint mismatch")
+        require(active["checkpoint_sha256"] == manifest["checkpoint_sha256"], "genesis checkpoint mismatch")
         require(active["archived_lines"] == len(original.splitlines()), "genesis archived count mismatch")
         # Native verification of the retained original under BOTH clients, using a
         # copy of the exact original head in a disposable verification subdirectory.
@@ -568,9 +620,7 @@ def concurrent(case):
                            ["check", "--no-daemon", "--", f"echo {who}-burst-{round_number}-{index}"])
                 for index in range(3) for who in ("baseline", "candidate")]
         for row in case.finish(jobs):
-            success(row)
-            require("tirith: audit:" not in row["stderr"] and "audit append failed" not in row["stderr"],
-                    "concurrent append failed")
+            append_success(row)
         if round_number == 0:
             check_commands(case.verify(7), ["echo concurrent-seed"] + [
                 f"echo {who}-burst-0-{index}" for index in range(3) for who in ("baseline", "candidate")])
@@ -586,97 +636,287 @@ def concurrent(case):
     case.observations["scope"] = "six overlapping native appends before and after rotation; no forced truncation overlap"
 
 
-def observed_open(case, job, log):
-    """Record OS fd evidence, not timing guesses. Never stop or instrument writer."""
+def observed_open(job, identity, *, append):
+    """Find the owned process's actual descriptor, not just a matching pathname."""
+    pid = job.process.pid
     if sys.platform == "darwin":
-        observer = Job(job.name + "-open-fd", ["/usr/sbin/lsof", "-nP", "-a", "-p",
-                       str(job.process.pid), "-F", "fn"], case.root, case.env, timeout=3)
-        row = finish([observer])[0]
-        case.rows.append(row)
-        require(row["failure"] is None, "fd observation failed")
-        expected = "n" + str(log.resolve())
-        return expected in row["stdout"].splitlines()
-    if sys.platform.startswith("linux"):
-        entries = list((Path("/proc") / str(job.process.pid) / "fd").iterdir())
-        return any(os.path.realpath(entry) == str(log.resolve()) for entry in entries)
-    raise RuntimeError("held-writer qualification requires native macOS or Linux")
+        # A subprocess per observation would consume the legacy append deadline.
+        library = _darwin_proc()
+        entries = (_FdInfo * (GROUP_LIMIT + 1))()
+        used = library.proc_pidinfo(pid, 1, 0, entries, ctypes.sizeof(entries))  # PROC_PIDLISTFDS
+        if not used and job.process.poll() is not None:
+            return None
+        require(0 < used < ctypes.sizeof(entries) and used % ctypes.sizeof(_FdInfo) == 0,
+                "Darwin descriptor list unavailable or exceeds bound")
+        info = _VnodeFdInfo()
+        for index in range(used // ctypes.sizeof(_FdInfo)):
+            entry = entries[index]
+            if entry.kind != 1:  # PROX_FDTYPE_VNODE
+                continue
+            ctypes.set_errno(0)
+            size = library.proc_pidfdinfo(pid, entry.fd, 1, ctypes.byref(info), ctypes.sizeof(info))
+            if not size and ctypes.get_errno() in (errno.EBADF, errno.ENOENT, errno.ESRCH):
+                continue  # A transient fd closed between enumeration and inspection.
+            require(size == ctypes.sizeof(info), "Darwin vnode descriptor unavailable")
+            if ((info.dev, info.ino) == identity and bool(info.flags & os.O_APPEND) == append
+                    and (append or info.flags & os.O_RDWR)):
+                return entry.fd
+    elif sys.platform.startswith("linux"):
+        process = Path("/proc") / str(pid)
+        with os.scandir(process / "fd") as entries:
+            for index, entry in enumerate(entries):
+                require(index < GROUP_LIMIT, "native descriptor list exceeds bound")
+                try:
+                    target = entry.stat()
+                    if (target.st_dev, target.st_ino) != identity:
+                        continue
+                    fields = read_bytes(process / "fdinfo" / entry.name).splitlines()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if append:
+                    matched = any(line.startswith(b"flags:") and int(line.split()[1], 8) & os.O_APPEND
+                                  for line in fields)
+                else:
+                    matched = any(line.startswith(b"lock:") and line.split()[2:6] ==
+                                  [b"FLOCK", b"ADVISORY", b"WRITE", str(pid).encode()]
+                                  for line in fields)
+                if matched:
+                    return int(entry.name)
+    else:
+        raise RuntimeError("held-writer qualification requires native macOS or Linux")
+    return None
+
+
+def darwin_log_fds(output, log, probe_fd, rotator_pid, rotator_fd):
+    """Parse a path-only lsof census. The in-place lease duplicates the rotator fd."""
+    openers = {os.getpid(): [], rotator_pid: []}
+    current = None
+    fields = iter(output.splitlines())
+    for field in fields:
+        if field.startswith("p") and field[1:].isdecimal():
+            current = openers.get(int(field[1:]))
+            require(current is not None, "unconfirmed lock ownership: another process has the active log open")
+        else:
+            require(current is not None and field.startswith("f") and field[1:].isdecimal()
+                    and next(fields, None) == "n" + str(log), "incomplete active log descriptor census")
+            current.append(int(field[1:]))
+    require(openers[os.getpid()] == [probe_fd] and rotator_fd in openers[rotator_pid],
+            "unconfirmed lock ownership: unexpected probe or stopped rotator descriptors")
+    return openers[rotator_pid]
+
+
+class RotationProbe:
+    """One prepared operation, on the inode retained since before preparation."""
+    def __init__(self, case, operation, handle):
+        self.case, self.operation, self.handle = case, operation, handle
+        info = os.fstat(handle.fileno())
+        self.identity = (info.st_dev, info.st_ino)
+        self.original, self.head = read_bytes(case.log), read_bytes(case.head)
+        self.journal = case.root / "state/tirith/operations" / (operation + ".json")
+        self.marker = case.log.parent / "audit-segments" / operation / "manifest.json"
+
+    def plan(self, state, action, step_state):
+        journal = json.loads(read_bytes(self.journal))
+        require(journal["operation_id"] == self.operation and journal["kind"] == "rotate-audit"
+                and len(journal["steps"]) == 1, "unexpected held rotation journal")
+        step = journal["steps"][0]
+        require(journal["state"] == state and journal["active_action"] == action
+                and step["state"] == step_state and step["target"] == str(self.case.log),
+                f"expected {step_state} rotation of the active log")
+        return step["edit"]["AuditRotation"]
+
+    def prepared(self):
+        import fcntl
+        require(not os.path.lexists(self.marker.parent), "archive present before rotation apply")
+        self.preimage = self.plan("planned", None, "pending")
+        require(self.preimage["operation_id"] == self.operation
+                and self.preimage["log_identity"] == list(self.identity)
+                and self.preimage["original_sha256"] == sha(self.original)
+                and self.preimage["original_head"] == list(self.head), "prepared rotation preimage mismatch")
+        checkpoint = self.preimage["checkpoint"]
+        require(isinstance(checkpoint, list) and 0 < len(checkpoint) <= 64 * 1024, "invalid planned checkpoint")
+        self.checkpoint_sha256 = sha(bytes(checkpoint))
+        self.check_original()
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise AssertionError("active log already locked before rotation apply") from error
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.case.observations["unlocked_before_apply"] = True
+
+    def check_original(self):
+        current = self.case.log.lstat()
+        require((current.st_dev, current.st_ino) == self.identity, "active log inode changed before resume")
+        require(current.st_nlink == 1 and current.st_uid == os.geteuid() and not current.st_mode & 0o077,
+                "active log is not a private single-link fixture")
+        require(read_bytes(self.case.log) == self.original, "original audit records changed before resume")
+        require(read_bytes(self.case.head) == self.head, "original audit head changed before resume")
+
+    def window(self):
+        import fcntl
+        require(os.path.lexists(self.marker), "rotation archive manifest missing")
+        require(self.plan("running", "apply", "applying") == self.preimage, "rotation plan changed")
+        manifest, _ = self.case.retained(self.operation, self.original, self.head)
+        require(manifest["checkpoint_sha256"] == self.checkpoint_sha256, "archive differs from planned checkpoint")
+        self.check_original()
+        # A shared probe only conflicts with an exclusive owner, not another reader.
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return manifest
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        raise AssertionError("final pre-truncation lock is not held exclusively")
+
+    def _manifest_generation(self):
+        info = self.marker.lstat()
+        require(stat.S_ISREG(info.st_mode), "rotation archive manifest is not a regular file")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def stop_owner(self, rotator):
+        # ensure_archive atomically publishes the manifest last, but does not
+        # wait for us before changing the head. Stop on publication, not after
+        # reading the archive. The marker alone never admits a writer.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                published = self._manifest_generation()
+                break
+            except FileNotFoundError:
+                require(rotator.process.poll() is None, "rotator exited before publishing archive manifest")
+                require(time.monotonic() < deadline, "rotation archive manifest publication deadline reached")
+                # No rendezvous in the release binary. Yield without sleeping
+                # for a fixed interval that could span the entire lock window.
+                time.sleep(0)
+        require(time.monotonic() < deadline, "missed completed archive observation window")
+        rotator.process.send_signal(signal.SIGSTOP)
+        stop_deadline = time.monotonic() + 1
+        while True:
+            event = rotator.process.observe_stop()
+            require(time.monotonic() < stop_deadline, "rotator stop not observed")
+            if event is not None:
+                break
+            time.sleep(0.001)
+        require(event.si_code == os.CLD_STOPPED and event.si_status == signal.SIGSTOP,
+                "rotator exited before stop observation")
+        # Both full window checks bracket lock attribution while stopped. If
+        # publication of the barrier won the race, even the first must fail.
+        self.manifest = self.window()
+        require(time.monotonic() < deadline, "missed completed archive observation window")
+        fd = observed_open(rotator, self.identity, append=False)
+        require(fd is not None, "stopped rotator lacks the active lock descriptor")
+        if sys.platform == "darwin":
+            # Darwin lsof does not reliably report flock mode. Do not filter by
+            # PID or fd: a second opener would invalidate the ownership inference.
+            observer = Job(rotator.name + "-open-fd", ["/usr/sbin/lsof", "-nP", "-F", "pfn",
+                           "--", str(self.case.log)], self.case.root, self.case.env, timeout=3)
+            self.case.jobs.append(observer)
+            row = self.case.finish([observer])[0]
+            success(row)
+            require(not row["stderr"], "unconfirmed lock ownership: incomplete lsof observation")
+            fds = darwin_log_fds(row["stdout"], self.case.log, self.handle.fileno(), rotator.process.pid, fd)
+            witness = {"method": "libproc inode + path-scoped lsof census between exclusive-lock probes",
+                       "scope": "inferred from sole visible non-probe opener of fresh private log; not a kernel owner report",
+                       "rotator_fds": fds, "probe_fd": self.handle.fileno()}
+        else:
+            witness = {"method": "procfs fdinfo FLOCK ADVISORY WRITE for stopped PID and inode"}
+        require(self.window() == self.manifest and self._manifest_generation() == published,
+                "archive changed while stopping rotator")
+        self.owner = (rotator.process.pid, fd)
+        self.case.observations.update(operation_id=self.operation, identity_before=self.identity,
+                                      completed_archive_before_stop=True, archive_sha256=self.manifest["sha256"],
+                                      checkpoint_sha256=self.checkpoint_sha256, stopped_rotator_fd=fd,
+                                      stopped_rotator_pid=rotator.process.pid, lock_witness=witness,
+                                      stopped_rotator_still_owns_lock=True)
+
+    def admit_writer(self, rotator, writer):
+        deadline = time.monotonic() + 3
+        while True:
+            require(writer.process.poll() is None, "legacy writer exited before descriptor observation")
+            fd = observed_open(writer, self.identity, append=True)
+            require(time.monotonic() < deadline, "legacy active append fd observation deadline reached")
+            if fd is not None:
+                break
+            time.sleep(0.001)
+        require(self.window() == self.manifest, "archive changed while legacy writer opened log")
+        require(rotator.process.poll() is None and writer.process.poll() is None
+                and (rotator.process.pid, observed_open(rotator, self.identity, append=False)) == self.owner
+                and observed_open(writer, self.identity, append=True) == fd,
+                "lost stopped rotator or legacy append fd before resume")
+        self.case.observations.update(legacy_fd_open_before_truncation=True, legacy_append_fd=fd,
+                                      fd_observation="libproc" if sys.platform == "darwin" else "procfs",
+                                      original_bytes_intact_while_legacy_open=True,
+                                      original_head_intact_while_legacy_open=True)
+
+
+    def schedule(self):
+        case = self.case
+        rotator = case.start("candidate", "held-apply",
+                             ["policy", "operation", self.operation, "--action", "apply", "--json"])
+        jobs = [rotator]
+        resumed = False
+        try:
+            self.stop_owner(rotator)
+            writer = case.start("baseline", "held-baseline", ["check", "--no-daemon", "--", "echo held-baseline"])
+            jobs.append(writer)
+            self.admit_writer(rotator, writer)
+            case.observations["resume_monotonic"] = time.monotonic()
+            rotator.process.send_signal(signal.SIGCONT)
+            resumed = True
+            return jobs
+        finally:
+            if not resumed:
+                # Releasing the lock first would let a waiting writer change the
+                # failed schedule's original log and head during group cleanup.
+                case.observations["schedule_error"] = str(sys.exc_info()[1])
+                try:
+                    if len(jobs) == 2:
+                        writer.kill()
+                        stopped = (writer.process.reaped and writer.cleanup["leader_reaped"]
+                                   and writer.cleanup["group_members_exited"])
+                        case.observations["writer_reaped_before_rotator_cleanup"] = stopped
+                        require(stopped, "legacy writer termination unconfirmed before rotator cleanup")
+                finally:
+                    rotator.kill()
+                    failed = case.finish(jobs)
+                    if len(failed) == 2:
+                        if failed[1]["exit"] == 0:
+                            append_success(failed[1])
+                        else:
+                            check_append_deadline(failed[1])
+
+    def verified_segment(self, retained=None):
+        body = read_bytes(self.case.log)
+        rows = check_held_records(body, self.case.signed, retained)
+        self.case.verify_native(len(rows))
+        current = self.case.log.lstat()
+        require(self.identity == (current.st_dev, current.st_ino), "held append replaced active inode")
+        require(read_bytes(self.case.log) == body, "held segment changed during native verification")
+        return body
 
 
 def held_writer(case):
-    import fcntl
     case.append("baseline", "held-seed")
-    original, original_head = read_bytes(case.log), read_bytes(case.head)
     operation = str(uuid.uuid4())
-    row = case.run("candidate", "prepare-held-rotation", ["audit", "rotate", "--operation-id", operation, "--json"])
-    success(row)
-    before = (case.log.stat().st_dev, case.log.stat().st_ino)
-    # Pause ONLY the native rotator after it owns its final mutation lock. A
-    # stopped waiter can acquire a flock in the kernel; stopping the lock owner
-    # avoids that ambiguity. No executable instrumentation or replacement writer.
-    journal = case.root / "state/tirith/operations" / (operation + ".json")
-    rotator = case.start("candidate", "held-apply", ["policy", "operation", operation, "--action", "apply", "--json"])
-    deadline = time.monotonic() + 5
-    stopped = False
-    with case.log.open("r+b") as probe:
-        try:
-            while not stopped:
-                require(rotator.process.poll() is None and time.monotonic() < deadline,
-                        "missed native rotator holding final pre-truncation lock; coverage not established")
-                current = json.loads(read_bytes(journal))
-                if current["steps"][0]["state"] == "applying":
-                    try:
-                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        fcntl.flock(probe, fcntl.LOCK_UN)
-                    except BlockingIOError:
-                        rotator.process.send_signal(signal.SIGSTOP)
-                        stop_deadline = time.monotonic() + 1
-                        while True:
-                            event = rotator.process.observe_stop()
-                            if event is not None:
-                                require(event.si_code == os.CLD_STOPPED and event.si_status == signal.SIGSTOP,
-                                        "rotator exited before stop observation")
-                                stopped = True
-                                break
-                            require(time.monotonic() < stop_deadline, "rotator stop not observed")
-                            time.sleep(0.001)
-                if not stopped:
-                    time.sleep(0.001)
-            try:
-                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                case.observations["stopped_rotator_still_owns_lock"] = True
-            else:
-                fcntl.flock(probe, fcntl.LOCK_UN)
-                raise AssertionError("rotator released lock before stop; coverage not established")
-            require(case.snapshot() == {"log": sha(original), "head": sha(original_head)},
-                    "rotator already changed active bytes before stop; crossing not established")
-            writer = case.start("baseline", "held-baseline", ["check", "--no-daemon", "--", "echo held-baseline"])
-            deadline = time.monotonic() + 3
-            while not observed_open(case, writer, case.log):
-                require(writer.process.poll() is None and time.monotonic() < deadline,
-                        "could not observe legacy active fd while rotator held lock")
-                time.sleep(0.005)
-            require(writer.process.poll() is None, "legacy writer exited before rotator resumed")
-            require(case.snapshot() == {"log": sha(original), "head": sha(original_head)}, "stopped rotator changed bytes")
-            case.observations.update(legacy_fd_open_before_truncation=True,
-                                     original_bytes_intact_while_legacy_open=True,
-                                     resume_monotonic=time.monotonic(), identity_before=before)
-        finally:
-            if stopped:
-                rotator.process.send_signal(signal.SIGCONT)
-    for row in case.finish([rotator, writer]):
-        success(row)
-    state = json.loads(case.rows[-2]["stdout"])
-    require(state["state"] == "completed", "held rotation not completed")
-    require(before == (case.log.stat().st_dev, case.log.stat().st_ino), "held rotation replaced inode")
-    # Exact original archive + legacy record only in active segment prove the
-    # observed, already-open descriptor survived a completed rotation.
-    case.archive(operation, original, original_head)
-    rows = case.verify(2)
-    require(rows[1].get("command_redacted") == "echo held-baseline", "held writer did not land after rotation")
+    with case.log.open("rb") as handle:
+        probe = RotationProbe(case, operation, handle)
+        check_commands(check_rows(probe.original, case.signed, 1), ["echo held-seed"])
+        success(case.run("candidate", "prepare-held-rotation", ["audit", "rotate", "--operation-id", operation, "--json"]))
+        probe.prepared()
+        jobs = probe.schedule()
+    rotation, append = case.finish(jobs)
+    append_success(append)
+    success(rotation)
+    state = json.loads(rotation["stdout"])
+    require(state["state"] == "completed" and state["operation_id"] == operation, "held rotation not completed")
+    after = case.log.lstat()
+    require(probe.identity == (after.st_dev, after.st_ino), "held rotation replaced inode")
+    case.observations["identity_after"] = probe.identity
+    require(case.archive(operation, probe.original, probe.head) == probe.manifest, "archive changed after resume")
+    retained = probe.verified_segment()
     case.append("candidate", "held-candidate-after")
-    case.verify(3)
-    case.observations["scope"] = "native rotator stopped while owning final pre-truncation lock; observed legacy open descriptor; resumed unchanged rotator; exact original archive; legacy append in new segment"
+    probe.verified_segment(retained)
+    case.observations["verified_held_prefix_sha256"] = sha(retained)
+    case.observations["scope"] = "native rotator stopped with completed archive and exclusive pre-truncation lock; legacy append fd on original inode; resumed unchanged rotator; exact original archive; legacy append in new segment"
 
 
 def parse_args(argv=None):
