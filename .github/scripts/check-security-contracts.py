@@ -737,10 +737,56 @@ def select_callers(args, unreviewed=()):
     return selected, excluded
 
 
+def _cargo_entry(path, kind):
+    info = path.lstat()
+    require(kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+            "expected real Cargo target directory or image")
+    return info
+
+
+def _cargo_image(executable, message, spec, suffix, target, resolved):
+    reason = "Cargo executable does not match native target"
+    # Cargo can mix '/' and '\\' on Windows. Only normalize native separators,
+    # not traversal, redundant components or a second spelling of the witness.
+    spelling = executable.as_posix()
+    require(executable.is_absolute() and ".." not in executable.parts
+            and message["executable"].replace(os.sep, "/") == spelling
+            and type(message["filenames"]) is list, reason)
+    witnessed = False
+    for filename in message["filenames"]:
+        if Path(filename) == executable:
+            require(not witnessed and filename.replace(os.sep, "/") == spelling, reason)
+            witnessed = True
+    require(witnessed, reason)
+
+    root = resolved if executable.is_relative_to(resolved) else target
+    require(executable.is_relative_to(root), reason)
+    relative = executable.relative_to(root)
+    parent = relative.parts[:-1]
+    if message["profile"]["test"]:
+        name = re.escape(spec.name.replace("-", "_"))
+        match = re.fullmatch(name + r"-([0-9a-f]{16})" + re.escape(suffix), executable.name)
+        # Compare components as strings even on case-insensitive Windows.
+        # Cargo 1.100 places each harness in its package's matching unit.
+        require(match and parent in (("debug", "deps"), ("debug", "build", spec.package, match[1], "out")), reason)
+    else:
+        require(parent == ("debug",) and executable.name == "tirith" + suffix, reason)
+
+    directory = root
+    for part in parent:
+        directory /= part
+        _cargo_entry(directory, stat.S_ISDIR)
+    image = _cargo_entry(executable, stat.S_ISREG)
+    require(executable.resolve(strict=True) == resolved / relative, reason)
+    return image
+
+
 def cargo_binaries(args, selected, subject):
     """Resolve only the requested native targets from one successful Cargo stream."""
-    require(stat.S_ISDIR(args.target_dir.lstat().st_mode), "expected real Cargo target directory")
-    debug = args.target_dir.resolve(strict=True) / "debug"
+    _cargo_entry(args.target_dir, stat.S_ISDIR)
+    target_dir = args.target_dir.absolute()
+    resolved = args.target_dir.resolve(strict=True)
+    suffix = ".exe" if PLATFORMS[args.platform] == "windows" else ""
     targets = {key: TARGETS[key] for key in selected}
     if CLI_CONSUMERS.intersection(selected):
         # The integration harness executes this second image via CARGO_BIN_EXE_tirith.
@@ -786,16 +832,7 @@ def cargo_binaries(args, selected, subject):
                     and message["package_id"] in (package + version, package + spec.package + "@" + version)
                     and Path(message["manifest_path"]) == crate / "Cargo.toml"
                     and Path(target["src_path"]) == crate / spec.source, "duplicate or mismatched Cargo target")
-            suffix = r"\.exe" if PLATFORMS[args.platform] == "windows" else ""
-            pattern = "tirith" if not testing else re.escape(spec.name.replace("-", "_")) + r"-[0-9a-f]{16}"
-            parent = debug / "deps" if testing else debug
-            require(executable.is_absolute() and ".." not in executable.parts
-                    and re.fullmatch(pattern + suffix, executable.name)
-                    and executable.resolve(strict=True) == parent / executable.name
-                    and executable.parent in (parent, args.target_dir.absolute() / parent.relative_to(debug.parent))
-                    and type(message["filenames"]) is list and message["filenames"].count(str(executable)) == 1,
-                    "Cargo executable does not match native target")
-            image = regular(executable)
+            image = _cargo_image(executable, message, spec, suffix, target_dir, resolved)
             require(image.st_size and os.access(executable, os.X_OK) and (image.st_dev, image.st_ino) not in images,
                     "invalid or shared Cargo executable")
             images.add((image.st_dev, image.st_ino))

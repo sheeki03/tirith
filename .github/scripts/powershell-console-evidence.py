@@ -103,8 +103,7 @@ def validate_profile(root, source, identity, report, shell, shell_sha, version, 
     messages, cargo_sha = read(root, 'cargo.jsonl')
     artifact = resolver.select_artifact(messages.decode('utf-8'), source)
     test = Path(artifact['executable'])
-    require(artifact == report['cargo_artifact'] and test.parent == source / 'target/debug/deps',
-            'wrong CLI test image')
+    require(native.same_record(artifact, report['cargo_artifact']), 'wrong CLI test image')
     pins = {'inventory_sha': cargo_sha, 'test_sha': native.executable_sha(source, test)}
     documents, digests = [report], {}
     for name in native.inventory('macOS')['targets']['targets'][1:]:

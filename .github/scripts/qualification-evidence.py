@@ -156,14 +156,13 @@ def inputs(root, source, platform, steps):
             selected = windows_test_image(build)
             require(isinstance(build['runtime_paths'], list) and build['runtime_paths']
                     and all(Path(p).is_absolute() and Path(p).is_dir() for p in build['runtime_paths']))
-            pins['test_sha'] = executable_sha(source, Path(selected['path']), selected)
+            test = resolver.cli_test_path(source, selected['path'], windows=True)
+            pins['test_sha'] = executable_sha(source, test, selected)
         else:
             require(outcome(steps, 'unix_inventory') == 'success')
             data = regular(root, f'{UNIX}/cargo.jsonl').read_bytes()
             build = resolver.select_artifact(data.decode('utf-8'), source)
-            test = Path(build['executable'])
-            require(test.parent == source / 'target/debug/deps')
-            pins['test_sha'] = executable_sha(source, test)
+            pins['test_sha'] = executable_sha(source, Path(build['executable']))
             pins['inventory_sha'] = hashlib.sha256(data).hexdigest()
     except BAD_DATA:
         pass  # The companion CLI has its own admission check below.
@@ -301,7 +300,13 @@ def windows_workspace(documents, digests, pins):
             'unexecuted Windows harness')
     require(digests[f'{WINDOWS}/inventory.json'] == pins['inventory_sha']
             and build['cli']['sha256'] == pins['cli_sha'] and pins['test_sha'])
-    require(windows_test_image(build)['sha256'] == pins['test_sha'], 'wrong Windows test binary')
+    test = windows_test_image(build)
+    require(test['sha256'] == pins['test_sha'], 'wrong Windows test binary')
+    # The retained companion pin anchors the test to the same Windows checkout.
+    cli = PureWindowsPath(build['cli']['path'])
+    require(cli.is_absolute() and cli.parts[-3:] == ('target', 'debug', 'tirith.exe')
+            and cli.as_posix() == build['cli']['path'].replace('\\', '/'), 'wrong Windows CLI location')
+    resolver.cli_test_path(cli.parents[2], test['path'], windows=True)
     windows_process(report['build'])
     windows_process(report['doctests'])
 
@@ -358,11 +363,6 @@ def coordination_image(root, claimed, inventory_sha):
     # Offline replay must never open a manifest or executable from the report.
     # Select the CLI test from the same bytes we hash, not from selected-test.json.
     manifest = PurePosixPath(claimed['manifest_path'])
-    binary = PurePosixPath(claimed['executable'])
-    require(manifest.is_absolute() and '..' not in manifest.parts
-            and manifest.parts[-3:] == ('crates', 'tirith', 'Cargo.toml')
-            and binary.parent == manifest.parents[2] / 'target/debug/deps'
-            and '..' not in binary.parts and str(binary) == claimed['executable'], 'wrong CLI test location')
     digest = hashlib.sha256()
 
     def messages(stream):

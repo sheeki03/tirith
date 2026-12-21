@@ -11,7 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -227,6 +227,23 @@ def cleanup_runtime(copy):
     copy['cleanup_confirmed'] = True
 
 
+def cli_test_path(source, executable, *, windows=False):
+    """Bind the bin test to this checkout without opening producer paths during replay."""
+    error = 'wrong CLI test location'
+    require(source.is_absolute() and '..' not in source.parts and isinstance(executable, str), error)
+    debug = source / 'target/debug'
+    prefix = debug.as_posix() + '/'
+    # Cargo can mix separators on Windows. Compare the original components
+    # before pathlib can fold dot segments, duplicate separators or case.
+    path = executable.replace('\\', '/') if windows else executable
+    require(path.startswith(prefix), error)
+    relative = path[len(prefix):]
+    # Cargo 1.100 puts the same unit hash in the directory and the filename.
+    layout = r'(?:deps/tirith-[0-9a-f]{16}|build/tirith/([0-9a-f]{16})/out/tirith-\1)'
+    require(re.fullmatch(layout + (r'\.exe' if windows else ''), relative), error)
+    return debug / relative
+
+
 def select_artifact(messages, root):
     manifest = root / 'crates/tirith/Cargo.toml'
     require(manifest.is_file() and manifest.resolve() == manifest, 'missing or aliased Tirith manifest')
@@ -235,7 +252,10 @@ def select_artifact(messages, root):
 
 def select_manifest_artifact(lines, manifest):
     """Match a caller-bound manifest without resolving any retained producer paths."""
-    manifest = str(manifest)
+    manifest = PurePosixPath(manifest)
+    require(manifest.anchor == '/' and manifest.parts[-3:] == ('crates', 'tirith', 'Cargo.toml'),
+            'wrong CLI manifest location')
+    manifest_name = str(manifest)
     selected, finished = None, False
     for line in lines:
         require(not finished, 'unexpected data after Cargo completion')
@@ -247,11 +267,12 @@ def select_manifest_artifact(lines, manifest):
             finished = True
         elif (reason == 'compiler-artifact' and row.get('executable')
               and row.get('profile', {}).get('test') is True and row.get('target', {}).get('name') == 'tirith'
-              and row['target'].get('kind') == ['bin'] and row.get('manifest_path') == manifest):
+              and row['target'].get('kind') == ['bin'] and row.get('manifest_path') == manifest_name):
             require(selected is None and isinstance(row['executable'], str), 'invalid or ambiguous CLI test image')
             selected = row
     require(finished, 'Cargo did not retain successful completion')
     require(selected is not None, 'expected a current Tirith CLI test executable')
+    cli_test_path(manifest.parents[2], selected['executable'])
     return selected
 
 
@@ -325,7 +346,8 @@ def main():
             raise ValueError('native Linux/macOS PowerShell 7 executable is required; absence is not a pass')
         require(args.cargo_messages.stat().st_size <= 64*1024*1024, 'Cargo transcript exceeds bound')
         selected = select_artifact(args.cargo_messages.read_text(), ROOT)
-        binary = Path(selected['executable']).resolve(strict=True)
+        binary = Path(selected['executable'])
+        require(binary.resolve(strict=True) == binary, 'aliased CLI test image')
         shell = args.powershell.resolve(strict=True)
         if args.stage_runtime:
             staged = Path(tempfile.mkdtemp(prefix='.tirith-pwsh-runtime-', dir=Path.home().resolve(strict=True)))

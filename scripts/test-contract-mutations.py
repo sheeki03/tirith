@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -250,14 +251,41 @@ def check_identity(root, scratch, env, args):
 
 
 def binary_digest(stderr, cwd, target):
-    paths = re.findall(r"^\s*Running (?:crates/tirith-core/)?tests/security_decisions\.rs \((.+)\)$",
-                       stderr, re.MULTILINE)
-    if len(paths) != 1:
+    # An exact --test invocation must account for every Running line.
+    lines = re.findall(r"^[ \t]*Running\b(.*)$", stderr, re.MULTILINE)
+    if len(lines) != 1:
         raise Inconclusive("missing_test_binary")
-    binary = cwd / paths[0]
-    if (binary.parent.resolve() != target / "debug/deps" or not os.access(binary, os.X_OK)
-            or not re.fullmatch(r"security_decisions-[0-9a-f]+", binary.name)):
+    witness = re.fullmatch(r" (?:crates/tirith-core/)?tests/security_decisions\.rs \(([^\r\n]+)\)\r?",
+                           lines[0].replace(os.sep, "/"))
+    if not witness:
+        raise Inconclusive("missing_test_binary")
+
+    reported = Path(witness[1])
+    suffix = r"\.exe" if os.name == "nt" else ""
+    unit = re.fullmatch(r"security_decisions-([0-9a-f]{16})" + suffix, reported.name)
+    if not unit or not target.is_absolute() or ".." in target.parts:
         raise Inconclusive("unexpected_test_binary")
+
+    # Compare the spelling before resolving anything. Cargo 1.100 moved tests
+    # from deps to a package directory keyed by the executable's own unit ID.
+    debug = target / "debug"
+    try:
+        if not reported.is_absolute():
+            debug = debug.relative_to(cwd)
+        if witness[1] not in ((debug / "deps" / reported.name).as_posix(),
+                              (debug / "build" / "tirith-core" / unit[1] / "out" / reported.name).as_posix()):
+            raise Inconclusive("unexpected_test_binary")
+
+        binary = cwd / reported
+        for component in (*reversed(binary.parents), binary):
+            info = component.lstat()
+            expected = stat.S_ISREG if component == binary else stat.S_ISDIR
+            if not expected(info.st_mode) or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise Inconclusive("unexpected_test_binary")
+        if not os.access(binary, os.X_OK):
+            raise Inconclusive("unexpected_test_binary")
+    except (OSError, ValueError) as error:
+        raise Inconclusive("unexpected_test_binary") from error
     return native.file_sha(binary)
 
 

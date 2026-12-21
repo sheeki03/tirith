@@ -1266,6 +1266,103 @@ else:
         self.assertEqual((invoke(*reviewed)[0], result["status"], result["register_status"]), (0, "passed", "incomplete"))
         self.assertFalse(invoke(*reviewed, "--index-sha256", digest(self.index.read_bytes()))[1]["whole_host_scope"])
 
+    @staticmethod
+    def image_at(artifact, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(Path(artifact["executable"]).read_bytes())
+        path.chmod(0o700)
+        return dict(artifact, executable=str(path), filenames=[str(path)])
+
+    def test_native_cargo_layouts_replay_each_harness_and_distinct_runtime(self):
+        cli = self.artifact("tirith", "bin", "tirith", "src/main.rs", "tirith-123456789abcdef2")
+        compiler = self.artifact("tirith", "bin", "tirith-threatdb-compile", "src/bin/tirith_threatdb_compile.rs",
+                                 "tirith_threatdb_compile-123456789abcdef3")
+        groups = ("scan_work", "offline_dispatch", "approval_refusals", "go_projection")
+        observed = self.linux_witnesses({"case": [row for row in self.inventory["case"] if row["case_id"] in groups]})
+        debug = self.target / "debug"
+        for platform, suffix in (("aarch64-apple-darwin", ""), ("x86_64-pc-windows-msvc", ".exe")):
+            argv = [*self.argv, "--case-id", "approval_refusals", "--case-id", "go_projection"]
+            argv[argv.index("--platform") + 1] = platform
+            for layout in ("deps", "build"):
+                with self.subTest(platform=platform, layout=layout):
+                    images = []
+                    for artifact, package in ((self.core, "tirith-core"), (self.integration, "tirith"),
+                                              (cli, "tirith"), (compiler, "tirith")):
+                        filename = Path(artifact["executable"]).name + suffix
+                        unit = Path(artifact["executable"]).name.rsplit("-", 1)[1]
+                        if layout == "build":
+                            package_dir = debug / "build" / package
+                            tail = Path(unit) / "out" / filename
+                            row = self.image_at(artifact, package_dir / tail)
+                            # The executable can mix separators even when filenames does not.
+                            row["executable"] = f"{package_dir}/{tail}"
+                        else:
+                            row = self.image_at(artifact, self.deps / filename)
+                        images.append(row)
+                    runtime = self.image_at(self.runtime, debug / ("tirith" + suffix))
+                    self.write_messages([*images, runtime, self.build[-1]])
+                    report = self.write_evidence(argv, observed)
+                    code, summary = invoke(*argv, "--index-sha256", digest(self.index.read_bytes()))
+                    self.assertEqual((code, summary["status"]), (0, "incomplete"))
+                    records = {row["case_id"]: row for row in report["records"]}
+                    self.assertEqual(records.keys(), set(groups))
+                    for group, image in zip(groups, images, strict=True):
+                        self.assertEqual(records[group]["binary_sha256"], digest(Path(image["executable"]).read_bytes()))
+                    self.assertEqual(records["offline_dispatch"]["runtime_sha256"],
+                                     digest(Path(runtime["executable"]).read_bytes()))
+                    self.assertIsNone(records["approval_refusals"]["runtime_sha256"])
+
+    def test_native_cargo_unit_paths_reject_wrong_identity_and_extra_components(self):
+        args = CHECK.arguments(self.argv)
+        selected, _ = CHECK.select_callers(args)
+        debug = self.target / "debug"
+        unit = "123456789abcdef0"
+        name = "tirith_core-" + unit
+        package = debug / "build" / "tirith-core"
+        out = package / unit / "out"
+        for index, path in (
+                (0, package / "123456789abcdef1" / "out" / name),
+                (0, package / unit.upper() / "out" / name),
+                (0, package / unit[:-1] / "out" / name[:-1]),
+                (0, package / unit.upper() / "out" / name.upper()),
+                (0, debug / "build" / "tirith" / unit / "out" / name),
+                (0, debug / "build" / "tirith_core" / unit / "out" / name),
+                (0, out / "extra" / name), (0, out / "extra" / ".." / name),
+                (0, out / (name + ".exe")), (0, out / (name + ".pdb")),
+                (0, out / ("tirith-core-" + unit)), (0, debug / name),
+                (2, debug / "deps" / "tirith"), (2, debug / "build" / "tirith" / unit / "out" / "tirith"),
+                (2, debug / "build" / "tirith" / unit / "out" / ("tirith-" + unit))):
+            rows = self.build.copy()
+            rows[index] = self.image_at(rows[index], path)
+            self.write_messages(rows)
+            with self.subTest(path=path), self.assertRaises(CHECK.ContractError):
+                CHECK.cargo_binaries(args, selected, {"version": self.version})
+
+        valid = self.image_at(self.core, out / name)
+        duplicate = dict(valid, filenames=[valid["executable"], (out / name).as_posix()])
+        for rows in ([duplicate, *self.build[1:]], [valid, *self.build]):
+            self.write_messages(rows)
+            with self.assertRaises(CHECK.ContractError):
+                CHECK.cargo_binaries(args, selected, {"version": self.version})
+
+    def test_native_cargo_unit_output_cannot_redirect_outside_target(self):
+        args = CHECK.arguments(self.argv)
+        selected, _ = CHECK.select_callers(args)
+        out = self.target / "debug" / "build" / "tirith-core" / "123456789abcdef0" / "out"
+        out.parent.mkdir(parents=True)
+        outside = self.work / "outside"
+        name = Path(self.core["executable"]).name
+        self.image_at(self.core, outside / name)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(out))
+        else:
+            out.symlink_to(outside, target_is_directory=True)
+        image = str(out / name)
+        self.write_messages([dict(self.core, executable=image, filenames=[image]), *self.build[1:]])
+        with self.assertRaises(CHECK.ContractError):
+            CHECK.cargo_binaries(args, selected, {"version": self.version})
+
     def test_build_requires_a_unique_exact_native_image_and_completed_stream(self):
         args = CHECK.arguments(self.argv)
         selected, _ = CHECK.select_callers(args)

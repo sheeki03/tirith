@@ -139,10 +139,12 @@ def windows_process(pid, exit_code=0):
 
 
 def windows_workspace(source, names, tests, *, passed=None):
-    cli = dict(package_name='tirith', target='tirith', kind=['bin'], executable=dict(sha256=sha(b'test')))
+    debug = r'D:\runner\src\target\debug'
+    image = debug + r'\build\tirith/a64dd5de3aebcc0c\out\tirith-a64dd5de3aebcc0c.exe'
+    cli = dict(package_name='tirith', target='tirith', kind=['bin'], executable=dict(path=image, sha256=sha(b'test')))
     dashboard = dict(package_name='tirith', target='control_dashboard', kind=['test'],
                      executable=dict(sha256=sha(b'dashboard')))
-    build = dict(artifacts=[dashboard, cli], cli=dict(sha256=sha(b'cli')))
+    build = dict(artifacts=[dashboard, cli], cli=dict(path=debug + r'\tirith.exe', sha256=sha(b'cli')))
     pins = dict(inventory_sha=save(source / names[1], build), test_sha=sha(b'test'), cli_sha=sha(b'cli'))
     save(source / names[2], dict(profile='llvm-windows-msvc', tools=[
         dict(name=tool) for tool in ('clang-cl', 'llvm-lib', 'lld-link')]))
@@ -200,11 +202,16 @@ def target_reports(source, origin, pins, windows=False):
     save(source / directory / 'report.json', report)
 
 
+def cli_test_messages(manifest, executable):
+    cargo = dict(reason='compiler-artifact', profile=dict(test=True), target=dict(name='tirith', kind=['bin']),
+                 manifest_path=str(manifest), executable=str(executable))
+    return cargo, json.dumps(cargo).encode() + b'\n{"reason":"build-finished","success":true}\n'
+
+
 def coordination_report(local, revision=SOURCE):
     base = local / 'tirith-service-coordination'
-    cargo = dict(reason='compiler-artifact', profile=dict(test=True), target=dict(name='tirith', kind=['bin']),
-                 manifest_path='/runner/src/crates/tirith/Cargo.toml', executable='/runner/src/target/debug/deps/tirith-fixture')
-    stream = json.dumps(cargo).encode() + b'\n{"reason":"build-finished","success":true}\n'
+    cargo, stream = cli_test_messages('/runner/src/crates/tirith/Cargo.toml',
+                                     '/runner/src/target/debug/build/tirith/e22336b0e70a5705/out/tirith-e22336b0e70a5705')
     pins = dict(test_sha=sha(b'coordination image'), inventory_sha=save(base / 'cargo.jsonl', stream))
     save(base / 'selected-test.json', dict(source_revision=revision, sha256=pins['test_sha'], cargo_artifact=cargo))
     limits = dict(signed_update_verified=False, binary_replacement_verified=False, final_byte_coverage=False)
@@ -628,6 +635,55 @@ class ProducerIndexes(Admission):
             self.repin_native(0, {location: dict(report, **changes)})
             self.refused()
 
+    def test_live_and_replayed_cli_tests_require_exact_cargo_paths(self):
+        source = self.work / 'checkout'
+        manifest = source / 'crates/tirith/Cargo.toml'
+        save(manifest, b'[package]\nname = "tirith"\n')
+        steps = dict(unix_inventory=dict(outcome='success'))
+        debug = source / 'target/debug'
+        for relative, valid in (
+                ('deps/tirith-0123456789abcdef', True),
+                ('build/tirith/e22336b0e70a5705/out/tirith-e22336b0e70a5705', True),
+                ('build/tirith/e22336b0e70a5705/out/tirith-0123456789abcdef', False),
+                ('build/tirith-core/e22336b0e70a5705/out/tirith-e22336b0e70a5705', False),
+                ('build/tirith/e22336b0e70a5705/tmp/tirith-e22336b0e70a5705', False),
+                ('other/deps/tirith-0123456789abcdef', False),
+                ('deps/tirith-0123456789abcde', False),
+                ('deps/tirith-0123456789ABCDEF', False),
+                ('deps/tirith-0123456789abcdef.exe', False),
+                ('deps/../deps/tirith-0123456789abcdef', False)):
+            with self.subTest(image=relative):
+                image = debug / relative
+                digest = save(image, b'test image')
+                image.chmod(0o700)
+                claim, stream = cli_test_messages(manifest, image)
+                pin = save(self.root / CHECK.NATIVE.UNIX / 'cargo.jsonl', stream)
+                pins = CHECK.NATIVE.inputs(self.root, source, 'Linux', steps)
+                if valid:
+                    self.assertEqual(pins, dict(test_sha=digest, inventory_sha=pin))
+                    self.assertEqual(CHECK.NATIVE.coordination_image(self.root, claim, pin), str(image))
+                else:
+                    self.assertEqual(pins, {})
+                    with self.assertRaisesRegex(ValueError, 'wrong CLI test location'):
+                        CHECK.NATIVE.coordination_image(self.root, claim, pin)
+
+    def test_live_cargo_image_refuses_an_aliased_unit_output(self):
+        source = self.work / 'checkout'
+        manifest = source / 'crates/tirith/Cargo.toml'
+        save(manifest, b'[package]\nname = "tirith"\n')
+        image = source / 'target/debug/build/tirith/e22336b0e70a5705/out/tirith-e22336b0e70a5705'
+        other = self.work / 'other' / image.name
+        save(other, b'test image')
+        other.chmod(0o700)
+        image.parent.parent.mkdir(parents=True)
+        image.parent.symlink_to(other.parent, target_is_directory=True)
+        claim, stream = cli_test_messages(manifest, image)
+        pin = save(self.root / CHECK.NATIVE.UNIX / 'cargo.jsonl', stream)
+        steps = dict(unix_inventory=dict(outcome='success'))
+        self.assertEqual(CHECK.NATIVE.inputs(self.root, source, 'Linux', steps), {})
+        # Offline review reads only retained bytes, never the producer filesystem.
+        self.assertEqual(CHECK.NATIVE.coordination_image(self.root, claim, pin), str(image))
+
     def test_unix_coordination_requires_the_launched_test_and_single_matching_result(self):
         subject = identity('Linux')
         local = self.work / CHECK.NATIVE.qualification_id(subject)
@@ -728,6 +784,14 @@ class ProducerIndexes(Admission):
                 self.reject_windows_observations('windows_workspace', names, {names[0]: summary, names[3]: substitute})
         self.reject_windows_observations('windows_workspace', names, {names[0]: report,
                                                                      names[3]: dict(worker, listed_tests=tests[::-1])})
+        build = json.loads((source / names[1]).read_bytes())
+        image = next(row['executable'] for row in build['artifacts'] if row['kind'] == ['bin'])
+        image['path'] = image['path'].replace('-a64dd5de3aebcc0c.exe', '-0123456789abcdef.exe')
+        cli['executable'] = image
+        for index in (self.inventory, self.receipts):
+            index['artifacts'][0]['inputs']['inventory_sha'] = sha(json.dumps(build).encode())
+        self.reject_windows_observations('windows_workspace', names,
+                                         {names[0]: report, names[1]: build, names[3]: worker})
 
     def test_windows_targets_require_both_native_logs_after_download(self):
         subject = identity('Windows')

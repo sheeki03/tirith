@@ -66,7 +66,9 @@ class EvidenceControls(unittest.TestCase):
                 target.validate_test_run(output.replace(marker, invalid), test)
 
     def test_cargo_wrong_or_ambiguous_target_is_rejected(self):
-        row = {'reason': 'compiler-artifact', 'executable': '/fixture/tirith-test', 'profile': {'test': True},
+        unit = '0123456789abcdef'
+        row = {'reason': 'compiler-artifact', 'executable': str(target.ROOT / f'target/debug/deps/tirith-{unit}'),
+               'profile': {'test': True},
                'target': {'name': 'tirith', 'kind': ['bin']}, 'manifest_path': str(target.ROOT/'crates/tirith/Cargo.toml')}
         finished = {'reason': 'build-finished', 'success': True}
         text = lambda rows: '\n'.join(json.dumps(r) for r in rows)
@@ -74,7 +76,8 @@ class EvidenceControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = root / 'crates/tirith/Cargo.toml'
-            retained = dict(row, manifest_path=str(manifest))
+            retained = dict(row, manifest_path=str(manifest),
+                            executable=str(root / f'target/debug/build/tirith/{unit}/out/tirith-{unit}'))
             messages = text([retained, finished])
             # An offline replay may not have a checkout at the producer's location.
             self.assertEqual(target.select_manifest_artifact(iter(messages.encode().splitlines()), manifest), retained)
@@ -82,6 +85,10 @@ class EvidenceControls(unittest.TestCase):
                 target.select_artifact(messages, root)
             with self.assertRaises(ValueError):
                 target.select_manifest_artifact(messages.splitlines(), row['manifest_path'])
+            for invalid in ('debug/build/other', 'release/build/tirith', 'debug/build/tirith/extra'):
+                changed = dict(retained, executable=str(root / 'target' / invalid / unit / 'out' / f'tirith-{unit}'))
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    target.select_manifest_artifact(text([changed, finished]).splitlines(), manifest)
         for key, value in (('profile', {'test': False}), ('manifest_path', '/other/Cargo.toml'),
                            ('target', {'name': 'tirith', 'kind': ['test']})):
             changed = copy.deepcopy(row); changed[key] = value

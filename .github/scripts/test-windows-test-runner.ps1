@@ -162,10 +162,55 @@ try {
         } finally { foreach ($lease in $compilerLeases) { $lease.Dispose() } }
         $passed++
     }
-    $target = Join-Path $temp 'target'
-    New-Item -ItemType Directory -Path $target | Out-Null
-    $file = Join-Path $target 'control_dashboard.exe'
-    [IO.File]::WriteAllText($file, 'immutable fixture executable bytes')
+    $workspace = Join-Path ([IO.Path]::GetFullPath($temp)) 'workspace'
+    $target = Join-Path $workspace 'target'
+    $debug = Join-Path $target 'debug'
+    $deps = Join-Path $debug 'deps'
+    $rustLibdir = Join-Path ([IO.Path]::GetFullPath($temp)) 'sysroot/lib/rustlib/x86_64-pc-windows-msvc/lib'
+    $null = [IO.Directory]::CreateDirectory($rustLibdir)
+    $rustOutput = $rustLibdir + "`r`n"
+    $dashboard = @{ name = 'control_dashboard'; kind = @('test'); src_path = (Join-Path $workspace 'tirith/tests/control_dashboard.rs') }
+    $bin = @{ name = 'tirith'; kind = @('bin'); src_path = (Join-Path $workspace 'tirith/src/main.rs') }
+    $core = @{ name = 'tirith_core'; kind = @('lib'); src_path = (Join-Path $workspace 'tirith-core/src/lib.rs') }
+    $package = @{ id = 'package#tirith'; name = 'tirith'; manifest_path = (Join-Path $workspace 'tirith/Cargo.toml'); targets = @($dashboard, $bin) }
+    $corePackage = @{ id = 'package#tirith-core'; name = 'tirith-core'; manifest_path = (Join-Path $workspace 'tirith-core/Cargo.toml'); targets = @($core) }
+    $metadata = [pscustomobject]@{
+        workspace_root = $workspace; target_directory = $target; workspace_members = @($package.id, $corePackage.id);
+        packages = @($package, $corePackage)
+    }
+    function New-CiFixtureArtifact($Package, $Target, [bool]$Testing, [string]$Path) {
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+        [IO.File]::WriteAllText($Path, 'immutable fixture executable bytes')
+        return @{
+            reason = 'compiler-artifact'; executable = $Path; filenames = @([IO.Path]::GetFullPath($Path));
+            manifest_path = $Package.manifest_path; package_id = $Package.id; profile = @{ test = $Testing }; target = $Target
+        }
+    }
+    function New-CiFixtureLink([string]$Name, [string]$Path) {
+        $null = [IO.Directory]::CreateDirectory($Path)
+        return @{
+            reason = 'build-script-executed'; package_id = "registry+https://example.invalid/index#$Name@1.0.0";
+            out_dir = [IO.Path]::GetFullPath($Path); linked_paths = @(('native=' + $Path))
+        }
+    }
+    function Read-CiFixtureBuild([object[]]$Records, [string]$Libdir = $rustOutput) {
+        $messages = ($Records | ForEach-Object { $_ | ConvertTo-Json -Depth 10 -Compress }) -join "`n"
+        return Get-CiArtifactInventory $messages $metadata $workspace $Libdir
+    }
+    # Preserve Cargo's mixed slash spelling on Windows, including the unit
+    # separator. There is deliberately no debug/deps tree in this first build.
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $unit = (Join-Path $debug 'build/tirith') + '/0123456789abcdef' + $separator + 'out'
+    $file = $unit + $separator + 'control_dashboard-0123456789abcdef.exe'
+    $artifact = New-CiFixtureArtifact $package $dashboard $true $file
+    $other = New-CiFixtureArtifact $corePackage $core $true (Join-Path $debug 'build/tirith-core/f1ee70c2e41296c2/out/tirith_core-f1ee70c2e41296c2.exe')
+    $cliFile = Join-Path $debug 'tirith.exe'
+    $cli = New-CiFixtureArtifact $package $bin $false $cliFile
+    $sqlite = New-CiFixtureLink 'libsqlite3-sys' ((Join-Path $debug 'build/libsqlite3-sys') + '/4e136a90b8a1367d' + $separator + 'out')
+    $ring = New-CiFixtureLink 'ring' ((Join-Path $debug 'build/ring') + '/6c2732b16cf3815a' + $separator + 'out')
+    $sqlite.linked_paths += 'native=' + [IO.Path]::GetFullPath($temp)
+    $finished = @{ reason = 'build-finished'; success = $true }
+    $currentBuild = @($sqlite, $ring, $cli, $artifact, $other, $finished)
     $pin = Get-CiFilePin $file
     $lease = Open-CiPinnedFile $pin
     $lease.Dispose()
@@ -173,42 +218,83 @@ try {
     $pin.sha256 = '0' * 64
     Assert-Refuses { Open-CiPinnedFile $pin } 'Changed input hash accepted'
     $passed++
-    $metadata = [pscustomobject]@{
-        target_directory = $target; workspace_members = @('package#tirith');
-        packages = @([pscustomobject]@{ id = 'package#tirith'; name = 'tirith'; manifest_path = (Join-Path $temp 'Cargo.toml') })
+    $inputs = Read-CiFixtureBuild $currentBuild
+    Assert-True ($inputs.artifacts.Count -eq 2 -and $inputs.artifacts[0].executable.path -ceq [IO.Path]::GetFullPath($file) -and
+        $inputs.artifacts[1].executable.path -ceq $other.executable) 'Cargo inventory rejected its test target'
+    Assert-True ($inputs.cli.path -ceq $cliFile) 'Exact companion CLI discovery failed'
+    $runtimePaths = $inputs.runtime_paths
+    Assert-True ($runtimePaths.Count -eq 4 -and $runtimePaths[0] -ceq $sqlite.out_dir -and $runtimePaths[1] -ceq $ring.out_dir -and
+        $runtimePaths[2] -ceq $debug -and $runtimePaths[3] -ceq $rustLibdir) 'Cargo unit runtime differs without deps'
+    $passed += 3
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $artifact) } 'Missing build completion accepted'
+    Assert-Refuses { Read-CiFixtureBuild ($currentBuild + $finished) } 'Duplicate completion accepted'
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $artifact, $artifact, $finished) } 'Duplicate executable accepted'
+    Assert-Refuses { Read-CiFixtureBuild @($artifact, $finished) } 'Missing companion CLI accepted'
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $cli, $artifact, $finished) } 'Duplicate companion CLI accepted'
+    $nestedCli = New-CiFixtureArtifact $package $bin $false (Join-Path $debug 'nested/tirith.exe')
+    Assert-Refuses { Read-CiFixtureBuild @($nestedCli, $artifact, $finished) } 'Caller-selected CLI directory accepted'
+    $duplicate = New-CiFixtureArtifact $package $dashboard $true (Join-Path $debug 'build/tirith/1111111111111111/out/control_dashboard-1111111111111111.exe')
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $artifact, $duplicate, $finished) } 'Ambiguous test target accepted'
+    $unbound = $artifact.Clone()
+    $unbound.filenames += $artifact.executable
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $unbound, $finished) } 'Duplicate filename witness accepted'
+    $passed += 8
+    foreach ($badPath in @(
+        (Join-Path $temp 'outside.exe'),
+        (Join-Path $debug 'build/other/0123456789abcdef/out/control_dashboard-0123456789abcdef.exe'),
+        (Join-Path $debug 'build/tirith/0123456789abcdef/out/control_dashboard-0123456789abcdee.exe'),
+        (Join-Path $debug 'build/tirith/0123456789ABCDEF/out/control_dashboard-0123456789ABCDEF.exe'),
+        (Join-Path $debug 'build/tirith/0123456789abcde/out/control_dashboard-0123456789abcde.exe'),
+        (Join-Path $debug 'build/tirith/0123456789abcdef/out/other-0123456789abcdef.exe')
+    )) {
+        $bad = New-CiFixtureArtifact $package $dashboard $true $badPath
+        Assert-Refuses { Read-CiFixtureBuild @($cli, $bad, $finished) } 'Foreign or mismatched Cargo test path accepted'
+        $passed++
     }
-    $artifact = [ordered]@{
-        reason = 'compiler-artifact'; executable = $file; package_id = 'package#tirith';
-        profile = @{ test = $true }; target = @{ name = 'control_dashboard'; kind = @('test') }
-    }
-    $artifactJson = $artifact | ConvertTo-Json -Depth 5 -Compress
-    $messages = $artifactJson + "`n" + '{"reason":"build-finished","success":true}'
-    Assert-True (@(Get-CiArtifactInventory $messages $metadata).Count -eq 1) 'Cargo inventory rejected its test target'
-    $passed++
-    Assert-Refuses { Get-CiArtifactInventory $artifactJson $metadata } 'Missing build completion accepted'
-    Assert-Refuses { Get-CiArtifactInventory ($artifactJson + "`n" + $messages) $metadata } 'Duplicate executable accepted'
-    $passed += 2
-    $artifact.executable = Join-Path $temp 'outside.exe'
-    $outside = ($artifact | ConvertTo-Json -Depth 5 -Compress) + "`n" + '{"reason":"build-finished","success":true}'
-    Assert-Refuses { Get-CiArtifactInventory $outside $metadata } 'Executable outside target root accepted'
-    $passed++
-    $cliFile = Join-Path $target 'tirith.exe'
-    [IO.File]::WriteAllText($cliFile, 'companion CLI bytes')
-    $artifact.executable = $cliFile
-    $artifact.profile.test = $false
-    $artifact.target.name = 'tirith'
-    $artifact.target.kind = @('bin')
-    $cliMessage = $artifact | ConvertTo-Json -Depth 5 -Compress
-    Assert-True ((Get-CiCompanionArtifact $cliMessage $metadata).path -eq $cliFile) 'Exact companion CLI discovery failed'
-    Assert-Refuses { Get-CiCompanionArtifact $messages $metadata } 'Missing companion CLI accepted'
-    $passed += 2
-    New-Item -ItemType Directory -Path (Join-Path $target 'deps') | Out-Null
-    $native = Join-Path $target 'native'
-    New-Item -ItemType Directory -Path $native | Out-Null
-    $links = @{ reason = 'build-script-executed'; linked_paths = @(('native=' + $native), ('native=' + $temp)) } | ConvertTo-Json -Compress
-    $runtimePaths = @(Get-CiRuntimePaths $links $target $target $temp)
-    Assert-True ($runtimePaths.Count -eq 4 -and $runtimePaths[0] -eq $native -and $runtimePaths[3] -eq $temp) 'Cargo runtime link directories were not preserved'
-    $passed++
+    $traversal = $artifact.Clone()
+    $traversal.executable = $unit + '/../out/control_dashboard-0123456789abcdef.exe'
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $traversal, $finished) } 'Cargo executable traversal accepted'
+    $wrongPackage = $ring.Clone()
+    $wrongPackage.package_id = $sqlite.package_id
+    Assert-Refuses { Read-CiFixtureBuild @($wrongPackage, $cli, $artifact, $finished) } 'Unrelated native package accepted'
+    $wrongOutput = $ring.Clone()
+    $wrongOutput.out_dir = $sqlite.out_dir
+    Assert-Refuses { Read-CiFixtureBuild @($wrongOutput, $cli, $artifact, $finished) } 'Unbound native link directory accepted'
+    Assert-Refuses { Read-CiFixtureBuild @($ring, $ring, $cli, $artifact, $finished) } 'Duplicate native output accepted'
+    Assert-Refuses { Read-CiFixtureBuild $currentBuild ($rustOutput + $rustOutput) } 'Ambiguous rustc target-libdir accepted'
+    Assert-Refuses { Read-CiFixtureBuild $currentBuild $debug } 'Cargo directory accepted as installed Rust runtime'
+    $passed += 6
+    $arbitrary = New-CiFixtureLink 'ring' (Join-Path $debug 'native')
+    Assert-Refuses { Read-CiFixtureBuild @($arbitrary, $cli, $artifact, $finished) } 'Arbitrary in-target link directory accepted'
+    $missing = New-CiFixtureLink 'ring' (Join-Path $debug 'build/ring/2222222222222222/out')
+    Remove-Item -LiteralPath $missing.out_dir -Force
+    Assert-Refuses { Read-CiFixtureBuild @($missing, $cli, $artifact, $finished) } 'Missing native output silently discarded'
+    Assert-Refuses { Read-CiFixtureBuild @($ring, $cli, $finished) } 'Native link alone selected a test layout'
+    $passed += 3
+    $redirect = Join-Path $debug 'build/ring/ffffffffffffffff'
+    $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+    New-Item -ItemType $linkType -Path $redirect -Target ([IO.Path]::GetDirectoryName($ring.out_dir)) | Out-Null
+    try {
+        $redirected = $ring.Clone()
+        $redirected.out_dir = Join-Path $redirect 'out'
+        $redirected.linked_paths = @(('native=' + $redirected.out_dir))
+        Assert-Refuses { Read-CiFixtureBuild @($redirected, $cli, $artifact, $finished) } 'Reparse-point runtime ancestor accepted'
+        $passed++
+    } finally { Remove-Item -LiteralPath $redirect -Force }
+    $legacyLink = New-CiFixtureLink 'ring' (Join-Path $debug 'build/ring-6c2732b16cf3815a/out')
+    $legacy = New-CiFixtureArtifact $package $dashboard $true (Join-Path $deps 'control_dashboard-0123456789abcdef.exe')
+    $legacyBuild = @($legacyLink, $cli, $legacy, $finished)
+    $legacyPaths = (Read-CiFixtureBuild $legacyBuild).runtime_paths
+    Assert-True ($legacyPaths.Count -eq 4 -and $legacyPaths[0] -ceq $legacyLink.out_dir -and $legacyPaths[1] -ceq $deps -and
+        $legacyPaths[2] -ceq $debug -and $legacyPaths[3] -ceq $rustLibdir) 'Legacy runtime omitted deps or native output'
+    Assert-True ($deps -cnotin (Read-CiFixtureBuild $currentBuild).runtime_paths) 'Stale deps included in unit runtime'
+    Assert-Refuses { Read-CiFixtureBuild @($cli, $legacy, $other, $finished) } 'Mixed Cargo test layouts accepted'
+    Assert-Refuses { Read-CiFixtureBuild @($legacyLink, $cli, $artifact, $finished) } 'Legacy native output accepted for unit tests'
+    Assert-Refuses { Read-CiFixtureBuild @($ring, $cli, $legacy, $finished) } 'Unit native output accepted for legacy tests'
+    Remove-Item -LiteralPath $deps -Recurse -Force
+    Assert-Refuses { Read-CiFixtureBuild $legacyBuild } 'Missing legacy deps accepted'
+    Assert-Refuses { Assert-CiRuntimeDirectories $legacyPaths $rustLibdir } 'Missing deps accepted at dashboard handoff'
+    $passed += 7
     $powerShellExecutable = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
     $child = [TirithCi.ProcessRunner]::Run($powerShellExecutable, @('-NoProfile', '-NonInteractive', '-Command', '[Console]::Write("bounded"); [Console]::Error.Write("diagnostic"); exit 7'), $temp, $null, 10, 65536)
     Assert-True ($child.ExitCode -eq 7 -and $child.Stdout -eq 'bounded' -and $child.Stderr -eq 'diagnostic') 'Native stdout/stderr/exit capture changed'

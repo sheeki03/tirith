@@ -71,16 +71,14 @@ class ConsoleProof(unittest.TestCase):
         # The full CI fixture also has six redirected and five inactive PTY cases.
         self.record('interactive', dict(hook, scope='posix-terminal-only', results=hook['results'][11:]))
 
-    def profile(self):
+    def profile(self, image='deps/tirith-0123456789abcdef'):
         manifest = self.source / 'crates/tirith/Cargo.toml'
         fixture.save(manifest, b'fixture')
-        test = self.source / 'target/debug/deps/tirith-test'
+        test = self.source / 'target/debug' / image
         test_sha = fixture.save(test, b'test image')
         test.chmod(0o700)
-        artifact = dict(reason='compiler-artifact', executable=str(test), manifest_path=str(manifest),
-                        profile=dict(test=True), target=dict(name='tirith', kind=['bin']))
-        messages = json.dumps(artifact) + '\n{"reason":"build-finished","success":true}\n'
-        inventory_sha = fixture.save(self.root / 'cargo.jsonl', messages.encode())
+        artifact, messages = fixture.cli_test_messages(manifest, test)
+        inventory_sha = fixture.save(self.root / 'cargo.jsonl', messages)
         fixture.target_reports(self.root, self.root, dict(test_sha=test_sha, inventory_sha=inventory_sha))
         report = json.loads(self.second.read_bytes())
         staged = self.home / '.tirith-pwsh-runtime-fixture'
@@ -142,6 +140,15 @@ class ConsoleProof(unittest.TestCase):
                 self.assertEqual(proof['reports'], [fixture.sha(path.read_bytes()) for path in (self.first, self.second)])
                 self.assertEqual(proof['binary_sha256'], self.pins['cli_sha'])
                 self.assertEqual(proof['upload']['artifact-id'], '27')
+
+    def test_profile_requires_matching_cargo_unit_even_with_rehashed_witnesses(self):
+        self.prepare('macOS')
+        self.profile('build/tirith/e22336b0e70a5705/out/tirith-e22336b0e70a5705')
+        self.assertEqual(self.admit()['reports'][1], fixture.sha(self.second.read_bytes()))
+        # Rebuild every path, argv and digest around a mismatched unit.
+        self.profile('build/tirith/e22336b0e70a5705/out/tirith-0123456789abcdef')
+        with self.assertRaisesRegex(ValueError, 'wrong CLI test location'):
+            self.admit()
 
     def test_each_native_report_requires_the_current_revision_even_when_rehashed(self):
         for runner in ('Windows', 'macOS'):

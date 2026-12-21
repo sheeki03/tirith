@@ -62,7 +62,6 @@ function Copy-CiWorkerEvidence([string]$Profile, [string]$Nonce, [string]$Name) 
 
 try {
     $cargo = (Get-Command cargo.exe -CommandType Application -ErrorAction Stop).Source
-    $rustc = (Get-Command rustc.exe -CommandType Application -ErrorAction Stop).Source
     $powershell = Get-CiFilePin (Join-Path $PSHOME 'pwsh.exe')
     $compilerTools = Get-CiCompilerTools $EvidenceDirectory $workspace $leases
     $report.compiler_tools = $compilerTools.Evidence
@@ -72,13 +71,14 @@ try {
     $build = [TirithCi.ProcessRunner]::Run($cargo, [string[]]($compilerTools.CargoArguments + @('test', '--workspace', '--locked', '--no-run', '--message-format=json')), $workspace, $compilerTools.Environment, 1800, 67108864)
     $report.build = Save-CiProcessResult $EvidenceDirectory 'cargo-build' $build
     Assert-CiProcessSucceeded $build
-    $inventory = @(Get-CiArtifactInventory $build.Stdout $metadata)
-    $cli = Get-CiCompanionArtifact $build.Stdout $metadata
-    $dashboard = @($inventory | Where-Object { $_.package_name -eq 'tirith' -and $_.target -eq 'control_dashboard' -and 'test' -in $_.kind })[0]
-    $libdir = [TirithCi.ProcessRunner]::Run($rustc, @('--print', 'target-libdir'), $workspace, $compilerTools.Environment, 30, 65536)
+    $libdir = [TirithCi.ProcessRunner]::Run($compilerTools.Environment['RUSTC'], @('--print', 'target-libdir'), $workspace, $compilerTools.Environment, 30, 65536)
     Assert-CiProcessSucceeded $libdir
-    $binaryDirectory = [IO.Path]::GetDirectoryName($cli.path)
-    $runtimePaths = @(Get-CiRuntimePaths $build.Stdout $metadata.target_directory $binaryDirectory $libdir.Stdout.Trim())
+    $inputs = Get-CiArtifactInventory $build.Stdout $metadata $workspace $libdir.Stdout
+    $inventory = $inputs.artifacts
+    $cli = $inputs.cli
+    $dashboard = @($inventory | Where-Object { $_.package_name -ceq 'tirith' -and $_.target -ceq 'control_dashboard' -and $_.kind[0] -ceq 'test' })[0]
+    $runtimePaths = $inputs.runtime_paths
+    $runtimePath = ($runtimePaths -join [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
     Write-CiJson (Join-Path $EvidenceDirectory 'inventory.json') @{ artifacts = $inventory; cli = $cli; runtime_paths = $runtimePaths; powershell = $powershell }
     foreach ($entry in $inventory) { $leases.Add((Open-CiPinnedFile $entry.executable)) }
     $leases.Add((Open-CiPinnedFile $cli))
@@ -96,7 +96,7 @@ try {
             $environment['CARGO_MANIFEST_DIR'] = $entry.cwd
             $environment['CARGO_MANIFEST_PATH'] = Join-Path $entry.cwd 'Cargo.toml'
             $environment['CARGO'] = $cargo
-            $environment['PATH'] = ($runtimePaths -join [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
+            $environment['PATH'] = $runtimePath
             $run = [TirithCi.ProcessRunner]::Run($entry.executable.path, @('--nocapture'), $entry.cwd, $environment, 900, 33554432)
             $result.process = Save-CiProcessResult $EvidenceDirectory ('harness-' + $index) $run
             Assert-CiProcessSucceeded $run
@@ -109,6 +109,9 @@ try {
     $standard = [ordered]@{ target = $dashboard.target; success = $false; error = $null; elevated_negative = $null; wrong_sid = $null; wrong_hash = $null; lifetime_probe = $null; native = $null; worker = $null }
     $report.standard_account = $standard
     try {
+        # Recheck the controller-owned directories after running the ordinary
+        # harnesses, before using them for the refusal and worker manifest.
+        Assert-CiRuntimeDirectories $runtimePaths $runtimePaths[-1]
         # The same binary must continue refusing an elevated dashboard launch.
         $negativeRoot = Join-Path $EvidenceDirectory 'elevated-negative-state'
         New-Item -ItemType Directory -Path $negativeRoot | Out-Null
@@ -118,6 +121,7 @@ try {
         }
         foreach ($name in @('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME')) { $environment[$name] = $negativeRoot }
         $environment['TIRITH_OFFLINE'] = '1'
+        $environment['PATH'] = $runtimePath
         $negative = [TirithCi.ProcessRunner]::Run($cli.path, @('dashboard', '--no-browser', '--json'), $negativeRoot, $environment, 30, 1048576)
         $standard.elevated_negative = Save-CiProcessResult $EvidenceDirectory 'elevated-negative' $negative
         Assert-CiElevatedDashboardRefusal $negative

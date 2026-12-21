@@ -921,7 +921,7 @@ class QualificationEvidence(unittest.TestCase):
 
     def test_unix_image_admission_is_independent_of_workspace_and_each_other(self):
         self.steps['unix_workspace']['outcome'] = 'failure'
-        cli, test = self.image('tirith'), self.image('deps/test')
+        cli, test = self.image('tirith'), self.image('deps/tirith-0123456789abcdef')
         artifact = dict(reason='compiler-artifact', executable=test['path'], profile=dict(test=True),
                         target=dict(name='tirith', kind=['bin']),
                         manifest_path=str(self.source / 'crates/tirith/Cargo.toml'))
@@ -952,7 +952,7 @@ class QualificationEvidence(unittest.TestCase):
 
     def test_windows_post_build_failure_does_not_discard_valid_pinned_inputs(self):
         self.steps['windows_workspace'] = {'outcome': 'failure'}
-        cli, test = self.image('tirith.exe'), self.image('deps/test.exe')
+        cli, test = self.image('tirith.exe'), self.image('deps/tirith-0123456789abcdef.exe')
         build = dict(cli=cli, runtime_paths=[str(self.debug)], artifacts=[
             dict(package_name='tirith', target='tirith', kind=['bin'], executable=test)])
         digest = self.save('tirith-windows-tests/inventory.json', build)

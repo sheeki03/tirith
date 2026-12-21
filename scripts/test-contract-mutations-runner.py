@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Negative controls for the mutation runner, without building any crate."""
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location(
@@ -84,6 +86,110 @@ class ContractDiagnostics(unittest.TestCase):
                 (-9, self.failed, self.assertion)):
             with self.subTest(code=code, diagnostic=diagnostic), self.assertRaises(runner.Inconclusive):
                 runner.outcome(self.case, dict(exit=code, stdout=output, stderr=diagnostic), True)
+
+
+class BinaryIdentity(unittest.TestCase):
+    unit = "1a2b3c4d5e6f7089"
+    suffix = ".exe" if os.name == "nt" else ""
+    name = f"security_decisions-{unit}{suffix}"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.target = self.root / "target"
+        self.debug = self.target / "debug"
+        self.old = self.debug / "deps" / self.name
+        self.new = self.debug / "build" / "tirith-core" / self.unit / "out" / self.name
+
+    def executable(self, path, body=b"fixture"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        path.chmod(0o700)
+
+    def running(self, path):
+        return f"     Running tests/security_decisions.rs ({path})\n"
+
+    def test_digest_binds_the_single_reported_deps_or_package_unit_binary(self):
+        self.executable(self.old, b"deps")
+        self.executable(self.new, b"package unit")
+        for path, body in ((self.old, b"deps"), (self.new, b"package unit")):
+            with self.subTest(path=path):
+                expected = hashlib.sha256(body).hexdigest()
+                self.assertEqual(runner.binary_digest(self.running(path), self.work, self.target), expected)
+                relative = path.relative_to(self.root)
+                line = f"     Running crates/tirith-core/tests/security_decisions.rs ({relative.as_posix()})\n"
+                self.assertEqual(runner.binary_digest(line, self.root, self.target), expected)
+
+    def test_digest_rejects_foreign_layout_package_target_hash_or_suffix(self):
+        build = self.debug / "build"
+        for path in (
+                self.root / "foreign" / "debug" / "deps" / self.name,
+                self.debug / "other" / self.name,
+                self.debug / "deps" / "nested" / self.name,
+                build / "tirith_core" / self.unit / "out" / self.name,
+                build / "tirith" / self.unit / "out" / self.name,
+                build / "tirith-core" / "0f1e2d3c4b5a6978" / "out" / self.name,
+                build / "tirith-core" / self.unit / "other" / self.name,
+                self.new.with_name(f"tirith_core-{self.unit}{self.suffix}"),
+                self.old.with_name(f"security_decisions-{self.unit[:-1]}{self.suffix}"),
+                self.old.with_name(f"security_decisions-{self.unit}0{self.suffix}"),
+                self.old.with_name(f"security_decisions-{self.unit.upper()}{self.suffix}"),
+                self.old.with_name(f"security_decisions-{self.unit[:-1]}g{self.suffix}"),
+                self.new.with_name(f"security_decisions-{self.unit}" + ("" if self.suffix else ".exe")),
+                self.old.with_name(self.name + ".bak")):
+            with self.subTest(path=path), self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+                self.executable(path)
+                runner.binary_digest(self.running(path), self.work, self.target)
+
+    def test_digest_requires_one_unambiguous_running_witness(self):
+        self.executable(self.old)
+        self.executable(self.new)
+        witness = self.running(self.new)
+        other = witness.replace("tests/security_decisions.rs", "tests/other.rs")
+        for stderr in ("", other, witness * 2, witness + self.running(self.old), other + witness):
+            with self.subTest(stderr=stderr), self.assertRaisesRegex(runner.Inconclusive, "^missing_test_binary$"):
+                runner.binary_digest(stderr, self.work, self.target)
+
+    def test_digest_never_searches_path_or_resolves_traversal(self):
+        self.executable(self.old)
+        (self.debug / "alias").mkdir()
+        with patch.dict(os.environ, PATH=str(self.old.parent)):
+            for path in (self.name, self.debug / "alias" / ".." / "deps" / self.name,
+                         Path("..") / "target" / "debug" / "deps" / self.name):
+                with self.subTest(path=path), self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+                    runner.binary_digest(self.running(path), self.work, self.target)
+
+    def test_digest_rejects_missing_nonregular_or_nonexecutable_binary(self):
+        with self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+            runner.binary_digest(self.running(self.new), self.work, self.target)
+        self.new.mkdir(parents=True)
+        with self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+            runner.binary_digest(self.running(self.new), self.work, self.target)
+        self.executable(self.old)
+        self.old.chmod(0o600)
+        with self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+            runner.binary_digest(self.running(self.old), self.work, self.target)
+
+    def test_digest_rejects_leaf_package_and_target_ancestor_aliases(self):
+        self.executable(self.new)
+        self.old.parent.mkdir()
+        self.old.symlink_to(self.new)
+        with self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+            runner.binary_digest(self.running(self.old), self.work, self.target)
+
+        alias = self.work / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+            runner.binary_digest(self.running(alias / self.new.relative_to(self.root)), self.work, alias / "target")
+
+        package = self.debug / "build" / "tirith-core"
+        moved = package.rename(self.root / "moved")
+        package.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(runner.Inconclusive, "^unexpected_test_binary$"):
+            runner.binary_digest(self.running(self.new), self.work, self.target)
 
 
 class Isolation(unittest.TestCase):
