@@ -369,7 +369,7 @@ webhooks:
     fn decision(&self) -> (i32, &'static str) {
         match self.case.cache {
             Cache::Hit if !self.review => (0, "Allow"),
-            Cache::Advisory => (1, "Block"),
+            Cache::Advisory if self.case.route != Route::Registered => (1, "Block"),
             _ => (2, "Warn"),
         }
     }
@@ -390,9 +390,10 @@ webhooks:
             missing && self.case.mode == Mode::Online
         );
         assert!(!text.contains("OSV lookup deadline exhausted"));
+        assert!(!text.contains("local cache deadline had elapsed"));
     }
 
-    fn preflight_record(&self) -> Record {
+    fn preflight_record(&self, rules: &[&str]) -> Record {
         let line = fs::read_to_string(&self.log).unwrap();
         let queue = fs::read_to_string(self.state.join("audit-queue.jsonl")).unwrap();
         let queued = queue.lines().count();
@@ -408,7 +409,7 @@ webhooks:
         assert_eq!(event["action"], self.decision().1);
         assert_eq!(event["raw_action"], event["action"]);
         assert_eq!(event["raw_rule_ids"], event["rule_ids"]);
-        assert_eq!(event["rule_ids"], json!(self.rules()));
+        assert_eq!(event["rule_ids"], json!(rules));
         let preview = event["command_redacted"].as_str().unwrap();
         if self.case.route == Route::Daemon {
             assert!(preview == "[command withheld]");
@@ -463,7 +464,7 @@ webhooks:
         child
     }
 
-    fn ordinary(&mut self) -> Record {
+    fn checked_json(&mut self, rules: &[&str]) -> Value {
         #[cfg(unix)]
         let server = (self.case.route == Route::Daemon).then(|| self.server());
         let mut cmd = self.check();
@@ -495,11 +496,19 @@ webhooks:
         assert_eq!(verdict["requires_approval"], false);
         assert_eq!(verdict["policy_path_used"], self.policy.to_str().unwrap());
         self.policy_diagnostic(&verdict["policy_diagnostics"].to_string());
-        let findings = verdict["findings"].as_array().unwrap();
-        assert!(findings
+        assert!(verdict["findings"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|f| f["rule_id"].as_str().unwrap())
-            .eq(self.rules()));
+            .eq(rules.iter().copied()));
+        verdict
+    }
+
+    fn ordinary(&mut self) -> Record {
+        let rules = self.rules();
+        let verdict = self.checked_json(&rules);
+        let findings = verdict["findings"].as_array().unwrap();
         for finding in findings {
             if finding["rule_id"] == REVIEW {
                 assert_eq!(finding["custom_rule_id"], "offline-review");
@@ -510,11 +519,15 @@ webhooks:
                 assert!(finding["description"].as_str().unwrap().contains(ADVISORY));
             }
         }
-        self.preflight_record()
+        self.preflight_record(&rules)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn registered(&mut self) -> Record {
+    fn registered<B: AsRef<[u8]>>(
+        &mut self,
+        rules: &[&str],
+        drift_page: impl FnOnce() -> B,
+    ) -> Record {
         use std::os::unix::process::CommandExt as _;
 
         fn frame<'a>(raw: &'a str, prefix: &str) -> &'a str {
@@ -559,11 +572,8 @@ webhooks:
         private(&err);
         self.policy_diagnostic(&err);
         self.coverage(&err);
-        assert_eq!(
-            err.contains("ANALYSIS INCOMPLETE"),
-            self.case.cache == Cache::Miss
-        );
-        let before = self.preflight_record();
+        assert_eq!(err.contains("ANALYSIS INCOMPLETE"), rules.contains(&GAP));
+        let before = self.preflight_record(rules);
         private(&before.line);
         let consume = |fixture: &mut Self, role, code| {
             let mut cmd = fixture.command();
@@ -581,9 +591,9 @@ webhooks:
             fixture.retained(&before);
             err
         };
-        if self.case.cache == Cache::Hit {
+        if self.case.cache != Cache::Miss {
             let original = fs::read(&self.osv).unwrap();
-            fs::write(&self.osv, advisory()).unwrap();
+            fs::write(&self.osv, drift_page()).unwrap();
             let changed = snapshot(&self.cache);
             let refused = consume(self, Role::Drift, 1);
             self.policy_diagnostic(&refused);
@@ -604,7 +614,7 @@ webhooks:
         let before = fs::read(&self.policy).unwrap();
         let record = match self.case.route {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Route::Registered => self.registered(),
+            Route::Registered => self.registered(&self.rules(), advisory),
             _ => self.ordinary(),
         };
         #[cfg(target_os = "linux")]
@@ -679,6 +689,84 @@ fn offline_delegation_and_registered_consumption_refresh_the_pinned_cache() {
                 None,
             )
             .exercise();
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn offline_osv_limits_preserve_last_retained_hit_and_refuse_receipt_drift() {
+    const LAST_HIT: &str = "CVE-2099-1001";
+    for (count, legacy, reason) in [
+        (4096, false, None),
+        (4096, true, Some("may have been truncated")),
+        (4097, false, Some("exceeded")),
+    ] {
+        let mut records = vec![json!({"id": ADVISORY}); count];
+        records[4095] = json!({"id": LAST_HIT});
+        let mut page = if legacy {
+            json!({})
+        } else {
+            json!({"truncated": false, "has_more_pages": false})
+        };
+        page["vulns"] = Value::Array(records);
+        let bytes = envelope(page);
+        for (route, cache) in [
+            (Route::Cli, Cache::Advisory),
+            (Route::Daemon, Cache::Advisory),
+            (Route::Registered, Cache::Hit),
+            (Route::Registered, Cache::Advisory),
+        ] {
+            let mut env = GlobalStateGuard::new().unwrap();
+            let short = tempfile::tempdir_in("/tmp").unwrap();
+            env.set_env("XDG_STATE_HOME", short.path());
+            let case = Case {
+                route,
+                mode: Mode::Flag,
+                cache,
+            };
+            let mut fixture = Fixture::new(&env, case, None);
+            let kev = cache_file(&fixture.cache, "kev", "active");
+            fs::write(kev, envelope(json!([LAST_HIT]))).unwrap();
+            let mut rules = fixture.rules();
+            if cache == Cache::Hit {
+                fixture.registered(&rules, || &bytes);
+                continue;
+            }
+            fs::write(&fixture.osv, &bytes).unwrap();
+            rules.push("threat_cisa_kev");
+            if reason.is_some() {
+                rules.push(GAP);
+            }
+            if route == Route::Registered {
+                // Keep both decisions at Warn so a changed action alone cannot
+                // explain rejection when the last retained KEV hit disappears.
+                let mut policy = File::options().append(true).open(&fixture.policy).unwrap();
+                writeln!(
+                    policy,
+                    "severity_overrides:\n  threat_osv_vulnerable: MEDIUM\n  threat_cisa_kev: MEDIUM"
+                )
+                .unwrap();
+                drop(policy);
+                fixture.registered(&rules, advisory);
+                assert!(fs::read(&fixture.osv).unwrap() == bytes);
+                continue;
+            }
+            let verdict = fixture.checked_json(&rules);
+            let offset = usize::from(fixture.review);
+            let description = |i: usize| {
+                verdict["findings"][offset + i]["description"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert!(description(0).contains("matched 4096 OSV"));
+            assert!(description(1).contains(LAST_HIT));
+            if let Some(reason) = reason {
+                assert!(description(2).contains(reason) && description(2).contains("4096"));
+                assert_eq!(description(2).contains("unknown pagination"), legacy);
+            }
+            fixture.preflight_record(&rules);
+            assert!(fs::read(&fixture.osv).unwrap() == bytes);
         }
     }
 }
@@ -1196,6 +1284,18 @@ print(json.dumps({p.suffix[1:]:task(p.read_text(errors='replace')) for p in Path
         observed.effects
     }
 
+    const DRIVER_LINE: &str = "offline-matrix-line:";
+
+    // Only accept a source line, never a panic payload or arbitrary tracer text.
+    fn failure_line(bytes: &[u8]) -> Option<u32> {
+        bytes.split_inclusive(|&b| b == b'\n').find_map(|line| {
+            let number = line
+                .strip_prefix(DRIVER_LINE.as_bytes())?
+                .strip_suffix(b"\n")?;
+            std::str::from_utf8(number).ok()?.parse().ok()
+        })
+    }
+
     fn trace(case: Case) -> LocalEffects {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path();
@@ -1216,7 +1316,7 @@ print(json.dumps({p.suffix[1:]:task(p.read_text(errors='replace')) for p in Path
                 "offline-namespace", "strace"]);
             outer
         };
-        let errors = tempfile::tempfile_in(root).unwrap();
+        let mut errors = tempfile::tempfile_in(root).unwrap();
         let mut child = Owned(
             cmd.current_dir(root)
                 .env_clear()
@@ -1267,18 +1367,61 @@ print(json.dumps({p.suffix[1:]:task(p.read_text(errors='replace')) for p in Path
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(
-            status.success() && captured(errors).is_empty(),
-            "isolation, tracing or consumer failed: {case:?}"
-        );
+        if !status.success() || errors.metadata().unwrap().len() != 0 {
+            errors.rewind().unwrap();
+            let mut prefix = [0; 512];
+            let n = errors.read(&mut prefix).unwrap();
+            let site = failure_line(&prefix[..n]);
+            panic!(
+                "isolation, tracing or consumer failed: {case:?}; {status}; driver line {site:?}"
+            );
+        }
         qualify(root, case)
+    }
+
+    #[test]
+    fn nested_failure_reports_its_site_without_the_input() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let site = |bad: &OsStr| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env(DRIVER, bad)
+                .args(["--ignored", "--exact", TEST, "--test-threads=1"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let line = failure_line(&output.stderr).unwrap();
+            assert!(line > 0);
+            assert_eq!(output.stderr, format!("{DRIVER_LINE}{line}\n").as_bytes());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("private-fixture-label"));
+            line
+        };
+        // Two independent failure sites; a constant hook location cannot pass.
+        let bad = r#"{"route":"private-fixture-label","mode":"Flag","cache":"Hit"}"#;
+        assert_ne!(site(OsStr::new(bad)), site(OsStr::from_bytes(b"\xff")));
+        assert!(failure_line(b"offline-matrix-line:12").is_none());
+        assert!(failure_line(b"offline-matrix-line:12 private text\n").is_none());
+        assert_eq!(
+            failure_line(b"\xff\noffline-matrix-line:23\noffline-matrix-line:31\n"),
+            Some(23)
+        );
     }
 
     #[test]
     #[ignore = "requires Linux user/network namespaces, iproute2, setpriv, Python 3 and strace --kill-on-exit"]
     fn combined_offline_io() {
         if let Some(cell) = std::env::var_os(DRIVER) {
-            drive(serde_json::from_str(cell.to_str().unwrap()).unwrap());
+            // This single-test re-exec discards libtest stdout. Preserve the
+            // first failing assertion even if a worker panics before its join.
+            std::panic::set_hook(Box::new(|info| {
+                if let Some(site) = info.location().filter(|site| site.file() == file!()) {
+                    let _ = writeln!(io::stderr().lock(), "{DRIVER_LINE}{}", site.line());
+                }
+            }));
+            let text = cell.to_str().expect("expected a UTF-8 matrix cell");
+            drive(serde_json::from_str(text).expect("invalid matrix cell"));
             return;
         }
         let mut totals = [0; 5];

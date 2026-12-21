@@ -168,6 +168,7 @@ impl RuntimeThreatNetwork {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LookupFailure {
     Offline,
+    OfflineDeadline,
     Deadline,
     Client,
     Transport,
@@ -180,6 +181,9 @@ impl LookupFailure {
     fn label(self) -> &'static str {
         match self {
             Self::Offline => "was skipped by offline mode",
+            Self::OfflineDeadline => {
+                "was skipped by offline mode; local cache deadline had elapsed"
+            }
             Self::Deadline => "deadline exhausted",
             Self::Client => "HTTP client setup failed",
             Self::Transport => "transport failed",
@@ -401,11 +405,17 @@ impl LivePackageThreatBackend {
         max_bytes: u64,
         request: impl FnOnce(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     ) -> Result<T, LookupFailure> {
-        if !self.network.allows_network() {
-            return Err(LookupFailure::Offline);
-        }
         let deadline = deadline.min(self.cache.budget.deadline);
-        if Instant::now() >= deadline {
+        let expired = Instant::now() >= deadline;
+        if !self.network.allows_network() {
+            // Expiry here does not establish why the earlier cache read missed.
+            return Err(if expired {
+                LookupFailure::OfflineDeadline
+            } else {
+                LookupFailure::Offline
+            });
+        }
+        if expired {
             return Err(LookupFailure::Deadline);
         }
         let client = self
@@ -1227,7 +1237,12 @@ impl CacheReadContext {
         if Instant::now() >= deadline {
             return None;
         }
-        serde_json::from_value(value).ok()
+        // Keep serde's timestamp and unknown-field checks without rebuilding
+        // every collection in the already validated payload.
+        let payload = value.get_mut("value")?.take();
+        let mut entry: CacheEnvelope<serde_json::Value> = serde_json::from_value(value).ok()?;
+        entry.value = payload;
+        Some(entry)
     }
 
     fn deps_summary(&self, key: &str, deadline: Instant) -> Option<DepsSummary> {
@@ -2675,6 +2690,13 @@ mod tests {
         for (key, text) in [
             ("future", r#"{"fetched_at":101,"value":[]}"#.to_string()),
             ("expired", r#"{"fetched_at":1,"value":[]}"#.to_string()),
+            ("fraction", r#"{"fetched_at":100.0,"value":[]}"#.to_string()),
+            ("negative", r#"{"fetched_at":-1,"value":[]}"#.to_string()),
+            (
+                "extra",
+                r#"{"fetched_at":100,"value":[],"old":1}"#.to_string(),
+            ),
+            ("positional", r#"[100,[]]"#.to_string()),
             (
                 "duplicate",
                 r#"{"fetched_at":100,"fetched_at":100,"value":[]}"#.to_string(),
@@ -2692,6 +2714,23 @@ mod tests {
                     .load::<Vec<String>>("fixture", key, 60, cache.budget.deadline)
                     .is_none(),
                 "{key}"
+            );
+        }
+        for (key, text, expected) in [
+            ("absent", r#"{"fetched_at":100}"#, None),
+            (
+                "null",
+                r#"{"fetched_at":100,"value":null}"#,
+                Some(serde_json::Value::Null),
+            ),
+        ] {
+            write_cache_fixture("fixture", key, text);
+            let cache = CacheReadContext::new(100, Duration::from_secs(5));
+            assert_eq!(
+                cache
+                    .load::<serde_json::Value>("fixture", key, 60, cache.budget.deadline)
+                    .map(|entry| entry.value),
+                expected
             );
         }
         let large = write_cache_fixture("fixture", "large", "");
@@ -2980,7 +3019,11 @@ mod tests {
             assert_eq!(expired.len(), 2, "{mode:?}: {expired:?}");
             for name in ["first", "second"] {
                 assert!(expired.iter().any(|f| {
-                    f.rule_id == RuleId::PackageLookupIncomplete && f.description.contains(name)
+                    f.rule_id == RuleId::PackageLookupIncomplete
+                        && f.description.contains(name)
+                        && f.description
+                            .contains("OSV lookup was skipped by offline mode")
+                        && f.description.contains("local cache deadline had elapsed")
                 }));
             }
             assert_eq!(
@@ -3890,6 +3933,19 @@ mod tests {
             deadline,
         );
         assert!(matches!(cached, LookupOutcome::Complete(response) if response.vulns.len() == 1));
+
+        // An expired provider slice cannot reuse a hit even if the outer
+        // capture still has time for other packages.
+        let expired = backend.query_osv(
+            Ecosystem::PyPI,
+            cached_name,
+            OsvRelease::new(Ecosystem::PyPI, "1.0.0", "1", None),
+            Instant::now(),
+        );
+        assert!(matches!(
+            expired,
+            LookupOutcome::Incomplete(LookupFailure::OfflineDeadline)
+        ));
 
         let missing = backend.query_osv(
             Ecosystem::PyPI,
