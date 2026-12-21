@@ -265,7 +265,7 @@ pub(crate) mod test_support {
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -360,11 +360,12 @@ pub(crate) mod test_support {
         request.len() >= header_end + content_length
     }
 
+    type ScriptResult = Result<Vec<Vec<u8>>, String>;
+
     pub(crate) struct ScriptedHttpServer {
         address: SocketAddr,
-        requests: Arc<Mutex<Vec<Vec<u8>>>>,
-        stop: Arc<AtomicBool>,
-        worker: Option<thread::JoinHandle<Result<(), String>>>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        worker: Option<thread::JoinHandle<ScriptResult>>,
         queue: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     }
 
@@ -391,48 +392,56 @@ pub(crate) mod test_support {
         }
 
         fn serve(responses: impl Iterator<Item = Vec<u8>> + Send + 'static) -> Self {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind HTTP fixture");
-            listener
-                .set_nonblocking(true)
-                .expect("make HTTP fixture nonblocking");
-            let address = listener.local_addr().expect("read HTTP fixture address");
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let worker_requests = Arc::clone(&requests);
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop);
+            // Do not charge worker startup to the caller's first provider slice.
+            let (ready, started) = std::sync::mpsc::sync_channel(0);
+            let (stop, mut stopped) = tokio::sync::oneshot::channel();
             let worker = thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                    .map_err(|error| format!("start HTTP fixture runtime: {error}"))?;
+                let listener = runtime
+                    .block_on(tokio::net::TcpListener::bind((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    )))
+                    .map_err(|error| format!("bind HTTP fixture: {error}"))?;
+                let address = listener
+                    .local_addr()
+                    .map_err(|error| format!("read HTTP fixture address: {error}"))?;
                 let deadline = Instant::now() + FIXTURE_DEADLINE;
+                ready
+                    .send(address)
+                    .map_err(|_| "HTTP fixture startup cancelled")?;
+                let mut requests = Vec::new();
                 for (index, response) in responses.enumerate() {
-                    let mut accepted = None;
-                    while !worker_stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                accepted = Some(stream);
-                                break;
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            Err(error) => return Err(format!("accept HTTP fixture: {error}")),
+                    // A queued reply normally precedes connect. Wait for socket
+                    // readiness, not a polling sleep inside the client's deadline.
+                    let accepted = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stopped => None,
+                            result = tokio::time::timeout_at(deadline.into(), listener.accept()) => Some(result),
                         }
-                    }
-                    let Some(mut stream) = accepted else {
-                        if worker_stop.load(Ordering::Acquire) {
-                            return Ok(());
+                    });
+                    let (stream, _) = match accepted {
+                        None => return Ok(requests),
+                        Some(Ok(result)) if Instant::now() < deadline => {
+                            result.map_err(|error| format!("accept HTTP fixture: {error}"))?
                         }
-                        return Err(format!(
-                            "HTTP fixture did not receive request {} before deadline",
-                            index + 1
-                        ));
+                        _ => {
+                            return Err(format!(
+                                "HTTP fixture did not receive request {} before deadline",
+                                index + 1
+                            ))
+                        }
                     };
-                    // `accept(2)` on BSD/Darwin creates the connected socket
-                    // with the listener's properties. The listener must be
-                    // nonblocking so the worker can observe `stop`, but request
-                    // reads must block until bytes arrive. Otherwise an inherited
-                    // `O_NONBLOCK` can yield an immediate `WouldBlock`; the old
-                    // fixture then recorded an empty request and sent a success
-                    // response, producing false wire-contract failures (and
-                    // occasionally malformed redirect exchanges).
+                    // Tokio sockets are nonblocking, including on Darwin. Read
+                    // the complete request in blocking mode with a finite timeout.
+                    let mut stream = stream
+                        .into_std()
+                        .map_err(|error| format!("detach HTTP fixture stream: {error}"))?;
                     stream.set_nonblocking(false).map_err(|error| {
                         format!("make accepted HTTP fixture stream blocking: {error}")
                     })?;
@@ -469,10 +478,7 @@ pub(crate) mod test_support {
                             Err(error) => return Err(format!("read HTTP fixture: {error}")),
                         }
                     }
-                    worker_requests
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(request);
+                    requests.push(request);
                     stream
                         .write_all(&response)
                         .map_err(|error| format!("write HTTP fixture: {error}"))?;
@@ -480,12 +486,20 @@ pub(crate) mod test_support {
                         .flush()
                         .map_err(|error| format!("flush HTTP fixture: {error}"))?;
                 }
-                Ok(())
+                Ok(requests)
             });
+            let address = match started.recv_timeout(FIXTURE_DEADLINE) {
+                Ok(address) => address,
+                Err(error) => {
+                    // Release a late rendezvous before joining the worker.
+                    drop(started);
+                    let failure = worker.join().expect("join HTTP fixture startup").err();
+                    panic!("HTTP fixture startup failed ({error}): {failure:?}");
+                }
+            };
             Self {
                 address,
-                requests,
-                stop,
+                stop: Some(stop),
                 worker: Some(worker),
                 queue: None,
             }
@@ -499,25 +513,19 @@ pub(crate) mod test_support {
             // Close the script, not the listener: every queued response must
             // still correspond to a complete request before the join succeeds.
             drop(self.queue.take());
-            let result = self
-                .worker
+            self.worker
                 .take()
                 .expect("HTTP fixture worker")
                 .join()
-                .expect("join HTTP fixture");
-            result.expect("HTTP fixture completed");
-            let requests = self
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            requests
+                .expect("join HTTP fixture")
+                .expect("HTTP fixture completed")
         }
     }
 
     impl Drop for ScriptedHttpServer {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
+            // Wake either pending accept or the blocking response iterator.
+            drop(self.stop.take());
             drop(self.queue.take());
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();

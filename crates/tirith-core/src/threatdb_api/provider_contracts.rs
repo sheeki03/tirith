@@ -595,13 +595,29 @@ fn distinct_intents_across_readings_share_observations_but_not_constraint_proofs
         let config = package_config(true, true);
         let cold = measure(input, &config, Inline, Online, positive);
         cold.assert_requests(&requests);
+        // Four distinct intents share the observations made in the first
+        // slice. Both orders reserve two independent providers after the first.
+        let slice = Inline.timeout() / 4;
+        let first = &cold.requests[0].0;
+        assert!(first.deadline <= first.at + slice / 3);
+        assert!(cold
+            .requests
+            .iter()
+            .all(|(event, _)| { event.at < event.deadline && event.deadline <= first.at + slice }));
+        let (_, query) = cold.requests.iter().find(|(e, _)| e.name == "osv").unwrap();
+        assert_eq!(
+            body(query),
+            json!({"package":{"name":"probe","ecosystem":"PyPI"},"version":"1.2.3"})
+        );
         assert_eq!(
             cold.rules(),
             [ThreatOsvVulnerable, ThreatCisaKev, PackageLookupIncomplete]
         );
+        assert!(cold.findings[0].description.contains("OSV-FIXTURE"));
+        assert!(cold.findings[1].description.contains("CVE-2099-1001"));
         assert!(cold.findings[2]
             .description
-            .contains("does not satisfy constraint"));
+            .contains("does not satisfy constraint '>=2.0.0'"));
         for network in [Online, CacheOnly] {
             let warm = measure(input, &config, Inline, network, clean);
             warm.assert_no_http();
