@@ -1,0 +1,466 @@
+name: Protected shell latency
+
+on:
+  # No caller-supplied refs, tools, profiles or smoke switch. The candidate
+  # workflow selects this entire gate or omits it from its declared scope.
+  workflow_call:
+    outputs:
+      receipts:
+        description: JSON map of platform/shell keys to serialized artifact receipts
+        value: ${{ toJSON(jobs.native.outputs) }}
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Isolated profile (offline-miss needs no database download)
+        type: choice
+        options: [offline-miss, default, offline-hit, custom]
+        default: offline-miss
+        required: true
+      full:
+        description: Run calibration and paired cohorts instead of a controls-only smoke
+        type: boolean
+        default: false
+      bootstrap:
+        description: Use the dispatched main revision as driver for diagnostics only
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: protected-shell-latency-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # Both revisions have this lock. It does not identify the shipped binary.
+  BASELINE_LOCK_SHA256: c530f7189a5c690b843121961fe4c56707854d877a9b8f621b7162422468bdb4
+  # An operator reviews and pins the entire driver checkout, including the
+  # comparator, verifier, key and signed manifest. Never default to candidate.
+  TIRITH_LATENCY_DRIVER_SHA: ${{ vars.TIRITH_LATENCY_DRIVER_SHA }}
+
+jobs:
+  # Admit the dispatch on a hosted runner before scheduling any dedicated
+  # runner. Fixed labels only; never interpret a variable as a command or path.
+  inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+      profile: ${{ steps.select.outputs.profile }}
+      full: ${{ steps.select.outputs.full }}
+      driver: ${{ steps.select.outputs.driver }}
+      baseline: ${{ steps.select.outputs.baseline }}
+      development: ${{ steps.select.outputs.development }}
+      macos: ${{ steps.select.outputs.macos }}
+      macos_pin: ${{ steps.select.outputs.macos_pin }}
+      linux: ${{ steps.select.outputs.linux }}
+    steps:
+      - name: Select the immutable inputs and native runner classes
+        id: select
+        env:
+          MACOS_PIN: ${{ vars.TIRITH_LATENCY_OBSERVER_SHA256 }}
+          DEDICATED_LINUX: ${{ vars.TIRITH_LATENCY_DEDICATED_LINUX }}
+          PROTECTED_REF: ${{ github.ref_protected }}
+          DISPATCH_PROFILE: ${{ inputs.profile }}
+          DISPATCH_FULL: ${{ inputs.full }}
+          DISPATCH_BOOTSTRAP: ${{ inputs.bootstrap }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == sheeki03/tirith && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
+          published=474eb36e848db48df42dd3522900ebf1dfb938b3
+          development=3a1a806ce4f20f824f6dccdb0898b8f8345ad39c
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ &&
+             "$GITHUB_SHA" != "$published" && "$GITHUB_SHA" != "$development" ]]
+          baseline=$published
+          driver=$TIRITH_LATENCY_DRIVER_SHA
+          scope=release
+          full=true
+          profile=default
+          # A called workflow inherits the caller's event. Only this file's
+          # own dispatch has the diagnostic controls, never the caller's inputs.
+          if [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/shell-latency.yml@refs/heads/main" ]]; then
+            scope=diagnostic
+            baseline=$development
+            profile=$DISPATCH_PROFILE
+            full=$DISPATCH_FULL
+            case "$profile" in default|custom|offline-hit|offline-miss) ;; *) exit 1 ;; esac
+            [[ "$full" == true || "$full" == false ]]
+            if [[ "$DISPATCH_BOOTSTRAP" == true ]]; then
+              driver=$GITHUB_SHA
+              scope=bootstrap
+              echo '::notice::Bootstrap driver; diagnostic evidence only.'
+            fi
+          else
+            [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" ]]
+          fi
+          if [[ ! "$driver" =~ ^[0-9a-f]{40}$ || "$driver" =~ ^0+$ ||
+                "$driver" == "$published" || "$driver" == "$development" ||
+                ( "$scope" != bootstrap && "$driver" == "$GITHUB_SHA" ) ]]; then
+            echo '::error::Set TIRITH_LATENCY_DRIVER_SHA to a distinct reviewed commit.'
+            exit 1
+          fi
+          macos='macos-15'
+          linux='ubuntu-24.04'
+          if [[ "$full" == true ]]; then
+            if [[ "$PROTECTED_REF" != true || ! "$MACOS_PIN" =~ ^[0-9a-f]{64}$ || "$MACOS_PIN" =~ ^0+$ ]]; then
+              echo '::error::CI-06 full matrix unsupported: macOS requires protected main and a reviewed TIRITH_LATENCY_OBSERVER_SHA256 for the local driver-tree collector. Smoke cannot qualify.'
+              exit 1
+            fi
+            # A release must never fall back to a hosted Linux comparison.
+            if [[ "${DEDICATED_LINUX:-}" == true ]]; then
+              linux='tirith-latency-linux-x64'
+            elif [[ "$scope" == release ]]; then
+              echo '::error::CI-06 requires TIRITH_LATENCY_DEDICATED_LINUX=true and dedicated Linux runners for release qualification.'
+              exit 1
+            fi
+            macos='tirith-latency-macos-arm64'
+            printf 'macos_pin=%s\n' "$MACOS_PIN" >> "$GITHUB_OUTPUT"
+          fi
+          printf 'scope=%s\nprofile=%s\nfull=%s\ndriver=%s\nmacos=%s\nlinux=%s\n' \
+            "$scope" "$profile" "$full" "$driver" "$macos" "$linux" >> "$GITHUB_OUTPUT"
+          printf 'baseline=%s\ndevelopment=%s\n' "$baseline" "$development" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: inputs
+    name: ${{ matrix.os }} / ${{ matrix.shell }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    outputs:
+      macos_zsh: ${{ steps.receipt.outputs.macos_zsh }}
+      linux_bash: ${{ steps.receipt.outputs.linux_bash }}
+      linux_zsh: ${{ steps.receipt.outputs.linux_zsh }}
+      linux_fish: ${{ steps.receipt.outputs.linux_fish }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: "${{ needs.inputs.outputs.macos }}", arch: arm64, shell: zsh, key: macos_zsh }
+          - { os: "${{ needs.inputs.outputs.linux }}", arch: x86_64, shell: bash, key: linux_bash }
+          - { os: "${{ needs.inputs.outputs.linux }}", arch: x86_64, shell: zsh, key: linux_zsh }
+          - { os: "${{ needs.inputs.outputs.linux }}", arch: x86_64, shell: fish, key: linux_fish }
+    defaults:
+      run:
+        shell: bash
+    env:
+      DRIVER_SHA: ${{ needs.inputs.outputs.driver }}
+      BASELINE_SHA: ${{ needs.inputs.outputs.baseline }}
+      DEVELOPMENT_SHA: ${{ needs.inputs.outputs.development }}
+      RUSTUP_TOOLCHAIN: ${{ needs.inputs.outputs.scope == 'release' && '1.97.0' || '1.99.1' }}
+      FAMILY: ${{ matrix.shell }}
+      PROFILE: ${{ needs.inputs.outputs.profile }}
+      FULL: ${{ needs.inputs.outputs.full }}
+      SCOPE: ${{ needs.inputs.outputs.scope }}
+      MACOS_OBSERVER: /opt/tirith/bin/shell-resource-observer
+    steps:
+      - name: Require the native host and preflight the full-cohort observer
+        id: observer
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          MACOS_PIN: ${{ needs.inputs.outputs.macos_pin }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          if [[ "$RUNNER_OS" == Linux && "$EXPECTED_ARCH" == x86_64 ]]; then
+            if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+              packages=(fish zsh)
+              if [[ "$FULL" == true ]]; then packages+=(strace); fi
+              sudo apt-get update
+              sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+            fi
+            if [[ "$FULL" == true ]]; then
+              # Upstream strace added --kill-on-exit in 6.6. Probe the actual
+              # options and ptrace permission on both Linux runner classes.
+              if ! /usr/bin/strace -f --kill-on-exit -qq -yy -s 0 --syscall-times=ns \
+                -e status=successful,failed -e signal=none -e raw=execve,execveat \
+                -e trace=execve,execveat,write,writev,pwrite64,pwritev,pwritev2,sendfile,splice,copy_file_range,setsid,flock,fcntl \
+                -o /dev/null -- /usr/bin/true; then
+                echo '::error::CI-06 incomplete: Linux replay requires /usr/bin/strace (upstream 6.6+) with --kill-on-exit, nanosecond syscall times, descriptor decoding and ptrace access. Provision a supported runner via TIRITH_LATENCY_DEDICATED_LINUX=true.'
+                exit 1
+              fi
+              hash=$(shasum -a 256 < /usr/bin/strace)
+              printf 'sha256=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ "$RUNNER_OS" == macOS && "$EXPECTED_ARCH" == arm64 ]]; then
+            if [[ "$FULL" == true ]]; then
+              # The pin is supplied independently of the runner filesystem.
+              if [[ ! -f "$MACOS_OBSERVER" || ! -x "$MACOS_OBSERVER" || -L "$MACOS_OBSERVER" ||
+                    -w "$MACOS_OBSERVER" || -w /opt/tirith/bin || -w /opt/tirith || -w /opt ||
+                    "$(realpath "$MACOS_OBSERVER")" != "$MACOS_OBSERVER" ]] ||
+                 ! printf '%s  %s\n' "$MACOS_PIN" "$MACOS_OBSERVER" | shasum -a 256 -c -; then
+                echo '::error::CI-06 macOS full replay unavailable: require the reviewed, runner-immutable /opt/tirith/bin/shell-resource-observer matching TIRITH_LATENCY_OBSERVER_SHA256.'
+                exit 1
+              fi
+              printf 'sha256=%s\n' "$MACOS_PIN" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo '::error::Wrong native OS or architecture for this comparison.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: baseline
+          ref: ${{ env.BASELINE_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: reviewed
+          ref: ${{ needs.inputs.outputs.driver }}
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14' # waitid/WNOWAIT on macOS
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Prepare native tools and check runner controls
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C reviewed rev-parse HEAD)" = "$DRIVER_SHA"
+          git -C candidate merge-base --is-ancestor "$DEVELOPMENT_SHA" "$DRIVER_SHA"
+          git -C candidate merge-base --is-ancestor "$DRIVER_SHA" "$GITHUB_SHA"
+          # Changing this gate (including either baseline pin) requires an
+          # independently reviewed driver before it can qualify a candidate.
+          cmp reviewed/.github/workflows/shell-latency.yml candidate/.github/workflows/shell-latency.yml
+          for tree in baseline candidate reviewed; do
+            [[ -f "$tree/Cargo.lock" && ! -L "$tree/Cargo.lock" ]]
+            # Check before running even the driver's tests. Build outputs,
+            # caches and hooks belong outside all three source trees.
+            changes=$(git -C "$tree" status --porcelain=v1 --ignored --untracked-files=normal)
+            [[ -z "$changes" ]] || { echo "::error::Unclean $tree checkout"; exit 1; }
+          done
+          printf '%s  baseline/Cargo.lock\n' "$BASELINE_LOCK_SHA256" | shasum -a 256 -c -
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            openssl_bin="$(brew --prefix openssl@3)/bin"
+            test -x "$openssl_bin/openssl"
+            echo "$openssl_bin" >> "$GITHUB_PATH"
+          fi
+          python3 -IB reviewed/scripts/test-measure-shell-latency.py
+          python3 -IB reviewed/scripts/test-verify-shell-latency.py
+
+      # Separate target directories prevent reuse between arms or the driver.
+      # Outside the source trees, init materializes the binary's own hooks.
+      - name: Stage the shipping control or diagnostic rebuild, candidate and reviewed driver
+        id: stage
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          pin_build() {
+            local tree=$1 revision=$2 executable=$3 digest
+            test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+            git -C "$tree" diff --quiet "$revision" --
+            [[ -f "$executable" && -x "$executable" && ! -L "$executable" ]]
+            digest=$(shasum -a 256 < "$executable")
+            printf '%s_build=%s:%s\n' "$tree" "$revision" "${digest%% *}" >> "$GITHUB_OUTPUT"
+          }
+          control='development-build'
+          for arm in baseline candidate; do
+            root="$RUNNER_TEMP/$arm"
+            mkdir -m 700 "$root"
+            if [[ "$arm" == baseline && "$SCOPE" == release ]]; then
+              # The tag checkout supplies only its pinned lockfile. Never
+              # rebuild or fall back to source if a published asset is absent.
+              control='published-v0.5.0'
+              python3 -IB reviewed/scripts/verify-shell-latency.py --stage-release "$root/target/release"
+            else
+              (cd "$arm" && cargo build --release --locked -p tirith --bin tirith --target-dir "$root/target")
+              if [[ "$arm" == candidate ]]; then
+                pin_build candidate "$GITHUB_SHA" "$root/target/release/tirith"
+              fi
+            fi
+            mkdir -m 700 "$root/home" "$root/config" "$root/data" "$root/state"
+            env -i HOME="$root/home" PATH="$root/target/release:/usr/bin:/bin" \
+              XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_STATE_HOME="$root/state" \
+              TIRITH_OFFLINE=1 "$root/target/release/tirith" init --shell "$FAMILY" > /dev/null
+            test -s "$root/data/tirith/shell/.hooks-version"
+          done
+          git -C reviewed diff --quiet "$DRIVER_SHA" --
+          mkdir -m 700 "$RUNNER_TEMP/driver"
+          (cd reviewed && cargo test --release --locked -p tirith --test shell_latency --no-run \
+            --target-dir "$RUNNER_TEMP/driver" --message-format=json) > "$RUNNER_TEMP/driver.jsonl"
+          harness=$(jq -ser --arg manifest "$GITHUB_WORKSPACE/reviewed/crates/tirith/Cargo.toml" '
+            [.[] | select(.reason == "compiler-artifact" and .fresh == false and .profile.test == true and
+              .profile.opt_level != "0" and .target.name == "shell_latency" and .target.kind == ["test"] and
+              .manifest_path == $manifest and .executable != null) | .executable] |
+            if length == 1 then .[0] else error("expected one fresh PTY driver") end' "$RUNNER_TEMP/driver.jsonl")
+          [[ "$(realpath "$harness")" == "$(realpath "$RUNNER_TEMP/driver")/"* ]]
+          pin_build reviewed "$DRIVER_SHA" "$harness"
+          printf 'harness=%s\n' "$harness" >> "$GITHUB_OUTPUT"
+          git -C baseline diff --quiet "$BASELINE_SHA" --
+          git -C candidate diff --quiet "$GITHUB_SHA" --
+          git -C reviewed diff --quiet "$DRIVER_SHA" --
+          {
+            echo "baseline: $control $BASELINE_SHA"
+            echo "candidate: $GITHUB_SHA"
+            echo "driver: $DRIVER_SHA"
+            echo "workflow: $GITHUB_WORKFLOW_SHA"
+            echo "run: $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+            echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            rustc -Vv
+            cargo -V
+            shasum -a 256 baseline/Cargo.lock candidate/Cargo.lock reviewed/Cargo.lock \
+              "$RUNNER_TEMP"/{baseline,candidate}/target/release/tirith "$harness" \
+              reviewed/threatdb-manifest.json candidate/.github/workflows/shell-latency.yml
+            if [[ "$SCOPE" == release ]]; then
+              shasum -a 256 "$RUNNER_TEMP/baseline/target/release"/{release-compatibility.json,tirith-*.tar.gz}
+            fi
+          } > "$RUNNER_TEMP/provenance.txt"
+
+      - name: Measure serially on this runner, with no concurrent builds
+        id: measure
+        timeout-minutes: ${{ needs.inputs.outputs.full == 'true' && 280 || 10 }}
+        env:
+          TIRITH_LATENCY_OBSERVER_SHA256: ${{ needs.inputs.outputs.macos_pin }}
+          CANDIDATE_BUILD: ${{ steps.stage.outputs.candidate_build }}
+          DRIVER_BUILD: ${{ steps.stage.outputs.reviewed_build }}
+          MEASURED_HARNESS: ${{ steps.stage.outputs.harness }}
+        run: |
+          set -euo pipefail
+          python3 -IB reviewed/scripts/verify-shell-latency.py --check-builds "$RUNNER_TEMP"
+          args=(--harness "$MEASURED_HARNESS" --shell "$FAMILY" --output "$RUNNER_TEMP/measurements"
+            --baseline-lock "$GITHUB_WORKSPACE/baseline/Cargo.lock"
+            --candidate-lock "$GITHUB_WORKSPACE/candidate/Cargo.lock")
+          case "$SCOPE:$FULL" in
+            release:true) args+=(--release) ;;
+            diagnostic:true|bootstrap:true) ;;
+            diagnostic:false|bootstrap:false) args+=(--smoke) ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$FULL" == true ]]; then
+            case "$RUNNER_OS" in
+              Linux) args+=(--observe-resources) ;;
+              macOS) args+=(--resource-observer "$MACOS_OBSERVER") ;;
+              *) exit 1 ;;
+            esac
+          fi
+          case "$PROFILE" in
+            default|custom|offline-hit)
+              # All lanes use the run-attempt asset in the signed manifest at
+              # DRIVER_SHA. Never rediscover a newer publication during a run.
+              export TIRITH_LATENCY_DB="$RUNNER_TEMP/verified.dat"
+              args+=(--fetch-db) ;;
+            offline-miss) unset TIRITH_LATENCY_DB ;;
+            *) exit 1 ;;
+          esac
+          python3 -IB reviewed/scripts/measure-shell-latency.py "${args[@]}" --profile "${PROFILE%%-*}" \
+            --baseline "$RUNNER_TEMP/baseline/target/release/tirith" \
+            --baseline-hooks "$RUNNER_TEMP/baseline/data/tirith/shell/lib" \
+            --candidate "$RUNNER_TEMP/candidate/target/release/tirith" \
+            --candidate-hooks "$RUNNER_TEMP/candidate/data/tirith/shell/lib"
+
+          hash=$(shasum -a 256 < "$RUNNER_TEMP/measurements/report.json")
+          printf 'report_sha256=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
+
+      # No raw PTY output, Cargo messages, DB, or materialized shell files.
+      - name: Retain sanitized measurements, including failed cohorts
+        id: retain
+        if: always() && steps.measure.outcome != 'skipped'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: shell-latency-${{ matrix.os }}-${{ matrix.shell }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/provenance.txt
+            ${{ runner.temp }}/measurements/report.json
+            ${{ runner.temp }}/measurements/*.jsonl
+          if-no-files-found: error
+          retention-days: 14
+
+      # Even a successful nonempty upload can lack a session file. Read every
+      # retained cohort and recompute the score before releasing any receipt.
+      - name: Verify retained controls, ranks, calibration and resource observations
+        id: verify
+        env:
+          KEY: ${{ matrix.key }}
+          OBSERVER_SHA256: ${{ steps.observer.outputs.sha256 }}
+          MEASURED_REPORT_SHA256: ${{ steps.measure.outputs.report_sha256 }}
+          CANDIDATE_BUILD: ${{ steps.stage.outputs.candidate_build }}
+          DRIVER_BUILD: ${{ steps.stage.outputs.reviewed_build }}
+          MEASURED_HARNESS: ${{ steps.stage.outputs.harness }}
+        run: |
+          set -euo pipefail
+          python3 -IB reviewed/scripts/verify-shell-latency.py "$RUNNER_TEMP/measurements" >> "$GITHUB_OUTPUT"
+
+      - name: Bind each artifact receipt to this producer attempt
+        id: receipt
+        if: success() && steps.verify.outcome == 'success' && steps.retain.outcome == 'success'
+        env:
+          KEY: ${{ matrix.key }}
+          NATIVE_LABEL: ${{ matrix.os }}
+          EVIDENCE: ${{ steps.verify.outputs.evidence }}
+          ARTIFACT_ID: ${{ steps.retain.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.retain.outputs.artifact-digest }}
+          ARTIFACT_URL: ${{ steps.retain.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIGEST=${ARTIFACT_DIGEST#sha256:}
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,18}$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ && ! "$ARTIFACT_DIGEST" =~ ^0+$ ]]
+          [[ "$ARTIFACT_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/$ARTIFACT_ID" ]]
+          receipt=$(jq -ce 'select(.lane == env.KEY and .run_attempt == env.GITHUB_RUN_ATTEMPT and .source_sha == env.GITHUB_SHA)
+            + {runner_label:env.NATIVE_LABEL, "artifact-id":env.ARTIFACT_ID, "artifact-digest":env.ARTIFACT_DIGEST,
+               "artifact-url":env.ARTIFACT_URL}' <<< "$EVIDENCE")
+          printf '%s=%s\n' "$KEY" "$receipt" >> "$GITHUB_OUTPUT"
+
+  retention:
+    name: Require all four native results and upload receipts
+    needs: [inputs, native]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare all receipts with the selected runner labels
+        id: compare
+        env:
+          MACOS_LABEL: ${{ needs.inputs.outputs.macos }}
+          LINUX_LABEL: ${{ needs.inputs.outputs.linux }}
+          SCOPE: ${{ needs.inputs.outputs.scope }}
+          FULL: ${{ needs.inputs.outputs.full }}
+          DRIVER_SHA: ${{ needs.inputs.outputs.driver }}
+          PROFILE: ${{ needs.inputs.outputs.profile }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          RECEIPTS: ${{ toJSON(needs.native.outputs) }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_RESULT" == success && -n "$MACOS_LABEL" && -n "$LINUX_LABEL" && -n "$DRIVER_SHA" && -n "$PROFILE" ]]
+          case "$SCOPE:$FULL" in
+            release:true)
+              [[ "$PROFILE" == default && "$MACOS_LABEL" == tirith-latency-macos-arm64 && "$LINUX_LABEL" == tirith-latency-linux-x64 ]]
+              qualification=passed ;;
+            diagnostic:true|bootstrap:true) qualification=incomplete ;;
+            diagnostic:false|bootstrap:false) qualification=inconclusive ;;
+            *) exit 1 ;;
+          esac
+          # A missing digest counts as a distinct null in jq. Validate each
+          # receipt before comparing evidence and upload identities across lanes.
+          jq -e --arg qualification "$qualification" '
+            def digest: type == "string" and test("\\A[0-9a-f]{64}\\z") and (test("^0+$") | not);
+            def database:
+              if env.PROFILE == "offline-miss" then
+                has("database_sha256") and has("database_sequence") and .database_sha256 == null and .database_sequence == null
+              else
+                (.database_sha256 | digest) and (.database_sequence | type == "number" and . > 0 and . == floor)
+              end;
+            keys == ["linux_bash", "linux_fish", "linux_zsh", "macos_zsh"] and
+            (map_values(fromjson) | all(to_entries[]; .key as $lane | .value |
+               .lane == $lane and .run_attempt == env.GITHUB_RUN_ATTEMPT and .qualification == $qualification and
+               .source_sha == env.GITHUB_SHA and .driver_sha == env.DRIVER_SHA and
+               .runner_label == (if $lane == "macos_zsh" then env.MACOS_LABEL else env.LINUX_LABEL end) and
+               database and all(.report_sha256, .cohorts_sha256, .["artifact-digest"]; digest) and
+               (.["artifact-id"] | type == "string" and test("\\A[1-9][0-9]{0,18}\\z")) and
+               .["artifact-url"] == (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY +
+                 "/actions/runs/" + env.GITHUB_RUN_ID + "/artifacts/" + .["artifact-id"])) and
+              (map([.database_sha256, .database_sequence]) | unique | length == 1) and
+              ([.[].report_sha256, .[].cohorts_sha256] | unique | length == 8) and
+              (map(."artifact-digest") | unique | length == 4) and
+              (map(."artifact-id") | unique | length == 4))' <<< "$RECEIPTS" > /dev/null
