@@ -979,7 +979,17 @@ def capture(binary, name=None, *, target=None):
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         return {"error": "output_limit"}
-    return {"returncode": result.returncode, "lines": protocol_lines(raw, name, caller=crate is not None)}
+    lines = protocol_lines(raw, name, caller=crate is not None)
+    if pty and result.returncode:
+        # A failed PTY can be impossible to replay on another runner. Retain
+        # only a source coordinate, never a transcript, PID or panic message.
+        site = re.search(
+            rb"(?m)^thread '" + re.escape(name.encode()) + rb"'(?: \([0-9]+\))? panicked at "
+            rb"(?:crates/tirith/)?tests/(shell_conformance|shell_registration_recovery|pty_support/(?:mod|owned))"
+            rb"\.rs:([1-9][0-9]{0,5}):[1-9][0-9]{0,3}:\r?$", raw)
+        if site:
+            lines.append(f"PTY failure at {site[1].decode()}.rs:{site[2].decode()}")
+    return {"returncode": result.returncode, "lines": lines}
 
 
 def protocol_lines(raw, name, *, caller=False):

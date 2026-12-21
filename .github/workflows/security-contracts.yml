@@ -59,15 +59,17 @@ jobs:
           PUSH_DELETED: ${{ github.event.deleted }}
         run: |
           set -euo pipefail
-          [[ $(git rev-parse --is-shallow-repository) == false ]]
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify 'HEAD^{commit}') == "$GITHUB_SHA" ]]
+          # Bash 3.2 can continue after a false [[ ... ]] despite errexit.
+          # A failed identity check must stop before emitting any output.
+          [[ $(git rev-parse --is-shallow-repository) == false ]] || exit 1
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify 'HEAD^{commit}') == "$GITHUB_SHA" ]] || exit 1
           main=$(git show-ref --verify --hash refs/remotes/origin/main)
           # Multiple best common ancestors do not identify a unique reviewed floor.
           shared=$(git merge-base --all "$main" "$GITHUB_SHA")
-          [[ "$shared" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$shared" =~ ^[0-9a-f]{40}$ ]] || exit 1
           history=$main
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            [[ "$PUSH_DELETED" == false && "$PUSH_HEAD" == "$GITHUB_SHA" ]]
+            [[ "$PUSH_DELETED" == false && "$PUSH_HEAD" == "$GITHUB_SHA" ]] || exit 1
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             # A PR targeting another branch cannot designate its own trust root.
@@ -81,13 +83,13 @@ jobs:
             # A reusable observation on a qualification branch has no trusted
             # push.before. Use the same independent history as a dispatch.
             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ||
-               ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/qualification/rust-[^/]+$ ) ]]
+               ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/qualification/rust-[^/]+$ ) ]] || exit 1
             base=$shared
             if [[ "$base" == "$GITHUB_SHA" ]]; then
               base=$(git rev-parse --verify "$GITHUB_SHA^1")
             fi
           fi
-          [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$GITHUB_SHA" && $(git cat-file -t "$base") == commit ]]
+          [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$GITHUB_SHA" && $(git cat-file -t "$base") == commit ]] || exit 1
           git merge-base --is-ancestor "$base" "$main"
           git merge-base --is-ancestor "$base" "$GITHUB_SHA"
           mode=reviewed

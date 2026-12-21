@@ -944,6 +944,25 @@ class CallerEvidenceTests(unittest.TestCase):
             path.write_bytes(original)
 
     @unittest.skipUnless(os.name == "posix", "native shell collectors require Unix")
+    def test_failed_pty_reports_only_the_selected_test_coordinate(self):
+        name = "live_sessions::bash_enter_overlap_logout_and_restart"
+        child = self.work / "failed-pty"
+        child.write_text(f"""#!/bin/sh
+echo 'running 1 test'
+echo 'test {name} ... FAILED'
+echo "thread 'another_case' panicked at tests/shell_conformance.rs:123:4:"
+echo "thread '{name}' panicked at /private/home/tests/shell_conformance.rs:234:5:"
+echo "thread '{name}' (9876) panicked at crates/tirith/tests/pty_support/mod.rs:345:6:"
+echo 'private diagnostic'
+exit 101
+""")
+        child.chmod(0o700)
+        run = CHECK.capture(child, name, target="shell_conformance")
+        self.assertEqual(run["lines"], ["running 1 test", f"test {name} ... FAILED",
+                                        "PTY failure at pty_support/mod.rs:345"])
+        self.assertEqual(CHECK.assess_execution(name, run, 1), ("failed", "libtest failed", 0))
+
+    @unittest.skipUnless(os.name == "posix", "native shell collectors require Unix")
     def test_pty_outer_deadline_allows_delayed_marker_then_stops_after_a_stall(self):
         # Keep the successful PTY and listing deadlines independent of runner
         # load. Scale only the limit that each leg must demonstrably exceed.
