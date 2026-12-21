@@ -76,6 +76,52 @@ fn document(bytes: &[u8]) -> Value {
         .expect("expected one unambiguous JSON document")
 }
 
+// A failed controller must not prevent the other probe from running. Keep
+// only fixed categories and counters from its response in partial evidence.
+fn controller_progress(summary: &Value, requested: &Path) -> String {
+    let location = match summary["report"].as_str().map(Path::new) {
+        Some(path) if path == requested => "matched",
+        Some(_) => "different",
+        None => "missing",
+    };
+    let info = &summary["diagnostic"];
+    let source = match info["source"].as_str() {
+        Some("hook") => "hook",
+        Some("console") => "console",
+        _ => "unknown",
+    };
+    let number = |value: &Value| value.as_u64().filter(|n| *n < 1_000_000).unwrap_or(0);
+    format!(
+        "{location} {source} {} {} {} {}",
+        number(&info["line"]),
+        number(&info["reference"]),
+        number(&summary["cases"]),
+        number(&info["interactions"])
+    )
+}
+
+#[test]
+fn controller_failure_never_discloses_terminal_or_report_text() {
+    let path = Path::new("requested/report.json");
+    let summary = json!({"report": "private/report.json", "cases": 2,
+        "diagnostic": {"source": "hook", "line": 500, "reference": 15, "interactions": 0,
+                       "failure": "private terminal text"}});
+    assert_eq!(
+        controller_progress(&summary, path),
+        "different hook 500 15 2 0"
+    );
+    let malformed = json!({"report":"requested/report.json", "cases": -1,
+        "diagnostic": {"source": "arbitrary text", "line": 1_000_000, "reference": "private"}});
+    assert_eq!(
+        controller_progress(&malformed, path),
+        "matched unknown 0 0 0 0"
+    );
+    assert_eq!(
+        controller_progress(&Value::Null, path),
+        "missing unknown 0 0 0 0"
+    );
+}
+
 #[cfg(any(windows, all(target_os = "android", target_arch = "aarch64")))]
 fn read_document(path: &Path) -> Value {
     let bytes = read_text_no_follow_capped(path, OUTPUT_CAP).unwrap();
@@ -1572,9 +1618,16 @@ mod windows_host {
             }
             let (out, _) = f.capture(&python, &mut cmd, b"", 360);
             let completed = out.status.success() && out.stderr.is_empty();
+            let path = root.join("report.json");
+            let summary = std::str::from_utf8(&out.stdout)
+                .ok()
+                .and_then(|text| tirith_core::mcp_lock::parse_json_no_duplicates(text).ok());
             eprintln!(
-                "native-controller: {scope} {}",
-                if completed { "completed" } else { "failed" }
+                "native-controller: {scope} {} {} {} {}",
+                if completed { "completed" } else { "failed" },
+                out.status.code().unwrap_or(-1),
+                !out.stderr.is_empty(),
+                controller_progress(summary.as_ref().unwrap_or(&Value::Null), &path)
             );
             assert!(
                 digest(&controller) == controller_pin
@@ -1583,16 +1636,15 @@ mod windows_host {
             );
             shell.confirm();
             f.cli.confirm();
-            runs.push((scope, root, controller_pin, out));
+            runs.push((scope, path, controller_pin, completed, summary));
         }
         python.confirm();
         let mut evidence = Vec::new();
         let mut platform = None;
-        for (scope, root, controller_pin, out) in runs {
+        for (scope, path, controller_pin, completed, summary) in runs {
             phase(scope);
-            assert!(out.status.success() && out.stderr.is_empty());
-            let result = document(&out.stdout);
-            let path = root.join("report.json");
+            assert!(completed);
+            let result = summary.expect("expected one unambiguous controller response");
             assert!(Path::new(result["report"].as_str().unwrap()) == path);
             let bytes = read_text_no_follow_capped(&path, OUTPUT_CAP).unwrap();
             let report_sha = tirith_core::util::sha256_hex(&bytes);
@@ -1715,9 +1767,23 @@ mod windows_host {
                         "ack_prompts":ack, "effects":effects})
                     );
                 }
+                let windows = report["approval_windows"].as_array().unwrap();
+                assert_eq!(windows.len(), 3);
+                let frequency = windows[0]["frequency"].as_u64().unwrap();
+                assert!(frequency > 0);
+                for (index, window) in windows.iter().enumerate() {
+                    assert!(
+                        window.as_object().unwrap().len() == 5
+                            && window["pid"] == host["pid"]
+                            && window["case"] == interactions[4 + index]["case"]
+                            && window["ordinal"] == index + 1
+                            && window["frequency"] == frequency
+                            && window["ticks"].as_u64().unwrap() >= frequency
+                    );
+                }
                 json!({"pwsh":version(&host["version"]), "psreadline":version(&host["psreadline"]),
                     "cursor":selected["cursor"], "selection_length":selected["selection_length"],
-                    "effects":report["final_effects"], "interactions":interactions, "cleanup":report["cleanup"]})
+                    "effects":report["final_effects"], "interactions":interactions, "approval_windows":windows, "cleanup":report["cleanup"]})
             } else {
                 assert!(
                     result["passed"] == true

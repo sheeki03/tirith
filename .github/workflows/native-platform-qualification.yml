@@ -233,8 +233,14 @@ jobs:
                     $location = "platform_qualification.rs:$($Matches[1])"
                   } elseif ($line -cmatch '^native-boundary: (subject|272\.stdin|266\.malformed|266\.directory) (passed|failed|skipped|incomplete|unsupported|inconclusive|missing_evidence|invalid) ([0-9]{1,6})$') {
                     $details += [ordered]@{ control = $Matches[1]; status = $Matches[2]; controller_line = [int]$Matches[3] }
-                  } elseif ($line -cmatch '^native-controller: (windows-conpty-psreadline|noninteractive-only) (completed|failed)$') {
-                    $controllers += [ordered]@{ scope = $Matches[1]; invocation = $Matches[2] }
+                  } elseif ($line -cmatch '^native-controller: (windows-conpty-psreadline|noninteractive-only) (completed|failed) (-?[0-9]{1,10}) (true|false) (matched|different|missing) (console|hook|unknown) ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6})$') {
+                    $controllers += [ordered]@{
+                      scope = $Matches[1]; invocation = $Matches[2]; exit = [long]$Matches[3]
+                      stderr = ($Matches[4] -ceq 'true'); report_path = $Matches[5]
+                      controller = $Matches[6]; line = [int]$Matches[7]
+                      reference_samples = [int]$Matches[8]; cases = [int]$Matches[9]
+                      interactions = [int]$Matches[10]
+                    }
                   }
                 }
                 throw 'Missing or failed exact control'

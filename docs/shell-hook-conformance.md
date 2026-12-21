@@ -147,6 +147,15 @@ noninteractive script test or a profile setup test does **not** qualify
 Windows editing. A native result applies only to its measured host,
 versions and cases, not other hosts or PowerShell 5.1.
 
+For the three unanswered approval cases, the disposable Windows fixture
+pauses after the shipped hook writes the prompt and before its stopwatch
+starts. The observer releases it only after seeing the complete pending
+prompt. Require a full second without early output after release and a
+separate one-second stopwatch observation at the unanswered timeout branch.
+The synchronization wait counts toward neither interval. A short, missing
+or mismatched observation fails the check. This tests approval and
+acknowledgement behavior, not uninstrumented terminal latency.
+
 ## How the harness checks the contract
 
 The harness drives a **disposable** shell through a real pseudo-terminal:

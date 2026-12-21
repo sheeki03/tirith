@@ -73,19 +73,32 @@ def fixture(root, name, binary):
     return path, env, executable
 
 
+# File appearance is the observation barrier. Set-Content can expose the
+# destination while it is still empty. Only the rolling prompt is replaced.
+WRITE_PROBE = r"""
+function global:Write-Probe($Name, $Value, [switch]$Replace) {
+    $ErrorActionPreference = 'Stop'
+    $dest = [IO.Path]::Combine($global:ProbeRoot, "$Name.json")
+    [IO.File]::WriteAllText("$dest.tmp", (ConvertTo-Json -Compress -InputObject $Value))
+    if ($Replace) { [IO.File]::Move("$dest.tmp", $dest, $true) }
+    else { [IO.File]::Move("$dest.tmp", $dest) }
+}
+"""
+
+
 def state_script(hook, executable, output):
     return (
         "Import-Module PSReadLine -ErrorAction Stop; "
         "$before=(Get-PSReadLineKeyHandler -Chord Enter).Function; "
         "$pasteBefore=(Get-PSReadLineKeyHandler -Chord Ctrl+v).Function; . " + quote(hook) +
         " -TirithExecutable " + quote(executable) + "; "
-        "[pscustomobject]@{version=$PSVersionTable.PSVersion.ToString();"
+        "$global:ProbeRoot = " + quote(output.parent) + "; " + WRITE_PROBE +
+        "Write-Probe " + quote(output.stem) + " ([pscustomobject]@{version=$PSVersionTable.PSVersion.ToString();"
         "user_interactive=[Environment]::UserInteractive;input_redirected=[Console]::IsInputRedirected;output_redirected=[Console]::IsOutputRedirected;before=$before;"
         "after=(Get-PSReadLineKeyHandler -Chord Enter).Function;"
         "paste_before=$pasteBefore;paste_after=(Get-PSReadLineKeyHandler -Chord Ctrl+v).Function;"
         "status=$global:TIRITH_STATUS;loaded=$global:_TIRITH_PS_LOADED;"
-        "integration=$env:TIRITH_INTEGRATION_SHELL;session=$env:TIRITH_SESSION_ID} "
-        "| ConvertTo-Json -Compress | Set-Content -Encoding UTF8 " + quote(output)
+        "integration=$env:TIRITH_INTEGRATION_SHELL;session=$env:TIRITH_SESSION_ID})"
     )
 
 
@@ -744,14 +757,9 @@ CONTROL_SETUP = r"""
 # The only input substitution is a private raw string. Enter and Ctrl+V
 # belong to the shipped hook. Ctrl+C must never copy even a stray selection
 # to the desktop. Ctrl+G samples the editor without asking it to repaint.
-PROBE = BUFFER_PROBE + r"""
+PROBE = BUFFER_PROBE + WRITE_PROBE + r"""
 $ErrorActionPreference = 'Stop'
 $global:ProbeRoot = $PSScriptRoot
-function global:Write-Probe($Name, $Value) {
-    $dest = [IO.Path]::Combine($global:ProbeRoot, "$Name.json")
-    [IO.File]::WriteAllText("$dest.tmp", (ConvertTo-Json -Compress -InputObject $Value))
-    [IO.File]::Move("$dest.tmp", $dest)
-}
 function global:Get-Clipboard {
     param([switch]$Raw)
     $global:ProbeReads++
@@ -800,7 +808,8 @@ try {
     $ready.enter = (Get-PSReadLineKeyHandler -Chord Enter).Function
     $ready.paste = (Get-PSReadLineKeyHandler -Chord Ctrl+v).Function
     $global:ProbeGeneration = 0
-    $global:ProbeSample = 0
+    # Sample 0 acknowledges the first empty editor before we send any case.
+    $global:ProbeSample = -1
     $global:ProbeReads = 0
     $global:ProbeRequest = $null
     # Anchor both runs at the scroll boundary. Only the hooked run emits
@@ -824,7 +833,7 @@ try {
         Write-Probe "sample-${global:ProbeSample}" $state
         # The probe file and ConPTY drain are independent channels. Fence the
         # VT stream after reading the caret, without moving it or repainting.
-        if ($IsWindows) { [Console]::Title = "TirithProbe-${global:ProbeSample}" }
+        if ($IsWindows -and $global:ProbeSample -gt 0) { [Console]::Title = "TirithProbe-${global:ProbeSample}" }
     }
 } finally { Write-Probe ready $ready }
 """
@@ -855,12 +864,65 @@ HOOK_SETUP = r"""
 """
 
 
-def editor_fixture(root, name, pwsh, binary=None, hook=None):
+# ConPTY can batch the prompt and the later redraw differently. In the
+# disposable editor only, stop between the real Write and StartNew until
+# the reader sees the complete prompt. Neither the hook nor its clock is
+# replaced. A missing breakpoint must leave the case unprovable.
+def approval_clock_probe(hook):
+    lines = hook.read_text(encoding='utf-8-sig').splitlines()
+
+    def site(statement):
+        positions = [i for i, line in enumerate(lines) if line.strip() == statement]
+        require(len(positions) == 1, 'ambiguous approval observation site')
+        return positions[0]
+
+    start = site('$clock = [Diagnostics.Stopwatch]::StartNew()')
+    expiry = site("return 'timeout'")
+    require(start == site('[Console]::Write($Prompt)') + 1 and expiry > start,
+            'unexpected approval clock boundary')
+    return r"""
+    $global:ProbeWindow = 0
+    $global:ProbeReleased = 0
+    $null = Set-PSBreakpoint -Script __HOOK__ -Line __START__ -Action {
+        if ($TimeoutSecs -eq 1) {
+            $global:ProbeWindow++
+            $n = $global:ProbeWindow
+            $gate = [IO.Path]::Combine($global:ProbeRoot, "window-$n.resume")
+            if (-not [IO.File]::Exists($gate)) {
+                Write-Probe "window-$n-ready" $PID
+                $waiting = [Diagnostics.Stopwatch]::StartNew()
+                while ($waiting.Elapsed.TotalSeconds -lt 5) {
+                    if ([IO.File]::Exists($gate)) {
+                        $global:ProbeReleased = $n
+                        break
+                    }
+                    [Threading.Thread]::Sleep(2)
+                }
+            }
+        }
+    }
+    $null = Set-PSBreakpoint -Script __HOOK__ -Line __EXPIRY__ -Action {
+        $ticks = $clock.ElapsedTicks
+        $n = $global:ProbeWindow
+        if ($TimeoutSecs -eq 1 -and $n -gt 0 -and $global:ProbeReleased -eq $n -and
+            $false -eq $started -and $false -eq $available) {
+            $global:ProbeReleased = 0
+            Write-Probe "window-$n-expiry" @{
+                pid = $PID; ordinal = $n; ticks = $ticks; frequency = [Diagnostics.Stopwatch]::Frequency
+            }
+        }
+    }
+""".replace('__START__', str(start + 1)).replace('__EXPIRY__', str(expiry + 1)).replace('__HOOK__', quote(hook))
+
+
+def editor_fixture(root, name, pwsh, binary=None, hook=None, *, synchronize=False):
     path, env, executable = fixture(root, name, binary)
     if os.name == 'nt':
         env['PSModulePath'] = str(pwsh.parent / 'Modules')
     env['TIRITH_POLICY_ROOT'] = str(path / 'operator')
     setup = CONTROL_SETUP if hook is None else HOOK_SETUP.replace('__SHIPPED_HOOK__', quote(hook))
+    if synchronize:
+        setup += approval_clock_probe(hook)
     (path / 'init.ps1').write_text(PROBE.replace('__SETUP__', setup), encoding='utf-8')
     return path, env, executable
 
@@ -895,12 +957,16 @@ class TerminalTrace(bytearray):
             return self.early.popleft() if self.early else (len(self), None)
 
     @contextmanager
-    def window(self, consumed, timeout, check_frame):
+    def window(self, consumed, timeout, check_frame, resume=None):
         # ConPTY drains on another thread. A racing read cannot be attributed
         # to either side of the pending-prompt observation.
         with self.lock:
             require(consumed == len(self) and self.last_read is not None, 'ambiguous approval frame')
-            self.deadline = self.last_read + timeout
+            # Start *after* publication. A read racing the file creation keeps
+            # its original timestamp and is checked when it acquires this lock.
+            if resume is not None:
+                resume.touch(exist_ok=False)
+            self.deadline = (time.monotonic() if resume is not None else self.last_read) + timeout
             self.early = deque()
             self.check_frame = check_frame
         try:
@@ -911,7 +977,7 @@ class TerminalTrace(bytearray):
                 self.early.clear()
 
 
-def _observe_timeout(terminal, name, timeout, fallback):
+def _observe_timeout(terminal, name, timeout, fallback, resume=None):
     screen, trace = terminal.screen, terminal.trace
     prompt = f'Approve? ({timeout} sec timeout) [y/N]'
     marker = f'approval timed out - fallback: {fallback}'.encode()
@@ -931,27 +997,45 @@ def _observe_timeout(terminal, name, timeout, fallback):
     def still_pending(remaining):
         # The hook starts its clock after writing the prompt. A late read
         # and an early decision can look identical. Neither proves the window.
+        origin = ('from prompt receipt (early decision or delayed prompt read)' if resume is None
+                  else 'from observer release')
         require(at_prompt() and not screen.display.writes.strip(b'\0 '),
-                f'{name}: inconclusive approval window: output changed {remaining:g}s before the full timeout '
-                'from prompt receipt (early decision or delayed prompt read)')
+                f'{name}: inconclusive approval window: output changed {remaining:g}s before the full timeout {origin}')
 
     def expired():
         screen.update(trace)
         return screen.display.contains(marker)
 
     terminal.wait(pending, name + ': pending approval')
-    with trace.window(screen.consumed, timeout, still_pending):
+    with trace.window(screen.consumed, timeout, still_pending, resume):
         screen.begin_phase()
         terminal.wait(expired, f'{name}: {marker!r}')
 
 
-def exercise_interactions(terminal, observation, controls):
+APPROVAL_WINDOWS = ('timeout-reject-ack', 'timeout-and-ack', 'timeout-block')
+
+
+def validate_approval_windows(windows, pid):
+    require(type(windows) is list and len(windows) == len(APPROVAL_WINDOWS), 'missing approval windows')
+    for ordinal, (row, name) in enumerate(zip(windows, APPROVAL_WINDOWS), 1):
+        fields = ('pid', 'ordinal', 'ticks', 'frequency')
+        require(type(row) is dict and row.keys() == {'case', *fields}
+                and all(type(row[k]) is int and row[k] > 0 for k in fields)
+                and row['case'] == name and row['pid'] == pid and row['ordinal'] == ordinal
+                and row['frequency'] == windows[0]['frequency'] and row['ticks'] >= row['frequency'],
+                name + ': invalid approval clock witness')
+
+
+def exercise_interactions(terminal, observation, controls, report):
     """Cross real operator policy, typed answers and effects in the live editor."""
     path = terminal.path
     policy = path / 'operator/.tirith/policy.yaml'
     policy.parent.mkdir(parents=True)
     decisions = path / 'decisions.txt'
     expected = []
+    windows = report.get('approval_windows')
+    if windows is not None:
+        require(not any(path.glob('window-*')), 'stale approval observation')
     generation = CASES['paste-enter-once'][0]
 
     def recorded():
@@ -996,7 +1080,15 @@ def exercise_interactions(terminal, observation, controls):
             expect(b'Approve?')
             require(recorded() == expected, name + ': executed before approval')
             if answer is None:
-                _observe_timeout(terminal, name, timeout, fallback)
+                resume = None
+                if windows is not None:
+                    key = f'window-{len(windows) + 1}'
+                    require(timeout == 1 and observation(key + '-ready') == report['pid'],
+                            name + ': missing approval clock observation')
+                    resume = path / (key + '.resume')
+                _observe_timeout(terminal, name, timeout, fallback, resume)
+                if windows is not None:
+                    windows.append({'case': name, **observation(key + '-expiry')})
             else:
                 terminal.send(answer + '\r')
                 if answer == 'n':
@@ -1066,6 +1158,15 @@ def _confirm_conpty_frame(terminal, row, sample):
             and (screen.display is None or (screen.display.fresh_prompt(screen.row + 1 - count)
                                             and screen.display.tokens() == row['display'])),
             row['case'] + ': terminal frame changed during cursor probe')
+
+
+def check_initial_editor(state, active, effects):
+    check_buffer('initial editor', state, '', 0, -1, 0)
+    require(type(state.get('generation')) is int and state['generation'] == 1
+            and type(state.get('clipboard_reads')) is int and state['clipboard_reads'] == 0
+            and 'paste_request' in state and state['paste_request'] is None
+            and 'status' in state and state['status'] == ('blocks' if active else None)
+            and not effects, 'unexpected initial editor state or effects')
 
 
 def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
@@ -1159,6 +1260,10 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
         return screen.view(1)['lines'] == [PROMPT.rstrip()] and screen.column == len(PROMPT)
 
     terminal.wait(initial_prompt, 'visible first prompt')
+    # Displaying a prompt precedes PSReadLine taking ownership of input.
+    # In particular, Ctrl+C can otherwise reach the terminal before CancelLine.
+    terminal.send('\x07')
+    check_initial_editor(observation('sample-0'), active, effects(path))
     enter = '\r' if active else '\x03'
     paste = '\x16' if active else '\x0f'
     sample('allowed-once', TYPED + enter)
@@ -1181,7 +1286,7 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
     sample('paste-enter-once', enter)
     if active:
         report['interactions'] = []
-        exercise_interactions(terminal, observation, report['interactions'])
+        exercise_interactions(terminal, observation, report['interactions'], report)
     _finish_editor(terminal)
 
 
@@ -1266,7 +1371,7 @@ class Terminal:
             try:
                 if predicate():
                     return
-            except (FileNotFoundError, json.JSONDecodeError):
+            except FileNotFoundError:
                 pass
             if self.disconnected:
                 raise AssertionError('PowerShell exited before ' + description)
@@ -1277,10 +1382,14 @@ class Terminal:
         self.wait(lambda: text in self.trace[start:], repr(text))
 
     def cancel(self):
-        generation = read_json(self.path / 'prompt.json')['generation']
+        # A refusal prints its diagnostic before redrawing. Queue a buffer
+        # read behind the handler so its redraw cannot count as cancellation.
+        generation = self.buffer()['generation']
         self.send(b'\x03')
         self.wait(lambda: read_json(self.path / 'prompt.json')['generation'] > generation, 'fresh prompt')
-        self.pump(.3)
+        after = self.buffer()
+        check_buffer('cancel', after, '', 0, -1, 0)
+        require(after['generation'] == generation + 1, 'unexpected prompt count after cancellation')
 
     def buffer(self):
         result = self.path / 'buffer.json'
@@ -1399,17 +1508,20 @@ def interactive_case(root, pwsh, binary, hook, results=None, *, faults=None):
     clip.write_text('')
     code = 'function global:Get-Clipboard { param([switch]$Raw) if ($Raw) { Get-Content -Raw ' + quote(clip) + ' } else { Get-Content ' + quote(clip) + ' } }; '
     code += state_script(hook, executable, path / 'ready.json')
-    code += "; function global:prompt { $global:ProbeGeneration++; [pscustomobject]@{generation=$global:ProbeGeneration;status=$global:TIRITH_STATUS;last_exit=$global:LASTEXITCODE} | ConvertTo-Json -Compress | Set-Content " + quote(path / 'prompt.json') + "; 'PROBE> ' }; "
     code += BUFFER_PROBE + r"""
-$global:ProbeBufferFile = [IO.Path]::Combine($PSScriptRoot, 'buffer.json')
+function global:prompt {
+    $global:ProbeGeneration++
+    Write-Probe prompt ([pscustomobject]@{generation=$global:ProbeGeneration;status=$global:TIRITH_STATUS;last_exit=$global:LASTEXITCODE}) -Replace
+    'PROBE> '
+}
 Set-PSReadLineOption -HistorySaveStyle SaveNothing -HistorySavePath (Join-Path $PSScriptRoot 'history')
 Set-PSReadLineKeyHandler -Key Ctrl+c -Function CancelLine
 Set-PSReadLineKeyHandler -Key Ctrl+g -ScriptBlock {
     $state = Get-ProbeBuffer
+    $state.generation = $global:ProbeGeneration
     $state.status = $global:TIRITH_STATUS
     $state.last_exit = $global:LASTEXITCODE
-    [IO.File]::WriteAllText("$global:ProbeBufferFile.tmp", (ConvertTo-Json -Compress -InputObject $state))
-    [IO.File]::Move("$global:ProbeBufferFile.tmp", $global:ProbeBufferFile)
+    Write-Probe buffer $state
 }
 """
     code += "; Set-PSReadLineKeyHandler -Key Ctrl+t -ScriptBlock { if (Test-Path " + quote(path / 'temp-failure.flag') + ") { $env:TMPDIR=" + quote(path / 'unavailable-temp') + " } else { $env:TMPDIR=" + quote(path) + " }; [System.IO.File]::WriteAllText(" + quote(path / 'temp-control.txt') + ", 'configured') }"
@@ -1421,6 +1533,9 @@ Set-PSReadLineKeyHandler -Key Ctrl+g -ScriptBlock {
         ready = read_json(path / 'ready.json')
         assert ready['after'] == ready['paste_after'] == 'CustomAction' and ready['loaded'] is True, ready
         assert ready['input_redirected'] is False and ready['output_redirected'] is False, ready
+        initial = tty.buffer()
+        check_buffer('initial hook', initial, '', 0, -1, 0)
+        require(initial.get('status') == 'blocks', 'hook not ready in the first editor')
         tty.send('/usr/bin/true; Add-Content allowed.txt ran\r')
         tty.wait((path / 'allowed.txt').exists, 'allowed command')
         tty.wait(lambda: read_json(path / 'prompt.json')['generation'] >= 2, 'allowed prompt')
