@@ -37,7 +37,9 @@ Browsers solved this years ago. Terminals still render Unicode, ANSI escapes, an
 brew install tirith
 ```
 
-Then activate in your shell profile:
+For zsh, bash or fish, first make sure `tirith` resolves to the installation
+you trust, then activate in your shell profile. For PowerShell, use
+[explicit PowerShell setup](#activate-powershell) instead.
 
 ```bash
 # zsh
@@ -60,9 +62,9 @@ tirith setup recommended --scope user --shell zsh --dry-run   # preview
 tirith setup recommended --scope user --shell zsh             # apply
 ```
 
-That's it for interactive-shell coverage. Commands accepted by that shell are
-checked while the hook is loaded and healthy; exact blocking behavior depends
-on the shell and mode. Run `tirith status` after installation and upgrades: it
+In these three shells, commands are checked while the hook is loaded and
+healthy; exact blocking behavior depends on the shell and mode.
+Run `tirith status` after installation and upgrades: it
 says whether this terminal's loaded hook is current. Run
 `tirith doctor --verify-shell` to observe blocking in the shell itself, and
 read [enforcement by shell](#enforcement-by-shell) before treating the hook as
@@ -696,6 +698,36 @@ see the currently approved version. Use Scoop or a signed artifact from
 [GitHub Releases](https://github.com/sheeki03/tirith/releases/latest) when the
 newest release is required before Chocolatey moderation finishes.
 
+#### Activate PowerShell
+
+Installation and profile setup are separate. If you have a startup block
+from the **published 0.5.0 release**, do not load it against a replacement.
+It runs `init` without verifying the replacement. Start with `-NoProfile`
+and [review and repair the block](docs/user-journeys.md#refresh-a-managed-powershell-profile).
+
+For the managed hook in this source tree, verify the native executable
+**before running it**, even for a preview. Use its absolute path, not a
+`PATH` lookup or package-manager shim. For Scoop, substitute your own
+installation's `apps\tirith\current\tirith.exe`:
+
+```powershell
+& 'C:\Users\Alex\scoop\apps\tirith\current\tirith.exe' setup shell --shell pwsh --dry-run
+```
+
+Use `pwsh` for PowerShell 7 or `powershell` for Windows PowerShell 5.1.
+Keep the quotes; write an apostrophe inside the path as `''`. Check that the
+preview names the intended console profile, then repeat without `--dry-run`.
+Open a fresh interactive console with PSReadLine and run the same absolute
+executable with `doctor`. This checks configuration, not native blocking.
+
+Managed setup saves the bundled hook in the profile. At startup, the selected
+path must still resolve to the approved physical executable. The profile
+checks the SHA-256 of both the executable and the saved hook, then loads
+those exact hook bytes with the physical checker path. It does not launch
+`init` or evaluate child output. `init --shell pwsh` is a separate manual
+option, not a second startup line. See [PowerShell setup, conflicts and
+upgrades](docs/user-journeys.md#protect-a-powershell-console).
+
 ### Cross-Platform
 
 **npm:**
@@ -732,7 +764,9 @@ docker run --rm ghcr.io/sheeki03/tirith check -- "curl https://example.com | bas
 
 ### Activate
 
-Add to your shell profile (`.zshrc`, `.bashrc`, or `config.fish`):
+For [PowerShell](#activate-powershell), use managed setup. For the shells
+below, check that `tirith` resolves to your trusted binary before adding
+the corresponding line to `.zshrc`, `.bashrc`, or `config.fish`:
 
 ```bash
 eval "$(tirith init --shell zsh)"   # in ~/.zshrc
@@ -745,7 +779,7 @@ tirith init --shell fish | source   # in ~/.config/fish/config.fish
 | zsh | accept-line + paste widgets | 5.8+ |
 | bash | enter-key macro or preexec (two modes) | 3.2 compatibility path; 5.0+ for the fully tested modern path |
 | fish | Enter-key + `fish_clipboard_paste` handlers | 3.5+ |
-| PowerShell | PSReadLine handler | 7.0+ |
+| PowerShell | PSReadLine Enter and Ctrl+V preflight | PowerShell 7 (`--shell pwsh`) on macOS. Windows PowerShell 5.1 (`--shell powershell`) is a compatibility target. [Native Windows editing](docs/shell-hook-conformance.md#powershell-activation-and-editing) is unqualified for both editions. |
 
 Bash uses enter mode when a capability self-test has proven it works for your bash, and preexec otherwise. Since 0.4.1 that self-test passes on stock GNU bash, so enter mode is the ordinary outcome once `tirith setup` or `tirith doctor` has run it; the shell hook reads the cached verdict at startup. See [troubleshooting](docs/troubleshooting.md#bash-enter-mode-vs-preexec-mode) for details on the modes, the self-test, and SSH fallback behavior.
 
@@ -766,7 +800,7 @@ strict Bash authorization gate is required.
 | bash **preexec + `TIRITH_BASH_PREEXEC_ENFORCE=1`** | **Conditional blocking.** Scans one trustworthy whole line, then turns on Tirith-owned `extdebug` only for a block and restores it at the next prompt. Existing string/array `PROMPT_COMMAND` entries keep their order and run outside scanning. Enforcement visibly refuses or downgrades when history is filtered or an alias / command substitution / `eval` makes the typed line drift from `BASH_COMMAND`; unsafe prompt/DEBUG ownership or user-owned `extdebug` leaves interception explicitly off rather than mutating user state. |
 | bash **preexec** (no enforce flag) | Warn-only. Prints a DETECTED banner on risky commands; does not block. The fallback when the enter-mode self-test has not proven delivery works, or when enter mode is otherwise unavailable. |
 | zsh, fish | Reliable blocking in their Enter/accept-line handlers, before the native shell handoff. Notification-only preexec events are not treated as authorization gates. |
-| PowerShell | Reliable PSReadLine preflight blocking; no strict execution receipt. |
+| PowerShell | PSReadLine preflight only, with no strict execution receipt. An unexpected checker exit can allow Enter with a visible warning. [Console coverage](docs/shell-hook-conformance.md#powershell-activation-and-editing) is host-specific. |
 | nushell | Warn-only (does not currently support command interception). |
 
 For line-level blocking on bash, run `tirith doctor --simulate-enter`; if delivery works, enter mode is enabled. Where it does not, use preexec enforce for "blocks when possible; tells you honestly when it can't."
@@ -782,8 +816,10 @@ than proof that every command component executed. Tirith itself owns any
 approval or warning-acknowledgement prompt before returning an armed receipt;
 the hook cannot attach those facts later. Zsh and fish consume the armed
 receipt synchronously in the same line-acceptance handler and hand the command
-to the native shell only after that transition succeeds. PowerShell has
-preflight blocking without this strict receipt protocol.
+to the native shell only after that transition succeeds. If consumption fails
+in a blocking mode, the hook withholds the command even if reconciliation
+recovers a committed receipt. Submit the command again for a fresh check.
+PowerShell has preflight blocking without this strict receipt protocol.
 
 A nested shell receives its own process-bound capability even when it inherits
 the session ID. Re-sourcing the hook in the same process never mints another
@@ -808,7 +844,10 @@ programs.zsh.initContent = ''
 
 ### Updating and verifying tirith
 
-tirith can verify its own integrity and update itself. Both commands reach the network only when you run them.
+Run these commands only from a trusted installation. If a binary changed
+unexpectedly, verify it against a trusted package **without running it**;
+`verify-self` would already be executing that binary. Verification and updates
+reach the network only when you run them.
 
 ```bash
 tirith verify-self          # is this binary the genuine, unmodified release?
@@ -822,6 +861,10 @@ tirith version --provenance # version, build info, install method, verification
 
 - **Package-manager installs** (Homebrew, cargo, npm, Scoop, AUR, apt/dnf) are never self-modified. tirith prints the exact command to run instead, e.g. `brew upgrade tirith`. Updating through the package manager keeps its database consistent.
 - **Self-replaceable installs** (the `install.sh` tarball, a standalone binary, or a securely owned Tirith release cached under a Hermes root (`HERMES_HOME`, or `~/.hermes` when that variable is unset; Unix only)) are updated in place: tirith downloads the latest release, verifies it, then atomically swaps the binary, keeping the previous one as a `tirith.tirith-previous` sidecar. The cosign signature is verified by **default**: if it cannot be verified (cosign missing, or the release published no signature) the update aborts. Pass `--allow-unsigned` to fall back to checksum-only verification; a checksum mismatch always aborts regardless. `tirith update --rollback` reverts to the previous binary; `--dry-run` shows what would happen without changing anything. Updates remain explicit: Tirith never checks for or installs a new binary in the background.
+
+**PowerShell:** reopening alone does not approve a new executable. After an
+upgrade, downgrade or move, [review the image and refresh the managed
+profile](docs/user-journeys.md#upgrade) before starting a new hooked session.
 
 **After an upgrade, refresh agent integrations.** Installed agent adapters are files that `tirith setup` wrote, and upgrading the binary does not rewrite them. Run `tirith doctor`: it marks outdated adapters STALE and prints the refresh command. Then run `tirith setup <host> --scope <scope> --force` for each one (from inside the project for a project-scope setup) and restart the host. Adapters installed by 0.4.x do not enforce the 0.5.0 approval requirement until they are refreshed; see the [0.5.0 release notes](docs/release-notes-0.5.0.md).
 

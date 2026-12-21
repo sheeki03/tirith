@@ -117,6 +117,112 @@ bound into thousands of diagnostic lines while losing nothing machine-readable.
 - **Not taint propagation.** One hop is modelled. A relay is treated as unknown
   provenance rather than followed.
 
+## Read-only branch observations
+
+[Native platform observations](../.github/workflows/native-platform-qualification.yml)
+runs on non-deletion pushes to `qualification/rust-*` in `sheeki03/tirith`.
+The pushed commit must match the source and workflow SHAs. The native matrix,
+Android link check, [CI](../.github/workflows/ci.yml),
+[PowerShell console](../.github/workflows/powershell-console.yml) and
+[security contracts](../.github/workflows/security-contracts.yml) run
+independently in that push attempt, with read-only repository permissions
+and no inherited secrets. Match each upload to its producer, SHA, run ID
+and attempt. Android linking is not device execution, and hosted Windows
+does not establish [installed Scoop startup](release-checklist.md#platform-and-host-evidence).
+
+Check the security comparison base against `main`, not the previous
+qualification branch tip. When the inventory is first introduced without
+an independently reviewed baseline, `bootstrap` observations are
+**incomplete**, even if every job succeeds. They cannot qualify a host.
+No branch upload can fill a missing row in the separate
+[CI-08 candidate dispatch](#candidate-evidence-and-retention), even at the
+same commit. A push does not authorize publication.
+
+## Candidate evidence and retention
+
+This repository's [manual candidate run](release-checklist.md#non-publishing-candidate-qualification)
+is separate from the scanner rule above. [Release](../.github/workflows/release.yml)
+calls local reusable workflows at its own commit, not a privileged
+`workflow_run` consumer of PR output. The candidate has read-only repository
+permissions. Never pass it publication credentials or promote its archives
+into the protected tag run.
+
+### Follow one attempt
+
+1. Start with the Actions event, source SHA, workflow SHA, run ID, attempt and
+   selected performance scope. Both SHAs must equal the reviewed commit.
+   Check each platform, toolchain, harness, lockfile and binary against the
+   expected inputs for that producer. A CLI tested in CI is not necessarily
+   the executable in a release archive.
+2. In `candidate-platforms-<sha>-<run>-<attempt>`, `dispatch.json` records
+   outcomes and exclusions. `index.json` collects the individual matrix
+   observations and receipts **before the index itself is uploaded**. The
+   [platform gate](../.github/workflows/candidate-gates.yml) checks coverage
+   and retention after upload. Look for distinct positive artifact IDs,
+   nonzero SHA-256 digests and URLs for those IDs in this repository and run.
+3. In `candidate-identities-<sha>-<run>-<attempt>`, match the platform
+   artifact ID, digest and attempt in `provenance.txt` to that upload.
+   `release-compatibility.json` binds archive and executable hashes;
+   `checksums.txt` covers workflow files, both locks, npm packs, GNU helpers
+   and Debian/RPM packages. These unsigned files can survive an independent
+   gate failure. Require the final **Candidate Release Qualification** result
+   as well as the evidence.
+
+For [security decision contracts](../.github/workflows/security-contracts.yml),
+require **three distinct upload receipts** for native Linux, macOS and Windows
+callers against the same independently reviewed base, inventory, checker and
+lockfile. Each host must exercise its full assigned set. Linux alone also runs
+the direct decisions and mutations. A Linux pass cannot fill a missing host,
+and bootstrap observations cannot qualify any host.
+
+A successful producer, a valid report and successful retention are three
+different checks. Preserve the first failure and partial reports. A cancelled
+producer is incomplete, an invalid native report is inconclusive, and missing
+reports or failed required uploads mean missing evidence. An Actions service
+notice neither attributes an upload failure nor waives it. Independent work
+can continue; do not run a dependent check on missing inputs.
+
+Only `passed` satisfies a required evidence row. The dispatch intentionally
+skips CI's standalone Clippy and Deny jobs in favor of mandatory locked
+development and workspace/fuzz deny probes. Performance is `skipped` when
+not selected. The installed Codex and Claude hosts are `unsupported` in this
+run, not tested by the local adapter controls. None of these exclusions
+counts as a pass. Reject an unexpected skip, missing witness, duplicate
+receipt, stale digest or result from another run or attempt, even at the
+same SHA. Re-run the complete candidate rather than combining retries.
+
+### Review downloaded evidence offline
+
+Authenticate receipts independently and verify the downloaded archive bytes
+**before** extracting each upload into its own fresh directory. An archive
+digest is not the SHA-256 of its `index.json` or of a report inside it.
+Keep evidence private and review it before retention expires. Do not execute
+downloaded tools, source reports or copy raw diagnostics into public issues.
+
+The Linux security upload contains both producer indexes. In the collector,
+repeat its exact receipt for `<root>/decisions/index.json` and
+`<root>/callers/index.json`, with **distinct** `index_sha256` values and
+matching run, attempt, build and review identities. No other index pair may
+share an upload. Never merge extracted directories from different hosts.
+
+For native, decision, caller and dependency reports, use a reviewed copy of
+the [qualification index checker](../.github/scripts/check-qualification-index.py)
+with Python 3.11+. Supply a preselected inventory and a trusted collector's
+post-verification receipt index outside the evidence tree. Pin both hashes
+independently; neither file is the platform summary above.
+
+```bash
+python3 -IB .github/scripts/check-qualification-index.py \
+  --inventory "$INVENTORY" --inventory-sha256 "$INVENTORY_SHA256" \
+  --index "$RECEIPTS" --index-sha256 "$RECEIPTS_SHA256" \
+  --evidence "$EVIDENCE" --source-sha "$CANDIDATE_SHA" --scope "$SCOPE"
+```
+
+The checker compares the exact producers, case IDs, modes, input identities
+and witnesses for that scope. Do not derive the expected list from the
+observed reports. A pass does not qualify unselected checks, the full
+security register, package publication or signing.
+
 ## See also
 
 - [Enforcement coverage](enforcement-coverage.md), the per-capability ledger

@@ -1,0 +1,918 @@
+# Tirith implementation plan and decision register
+
+**Qualification open · 2026-12-21 UTC.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [checkpoint](#current-checkpoint), [31-item queue](#10-execution-order-and-working-procedure) and [freeze protocol](#freeze-and-evidence-protocol). A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish.
+
+**Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
+
+This is the decision register for the 11 areas below, not the [published roadmap](roadmap.md), a vulnerability count or a replacement for the [release checklist](release-checklist.md).
+
+## Select the comparison subjects
+
+| Subject | Identity and permitted use |
+|---|---|
+| Shipping behavior | Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3`. Use the verified archive, executable and its own hooks, not a source rebuild or a matching version string. Older releases are historical inputs only. |
+| Upstream source | Reviewed `main` at [`ff8ede81938ec2550e8db4e5ce5675ea02531571`](https://github.com/sheeki03/tirith/commit/ff8ede81938ec2550e8db4e5ce5675ea02531571). Only `threatdb-manifest.json` changed from the [branch base](https://github.com/sheeki03/tirith/commit/6f406e88267e0b658eae5820fcc6a7bd73b6a6ee). The [signed generation](#4-threatdb-recovery) was verified separately. Do not transfer branch evidence to a different commit. |
+| Technical comparisons | Keep the separate #295 patch, the integrated Rust 1.83 changes and the opt-in Rust 1.89 trial distinct. None is a shipping artifact or an approved inventory base. If the exact source is unavailable, record that gap; do not substitute another revision. |
+| Qualification | Pin the exact candidate and workflow revision, an [independently reviewed ancestor](#verification-levels-and-independent-inventory), and the toolchain, locks, harnesses and artifacts used. Do not transfer results between subjects. |
+
+**Release identities.** Follow [release verification](../SECURITY.md#release-verification) with the exact tag `v0.5.0`. The signed file is `checksums.txt` (SHA-256 `2f964d7e315b4d6f848bfcf548b423dc33c312390b15cf513a4dd455a63997bd`). Its entry for `release-compatibility.json` is SHA-256 `23c1d44411e32c0cabb4107743e509af2c64981779b1854e099e953fb472c9d6`. Check the archive against the signed list and the extracted executable against the corresponding compatibility record. Neither metadata digest identifies an executable. Keep [unsigned candidate identities](ci-artifact-flow.md#candidate-evidence-and-retention) separate.
+
+For an authorized baseline refresh, run the following in Bash from the repository root. This fetches the default branch without switching, merging or cleaning the current worktree.
+
+```bash
+(
+  set -eu
+  git fetch --no-tags origin main
+  base=$(git rev-parse 'FETCH_HEAD^{commit}')
+  live=$(gh api repos/sheeki03/tirith/commits/main --jq .sha)
+  test "$base" = "$live" || { echo 'Main moved; refresh the baseline' >&2; exit 1; }
+  printf 'Source: %s\n' "$base"
+  gh api repos/sheeki03/tirith/releases/latest --jq .tag_name
+)
+```
+
+If the full SHA or tag differs from the reviewed pair, stop and reconcile the delta. Use clean, separate checkouts for the reference, driver and candidate. Isolate outputs, fixtures and evidence. Do not run builds or competing benchmarks on a timing host.
+
+### Qualification responsibilities
+
+| Workstream | Queue ownership | Handoff and stop condition |
+|---|---|---|
+| A · Runtime latency and profiling · P0 | 03, 11–12, 17 | Attribute startup, helpers, detection and provider work separately. Pair the uninstrumented binary with its own hooks; reject cohorts missing enforcement, audit or resource observations. |
+| B · Receipt durability, recovery and concurrency · P0 | 13–14 | Exercise contention, clocks, interruption and replay across preparation, consumption and ACK. Compare actual delivery with stored evidence. Never drop a durable write or reuse permission. |
+| C · Rust invariants and independent verification · P0 | 26–27 | Own independent expectations, Rust controls and the evidence checker. Give D the required observations; keep the original inventory fixed and unqualified claims pending. |
+| D · CI, Windows and platform qualification · P0 | 01–02, 08, 18, 20, 29 | Own workflow integration, native platform and installer evidence. Reject a skipped producer, wrong host or missing upload. A cross-build cannot qualify an installed host. |
+| E · ThreatDB recovery and freshness · P1 | 04–06, 28 | Isolate each source and recompile the exact combination with a test key. Report source and publication health separately. No changes to accepted pins, attribution or production pointers. |
+| F · Dependency migration and compatibility · P1 | 22–25 | Compare locked and fresh consumers, both dependency graphs and actual readers. Keep the 1.89 proposal separate from the supported 1.83 graph. |
+
+**M · Maintainer** owns 07, 09–10, 15–16, 19, 21 and 30–31, compatibility decisions and integration. Assign one owner per shared primitive. Route urgent corrections independently of performance and feed changes. Compare optimizations only after the affected durability and invariant controls pass. A trial cannot change the supported graph.
+
+**Evidence handoff.** Preserve native evidence in its original format. Index one record per expected check: `item_id`, `case_id`, `source_sha`, `platform`, `mode`, `status`, `evidence_digest`, `evidence_location` and `reason`. Use the [CI status vocabulary](#9-ci-and-release-evidence), not a boolean. Bind each record to its inventory version, toolchain, binary, harness and run/attempt where applicable. A missing artifact gets `missing_evidence` and no invented digest. Reject wrong identities, duplicate keys and missing required rows.
+
+## Current checkpoint
+
+**2026-12-21 UTC · release held.** Signed **v0.5.0** remains the shipping reference. The [fifth branch attempt](#fifth-hosted-attempt) passed 25 of 27 jobs, including the Windows editor and macOS workspace. A separate Windows report check and Cargo Deny failed. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains the declared minimum.** Rust 1.89 is an isolated proposal.
+
+Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
+
+| Workstream | What the staged evidence establishes | What still blocks qualification |
+|---|---|---|
+| A · Active | [Cold redaction](#cold-redaction-diagnostic) reduced the measured cost of assembling pipe evidence. The median refusal improved, but the sampled tail worsened. [Apple Silicon](#apple-silicon-diagnostic) and [earlier](#signed-050-comparison) comparisons are separate. | No qualified timing result. Require dedicated full cohorts and complete resource observations, including macOS. |
+| B · Active | [Native controls](#pre-freeze-observations) exercised process death, publication failures, registry pressure and a race for one receipt across two processes. | Repeat on the frozen source. Neither delivery nor power-loss safety follows from the model. |
+| C · Active | [Local review and replay](#immediate-evidence-crosswalk) covered the selected pending locators, including three macOS opt-ins. | Missing proof for 18 broader obligations, five bounded comparisons and three explicit host cases. Require an independently accepted prior-`main` floor and fresh evidence. |
+| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. [Windows ConPTY, redirection, private profiles and junction tests](#fifth-hosted-attempt) passed in their stated scopes. | Separate native report admission, checked publication and rollback, tag and review authority, actual standard-account Scoop and release retention remain open. No further repository administration is authorized. |
+| E · Partial; adoption blocked | [Two sources](#4-threatdb-recovery) passed separately and together. The isolated 1.89 OpenSSF review retained all npm/PyPI keys and consumed them offline. | The independent five-trial bundle, supported OpenSSF compilation, range coverage and attribution authority are missing. No accepted pins or notices changed. |
+| F · Active; migration blocked | Both locked graphs compiled on their respective toolchains. Selected native tests also ran under 1.83. [Reader differences](#reader-comparisons-before-freeze) are recorded separately. | Fresh 1.83 consumers, public types, historical dates, state migration and rollback still require separate decisions. |
+
+See the [11 areas and stop conditions](#stop-conditions-by-area) for the decisions these observations inform. A branch observation is not [CI-08 admission](#9-ci-and-release-evidence).
+
+### Pre-freeze observations
+
+These are separate selections on staged builds, not a single run. Counts can overlap. Do not add them, carry them to later changes or substitute them for hosted, platform or fresh downstream checks.
+
+| Scope | Local result | Limit |
+|---|---|---|
+| Separate #295 patch · macOS ARM64, Rust 1.83 | **31 passed**: 10 output, five [core contracts](../crates/tirith-core/tests/c00_contracts.rs), four [CLI compatibility](../crates/tirith/tests/c00_cli_compatibility.rs), four [physical layout](../crates/tirith/tests/remediation_layout.rs) and eight state-contract/rollback tests. | Five files only. Keep the failing reference; not #294 redraw, installed Windows or general upgrade evidence. |
+| Locked graphs | Stable Clippy passed on both. All targets and features checked on 1.83 for the supported graph and 1.89 for the trial. The supported Windows GNU cross-check passed. Separately, **623 selected native libtests passed on Rust 1.83 itself**. | Neither cross-compilation nor selected native tests qualify a platform or resolve a fresh consumer. |
+| Process ownership · Linux ARM64 and macOS ARM64 | Natural and forced exits passed with positively corroborated process identity and group membership. On each host five `latency_rejects` controls passed: three ownership and two ledger/audit. | Inaccessible status for an unrelated Darwin process is not evidence of membership or ownership. See the [initial attempts](#runtime-and-native-hosts). |
+| Receipts · Linux ARM64 | 146 core cases included actual `EFBIG`, process death before and after commit, two consumers, rollback, 255/256/257 pressure and audit controls. Nine separate live adapter checks covered evidence and session markers. | A file-size error is not disk exhaustion or power loss. |
+| Receipt and audit corrections · Linux and macOS ARM64 | [Two sibling processes](../crates/tirith-core/src/execution_state/shell_receipt_storage_tests.rs) raced for one armed receipt in zsh, Bash Enter and fish: one grant, one anchored observation, no replay. The [CLI audit matrix](../crates/tirith/tests/offline_effect_contract.rs) exercised four decisions × online/offline × healthy/open failure. Eight writes succeeded, eight failed, and eight additional recovery checks passed. Both controls also passed on macOS with Rust 1.83. | These are local process and filesystem observations. An append failure is not a command denial. No successful remote upload is inferred. |
+| Linux ARM64 resource smoke | Bash, zsh and fish passed the managed-init controls. [The observer](../scripts/shell-resource-observer.py) accounted for CPU, peak RSS, launches, file writes, lock syscall time and detached processes. The initial Fish replay rejected the expanded `eventfd` format; the corrected replay excluded event notifications from file-write counts. | Signed 0.5.0 versus a debug candidate. Different build profiles and short runs make this a check of the observer, not a speed comparison. Dedicated macOS and Linux x86_64 results remain open. |
+| Shell and audit | 72 shell trace and 145 [privacy controls](../tests/shell-private-environment.py) passed locally. Six mixed signed-release/current writer cases passed, including a descriptor held across rotation with signed and unsigned logs. | Privacy is not interception. Require the actual writer record and lock interval, not an inferred kernel owner or an attempted stop. |
+| Local inventory replay | **46/46** selected pending locators passed, including three macOS opt-ins. After correcting the counter labels and adding the audit matrix, **38/38** preselected macOS invocations yielded **48** observations replayed exactly. [Five bounded captures](#immediate-evidence-crosswalk) used separate stdout and stderr. The [standalone Rust verifier](../tools/qualification/rust/Cargo.toml) passed **38** tests each on stable and 1.83. | The Linux six-cell network observation is separate. None of these results approves v4 on prior `main`. |
+| Isolated Linux ARM64 | Each graph passed **42/42** network-effect cases. Unanswered DNS returned **incomplete** at 993 ms and 1,005 ms respectively for supported and trial builds, within the 2,500 ms process ceiling. | The ceiling is not a provider budget or a latency claim. Recheck online witnesses as well as absence of forbidden offline effects. |
+| Separate [Linux ARM64 observer](../crates/tirith/tests/offline_network_matrix.rs) | `native::combined_offline_io` passed all six cells: online control, offline flag and offline environment × hit/miss. Each covered direct CLI, daemon and registered receipt routes. | Not part of the macOS invocations. Routes are not additional cells. |
+
+### Installed-host observations
+
+For [#288](#7-issue-register), distinguish an installed host invoking a hook from an adapter returning the right answer, a routed MCP request, or a host displaying a warning. None qualifies a different route or deployment.
+
+| Host or boundary | Observed behavior | Not established |
+|---|---|---|
+| Codex CLI 0.177.4 · macOS ARM64 | **10/10** primary cases matched. Missing registration allowed launch. Hook failure allowed by default; `onFailure: block` withheld launch. **2/2** warning responses included `systemMessage` on the wire. | No displayed warning observed. A response alone does not show enforcement or managed-policy coverage. |
+| Codex working directory · schemas 3 and 4 | **4/6**, not a pass for direct overrides. When the hook and effective directories differed, the nested override rejected **both** commands under each schema (zero launches). In [aligned sessions](../mcp/clients/codex.md#opt-in-to-the-native-bash-hook) the control ran once and the probe was denied as required. | Do not weaken directory authority to allow an override. |
+| Installed Claude 2.1.353 | Nine checks plus MCP-only and retained-host reload passed in isolated runs with a controlled provider. The local gateway separately guarded 36 tool names. | No real-model result. Gateway coverage is not host-native coverage. |
+| Installed Hermes plugin v0.1.1 · Linux | On Hermes 0.21.5, 0.22.5 and 1.0.8, the three actual hooks produced allow/block/allow and delivered warnings exactly once with both the signed previous build and the staged build. Configuration was isolated without the older legacy gate. | The upstream current-version loader fixture remains incompatible. No installation rollout or evidence for overlapping gates. |
+| PowerShell · macOS | **39/39** controller cases and seven activation cases passed. Same-slot replacement used the signed release and distinct same-version bytes. | Not a version upgrade, native Windows Console/ConPTY, standard-account Scoop or installed Windows profile qualification. |
+
+The [native platform workflow](../.github/workflows/native-platform-qualification.yml) also ran on the qualification branch. Its partial results below do not establish installed-host coverage.
+
+### First hosted attempt
+
+These results bind only [a5c0babf8094](https://github.com/sheeki03/tirith/commit/a5c0babf8094ffac0f0d0485954bd3727e2dded0), attempt 1 of each named run. Keep the failures. Rerun the affected checks on any replacement commit rather than combining receipts.
+
+| Check | Result and scope |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50672456760) | **Failed: 14 jobs passed, 13 failed.** Verified the digests of all 22 retained uploads, including partial reports. Linux and macOS passed the portable and native profile controls. Android linked four ARM64 images, not a device run. Windows passed six redirected cases but the reference console reported redirected input. No interactive credit. |
+| [Native ARM containment](https://github.com/sheeki03/tirith/actions/runs/50672493646) | GNU and musl each passed 16 cases. Both reports matched the exact source archive and harness. These were candidate artifacts, not published packages. |
+| [Parser contracts](https://github.com/sheeki03/tirith/actions/runs/50672497580) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50672456776) | All 14 parser jobs passed. Both read-only CodeQL jobs passed without uploads. This is not a default-branch analysis receipt. |
+| Separate local evidence | 10,510 top-level workspace tests passed; 83 ignored. The external checker reconstructed 242 caller tests in 94 groups, 316 decisions and four mutation outcomes. Local replay does not replace the failed hosted caller jobs or approve the 26 outstanding rows. |
+| Downstream builds | The locked 1.83 workspace and both archive-seeded API callers passed. Fresh 1.83 library and CLI resolution selected dependencies requiring edition 2024 for both published and packaged inputs. The same 1.89 consumer checks passed on the supported source. Neither result authorizes changing the minimum compiler. |
+
+The hosted run exposed a different Cargo 1.100 test-image layout, new lint failures, shell capture and request-order failures, Windows runtime path and terminal problems, and a failing dependency-policy gate. Retain the original refusal criteria. Do not add policy exceptions, skip a host or treat a successful upload as a passing result.
+
+### Corrections after the first attempt
+
+These observations precede the next branch freeze. Retain results from the exact replacement SHA outside this file; do not infer them from these local checks.
+
+- **Hosted tooling:** Cargo 1.100.1 placed test executables under a package and build unit instead of `debug/deps`. Check both supported layouts against the completed Cargo stream, including the package, target, unit, executable and separate runtime. The macOS service control ran with an actual new-layout image. Windows cross-compilation is not a ConPTY result.
+- **Shell and provider behavior:** the corrected Bash fixtures passed 58 cases on both macOS Bash 3.2 and 5.3. On Ubuntu ARM64, 58 passed serially and again with four test threads. The prior EXIT callback ran once after two checks of the same line. The 16 default helper tests also passed there. The case with reordered provider requests and its affected callers passed locally without extending provider deadlines.
+- **Remaining resolver regression:** one subsequent workspace run returned merged hosts-file answers where conflicting dotted and undotted aliases should have been refused. The [1.83 resolver](../crates/tirith-core/src/network/dns.rs) now separates the spellings as it reads aliases, before checking both families. Require the original conflict, equivalent and overflow cases and the real offline and online controls. The 1.89 proposal uses a different resolver.
+- **Published Linux control only:** the signed v0.5.0 GNU archives and Debian and RPM packages each contained two ELFs within GLIBC 2.28. Both package attestations matched the tag, source and workflow. Each installed executable matched the x86_64 tarball. [Runtime smoke](../.github/scripts/smoke-linux-release.sh) passed in Debian 12, AlmaLinux 8, Amazon Linux 2023 and Rocky Linux 9 under x86_64 emulation on Linux ARM64. Neither the platform nor these bytes qualify a successor.
+
+### Second hosted attempt
+
+These observations belong to [a524f5c9ded0](https://github.com/sheeki03/tirith/commit/a524f5c9ded0ea5b8caaf28aea1e85a296107246), attempt 1 of each linked run. A later correction needs new evidence.
+
+| Check | Result and remaining limit |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50715743892) | **21 passed, six failed.** Verified all 23 uploads against their sizes and digests, including partial evidence and one opaque Docker build record. Linux and macOS workspace and install-script jobs passed. The Android job linked four ARM64 images only. |
+| Native callers | The unapproved bootstrap exercised 242/242 macOS, 242/243 Linux and 165/168 Windows names. Linux missed the nested Fish case. Windows failed a policy path comparison and both activation callers. The Linux direct controls exercised 316 decisions and four mutations. No prior-`main` acceptance. |
+| PowerShell and Windows | macOS passed the interactive controller. Six Windows redirected cases passed. ConPTY attached, but the **unhooked** combining-mark sample reported native column 12 and terminal column 11. No hooked editor result. Windows workspace tests also failed diagnostic target discovery and Scoop junction creation. The standard-account dashboard control passed, not an installed Scoop transition. |
+| [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50715778170), [parser runs](https://github.com/sheeki03/tirith/actions/runs/50715782486), [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50715743887) | Both GNU and musl reports matched the pinned archive source and harness, with 16/16 cases each. All 14 parser targets completed with unchanged lockfiles. Both read-only CodeQL jobs passed; no analysis was uploaded. |
+| Dependencies | Cargo Deny rejected the locked graph. Locked Rust 1.83 builds passed, but fresh published and packaged library and CLI builds failed. Cargo 1.83 could not parse the edition-2024 manifest of `idna_adapter 1.2.2`. An unused workspace bound cannot change published dependencies. Both pairs built with Rust 1.89; no floor change or additional exception is authorized. |
+
+**Local evidence remains separate.** The supported workspace passed 10,514 top-level tests; the isolated migration passed 10,666. Each ignored 83. The standalone verifier replayed 48 observations from 38 macOS invocations, with all 46 additional locators and five bounded counters matched separately. A local caller run failed zsh helper drift; its isolated pass is not a 242/242 run. The Linux daemon flag/miss cell failed once. A separate run replayed all six cells across CLI, daemon and registered routes. Neither result replaces the first failure. The hosted x86_64 Linux controller passed all 42 network-effect cases.
+
+**Correction scope.** On Ubuntu 24.04 with Fish 3.7.0, the original nested test never wrote `enter`. Fish 3 interpreted `bind enter` as a five-letter key sequence. Require literal `centered` and the original nested input intact, plus blocking and recovery on both Fish generations. Match zsh edits to command effects and subsequent prompts, not a quiet interval. Keep the Windows policy path comparison exact with native components. Exercise real NTFS junctions and trusted staged images. Require independent native and terminal cursor observations before and after hook activation, with an output boundary for each sample. Do not count synthetic geometry, a cross-build or a private layout as an installed Windows result.
+
+**#285 diagnostic only.** In three managed zsh sessions per image, five warm submissions each, signed 0.5.0 measured 281.55 ms warm p50 and 291.64 ms p95; the second subject measured 212.81 ms and 226.02 ms. First-command, refusal and startup-overhead p95 on that subject were 256.41, 128.37 and 122.91 ms. The latest loader-only difference was smaller than repeat variation. All five objectives remain unmet. Require the [full comparison](#measurement-contract) on dedicated hosts before claiming a speedup.
+
+### Third hosted attempt
+
+[19d550943a62](https://github.com/sheeki03/tirith/commit/19d550943a62b4d2e3881f1347708924a3d030b4), attempt 1 of each linked run. This predates the [Apple Silicon diagnostic](#apple-silicon-diagnostic).
+
+| Check | Result and limit |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50730218608) | **23 passed, four failed.** All 23 uploads matched their recorded sizes and digests, including partial reports and one opaque build record. All three workspace jobs, installer checks and native Linux x86_64 containment passed. Android linked four images, not a device test. Cargo Deny still failed. |
+| Caller observations | Linux exercised 243/243, Windows 168/168 and macOS 241/242. Linux also passed the 316 decisions, four mutation checks and 42 network cases. The macOS Bash overlap/logout case failed. Neither an isolated local pass nor a local 242/242 run supersedes it. Require Readline to acknowledge the empty buffer before logout; retain only a bounded source location for a failing PTY. |
+| Windows | The script hosts, native profile resolution and real NTFS junction transition passed in private layouts with the signed 0.5.0 comparator. Not an installed Scoop upgrade. All six redirected controls passed. Both Windows jobs requiring interactive ConPTY failed. The unhooked editor retained the exact multiline text, but the rendered characters differed. Require UTF-8 input and output on the disposable console, then compare both independent screens and native cursor readings. |
+| [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50730268370), [parser runs](https://github.com/sheeki03/tirith/actions/runs/50730273204), [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50730218514) | Both ARM targets passed 16 cases each against the same source archive. All 14 parser jobs passed their lock and execution checks. Both read-only CodeQL jobs passed without uploads. |
+
+The independent local checker replayed 48 observations from 38 macOS invocations, all 46 pending locators and five bounded counter sets. The isolated Linux ARM64 run matched the six network cells separately. These results do not approve a prior inventory or qualify a release.
+
+### Fourth hosted attempt
+
+[d96bfcf5cfec](https://github.com/sheeki03/tirith/commit/d96bfcf5cfec66d795c06d53ed9a675871fc15dd), attempt 1 of each linked run. This branch includes the short-input and Apple Silicon changes. The [diagnostic measurements](#apple-silicon-diagnostic) are not a performance qualification of this commit.
+
+| Check | Result and limit |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50742222768) | **23 passed, four failed.** All 23 uploads matched their sizes and digests. Linux and Windows workspace jobs passed. macOS workspace, Windows native, Windows console and Cargo Deny failed. Android linked four images; no device was exercised. |
+| Native callers | Linux 243/243, macOS 242/242 and Windows 168/168, including the previously missed Bash overlap. Linux also exercised 316 decisions, four mutations and 42 network cases. All three caller indexes remain `incomplete` on bootstrap. |
+| macOS | The nested-shell cleanup and zsh session identity tests recorded `ESRCH` while observing exit. A reaped leader alone does not prove session closure. The independent local checker passed 242 names. A separate selected replay failed on Bash preexec teardown and the Rust verifier rejected the capture. Keep that rejection even though all 46 local locators and the separate Linux six-cell replay passed. |
+| Windows | Private profile, signed prior-image junction transition and six redirected checks passed. The unhooked PowerShell 7.6.11 / PSReadLine 2.4.5 control reported UTF-8 and the intended multiline buffer, but the observed screen repeated text at a wrap. No hooked result. Require both consoles to measure the same cell widths before editing. Never accept extra text, changed selections or a different cursor. |
+| [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50742343014) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50742222634) | GNU and musl each passed 16 cases on the same source archive. Both read-only analysis jobs passed without an upload. Neither is protected-branch evidence. |
+| Local consumers | Both locked 1.83 workspace checks passed. Fresh 1.83 library checks stopped at `idna_adapter 1.2.2` (published) and `icu_provider 2.4.0` (packaged). Both CLI checks stopped at `clap_mangen 0.2.33`. These were edition-2024 manifest failures. The lock-seeded API tests passed; they do not resolve a fresh graph. Both pairs passed on 1.89. |
+
+**Correction boundaries.** The Darwin [test owner](../crates/tirith/tests/pty_support/owned.rs) must obtain a birth and a positive exclusion for every nonleader still listed, including protected processes. A disappeared PID supplies neither. The [real child test](../crates/tirith/tests/shell_session_identity.rs) covers disappearance after the header read and an empty later lookup. Local natural exit, live worker, fork and Bash preexec controls passed on the correction. Neither a local pass nor a plausible race proves what happened in an earlier hosted process. Require a new native run.
+
+### Fifth hosted attempt
+
+[ae2e4b5b06d4](https://github.com/sheeki03/tirith/commit/ae2e4b5b06d427581b8d688a403bff5c16d77c06), attempt 1 of each linked run. This revision predates the [cold redaction change](#cold-redaction-diagnostic) and the report-path correction.
+
+| Check | Result and limit |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50758386099) | **25 passed, two failed.** All 23 retained uploads matched their expected identities, sizes and hashes. Linux, macOS and Windows workspace jobs passed. Android linked four images, not a device test. |
+| [Windows editor](https://github.com/sheeki03/tirith/actions/runs/50758386099/job/156631417693) | PowerShell 7.6.11 / PSReadLine 2.4.5: 16 ConPTY cases, eight interactions and six redirected cases passed. Both editors independently measured columns `1, 3, 6`. The control produced no command effects; the hooked session produced exactly `typed`, then `pasted`. The separate macOS PTY passed 28 cases and eight interactions. |
+| [Windows native batch](https://github.com/sheeki03/tirith/actions/runs/50758386099/job/156631417151) | **Failed.** The independent binary passed the private profile and signed-prior-image junction controls. Both console controllers completed, but the redirected report path differed from the one requested. Do not use the standalone editor result to fill this gap or infer a real Scoop installation. |
+| Caller and network controls | Linux 243/243, macOS 242/242, Windows 168/168. All three bootstrap indexes remain `incomplete`. Linux exercised 316 decisions, four mutations and 42 network cases. |
+| [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50758570927) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50758387455) | The source archive and harness matched both ARM reports, 16/16 each for GNU and musl. Both read-only analysis jobs passed without uploading. No protected-branch analysis credit. |
+| [Cargo Deny](https://github.com/sheeki03/tirith/actions/runs/50758386099/job/156631417734) | **Failed** on advisories: 15 vulnerability diagnostics and one unmaintained diagnostic. Bans, licenses and sources passed. These are dependency diagnostics, not 16 confirmed Tirith defects. Do not add exemptions to pass. |
+
+The independent local checker verified 242 macOS callers in 94 groups, 316 decisions and four mutation results. A separate Rust replay accepted 48 observations in 38 invocations, including the Bash preexec case rejected on the fourth attempt. The 46 pending locators and five bounded counter sets matched. The isolated Linux replay passed six cells separately. Neither these observations nor the 10,517 top-level local workspace passes (83 ignored) grant release approval.
+
+**Report-path correction.** Keep the exact caller-selected Windows path in the [hook controller](../scripts/certify-powershell-hook.py) result. Resolving the fixture directory can change that spelling. Verify that the reported path identifies the file actually written. Reject a different file even with identical bytes. Keep the Rust consumer's exact path, input and report checks. Require a fresh native observation.
+
+### Earlier control results
+
+These earlier observations describe only their original subjects. The [execution record](#execution-record) keeps failed attempts separate.
+
+- **Commands and static inspection:** escaped key material and injected environment assignments remained findings; harmless delimiters, literal clears and option values stayed allowed. Later destinations remained visible. Both graphs inspected all 141 members of the reported wheel without loading it, with no findings or gaps. Exact EOF permitted a full hash; a short read did not. Evidence from separate members could not establish a chain.
+- **Policy and providers:** authority was resolved before exclusion and I/O errors. Scoped exemptions preserved module case. Checks retained exact npm build distinctions and positive results on partial pages; a legacy negative could not establish absence. Public and mixed origins retained offline coverage gaps; loopback-only checks did not inherit a public lookup gap. Provider checks are not observations of network effects.
+- **Workflow and dependency controls:** earlier local workflow, retention, dispatch and release fixtures passed after corrections. Fourteen matching advisory exceptions were current at the earlier check, not cleared. Both isolated 1.89 dependency-policy checks passed without exceptions. Recheck expiry, both locks, compiled consumers and the actual hosted attempt.
+
+### Reproducing the observations
+
+Use the [task locators](#10-execution-order-and-working-procedure) from a clean checkout at the selected revision. Keep the exact control list, expected outcomes and bounds independent of the outputs. For #295, run these on the separate patch and preserve the reference failure independently:
+
+```bash
+cargo +1.83.0 test --locked -p tirith-core --lib output::tests::issue_295_
+cargo +1.83.0 test --locked -p tirith --test remediation_layout
+cargo +1.83.0 test --locked -p tirith-core --test c00_contracts
+cargo +1.83.0 test --locked -p tirith --test c00_cli_compatibility
+```
+
+These four filters do not include the eight separately selected state-contract/rollback cases. Require those as well, on the **patch's** contract-1 state, before comparing the 31 outcomes. Do not substitute tests for the integrated contract-2 migration.
+
+On a suitable Linux host, require user and network namespaces, `iproute2`, `setpriv`, Python 3 and `strace` with `--kill-on-exit`. Use the [isolation controller](../scripts/certify-offline-effects.py) and `cargo test --locked -p tirith --test offline_network_matrix -- native::combined_offline_io --exact --nocapture --test-threads=1 --ignored`. Require one executed test, all route witnesses, the online control and complete teardown. Missing prerequisites leave the observation open.
+
+Test the [offline verifier](../tools/qualification/rust/src/main.rs) separately with `cargo +1.83.0 test --locked --manifest-path tools/qualification/rust/Cargo.toml` and the same command on `+stable`. For [observation replay](../tools/qualification/rust/src/observe.rs), pin the plan and reviewed inventory before capture. Retain unmodified stdout and a controller receipt for each exact invocation, bound to the same build and attempt. Separate stderr from the transcript. Missing evidence, failed execution or unexpected observations cannot count as passes. Keep raw captures out of public reports.
+
+### Acceptance gates
+
+Apply these rules to the exact subject. The [earlier controls](#earlier-control-results) and [signed comparison](#signed-050-comparison) are not transferable.
+
+| Boundary | Required outcome before closing |
+|---|---|
+| Command delivery and receipts | Failed consumption cannot deliver a command, including after recovery observes a previous commit. Check both retry clocks, binding to offline mode and acknowledgement, stale-policy refusal and the final approval decision. A signed executable swap is not persisted-state rollback: contract 2 reads 1 and 2, but a contract-1-only image cannot be admitted as a rollback reader for the new state. |
+| Managed shells | Exercise the actual approved hook, physical target and image digest, profile conflict and operation undo. Preserve the live edit on cancellation, changed text or selection. Verify diagnostic streams and natural process exit independently of cleanup. |
+| Policy and analysis | Refuse unavailable policy before client, scan, review or provider work. Retain later denied destinations, bounded byte omissions, per-invocation native facts and partial network outcomes. Recheck real adapters and the reported wheel, not just rule matches. |
+| Build and release | Reject mixed attempts, missing native observations, stale or aliased uploads and a report without its underlying cohorts. Compare the signed **v0.5.0** archive to the candidate; keep development comparisons diagnostic. No upload or publication follows from a local success. |
+| Updates and audit | Bind downloads to their observed bytes and times. Prove a rejected update never reaches the downloader and a valid control does. Rehearse partial publication, held writers and mixed-version rotation with the signed current release. |
+| Proposed minor line only | Replay ambiguous stored dates, leases at expiry, archive readers, bounded reporting, trust UI and service clocks on the isolated 1.89 graph. Keep the 1.83 build usable; no public type or compiler-floor switch is authorized. |
+
+### Cold redaction diagnostic
+
+**2026-12-21 UTC · #285 · local only.** A command blocked for piping output to an interpreter still needs redacted evidence. The [value scanner](../crates/tirith-core/src/sensitive_assets.rs) checks for a possible label before compiling the named matchers. It still scans unlabelled wallet data, reports incomplete analysis and checks bare URLs separately. No policy, audit, receipt, database or process boundary changed.
+
+The first trial searched for one literal at a time. Reject it: before the first label, repeated short misses rose from 0.35 to 3.20 µs. The one-pass trial measured 0.17 µs against 0.35 µs. Both trials used an independent driver. The second matched all 2,267 reference rows: 202 first-use labels, 2,020 additional cases and 45 other controls, including Unicode, malformed inputs and exhaustion. The targeted Rust 1.83 run passed 936 tests.
+
+Five fresh processes per measurement and build, alternating order, Rust 1.97.0 release profile on macOS ARM64. These medians cover individual calls, **not** process startup. The first labelled value still compiles the full matchers and cost 0.34 ms more.
+
+| First-use operation (ms) | Parent | One pass |
+|---|---:|---:|
+| Pipe rule including evidence | 15.21 | 2.19 |
+| Shell redaction, no label | 13.13 | 1.01 |
+| Bare RPC URL | 13.69 | 1.88 |
+| Named password value | 13.47 | 13.81 |
+
+**Separate managed zsh diagnostic.** The external driver `49fb7b88abfb` used signed v0.5.0 `e86179e44459`, parent `d8a4042ff0f0` and one-pass `207c337d6a85` with their own hooks and the same verified database `1797827330391`. All 17 sessions passed their applicable controls, including three no-hook references. Protected cases required ordinary audit, receipt, refusal, recovery and ordered effects. The repeat used the identical one-pass executable.
+
+| zsh (ms) | Signed v0.5.0 | Parent | One pass | Repeat |
+|---|---:|---:|---:|---:|
+| Warm p50 | 356.59 | 183.55 | 181.78 | 180.67 |
+| Warm p95 | 428.30 | 203.31 | 202.81 | 188.71 |
+| First command p95 | 448.87 | 239.17 | 228.89 | 186.17 |
+| Refusal p50 | 221.01 | 112.12 | 98.75 | 95.36 |
+| Refusal p95 | 234.17 | 121.14 | 139.86 | 104.36 |
+| Startup overhead p95 | 168.25 | 234.54 | 159.18 | 113.95 |
+
+Warm rows are medians of three session percentiles with five submissions each. The other rows have only three samples per build; p95 is the maximum. The single three-command custom-policy session per local build measured 178.35 vs 203.66 ms p95. Warm p95 differed by 14.10 ms between identical builds, more than the 0.50 ms improvement over the parent. Retain the cold computation result only. Neither this sample nor the [earlier diagnostic](#apple-silicon-diagnostic) establishes a release speedup.
+
+### Apple Silicon diagnostic
+
+**2026-12-21 UTC · #285 · not a release comparison.** The first change avoids initializing unrelated text matchers on short commands. The previous and revised Rust readers produced identical outputs for 756 synthetic inputs across six detection contexts and three redaction surfaces. Normalization, malformed inputs and exhaustion remain in scope.
+
+The second change enables RustCrypto's runtime-selected SHA-2 backend in the macOS ARM64 CLI package. It keeps full signed-file verification at both decision boundaries. In an isolated Rust 1.97.0 comparison, nine calls per build verified the same public message in 25.15 ms and 13.05 ms respectively (medians). Both rejected changes at all three selected offsets. This is not a shell timing.
+
+The external [PTY driver](../crates/tirith/tests/shell_latency.rs) ran the shipping binary and two separately compiled Rust 1.97.0 release builds with their own managed hooks, default logging, the same verified database (`1797827330391`) and no concurrent local build. Both local builds include the text change. Each used three fresh zsh sessions with five warm submissions each. The repeat used identical accelerated bytes. Verify allow, audit, receipt, block, subsequent allow and custom-policy controls before counting a session.
+
+| macOS ARM64 zsh (ms) | Signed v0.5.0 | Stock backend | Accelerated | Repeat |
+|---|---:|---:|---:|---:|
+| Warm p50 | 279.33 | 203.98 | 174.70 | 180.14 |
+| Warm p95 | 286.95 | 209.26 | 182.67 | 182.92 |
+| First command p95 | 283.49 | 209.93 | 180.50 | 179.68 |
+| Refusal p95 | 178.65 | 124.93 | 110.65 | 109.28 |
+| Startup overhead p95 | 118.63 | 109.11 | 108.17 | 110.36 |
+
+Warm rows are medians of session percentiles. With five commands p95 is the session maximum; the other p95 rows use only three observations each. The custom-policy smoke used one session of three warm submissions per local build (212.17 vs 187.73 ms p95). All [objectives](#measurement-contract) remain unmet. Do not extrapolate to other processors, shell modes or installations.
+
+### Signed 0.5.0 comparison
+
+**2026-12-20 UTC · diagnostic, before the final review fixes.** The macOS ARM64 comparison used the signed shipping image `e86179e44459`, prior image `3efd884920fb` and uninstrumented Rust 1.97.0 release-profile image `f480320902dd`. A separately compiled external PTY driver from unchanged upstream code (`49fb7b88abfb`) used the same verified database (`c36d0a9967c6`) for all arms. These digest prefixes distinguish measurements, not release pins.
+
+Three independent zsh sessions per arm each supplied five warm samples. No-hook, repeated signed-baseline (A/A) and post-refusal allow controls passed. Maximum A/A warm p95 separation was **2.46%**. The table reports session percentile medians, not pooled command percentiles. With five warm samples, nearest-rank p95 is the maximum.
+
+| zsh measurement (ms) | Signed v0.5.0 | Prior | Newer staged build |
+|---|---:|---:|---:|
+| Warm p50 | 281.60 | 225.20 | 212.69 |
+| Warm p95 | 292.59 | 252.86 | 222.29 |
+| First command p95 | 315.97 | 243.97 | 235.46 |
+| Refusal p95 | 169.24 | 149.42 | 129.12 |
+| Startup overhead p50 | 121.55 | 111.93 | 113.60 |
+| Startup overhead p95 | 166.00 | 160.00 | 143.10 |
+
+Startup overhead p50 was **slightly worse than the prior build**. The single custom-policy smoke had only two warm samples, the higher at 218.43 ms. The [objectives](#measurement-contract) were missed. Earlier A/A results varied substantially. No speed or release claim follows without dedicated full cohorts and complete resource evidence, including macOS.
+
+- **Startup and direct diagnostics:** natural teardown passed on all nine [startup component](../crates/tirith/tests/startup_components.rs) arms. Separate offline medians of three on the corrected build were 70.02 ms for allow preflight, 72.32 ms for consume including ACK and 41.96 ms for registration. A damaged single-hook repair went from 72.86 to 24.81 ms; an unchanged hook from 20.71 to 20.68 ms. These independent measurements cannot be added to the end-to-end profile.
+- **Process images per Enter:** Bash and zsh went from seven to six, modern fish from nine to seven. Minimum fish 3.5.1 needs eight. No protection was disabled, service added or synchronization removed.
+- **[Concurrent sessions and pressure](../crates/tirith/tests/shell_latency.rs):** two, four and eight zsh sessions produced 10, 20 and 40 ordered effects respectively. Empty, 128, 255, 256 and 257 slots passed exact pressure and recovery checks: 270 verdicts, eight effects, retained evidence protected on refusal. A refusal is not delivery. Do not transfer earlier pressure timings.
+
+**Separate post-attempt phase probe, before the loader change.** A disposable instrumented Rust 1.97.0 build ran three private offline sessions with the signed 11,977,927-byte database and three without it. The warm command still starts fresh processes. Median database work with the signed file was 30.35 ms during preflight and 29.69 ms during consumption. Preparing the contiguous verifier input took 1.82 and 1.70 ms within those intervals. On uniquely owned loads, [the cache](../crates/tirith-core/src/threatdb.rs) now rearranges the fixed header instead of copying all sections. Require the original authenticated bytes after loading, and independent rejection of changes to the header, signature and payload in both formats. Never reuse a previous verification or skip checking the database. The probe does not measure the new implementation or establish an end-to-end improvement.
+
+**Paired allocation evidence, not shell speed.** Before and after builds used separate outputs, identical workloads and locks, and Rust 1.97.0 release settings. Both passed the original resource ceilings. The paired medians of three warm, instrumented, single-thread runs counted allocation plus reallocation requests. Of 37 workloads, **36 decreased and one tied**; none had a higher sampled median.
+
+| Core workload | Before | After |
+|---|---:|---:|
+| Ordinary clean input | 838 | 516 |
+| Regex miss | 5,069 | 4,230 |
+| Nested miss | 8,703 | 7,542 |
+| Valid 128-rule parse | 10,671 | 8,490 |
+| Last-rule error | 11,343 | 8,523 |
+
+### Execution record
+
+**Attempt history only.** Keep failures with their corrections. A later pass does not erase an attempt, make two builds comparable or transfer its results to the [staged observations](#pre-freeze-observations).
+
+#### Reference and release controls
+
+- The published output reproduced an escaped separator. Earlier reference checks also exposed numeric option findings, literal empty library-path blocks and two static findings on the reported wheel and source. Keep those controls separate from the scoped #295 patch.
+- Workflow attempts exposed ShellCheck findings, prohibited inline Python, a dispatch expression error and rejected upload receipts. A historical check refused unprotected `main`; the [later settings read-back](#current-checkpoint) does not prove tag, review or publication authority. An earlier dependency scan reported 16 unexcepted diagnostics per graph, distinct from the dated exceptions.
+- The published profile manager left a separator LF on undo. Retain it. A same-slot setup refused automatic replacement, explicit repair installed one block and rollback to changed bytes was refused.
+
+#### Decision, caller and retention controls
+
+- **Workspace count correction:** use the final result of each Cargo test or doctest target, checked against its declared test count. Earlier totals included six one-test subprocess reports in the first four local comparisons. Exclude those reports, not their parent tests. This correction changes no exit status, ignored count, decision matrix or selected caller count.
+
+- Earlier inventories rejected concatenated Cargo streams, missing socket and migration witnesses, and two extra tests in the decision harness. A missing helper left 241/242 macOS names admitted. Supplying the real helper restored the selection; the absence control must still fail. None of those inventories approves v4.
+- The first macOS replay mismatches were broken stderr, two expiry-journal cases and an extra Bash preexec event. Keep those four distinct from the corrected 47 observations. Earlier native-output counts needed separate stdout and stderr capture.
+- Five early shell trials wrongly required a literal command in redacted audit output. Reject them. Input-admission and path checks also failed. A missing workflow helper, an unsupported Perl case-fold invocation and a GNU-only checksum option on BSD were harness failures, not grounds to skip checks.
+
+#### Runtime and native hosts
+
+- Earlier controls exposed block loss, approval fallback and clock errors, legacy migration loss, overstated static evidence and key-metadata false positives. Other failures came from a loopback race, omitted JSON coverage, a redacted path expectation, assumed process-cache identity and treating a ledger file as proof of authority. Check actual effects. ACK can advance generation without adding an observation.
+- Stock Bash 3.2 rejected interactive sourcing. Nested shells missed entry readiness; a loaded native run missed timeout and editor evidence. Isolated controls used the original limits. Debug Linux `shell_session_identity` first failed without the canonical embedded hook path; strict registration failed with container PID 1 rather than a real unprivileged shell parent. Both passed with the required environments.
+- Darwin status was unavailable for unrelated processes. The corrected controls require positive identity and membership evidence. Earlier gateway attempts lost a reply or failed early-EOF cleanup. Debug audit rotators missed the 250 ms held-writer deadline; do not relax it.
+- Native PowerShell failed narrow redraw. A later combining-character mismatch also occurred with no hook, so compare independent screens rather than relaxing cursor checks. The Codex override failure and upstream Hermes loader fixture incompatibility remain [separate limits](#installed-host-observations).
+
+#### Protected timing and resource diagnostics
+
+- Earlier A/A samples were noisy and two signed comparisons had slower startup. A load-sensitive PTY fixture, translated LF instead of Enter, wrong offline profile names and an incorrect expectation of silence on a skipped policy fetch invalidated attempts. Preserve input flushing and diagnostics. Earlier startup teardown failed; the nine later natural exits are separate.
+- **Excluded allocation attempt:** Cargo reused the comparator in both arms sharing one target directory. Only the separate-output pairs above count. Earlier Linux resource observation failed on decorated PTYs and unlinked files. A corrected smoke does not replace full macOS resource observations.
+- **Cost attribution:** an isolated immutable-data worker added startup, authentication and IPC cost over direct warm matching. Reject deployment. **Durability decision:** interruption cases still require separate consume, ledger and ACK writes. Earlier provider diagnostics reduced mixed requests/clients from 12/12 to 9/1 and cold complete work from 5/5 to 4/1; warm and offline hits stayed at zero. Counts are not service timings.
+
+#### Network and source recovery
+
+- The first isolated run matched 34/42: seven offline transport attempts and one online daemon fallback. Later online controls still failed, including a trial overridden by ambient offline mode. A musl DNS refusal took about 5.68 seconds. Keep that regression, dotted/undotted host distinctions, stale page fixtures and both address families in scope.
+- Earlier source attempts failed baseline fetch, ancestry comparison (HTTP 422), aggregate fetch deadlines, refetch or registry capture. Two publication size observations needed reconciliation. Three watcher fixtures exceeded the outer deadline under compilation; all 21 passed with the original deadline and single-read identity check. The [later source evidence](#4-threatdb-recovery) does not retroactively complete those attempts.
+
+#### Dependency and reader comparisons
+
+- Packaging refused a modified checkout; a later registry fetch failed. Fresh published and packaged consumers on Cargo 1.83 failed on edition-2024 manifests (`time-core`, `deranged` and, in a separate trial, `cpubits`). Neither a cached build nor a locked check resolves fresh consumption.
+- Early trials exposed Clippy diagnostics, unresolved maintenance advisories, historical clock/comparator integration failures and a ZIP CRC rejection regression. Later isolated ZIP controls passed, including malformed streams, EOF and partial-prefix cases. The [reader comparison](#reader-comparisons-before-freeze) still excludes two historical dates from automatic migration.
+
+Use `planned`, `active`, `parked`, `blocked`, `verified` and `released` as distinct states. Rows without a state are planned. Mark verified only with the exact source revision, affected surface, reproducible check, platform, result and durable evidence reference. Mark released only after confirming the distributed artifact. Changed inputs invalidate the affected evidence. Record failures and successes; keep user commands, sensitive inputs and machine paths out of this register.
+
+### Reconstructing a comparison
+
+Start from the reviewed upstream revision in a clean checkout. Select one item from the [queue](#10-execution-order-and-working-procedure), its prerequisites and its independent controls. Reproduce the baseline result before comparing the candidate. If a historic build, harness or input cannot be authenticated, mark its evidence unavailable and collect a new, separately identified attempt. Never modify the reference checkout to supply missing controls. Keep the [freeze record](#freeze-and-evidence-protocol) outside the subject tree.
+
+## Stop conditions by area
+
+| Area | Pre-freeze status | Required decision or stop condition |
+|---|---|---|
+| [1. Release](#1-release-strategy) | Separate compatible #295 patch tested locally, not shipped. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
+| [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
+| [3. Rust contracts](#3-rust-only-security-contracts) | Independent local review, 26 formally pending. | Require the accepted prior inventory, each decision and obligation witness, and native evidence beyond finite bounds. |
+| [4. ThreatDB](#4-threatdb-recovery) | Partial source recovery; adoption blocked. | Revalidate actual inputs and readers. Retain reviewed pins until proof, range and attribution gaps close. |
+| [5. Repository controls](#5-security-operations-and-repository-controls) | Four settings observed; enforcement blocked. | Rehearse checked publication and rollback with minimal authority. No blanket automation exemption or further administration. |
+| [6. Dependencies](#6-dependency-and-toolchain-track) | 1.83 supported; 1.89 isolated. | Require fresh consumers, both locks, reader compatibility and a separate floor decision. |
+| [7. Issues](#7-issue-register) | Local corrections and host observations are scoped. | Require paired positive controls and end-to-end caller effects. Do not close an issue on adapter responses alone. |
+| [8. Ownership](#8-independent-ownership) | Independent work only. | Preserve attribution and reporting access. No proposal is an implementation base. |
+| [9. CI](#9-ci-and-release-evidence) | Hosted qualification and retention open. | Require exact nonempty native selections and independent producer, verification and upload evidence. Bootstrap cannot qualify. |
+| [10. Integration](#10-execution-order-and-working-procedure) | 31 items tracked below. | One owner per shared primitive; keep comparisons attributable, changes reversible and holds explicit. |
+| [11. Review](#11-independent-security-review-handoff) | No frozen handoff. | Freeze this file with the subject. Keep later evidence separate; historical counts are not current vulnerability counts. |
+
+## 1. Release strategy
+
+Choose the class **before** picking the version. Every class keeps all existing mandatory CI, native platform, packaging, signing, approval and publication gates. Apply the affected decision contracts to the exact candidate. A patch may omit unrelated new work, never required evidence. If multiple classes apply, take the union of their checks.
+
+| Class | Intended scope | Additional conditions |
+|---|---|---|
+| Emergency security patch | Smallest compatible correction to the supported line, next unused patch version | A separately scoped fix on the existing supported branch retains all its required checks. A candidate using CI-08 must also supply its mandatory Windows and macOS console evidence, even with performance disabled. Require confidential disposition, regression, corrected result and affected callers. |
+| Maintenance patch | Compatible reliability, setup and correctness changes | Relevant CI producer/retention controls, regression and compatibility cases, upgrade checks and user-facing limitations. |
+| Performance release | Measured improvements and qualified compatible fixes | Maintenance gates plus comparable protected results, enforcement equivalence and resource limits under CI-06. No speed claim from an isolated engine run. |
+| Architectural release | Compiler floor, dependency, state or public API migrations on a new minor line | Affected V1–V4 evidence, old/new reader and configuration compatibility, migration, rollback and supported-target matrix. |
+
+No successor version is assigned here. Never reuse a published version. Breaking changes to the published 0.5 `tirith-core` library require the next minor line; preserve [stable CLI promises](compatibility.md) independently. Keep ThreatDB publication separate. A security fix mixed with an optimization must meet both sets of gates or be split.
+
+**Current split, not release approval:**
+
+- **Maintenance patch:** the separate five-file [#295 human-output correction](#7-issue-register) starts from `6f406e88`, not the integrated tree. Start `Safer:` on its own line for a download piped to an interpreter. Limit the change to the relevant command helpers, output template, rendering and unit cases, `remediation_layout` and matching changelog and compatibility text. Preserve 1.83 dependencies, public signatures, the old exhaustive Rust consumer, JSON 3/4, receipts 3/4 and persisted-state reader `[1]`. Require contract-1 upgrade and rollback evidence. Exclude the new compatibility generator and assertions requiring offline receipt formats. No #294 redraw, latency, policy or storage changes. The [31 local patch checks](#pre-freeze-observations) are necessary but insufficient.
+- **Next minor:** jointly qualify `MigrationError::InvalidField`, policy migration and validation, offline receipts 5/6, compatibility generation and readers `[1, 2]`. Run `policy_migration_contract` and `contract_one_rollback_cannot_strand_offline_receipts`. Refuse a contract-1-only replacement even with empty stores; prove recovery with a compatible reader. A separate decision is required for the 1.89 floor, public date types and recovery of out-of-range historic values.
+
+Scope the correction, not the mandatory gates. Resolve affected dispositions first. If the selected workflow requires the reviewed v4 suite or fresh consumers, a bootstrap or failed consumer **blocks** the patch; do not waive it or import a breaking dependency change to clear it.
+
+**Three decisions:** shipping a scoped release requires its class checks; inviting an audit requires an honest frozen evidence package; declaring the programme complete requires candidate evidence for INV-01–21 and the applicable historical closure gates. None implies the other two. See [section 11](#11-independent-security-review-handoff).
+
+## 2. Shell latency and modular execution
+
+**What is known.** [#285](https://github.com/sheeki03/tirith/issues/285) contains reporter observations, not a reproducible current baseline. The [hook client](../crates/tirith/src/cli/check.rs) excludes `--approval-check` from the ordinary daemon path. Receipt preparation and consumption each request full analysis, fresh policy and applicable inline enrichment. [Engine microbenchmarks](../crates/tirith-core/benches/perf.rs) exclude process startup, shell helpers and durable state. Do not subtract those numbers from interactive measurements to estimate savings.
+
+### Measurement contract
+
+**Separate driver from subject.** Use the signature-verified published executable for shipping comparisons. For diagnostics, build the unchanged reference in its untouched checkout. Build the test driver in a separate checkout. Select the exact binary and its own materialized hooks together through `TIRITH_CERTIFY_BINARY` and `TIRITH_CERTIFY_HOOK_DIR`; require the requested family via `TIRITH_CERTIFY_SHELLS`. Use [package certification](../scripts/certify-shell-package.py) for bundle identity and conformance, not as a stopwatch. Pin one driver revision for both arms. If instrumentation changes the binary, label that run diagnostic and repeat the end-to-end comparison on uninstrumented artifacts.
+
+The [PTY helper](../crates/tirith/tests/pty_support/mod.rs) clears the environment, sets `TIRITH_LOG=0` and `TIRITH_OFFLINE=1`, and isolates HOME/XDG. Keep these defaults for conformance. Override them **inside the benchmark fixture**: remove `TIRITH_LOG` for normal logging and remove `TIRITH_OFFLINE` for normal online policy. Verify the local audit effect in the isolated data directory after the timed operation. No real user profiles, credentials, package installs or command history. Use controlled endpoints and synthetic data for provider cases; if substitution changes the binary or policy, label the result separately.
+
+| Profile | Audit / network | What the row establishes |
+|---|---|---|
+| Unprotected shell | No hook | Shell and signal overhead only. Never a protected result. |
+| Engine only | Off / off | Warm computation and allocation costs only. |
+| Protected offline | On / cache only | Real local enforcement including audit and receipt I/O. Test hits and misses. |
+| Protected default | On / normal defaults | Primary user-facing comparison. Use inert local commands and a fresh verified DB; separate update-due runs. Do not silently disable refresh. |
+| Custom policy | On / same as default | Separate nonmatching, matching and mixed policies; prove activation with a matching control. |
+| Package operation | On / controlled providers | Complete, slow, unavailable and truncated results. Count requests per provider and both receipt stages where reached. |
+| Concurrent terminals | On / controlled | One, two, four and eight isolated shell sessions sharing the intended registry; check per-session delivery and contention. |
+| State pressure | On / controlled | Empty, populated, one slot left, at capacity and over capacity. Distinguish correct refusal from successful delivery. |
+
+**Clock and outcome.** Measure startup from process creation to an input-ready shell. Synchronize the typed buffer before timing Enter with a monotonic clock. Record the first protected line before probes warm the path; run controls afterwards in that session. A fresh process is not a cold OS cache. Include all processes actually reached, shell helpers, inline enrichment, locks, persistence and retirement. Exclude human think time only. Never infer elapsed time from `timings_ms`, an echo, a sleep or a polling interval.
+
+| Decision | Timed endpoint | Independent correctness check |
+|---|---|---|
+| Allow | First execution-only signal from an inert command, correlated to this sample | Exactly one ordered effect through teardown and expected receipt/ledger observation for the active channel. |
+| Warn | Warning rendered and permitted command delivered | Exercise first warning and intentional display suppression separately. Verify one effect and unchanged obligations. |
+| Block | Refusal rendered and shell ready for the next input | No blocked effect, including delayed delivery. A subsequent untimed allowed control must execute once. Never wait for a blocked execution marker. |
+| Approval | Prompt ready; separately, response submission to the final outcome | Grant, rejection, timeout and terminal error. Grant alone cannot satisfy a pending acknowledgement. |
+| Acknowledgement | Confirmation ready; separately, response to final outcome | Acceptance delivers once only if all gates permit. Rejection or missing answer does not deliver. |
+| Error | Explicit diagnostic and observable resulting protection state | Check documented refusal or visible degradation, then recovery. Never count a fallback as a successful protected sample. |
+
+Use an event-driven signal that cannot occur in command echo. For builtins use an instrumented shell observation outside the submitted command or a separate marker fixture; appending commands or redirections can change which rules run. Preserve and report the actual workload class. Verify registered session/channel and durable state outside the timer. Do not equate an execution observation with completion of every component. Missing or duplicate effects, wrong channel, failed negative control, unexpected fallback or timeout invalidate the cohort. Retain failures, not just successful durations.
+
+**Qualification protocol**
+
+1. Smoke the driver with one session per available blocking mode: allow, block, subsequent allow and a custom-policy control. Verify the audit-enabled run actually logs. Missing required shells are blocked, not passing skips. Smoke results cannot qualify percentiles.
+2. Start with macOS ARM64 zsh and Linux Bash enter, zsh and fish. Exercise enforcing Bash preexec separately from both Enter and warn-only preexec. Demand actual refusal and subsequent single delivery in each enforcing mode; warn-only is not a substitute. PowerShell requires native interactive preflight tests, not a fictitious v3 receipt. Vary cwd, policy, state and concurrency one dimension at a time.
+3. For each claimed configuration and each binary, collect at least **100 independent first-command sessions** and **500 warm samples across at least five sessions** per paired comparison. Run at least **three** paired comparisons on the same host class, alternating which binary runs first. Reset fixtures between arms; keep toolchain, driver, DB, storage and inputs fixed. Schedule the full matrix on dedicated runners, not in routine developer tests.
+4. Report counts, errors, per-session variation and nearest-rank p50/p95/p99 per profile, host and comparison. Report startup separately. Treat p99 on small samples as descriptive, never a release decision alone. Capture CPU time, peak resident memory, launch count, lock waits and filesystem writes, including detached work. Keep timings and synthetic case IDs only; no commands, tokens, environment dumps or raw PTY logs in public results.
+5. Before candidate runs, calibrate noise with repeated unchanged-vs-unchanged pairs. Record per-host tolerances for latency and resources in the reviewed benchmark configuration. Require the target profile's median paired p95 improvement to exceed its noise tolerance and no required profile or resource to regress beyond its tolerance. An inconclusive comparison cannot support a speed claim. Always report the absolute objectives below, including misses. No relaxation of enforcement to meet them.
+
+| Metric | Initial objective | Stretch objective |
+|---|---:|---:|
+| Warm local p50 | 20 ms | 5 ms |
+| Warm local p95 | 50 ms | 15 ms |
+| Warm custom-policy p95 | 75 ms | 25 ms |
+| First protected command p95 | 150 ms | 75 ms |
+| Shell startup overhead | 100 ms | 40 ms |
+| Local warning/block decision p95 | 100 ms | 40 ms |
+
+### Execution boundaries and work items
+
+Modules are not themselves a performance improvement. Keep ordinary Rust calls and a single owner of each decision. Skip a computation only when none of its results or effects can affect the decision, evidence, diagnostics or required persistence. No plugin loader, runtime model call, permission cache or new privileged service.
+
+**Dispatch contract:** separate input capture, fast-exit eligibility, detection, provider enrichment, policy decisions, presentation and durable execution. Keep these boundaries in existing modules where possible. For each conditional module specify inputs, applicability, permitted effects, result, failure policy, reuse lifetime, invalidation triggers and on/off tests. Reuse existing typed results; distinguish these four outcomes at each decision boundary without breaking stable wire formats:
+
+| Outcome | Meaning and caller obligation |
+|---|---|
+| Not applicable | A specific policy or input condition excludes this work. Record the reason; never claim inspection. |
+| Completed | The declared scope was evaluated. Both findings and a negative result are possible. |
+| Incomplete | Evidence is partial, unavailable or over budget. Keep proven findings and the gap; apply the existing gap policy. |
+| Failed | Evaluation could not produce a valid result. Preserve the error and apply the surface's documented failure policy, not an empty success. |
+
+Test both selected and skipped paths:
+
+- A forced pass may skip a predicate whose only output is “run the full pass.” It must still resolve current policy, preserve the raw and alternate readings, apply custom rules and account for the work actually performed. A shared budget exhausted by any required scan cannot yield a clean fast exit.
+- A disabled provider need not extract its exclusive inputs. An enabled lookup that times out or misses the cache in offline mode is **incomplete**, not disabled or clean. Do not carry a completed decision across the receipt boundary.
+- A silent display may avoid formatting. It cannot skip policy diagnostics, audit, an interaction or a durable write. Compare externally visible effects as well as the returned verdict.
+
+| ID | Implementation and failure cases | Exit evidence |
+|---|---|---|
+| PERF-01 | Build the external baseline driver first. Separately attribute startup, policy resolution/compilation, detection, enrichment, audit, lock waits, receipt writes, consumption and retirement with opt-in stage durations/counts. | Validated baseline pair and diagnostic breakdown. No secrets in reports. No instrumentation-only production claims. |
+| PERF-02 · active | Separate Tier-1 eligibility probes from mandatory detection. Reuse a byte scan or nested bodies only for identical input, shell state, ignored ranges and required coverage. Preserve the shared work bound. | Compare forced-to-forced and ordinary-to-ordinary decisions, obligations, evidence and incomplete outcomes. Exercise both [golden](../crates/tirith-core/tests/golden_fixtures.rs) and [cross-cutting](../crates/tirith-core/tests/c19_cross_cutting.rs) reachability checks, alternate comments, inert offsets, nesting, history, bypass and budget limits. |
+| PERF-03 | Defer warning-only URL extraction and avoid display clones when no suppression occurs. Do not skip the policy-diagnostic drain, output sanitization, audit or mandatory interaction on a clean-looking result. | Clean, advisory, strict warning, block, invalid policy, failed writer and contextual suppression cases preserve output and exit contracts. |
+| PERF-04 | Measure helper launches; consolidate framing work only if exact byte count, final newline, stdout/stderr separation, private ownership and direct-parent identity survive. | Real PTY, missing helper, malformed frame, changed buffer, interrupted capture, duplicate delivery and fish terminal-mode controls. |
+| PERF-05 | Profile the [receipt registry](../crates/tirith-core/src/execution_state/shell_receipt.rs) under pressure. Separate optional orphan maintenance from exact capacity accounting only if lock order and identity checks remain intact. | Capacity at limit and over limit, parallel writers, interrupted publication, lost response and no deletion of live evidence. |
+| PERF-06 | Resolve one complete trusted policy per evaluation; remove redundant copies and compilation. Build DSL context only for applicable rules. Do not reuse mutable inputs between preparation and consumption. | Change policy, trust, cwd, inherited state, custom rules and database between stages. Recheck or refuse; never reuse authorization. |
+| PERF-07 · retain writes | Preserve the current durability protocol. Keep Consuming durable before ledger mutation and terminal evidence non-replayable. | Crash before/after each persistence boundary, uncertain result, retry, reconciliation and ACK. See *Durability decision*. |
+| PERF-08 · reject deployment | The [opt-in isolated trial](../crates/tirith-core/tests/immutable_worker_cost.rs) measured a helper for immutable rule data. Do not install a background service. | See *Cost attribution*. Reconsider only with a material improvement over warm matching, an authenticated boundary and refusal-preserving fallback. No persistent final verdicts. |
+
+Use [shell conformance](shell-hook-conformance.md), the existing receipt state tests and both golden and cross-cutting Tier-1 safeguards. A faster path that no longer blocks its negative control is a failed run, not an improvement.
+
+## 3. Rust-only security contracts
+
+### Required methods
+
+Adopt explicit contracts, type invariants, progress measures and visible trust assumptions from [Rattle's guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) and [reference](https://github.com/anthropics/rattle/blob/main/rattle/docs/REFERENCE.md). Apply [Kani's harness approach](https://model-checking.github.io/kani/tutorial-first-steps.html) to actual Rust decisions, with [reachability checks](https://model-checking.github.io/kani/verification-results.html) and [counterexample replay](https://model-checking.github.io/kani/reference/experimental/concrete-playback.html). Implement the following with ordinary Rust types, unit and integration tests, and the existing fuzz and native harnesses. They are required deliverables of items 26 and 27.
+
+| ID | Required implementation | What must be demonstrated |
+|---|---|---|
+| RUST-01 | Specify each decision at its owning function: valid inputs, authority, preconditions, postconditions, permitted effects and failure result. List assumptions about clocks, files, process identity, host behavior and external data. | Each caller either establishes the precondition or handles refusal. Test invalid inputs at the public boundary; do not simply filter them out of the harness. |
+| RUST-02 | Use the existing typed states and checked constructors to make invalid transitions unrepresentable where practical. Validate serialized or externally supplied states before treating them as trusted. | Malformed or stale evidence cannot create authority. A caller cannot substitute an approval for acknowledgement or an observation for an execution. Production guards must not depend on `debug_assert!`. |
+| RUST-03 | Separate deterministic decisions from I/O. Give test code a small, independent specification of the expected result and allowed state changes, not a second production implementation. | Exercise the real function and the consuming boundary. Compare input/output state and side effects, including what must remain unchanged. Name any stubbed boundary and exercise the real boundary separately. |
+| RUST-04 | Define invariants for loops and recursion, a decreasing measure such as remaining bytes, steps or depth, and explicit arithmetic and resource limits. | Check initialization, each transition and exit, including zero, exact limit, one over, overflow and early error. Distinguish bounded refusal from successful completion. Never infer an I/O deadline from a loop bound. |
+| RUST-05 | Enumerate all combinations for small finite decisions. For longer sequences, enumerate a declared event alphabet to a recorded depth; use boundary classes, property tests and fuzzing for larger inputs. | Record domain, exclusions, bound, expected and exercised case counts, and which results are sampled. Check order independence, idempotence and monotonicity only where the contract requires them. |
+| RUST-06 | Check that the harness can actually reach the important outcomes. Include allowed and refused controls, invalid transitions and the failure path for every asserted guarantee. | Fail if no cases run, a required branch has no witness, or an assumption removes a required case. For an intentionally impossible state, test refusal at the nearest public constructor or transition. |
+| RUST-07 | Minimize each discovered counterexample to an inert, deterministic input or event trace. Preserve the seed, relevant bounds and expected outcome. | Demonstrate the regression on the affected revision and its correction on the candidate. Replay without a solver, network dependency or production secrets. Keep confidential material out of public fixtures. |
+| RUST-08 | Compare optimized and reference paths on equivalent frozen inputs. Then deliberately change mutable inputs across stages and exercise the actual OS, shell or provider boundary. | Compare findings, decision, obligations, completeness, provenance and permitted effects, not elapsed time or random IDs. A faster result with missing evidence fails. A behavior change needs its own reviewed contract, not a waived difference. |
+| RUST-09 | Mutation-test the selected pure decision functions in isolated, disposable copies. Change a boundary comparison, obligation tie or transition guard one at a time. Never mutate a release checkout or publish mutant binaries. | The unchanged control passes and a named contract assertion fails for each non-equivalent mutant. Build failure, timeout or an unrelated failure is inconclusive. A survivor blocks that claim until the test is strengthened or equivalence is independently justified and recorded. |
+
+### Verification levels and independent inventory
+
+Use evidence tags, not a single score. A V5 result does not replace V4. Record the required tags per claim before implementation; never infer them from whichever jobs happened to run.
+
+| Tag | Evidence | Required scope |
+|---|---|---|
+| V0 | Specification, owner, assumptions and exclusions | Every invariant before behavior changes; not a pass. |
+| V1 | Passing direct and consumer regressions with positive and negative controls | Every changed contract. |
+| V2 | Exhaustive cases within a declared finite domain or trace bound | Small decisions and bounded state models. Document the bound and omitted states. |
+| V3 | Property, differential and targeted mutation evidence | Decision primitives, parser migrations and optimized paths. Use the production decision seam for mutation, not a duplicate oracle. |
+| V4 | Actual host, filesystem, concurrency, network isolation or failure evidence | Each affected boundary and supported platform. A simulator is not native evidence. |
+| V5 | Additional bounded symbolic result, with assumptions and reachability | Optional Kani run only. |
+
+**Inventory design for 26–27 and CI-09.** C owns the [versioned inventory](../tests/fixtures/security/security-contracts.toml) and [separate checker](../.github/scripts/check-security-contracts.py); D owns [CI invocation](../.github/workflows/security-contracts.yml). The nested directory keeps these records out of the top-level golden fixture reader. Reuse the [frozen contract fixture pattern](../crates/tirith-core/tests/c00_contracts.rs). Keep expectations separate from observed reports. Each record must carry:
+
+- Stable invariant and case IDs, production owner/function, callers, required platforms/modes, required V-tags and runnable test locators.
+- Input classes or event alphabet, explicit bounds, exclusions with reasons, independent expected results, case counts, required outcome witnesses and selected mutations.
+- Observations keyed by case, candidate SHA, binary and harness digests, platform, toolchain, workflow revision, run/attempt, status, evidence locator and any failure reason.
+
+Bootstrap the inventory in a **test-only** change before the runtime change it judges. For the first version the maintainer checks all 21 IDs against this register and the actual callers. Mark unqualified rows pending, never green. Subsequent CI compares the candidate inventory to the last reviewed base, not to a list generated from the candidate tests. Require separate approval and a recorded rationale for deleted cases, looser expectations, smaller bounds, fewer platforms or new exclusions. The checker's own fixtures must reject a removed row, duplicate ID, wrong candidate, missing branch witness and zero-case report.
+
+**v4 comparison scope.** The independently compared inventory is **unchanged**, SHA-256 `d7aa6c1e1c9dcb1744f4fb06d291425b8aadfe209a4e6d28defcaaf7e272d0aa`. Its 126 records cover 21 invariants: four decision matrices, 96 selected V1 caller groups and **26 formally pending** (18 broader obligations, five bounded comparisons and three explicit host cases). Independent technical review covered every pending row and its missing proof. Acceptance of bounded observations did **not** approve the inventory as a trusted prior-`main` baseline, change any expectation or close a row.
+
+The matrices contain `124 + 12 + 36 + 144 = 316` cases. The separate `block_downgrade`, `warn_ack_tie`, `fallback` and `timeout` mutations are not four more decisions. Require an unchanged passing control and the named assertion failure for each; the hosted mutation leg is Linux only. The 245 unique caller tests overlap across hosts: 243 Linux, 242 macOS and 168 Windows assignments, not three disjoint populations.
+
+For local comparison, bind the original tree and individual digests of the inventory, checker, runner and helpers independently of the candidate. If a recorded commit lacks the preserved working bytes, identify the snapshot separately. Equal bytes with independent provenance are acceptable; copying expectations from the candidate is not. Dirty or bootstrap observations remain incomplete. Hosted qualification needs the controls **independently accepted on prior `main`**, in a distinct ancestor before the qualifying change. For a dispatch on a candidate already on `main`, the workflow uses its first parent. Neither local comparison nor the introducing change can approve that floor.
+
+### Required invariant register
+
+All rows remain open until the required candidate evidence is attached. Existing tests count when they exercise the stated behavior; identify gaps before writing new ones. Each row needs a named production owner, a test locator, domain or bound, outcome witnesses and a candidate result. Record why a particular method is inapplicable rather than silently omitting it.
+
+Use ordering only where it is meaningful: evidence can strengthen a decision; mandatory approval and acknowledgement are separate obligations. `Action::rank` groups Warn and WarnAck. A maximum numeric rank alone cannot uphold both obligations. Distinguish combining evidence from an explicitly authorized policy override. Unknown or incomplete evidence is not a negative result.
+
+| ID | Contract to exercise | Minimum adversarial cases |
+|---|---|---|
+| INV-01 | Late findings cannot weaken an existing block. | All four actions, empty findings and all ordered severity pairs. Check WarnAck ties explicitly, not only `rank()`. |
+| INV-02 | Repository policy cannot relax the trusted baseline. | Parse real YAML through sanitize and merge. Omitted vs false vs true, repeated application, allow/block overlap, authority order and approval fallback. |
+| INV-03 | Approval requirements compose conservatively. | Ordered fallback pairs, missing/malformed metadata, timeout zero vs finite, explicit rejection and I/O error. |
+| INV-04 | Approval is not acknowledgement. | Grant/reject/timeout crossed with mandatory acknowledgement accepted/rejected/missing; noninteractive adapters deny unsupported prompts. |
+| INV-05 | A receipt cannot authorize twice. | Interleaved consume, crash, ACK, expiry, discard and replay using the actual state API. |
+| INV-06 | Reconciliation recovers evidence, never permission. | Lost response before/after durable commit; conflict, missing ledger, stale generation, retry window boundary. |
+| INV-07 | Offline check performs no prohibited outbound work. | CLI flag and environment, daemon and both receipt stages, cache hit/miss, remote policy, refresh, audit upload and webhook. Observe actual I/O in isolation. |
+| INV-08 | Normal updates cannot replace an accepted generation with an older one. | Older/equal/newer, zero initialization, changed local source, explicit rollback authority and equal-sequence conflicting signed data. Separate cache replacement from signed update acceptance. |
+| INV-09 | Exhaustion cannot be presented as complete. | Below/equal/above each cap, nested budget sharing, overflow and restoration after scope exit. Separate presentation truncation from incomplete detection. |
+| INV-10 | Normalization supplements the original. | Raw only, alternate only, both, nested and mixed encodings. Preserve the raw rule when a transformed match duplicates it. |
+| INV-11 | Display suppression cannot weaken enforcement. | Repeated warnings, escalated blocks, multiple authorities, approval and audit evidence before/after suppression. |
+| INV-12 | Reuse cannot change the decision for identical inputs. | Compare cold/warm decisions; invalidate on policy, executable, session, directory, evidence or feed change. |
+| INV-13 | Preflight, delivery and execution proof remain distinct. | No execution claim from a zero preflight exit, shell-boundary observation or missing evidence. |
+| INV-14 | Drift invalidates authorization. | Changed command bytes, shell family, comment mode, cwd, process identity, policy, clock or registered binary. |
+| INV-15 | A capability alone is not proof of runtime launch. | Native loader/import-only, ambiguous identifiers, real contextual paths, correlated argv and independent known-malicious evidence. |
+| INV-16 | Skipped work cannot be reported as evaluated. | Disabled module, inapplicable input, complete negative, partial evidence and operational failure. Verify the downstream coverage field and decision. |
+| INV-17 | Read-only diagnostics cannot change enforcement state or grant authority. | Compare policy, grants, registration and ledger before/after ordinary inspection and failed inspection. Separately identify authorized probe bookkeeping or explicit repairs; neither can silently widen permissions. |
+| INV-18 | Optimization cannot reduce required audit coverage or durability. | Compare audit-enabled allow, warn, block, approval, offline queue and write-failure behavior. Preserve documented best-effort logging separately from mandatory execution-state persistence. |
+| INV-19 | Sessions cannot inherit each other's authorization or evidence. | Overlapping terminals, nested shells, inherited session ID, cross-session token, simultaneous cleanup/consume, process restart and deliberate re-sourcing. |
+| INV-20 | A migration cannot silently change trusted decision semantics. | Old/new parse and effective verdicts for omitted, malformed, conflicting and unknown fields. Require an explicit migration or refusal for a semantic change. |
+| INV-21 | Missing, stale or incompatible evidence cannot qualify a release. | Wrong source, target, binary, version or run; skipped tests, stale reports, incomplete upload, duplicate rows and a valid digest for the wrong artifact. |
+
+### Immediate evidence crosswalk
+
+Use these Rust test filters and [inventory case IDs](../tests/fixtures/security/security-contracts.toml) to find the controls. Bounds and branch counts are expectations, not run totals. The last column records only reported macOS observations; **—** makes no result claim. The current-line release replay below uses the signed 0.5.0 artifact, not an earlier release. Independent maintainer approval of the baseline is still required. V0–V5 are evidence levels, not grades; no solver run is claimed. Neither logical coverage nor shell delivery confirms execution.
+
+**Shipping baseline: signed published v0.5.0** (`474eb36e`). The [upstream source](#select-the-comparison-subjects) also reports 0.5.0. Compare different builds, not invented release tags. Keep the synthetic `042` contract files as historical reader inputs only. They neither execute a 0.4.x binary nor qualify a shipping comparison.
+
+**Five bounded observations, not five additional tests.** The five controls were recaptured from stdout with stderr kept separate. The counts below matched locally. On each applicable host require one successful, non-skipped invocation of the exact target and test, one ordered matrix marker and a reconstructed index bound to source, lock, toolchain, build, harness, runtime and attempt. Count the existing caller once. These observations are not formal acceptance of pending records or general V4 evidence.
+
+| Pending comparison ← selected caller | Required observations |
+|---|---|
+| `mandatory_ack_scripts` ← `owned_interactions` | Five fallbacks × seven reachable wait/approval pairs × three ACK suffixes = **105**. Ten grants and two eligible timeouts with ACK, 51 blocks, 12 missing ACKs and 30 approval read errors. The 15 impossible timeout schedules are separate Unix refusal controls. |
+| `live_receipt_words` ← `receipt_transitions` | **9,330 finite compositions**, not filesystem histories: 3,081 accepted, 5,349 refused, 127 first grants, 20 found and 753 absent. Check the replay subsets below. Only the 11 source traces exercise the native API. |
+| `passive_inspections` ← `diagnostic_inspection` | **16 passive JSON comparisons**: eight cold and eight with authority, including four unavailable targets and four unreadable policies. Two refused simulations are separate. |
+| `offline_audit_matrix` ← `offline_dispatch` | **16 cells in eight pairs**, comparing ordinary operation with lock contention: four each allow, warning, pending approval and denial; eight queued and eight refused appends. Exclude four additional flag controls. |
+| `registered_audit_recovery` ← `registered_offline` | **Five single commits, five replay refusals, one commit after ledger restoration.** Four retain offline mode, one tightens it. Only the contended sequence has a failed append and withheld ledger. Keep that sequence separately observable: the frozen `restored_commit` count of five measures successful consumes, not restorations. |
+
+For native checks, independently authorize the signed release and rebuilt candidate. Record both executable paths, distinct binary SHA-256 digests and actual reported versions. For the [Scoop transition](../crates/tirith/tests/powershell_activation.rs) supply the approved host's absolute `pwsh` path in `TIRITH_NATIVE_PROFILE_EXECUTABLE`, the verified 0.5.0 executable's absolute path in `TIRITH_SCOOP_PREVIOUS_EXE`, its **binary** digest in `TIRITH_SCOOP_PREVIOUS_SHA256` and `0.5.0` in `TIRITH_SCOOP_PREVIOUS_VERSION`. Run `cargo test --locked -p tirith --test powershell_activation -- --ignored --exact scoop_upgrade_and_downgrade_select_the_exact_installed_release`.
+
+On Unix, use the release itself to create a private profile. Its unsealed v1 invocation cannot authenticate a replacement. Never source it against the candidate: require ordinary **setup** to refuse migration and `--force --dry-run` to leave it unchanged. Approve the verified candidate explicitly, undo the repair by operation ID to restore the exact v1 bytes, then rebuild the sealed profile. Test **startup** separately: switch to the verified release without repairing the candidate profile, require refusal, then restore the candidate and require clean activation. After removal and final rollback, a retained copy must still refuse the release. Preserve personal bytes, including the LF the 0.5.0 manager inserted.
+
+| INV | Test filter or case ID | Bound and required witnesses | macOS observation |
+|---|---|---|---|
+| 01–03 | `security_decisions`: `verdict_matrix`, `late_evidence_order`, `repo_policy_tightening`, `approval_composition` | 124 action cases, 12 late merges, 36 YAML overlays, 144 fallback/wait pairs. Preserve blocks, ACK and trusted authority; zero wait dominates. | All four matrices passed; all four targeted mutants failed their expected assertions. |
+| 03–04 | `owned_approval_and_acknowledgement_matrix`, `indefinite_wait_cannot_arm_on_timeout_even_with_ack` | 250 scripts; 105 reachable mandatory cases: 10 grants and 2 timeouts with ACK, 51 blocks, 42 errors. Separately, 15 invalid schedules, 12 refused arms and 4 grant-plus-ACK controls. | Approval controls passed; scripted prompts only. |
+| 05 | `bounded_receipt_transition_cover`, `two_consumers_and_cleanup_preserve_one_live_observation` | 11 native API traces, 102 steps, 60 phase/event pairs. Pure composition at depths 1–5: 9,330 traces, 127 first grants; replay refused after commit (19), ACK (1) and discard (186). Check both concurrent identities separately. | Bounded traces passed. |
+| 06 | `lost_response_recovery_matrix`, `receipt_and_retry_deadlines_are_exclusive_in_storage`, `terminal_crash` | Before/after commit × four ledger states × retry deadline −1/0/+1 ms. Found/absent/conflict/unavailable/stale: 3/3/6/6/6. Inspect journal, slots and anchor; refuse replay in all 24. Process death is separate. | 24 recovery cases passed. |
+| 07, 18 | `offline_effect_contract`, `complete_review_requires_durable_bypass_audit` | Eight decision/audit pairs (16 cells) plus four flag controls. Preserve redacted queues; distinguish optional append failure from required audit or ledger refusal. Loopback does not establish egress isolation. | Disabled, durable and contended audit plus offline-effect controls passed. |
+| 08 | `generation_cache`, `updater_generation`, `persisted_generation`, `changed_source_needs_explicit_rollback_to_replace_a_newer_signed_cache` | Keep 64 cache, 32 loader and 144 updater cells. Pinned 42 against floors 0/41/42/43 × original/relocated × normal/force: 12 installs, 2 current, 2 refusals; four conflicts never call the installer. Relocation alone retains 43. Explicitly forcing a signed install permits 43 → 42 at either destination, still subject to signature, format and sequence checks. Separately, ordinary cache access retains 43; `force_reload` can accept 42. | Persisted-generation controls passed; not a production feed lifecycle. |
+| 09–10 | `scan_work_budget_tests`, `deobfuscate::tests`, `paste_consumers`, `c19_cross_cutting` | Six charge/exit classes × direct/nested; check shared credit and later fresh scans separately. Both decoders share a cap. Twelve seed samples × four paths retain raw and alternate evidence; distinguish incomplete scans from display loss. | The selected 19 INV-09 and 21 INV-10 caller checks passed. |
+| 09 | `paste_limits` | Two exact tests. Seven decode inputs × three paths. Seven byte inputs × Exec/Paste × ordinary/forced: 0/15/16/17 selectors omit 0/0/0/1; 255/256/257 attempts ending in a Hangul filler omit 238/239/240 selectors but retain the filler. The cap is 16 per class; 12 classes can retain at most 192 details, not the aggregate ceiling of 256. | Both named callers passed. |
+| 11 | `contextual_display_tests`, `receipt_privacy` → `check_contracts` | 12 rollups across first/repeat observations; require escalation, approval, ACK and audit through suppression. Two failed writes must surface. | 14 selected caller checks passed. |
+| 12 | `gate_reuse` | Two exact tests. Compare eager and reused gates for six input/context pairs × five credit limits × ordinary/forced, plus nine byte, history and bypass comparisons per mode. Preserve work, exhaustion, ordered findings and partial evidence. | Both named callers passed. |
+| 12, 14 | `provider_recapture`, `configuration_generation_drift_requires_a_new_authenticated_observation`, `shell_registration_recovery` → `drift` | Compare frozen inputs before drift. Eight armed traces target 24 refusals, eight restored commits and eight replay refusals across command, family, directory, image, policy and advisory changes. | After separating the ACK generation, all four drift controls passed. |
+| 13 | `cycle_reader_compatibility` → `inv13`, `zsh_protocol_v3_delivery_and_ledger_conformance` | PowerShell preflight only; four registered channels stay unresolved even when a separate synthetic gateway request completes. Observe Zsh delivery separately. | 12 selected caller checks passed. |
+| 13, 14, 19, 21 | `powershell_activation` → `pwsh_replacement`, `scoop_release_transition` | One opt-in test each. Check digest and version on every selection: five on Unix including the sealed-profile switch and return, three on Windows with explicitly selected init streams only. Use one slot for distinct 0.5.0 images, separate slots for a newer candidate. Refuse an unapproved physical target even with identical bytes, altered bytes, missing images and stale force. Private profiles do not qualify installer delivery, native Windows managed startup or interactive interception. | Distinct 0.5.0 images: v1 setup conflict, explicit repair and rollback refusal observed. |
+| 15 | `native_formats_preserve_evidence_across_the_buffer_limit`, `native_context` | Eleven cases × four formats × buffered/streaming: 12 Allow, 32 incomplete-only Warn, 44 Block. A member hash can block without proving a launch chain. | The 88-case replay passed. Repeat after any change to the evidence classifier. |
+| 16 | `threatdb_api::provider_contracts::coverage` | Seven inline samples, 16 expected loopback requests, ten cache-only samples and ten frozen explanations. Separate disabled/inapplicable, negative, positive, partial and failed lookups; retain offline gaps for eligible origins. | 23 selected callers passed. Public and mixed origins retained offline gaps; private-only inputs did not. |
+| 17 | `diagnostic_state` | Absent/present × success/failure × four JSON inspection modes: compare authority and bytes. Separate refused simulations, probe bookkeeping and explicit reset. | 16 passive JSON comparisons passed. |
+| 19 | `shell_conformance` → `live_sessions`, `shell_session_identity` | Bash Enter, Fish and Zsh × nested/re-source or overlap/logout/restart; at most two owners. Refuse foreign proof, preserve owner delivery and check effects after refusal. | All six native schedules passed after explicit readiness barriers and a literal shell path. |
+| 20 | `policy_replay`, `policy_schema` | Five field classes × two schema shapes. Preserve authority on repeat or refuse; replay in the current reader does not qualify the previous reader. | 13 selected migration and policy caller checks passed. See the separate [cross-reader comparison](#reader-comparisons-before-freeze). |
+| 21 | [Evidence checker](../.github/scripts/check-security-contracts.py), `qualification_identity` | 13 transaction classes. Accept only the exact candidate; reject missing, stale, duplicate or substituted evidence. Fixtures cannot qualify platform runs or retention. | Three release callers and both named negative identity controls passed. |
+
+**Interpretation notes from independent review.** These clarify what the local witnesses establish. They do not edit v4, relax a required outcome or promote a pending record.
+
+- **INV-09:** read the caller names as `analyze_inner_with_policy` and `analyze_file_with_pdf_coverage`; retain `capture_observed`. Four optional-cost refusals do not show four incomplete parents. Eight combined decode cuts do not cover every cap or final verdict. Independence of a fresh scan does not show that nested work refunds credit.
+- **INV-11:** the 12 rollups are not 12 retained verdicts. **INV-13:** six profile observations comprise two managed, two plain and two prompt-enabled observations; they are not six equivalent delivery proofs.
+- **INV-14:** no commit applies only to refusal before promotion. Failed delivery after promotion preserves the anchored observation, not permission. **INV-15:** four disjoint effects are not exhaustive.
+- **INV-17:** the passive claim is limited to the tested JSON inspection paths. Implicit plain Unix Bash `doctor` can refresh the capability cache. **INV-19:** a trusted receipt in tested warn-only preexec does not establish enforcing session isolation.
+- **INV-20:** the two rejected historical dates require the **originating reader**, published or supported as appropriate. A different older reader is not an established recovery path.
+
+**Remaining evidence.** Keep the 18 broader records open beyond these samples. Require real prompt and delivery outcomes, session isolation and drift, interrupted retry and fault effects, isolated egress and worker teardown, signed generation changes, each detection cap and consumer differential, pagination and legacy-cache gaps, read-only state comparisons, audit durability and outstanding mutations. Compare actual previous and proposed policy readers and independently verify retained evidence. The three explicit host cases (`pwsh_profile_host`, `pwsh_replacement`, `scoop_release_transition`) require separately authorized native evidence. The macOS opt-ins do not establish installed Windows startup, PSReadLine behavior or Scoop delivery.
+
+### Required first implementations
+
+| Boundary | Work before changing it |
+|---|---|
+| [Verdict](../crates/tirith-core/src/verdict.rs), [approval](../crates/tirith-core/src/approval.rs), [policy](../crates/tirith-core/src/policy.rs) and [CLI interaction](../crates/tirith/src/cli/check.rs) | INV-01–04. Start with the table below. Separately permute overlapping approval rules, duplicate matches and real parsed policy overlays. Test every caller that can prompt, execute or deny. |
+| [Engine](../crates/tirith-core/src/engine.rs), [extraction](../crates/tirith-core/src/extract.rs) and [output](../crates/tirith-core/src/output.rs) | INV-09–12, 16 and 18. Compare normal and forced paths only where their contracts agree. Assert raw/effective findings, diagnostics, approval and effects with modules on/off and budgets at the limit. |
+| [Receipt state](../crates/tirith-core/src/execution_state/shell_receipt.rs) and [shell conformance](shell-hook-conformance.md) | INV-05, 06, 13, 14, 18 and 19. Check transitions, ledger identity, replay, cross-session isolation, process death and real I/O failure. |
+| [Provider](../crates/tirith-core/src/threatdb_api.rs), [database](../crates/tirith-core/src/threatdb.rs) and [updater](../crates/tirith/src/cli/threatdb_cmd.rs) | INV-07–09, 12 and 16. Test admission and generation ordering, then observe real requests, cache state and installed generations. Explicit operator rollback is not a normal update. |
+| [Native evidence](../crates/tirith-core/src/artifact/native.rs) | INV-13 and 15. Assert confidence, wording and caller decision for capability-only, contextual and independently corroborated controls. |
+| [Diagnostics](../crates/tirith/src/cli/doctor.rs), [effective policy](../crates/tirith-core/src/policy_snapshot.rs) and [migration](../crates/tirith-core/src/policy_migrations.rs) | INV-02, 17 and 20. Compare persisted state, selected authority and observable decisions before and after inspection or migration. |
+| [CI](../.github/workflows/ci.yml), [release](../.github/workflows/release.yml) and evidence checker | INV-21. Exercise the checker with failing evidence fixtures, then real platform results. A workflow success badge is not the expected inventory. |
+
+**First independent oracle.** For `upgraded_action_from_findings`, cross four current actions with empty input, five single severities and all 25 ordered pairs: `4 × (1 + 5 + 25)` = **124 unique cases**. Select the column directly from the specified input severities. Do not call `rank`, the production aggregator or escalation code to compute expectations.
+
+| Current action | Empty or Info only | Low or Medium, no higher | Any High or Critical |
+|---|---|---|---|
+| Allow | Allow | Warn | Block |
+| Warn | Warn | Warn | Block |
+| WarnAck | WarnAck | WarnAck | Block |
+| Block | Block | Block | Block |
+
+Test [late merging and escalation](../crates/tirith-core/src/escalation.rs) separately: an honored bypass, per-rule severity overrides, paranoia filtering, mandatory acknowledgement and noninteractive denial have distinct contracts. Assert the exact result and obligations, not just a number. This matrix alone does not qualify an adapter.
+
+**Receipt qualification.** Begin with bounded traces over prepare, arm, consume, discard, reconcile and acknowledge. Cover each legal and prohibited state/event pair, including repeated events. Include successful paths through ACK and a subsequent replay attempt. Record trace depth and witnesses; use native API traces for each outcome in addition to the bounded model. At every step check the receipt state, evidence identity, ledger generation and authorization count. A fresh valid path must succeed once; permanent refusal is not a passing implementation. Reconciliation may report a prior durable commit but grants no new permission. ACK may change retention, not create another execution.
+
+Interrupt before and after each durable publication, including Consuming, ledger commit, terminal publication and ACK. Exercise unavailable storage, concurrent consumers, missing transitions inside/outside the retry window, one slot left/full/over capacity, and clocks just before/at/after expiry, moving backwards or invalid. Expired authorization must fail while permitted cleanup remains possible. Check actual shell delivery separately; a committed observation is not proof of command completion.
+
+Distinguish refusal **before** promotion from deadline failure **after** durable commit. In the latter case preserve the observation and prove owner-only reconciliation without grant, redelivery or lost evidence. Interrupt a retry itself and recheck both clocks, the anchor, journal and ledger. A successful reconciliation is not successful delivery.
+
+### Optional tool, not optional coverage
+
+Only the additional **Kani run** is optional. Consider it when there is a specific remaining question about a bounded Rust function. Use a pinned, credential-free job, the same production function, explicit assumptions, reachable assertions and passing [unwinding checks](https://model-checking.github.io/kani/tutorial-loop-unwinding.html). A timeout, unreachable check or insufficient bound is inconclusive. A counterexample requires disposition under RUST-07 regardless of which tool found it.
+
+Plain Rust enumeration can cover every member of a declared finite domain. It does not reproduce symbolic verification, prove unbounded termination or establish a theorem about executable bytes. Do not label sampled tests as proofs. Neither Kani nor Rattle replaces native crash, filesystem, concurrency or terminal checks. No solver, model service or language migration belongs in the runtime path.
+
+## 4. ThreatDB recovery
+
+**2026-12-21 UTC.** [Publication](https://github.com/sheeki03/tirith/actions/runs/50727238368) advanced to `1797827330391`. Both discovery pointers and a cold signed 0.5.0 client matched the new generation. The [pin watcher](https://github.com/sheeki03/tirith/actions/runs/50715672519) still rejected unsupported Go ranges. OpenSSF was 2,953 commits ahead, ecosyste.ms two, and Datadog's comparison returned HTTP 422. Observed revision lags were 100.8, 317.2 and 95.4 days respectively. No source adoption follows from successful publication.
+
+The [watcher failure](https://github.com/sheeki03/tirith/actions/runs/50432787783) and [successful publication](https://github.com/sheeki03/tirith/actions/runs/50442392406) are compatible: signing an older selection does not update it. At the earlier snapshot, 15 watcher runs had failed since the last success. Observed revision lag was about 99/95/317 days against 2/7/30 day budgets for OpenSSF/Datadog/ecosyste.ms respectively. These are historical commit-time differences, not missed-package counts. Re-observe before adopting anything.
+
+| ID | Work and acceptance |
+|---|---|
+| DB-01 | Reproduce the three [OpenSSF Go shapes](https://github.com/ossf/malicious-packages/tree/25ecc4c733d84c0531d080eb5498e1d196e5b734/osv/malicious/go) in inert fixtures: MAL-2026-21125 from `0.2.0`, MAL-2026-21955 from `0.1.3`, MAL-2026-21820 from sentinel `0` to exclusive `0.1.0`. Also cover true package-wide `0`, inclusive `last_affected`, exclusive `fixed`/`limit`, malformed or contradictory events, prereleases, pseudo-versions and case-sensitive module paths. Compare against [OSV](https://ossf.github.io/osv-schema/) and [Go](https://go.dev/ref/mod) semantics. |
+| DB-02 | The [compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) handles bounded snapshots for npm/PyPI, not Go. Normalize bare OSV versions at the appropriate boundary without weakening Go module identity. A Go proxy list omits pseudo-versions. Do not claim a complete range from that list or substitute a whole-package block. Require a defensible projection or a separately versioned range-capable reader/writer and compatibility plan. Keep refusing unsupported claims. |
+| DB-03 | Validate each source proposal against the other accepted pins, then recompile the exact combined candidate. Datadog comparison returned HTTP 422 despite both revisions existing. Require bounded ancestry and tree evidence for exact commits or keep it unadopted. No timestamp-only fallback. Distinguish a partially adoptable set from a healthy watcher. |
+| DB-04 | Produce new owner-reviewed pins and matching [NOTICE](../NOTICE) in a disposable checkout. Validate attribution drift, skipped/malformed sources and loss thresholds. Compile with a test key only. Never copy the old automation proposal. |
+| DB-05 | Alert at the first budget breach or second consecutive watcher failure; alert separately when observations stop. Record last observation, validation, adoption and publication separately. Unknown comparison is not zero lag. Use [existing freshness fields](threatdb-freshness.md) when available and operational reports before sidecar rollout. Keep the [v2 decision](threatdb-v2-rollout.md) separate; preserve v1, signed anti-drop baseline, immutable assets and rollback pointers. |
+
+**DB-02 · #292 · 2026-12-20 UTC · isolated Rust 1.89 review only.** All **1,014 npm/PyPI registry keys** were retained and consumed offline (756,113 bytes, SHA-256 `6746d02899abdcb8d2658566b7f81f7a3c0f1618a6d4bbe6374024dbec413a0b`). The remaining gap is at `source_proofs` with `missing_trial_proofs`: no independently complete five-trial bundle. Registry capture is no longer the missing step in this review.
+
+- Of **243,380 input records**, 243,358 projected as accepted, 21 had unknown ecosystems and one was Git-only. The review included 26 Go claims. Three Go intervals still cannot be represented losslessly in production v1 or v2.
+- The registry review counted 1,018 intervals, 854 open tails, 497 empty intervals, 373 unpublished exact versions, 48 exact versions not found, 21 whole-package absences and 1,645 versions. These are different measures, not additional input records.
+- The isolated interval controls covered pseudo-versions, module case, bounds and mismatched receipts. They establish neither a supported OpenSSF build nor client adoption. Deployment would require a reviewed format, reader floor, cold update and rollback rehearsal.
+
+**DB-03/04 · 2026-12-20 UTC · partial.** In the fresh frozen test transaction, the accepted baseline, separate Datadog and ecosyste.ms candidates and their exact recombination passed. The joint test database contained **242,574 packages**. Accepted records rose from 50,145 to 52,208 for Datadog and 137 to 157 for ecosyste.ms. The latter's rejects rose from six to ten: unsupported ecosystems four to eight, pseudo-packages unchanged at two. Review-only pins SHA-256 `53b3e0eb92d57e339ebe6db766a7ac98880fa9fd81d0ce3f021463c4aff3657a`; matching NOTICE SHA-256 prefix `1c9eb03a7d2c`. Do not combine this pair with an earlier attempt.
+
+The earlier supported OpenSSF attempt failed at snapshot collection. The isolated offline review does not supply a supported build. The repository LICENSE is Apache-2.0; its README and contribution guidance do not independently establish the dataset-specific CC-BY-4.0 attribution in NOTICE. Require explicit dataset attribution and redistribution authority; do not infer either from the data format. **No technical or legal approval.** Accepted pins and notices remain unchanged.
+
+The five missing proofs are not a download retry. The [trial producer](../.github/scripts/validate-threatdb-candidates.py) requires a complete v1 test database for the baseline, three independent source changes and their exact combination. The affected OpenSSF single and combined inputs cannot meet that contract. A registry snapshot or an interval-only test file is not a v1 trial. Keep the two independently viable source changes separate from any new reader proposal.
+
+**DB-05 · local freshness controls before freeze.** The selections passed: 48 publication, 21 operations, 25 health, 38 source-identity and 21 candidate-validation fixtures. They are not a production publication, an independent five-trial bundle or a substitute for fresh and hosted checks.
+
+**Two transactions, two reports.** The candidate [watcher](../.github/workflows/threatdb-source-pins.yml) is manual and read-only for repository contents. It retains review artifacts, not production database bytes. The [publisher](../.github/workflows/threatdb.yml) fetches again. Never accept the test build as proof of what clients received.
+
+| Input | Proposal validation | Production publication |
+|---|---|---|
+| Git pins, source configuration, compiler and attribution | Record exact revisions, compiler source, lockfile, relevant configuration and attribution digests. | Require identical reviewed inputs or repeat validation. Recheck the effective set immediately before publication. |
+| Registry metadata and rolling feeds | Capture bounded snapshots, retrieval times, provenance, digests and counts for this build. | Fetch and record a new snapshot. Revalidate shape, freshness, limits, attribution, parser coverage and losses against the signed baseline. A changed rolling input is not an immutable-pin mismatch. |
+| Database and generation | Test-key-only build, compatible readers, expected claims and negative controls. | Allocate a fresh monotonic sequence. Validate the actual generation, signature, format, size, digests and reader compatibility. Verify downloaded public bytes and discovery pointers with a cold client. |
+
+If any production prerequisite fails, withhold the new pointer and keep the prior verified generation available. If interruption occurs after a pointer changes, reconcile both discovery surfaces using the rollout runbook before retrying. Record partial failures even when a separately qualified subset can advance. A successful v1 refresh is not authority to enable v2.
+
+For #292, distinguish five Feodo IPs from all network indicators. Evaluate NetAPI only after recovery: confirm redistribution/attribution, confidence, expiry, overlap and false positives. Keep observed attack infrastructure separate from confirmed C2. No new blocking source without qualification.
+
+## 5. Security operations and repository controls
+
+- **SEC-01:** follow [SECURITY.md](../SECURITY.md) for acknowledgement and assessment against supported artifacts. Reconcile previous fixes, duplicates and version scope before implementing an independent correction. Keep confidential evidence outside public CI and this register.
+- **SEC-02:** the [current read-back](#current-checkpoint) supersedes the earlier disabled-settings snapshot. Check alert access, response ownership and noise. Require actual Rust and Actions CodeQL analyses with private bindings from each upload to its run and attempt. A Tirith SARIF upload or matching SHA, workflow path and time window is insufficient. Test overlapping attempts; hold ambiguous attribution.
+- **SEC-03:** [publication](../.github/workflows/threatdb.yml) can replace fallback discovery before directly pushing a pointer commit to `main`. An unchecked commit can be rejected after that write; ordinary PRs also reject pointer edits. **Hold branch enforcement** until an isolated rehearsal proves an independently checked route for each exact manifest, v2 index or retirement commit. A missing check or moved head must stop before a fallback write. Exercise concurrent movement, partial failure, rollback and cold reads of both discovery surfaces. Never exempt the bot.
+- **SEC-04:** keep proposal generation separate from publication. Unlike the reviewed upstream watcher, the candidate workflow has no branch push or PR refresh, even on manual dispatch. Require local fixtures or a read-only job with no write job, write token, signing credentials or PR action. Test that a valid candidate produces only an artifact and a stale candidate produces no proposal. Qualify this separation before scheduling; publication requires separate owner authorization.
+
+**Release authority remains unconfirmed.** Independently verify effective `v*` creation, update and deletion restrictions, permitted tag maintainers and the tag-only release environment. Require available independent reviewers, no administrator bypass and literal `prevent_self_review: true`; reject false, missing or redacted values even with an identical reviewer list. A rule name or a list of reviewers is not proof of enforcement. No additional settings changes are authorized.
+
+## 6. Dependency and toolchain track
+
+The [deny policy](../deny.toml) and [audit configuration](../.cargo/audit.toml) contain 14 matching exceptions at the baseline, not 14 equivalent product defects. Rust 1.89 is a candidate floor, not a commitment. Start the reachable [Hickory advisory](https://rustsec.org/advisories/RUSTSEC-2026-0491.html) investigation now, not after cosmetic work.
+
+| ID | Separate change | Required evidence |
+|---|---|---|
+| DEP-01 | Record the matrix below before raising the floor. Qualify proposed dependency changes in isolation, not by changing all toolchains at once. | Publish compatibility delta and failure ownership. No blanket pin removal. |
+| DEP-02 | Move resolver to a reviewed patched line (0.26.2 was the observed fix floor). | System DNS configuration, response bounds, timeouts, offline behavior and address classification remain correct. |
+| DEP-03 | Upgrade PDF parser (0.42.0 observed fix floor). | Keep nesting, compressed-object, byte and extraction budgets; compare benign, malformed and partial documents. |
+| DEP-04 | Qualify archive library migration separately (9.0.0 observed fix floor). | Keep member, size, ownership, path and link constraints; no new extraction to disk. |
+| DEP-05 | Qualify `time`, SQLite bindings and server compatibility separately. | Validate supported date/serialization behavior and server storage upgrade/rollback. |
+| DEP-06 | Replace deprecated YAML only after differential evaluation. | Compare parse and refusal, selected authority, effective policy, action, approval, acknowledgement and diagnostics. Include duplicate keys, aliases, tags, scalar types, limits, invalid input, unknown fields, setup/workflow documents and scope precedence. Require explicit migration for intentional differences. |
+| DEP-07 | Recheck transitive debt including `pin-utils`; synchronize exception removal. | Verify patched resolved versions in both relevant graphs. Keep reason and review date for residual exceptions. |
+
+| Toolchain lane at the reviewed base | Independent qualification |
+|---|---|
+| Rust 1.83 current minimum and 1.89 candidate | Compare the unchanged locked workspace first, then the proposed graph. A candidate-only dependency failure on 1.83 is a compatibility delta, not permission to change the floor. Check server crates and target features. |
+| Stable development | Keep formatting, Clippy and supported native test matrices separate from minimum-version claims. Android cross-compilation is not device qualification. |
+| Release Rust 1.97.0 | Validate the [release targets](../.github/workflows/release.yml), assemblies, installed behavior, GNU compatibility, native ARM and package contents with the pinned release toolchain. |
+| Fuzz `nightly-2026-06-01` | Use the separate [fuzz workflow](../.github/workflows/fuzz.yml) and `fuzz/Cargo.lock`. Reject unintended lock drift. A minimum-version decision does not retarget this compiler. |
+
+In disposable directories, also perform fresh resolution without the workspace lock for a minimal downstream consumer of the published library and of the proposed packaged library. Use an isolated local registry for unpublished versions; do not mistake an in-tree path override for registry resolution. Record resolved versions, target/feature combinations and minimum compiler failures. Keep repository locks intact. Validate the CLI against its matching core; public publication remains core first, then CLI after registry availability.
+
+**Current hold.** A successful locked build does not resolve the earlier edition-2024 failures of both fresh 1.83 library consumers. CI-08 requires default and all-target/all-feature workspace checks, [fresh library and CLI consumers](release-checklist.md#package-and-cli-evidence) for **each** published and packaged pair, and lock integrity on **both** 1.83 and 1.89. Check all three CLI binaries against the intended compiled core. Requalify the exact graph, including both advisory policies. Hold on a failure or expired exception. For the isolated date migration, retain the previous reader's leap-second and late-year-9999 cases; require a reviewed recovery path rather than silently coercing or discarding stored values. Policy migration and reader rollback remain separate decisions.
+
+**Why a single pin is insufficient.** In the [fourth attempt](#fourth-hosted-attempt), Cargo 1.83 and 1.89 selected byte-identical fresh CLI lockfiles within each published and packaged pair. The successful 1.89 compiler streams identified the same **25 packages with edition-2024 targets** in both builds, including the CLI generator, URL processing, HTTP, document and time dependencies. This counts compiled packages, not advisories. An unused workspace bound does not constrain downstream consumers. Changing the unpublished pair also cannot repair the already published pair.
+
+### Reader comparisons before freeze
+
+**2026-12-20 UTC · INV-20.** The [policy reader probe](../tools/qualification/policy_reader_probe.rs)
+used one [corpus](../tests/fixtures/c00/policy-migration.toml) with three
+readers built from v0.5.0 source, the corrected Rust 1.83 line and the isolated
+Rust 1.89 proposal. Five classes in each of the legacy and nested forms
+gave **10 primary cases**, plus **six diagnostic controls**. No difference
+was observed between the supported and proposed readers in this selection.
+
+Four outcomes deliberately differ from v0.5.0:
+
+- The blank legacy v1 name and blank nested v2 `name` used to load. Both
+  now reject the policy. A required policy fails closed even for a clean
+  command; see [how to correct the file](compatibility.md#unreleased-compatibility-changes).
+- In both v1 overlaps (legacy first and nested first), a nested npm-only
+  entry used to suppress the same unscoped name. Both readers now keep
+  the unscoped declaration, preserving PyPI as well as npm coverage.
+  This is a dependency-confusion risk check, not installation permission.
+
+The separate [stored-record exchange](../tools/qualification/historical_reader_probe.rs)
+used **three writers, six directed cross-reads and two original-reader
+recoveries**. The Jiff proposal treated `2016-12-31T23:59:60Z` and
+`9999-12-31T23:59:59Z` as invalid grant expiries and refused the affected
+reports. Each recovery required the **originating reader** (published or
+supported) to reopen its own unchanged records. The exchange
+used isolated copies, not live homes or shell receipts. It does not qualify
+a [live downgrade](compatibility.md#persisted-state-and-rollback).
+
+**2026-12-21 UTC · external Rust 1.89 grant-reader trial.** An isolated proposal retained second `60` and the final civil day of 9999. The three-graph macOS ARM64 exchange passed with 15 disposable records per writer, all six directed reads and two original-reader recoveries. The independent verifier rejected older transcripts without a writer index digest and consistent substitution of a different index. This trial neither changes the supported graph nor establishes production migration, rollback or compatibility for other timestamps. Keep the earlier refusals above with their original reader.
+
+The Rust 1.83 and 1.89 archive comparisons included the [static Rust baseline
+consumer](../tools/qualification/consumer_supported.rs). Keep the [proposed
+API consumer](../tools/qualification/consumer_proposed.rs) separate. Neither
+replaces fresh resolution of both the library and CLI or independent
+[compiled graph checks](../.github/scripts/dependency-consumer.rs).
+
+## 7. Issue register
+
+Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/issues). No issue is closed by this document.
+
+| Issue | Disposition and acceptance test |
+|---|---|
+| #285 | PERF-01–08. Require comparable default audit-enabled delivery and refusal results. Never substitute engine-only timings or degraded modes. |
+| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. |
+| #292 | DB-01–05 before feed expansion. Distinguish source age, observed lag, unknown comparison, failed adoption and publication age. Require a separate IP-source decision. |
+| #293 | The reported wheel result was on 0.4.1. Verify artifact and member identity and inspect statically without loading it. Pair OID identifiers and `self.node` with real contextual paths; distinguish loader capability from spawn plus separate argv, native payload evidence, known-malicious or ownership evidence, and partial coverage. Assert wording, confidence and caller action. Separately test delimiter-only constants vs synthetic key material. No package exception. |
+| #296 | Follow the [native checks](#immediate-evidence-crosswalk) for same-slot replacement, upgrade and rollback. Test repeated setup, manual and quoted activation, relocation, cleanup and undo against existing profiles. Require exactly one trusted activation or explicit refusal. No implicit trust on rollback or untrusted PATH fallback. |
+| #294 | Real Windows PSReadLine: wrapped and multiline input, wide and combining characters, cursor, selection, paste, narrow output, block, cancel and redraw. Assert buffer contents and cursor position as well as terminal output. |
+| #295 | Retain the failing reference. Run `output::tests::issue_295_*`, all four `remediation_layout` cases on Unix, `c00_contracts`, `c00_cli_compatibility` and the separate eight contract-1 state/rollback cases. For the inert offline argv probe require exit 1, exactly one trusted `Safer:`/`Fix:` pair and unchanged JSON 3/4. Cover redirection, 16/40-column color on/off, UTF-8, embedded controls, forged separators, clipped probes, local pipes and cross-line redaction. Keep PSReadLine redraw separate. |
+| #288 | Keep the [Codex guide](../mcp/clients/codex.md) aligned with [installed-host results](#installed-host-observations). Interactive shell, host-native tool and routed MCP calls are independent. Test actual host denial with profile-free Bash, missing hook, malformed input, timeout, managed configuration and cross-user executable refusal. [Codex hooks](https://developers.openai.com/codex/hooks) can fail open on host errors. Neither a wire warning nor a refused harmless control proves the intended behavior. |
+| #289 | Compare the 0.4.2 report to current behavior. A 697 ms standalone HTTP success is not evidence the 500 ms inline package budget suffices. Measure per-provider requests and deadlines for single, repeated and mixed packages, slow first provider, hits/misses and offline mode. Preserve truncation, alternate readings, privacy, fair scheduling and explicit incomplete outcomes. Do not extend the ordinary command timeout. |
+| #255 | Retain both real curl destinations: `curl -sv 134744072` means `8.8.8.8`; `curl -sv example.com 8080` has a second host `0.0.31.144`, not a port. Preserve spelling, independent policy findings and [curl semantics](https://curl.se/docs/url-syntax.html). Separately fix real option values such as `git clone --depth 1` and `wget -t 3`. Cover attached/equal forms, `--`, unknown options, later URLs, multiple commands and URL-valued options. |
+| #261 | Build portability shipped. Keep Android device/runtime and release asset qualification distinct from cross-compilation. |
+| #266 | Fix shipped; request KDE kio-fuse confirmation. Keep genuine policy errors fail-closed. |
+| #272 | Plugin and [catalog update](https://github.com/NousResearch/hermes-agent/pull/148337) shipped. The [isolated installed-host checks](#installed-host-observations) exclude the legacy gate. Keep the upstream loader fixture incompatibility and duplicate-enforcement risk separate from plugin behavior. |
+| #280 | Defer Packslip metadata until artifact naming, verification and rollback contracts are stable. |
+
+**Adapter acceptance matrix for #288 and INV-03/04.** Cross the [stable check contract](compatibility.md) with each supported host's [decision protocol](../mcp/clients/mcp-only-agents.md). Exercise schemas 3 and 4, actual refusal and a harmless allowed control. Capture host/version, response category and side-effect count, not command text.
+
+| `check` result | Expected handling by an executing adapter |
+|---|---|
+| Exit 0 or 2, valid JSON, `requires_approval: true` | Deny without a qualified approval channel, regardless of ordinary warning preferences. |
+| Exit 0, valid JSON, `requires_approval: false` | No Tirith refusal. The host's own policy still applies. |
+| Exit 2, valid warning, `requires_approval: false` | Apply the configured warn action. An unsupported confirmation request must not become permission. |
+| Exit 1, 3 or 4 | Deny block, mandatory acknowledgement or deferred block, even when the JSON is lost. |
+| Exit 0 or 2 with missing/malformed JSON or invalid approval field; checker timeout or launch failure | Checker error, not an ordinary warning. Test the documented default and explicit error policy separately. Exit 2 with empty stdout can be a usage error. Never apply error fallback to an established refusal. |
+
+## 8. Independent ownership
+
+Start from current upstream and independently stated requirements. Do not merge, cherry-pick, translate or strip attribution from any open proposal. Use original designs and fixtures; acknowledge reporters. Preserve existing notices and copyright history. Review commercial licensing rights separately from technical acceptance.
+
+| Proposal references | Owner action, not a merge instruction |
+|---|---|
+| #251, #252, #254, #256, #258 | Compare historical drafts with shipped behavior; retain distinct residual cases only. |
+| #262, #276, #279 | Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. |
+| #282 | Follow #281 authority requirements, not registration replacement. |
+| #298, #299, #300, #301 | Use the Windows lifecycle and output requirements in section 7. Defer cosmetic redesign. |
+| #302 | Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
+| #253, #259 | Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
+
+Keep reporting channels open. Before restricting public PR creation to collaborators, confirm owner intent and test desired bot behavior. A nonpublishing qualification run grants no authority to change branches, proposals or permissions. SEC-04 applies even to a watcher test: never refresh #253 or reuse its branch. Any future authorized publication must use a fresh owner-controlled destination and stop on an existing proposal or branch collision.
+
+## 9. CI and release evidence
+
+The [later failed CI run](https://github.com/sheeki03/tirith/actions/runs/43092361641) had successful workspace steps followed by retention problems. The [preceding run](https://github.com/sheeki03/tirith/actions/runs/43062763023) also reported native macOS PowerShell failure. Neither supports a release-ready conclusion.
+
+| ID | Change and gate |
+|---|---|
+| CI-01 · active | Separate independent producers from retention. Failed upload must not skip later qualifications. Never run consumers on missing producer output. Preserve the first error. |
+| CI-02 · active | Retain partial reports on failure, bind required evidence to source, platform, run and attempt. Distinguish failed producer, invalid report, missing report, unavailable service, cancelled job and failed upload. Missing mandatory evidence still fails the gate. Test the failure combinations. |
+| CI-03 | Qualify PowerShell profile and hook on macOS with an interactive PTY. Investigate the failing case rather than treating all failures as infrastructure. |
+| CI-04 | Add Windows Console/ConPTY coverage. The existing Windows `--noninteractive-only` run does not exercise PSReadLine. Keep noninteractive coverage too. |
+| CI-05 | Require scheduled and manual read-only dependency checks on workspace and fuzz locks using pinned tooling. On `main` pushes and PRs run the actual offline policy parity and review-expiry probe, not only its fixtures. Expired exceptions must fail. Establish actual code scanning separately. |
+| CI-06 | Independent PTY workflow. Enforce valid cohorts and controls immediately, calibrated comparison thresholds for performance claims and the existing engine/allocation ceilings separately. Compare the signed published v0.5.0 executable (`474eb36e`) with the exact candidate for shipping. A [shell latency](../.github/workflows/shell-latency.yml) comparison against a rebuild of development commit `3a1a806ce4f20f824f6dccdb0898b8f8345ad39c` is diagnostic only. Both baselines report 0.5.0; record binary digests and each image’s own hooks. |
+| CI-07 | Qualify SEC-03/04 before changing branch rules. Require checks that actually run on each relevant event. Review credential boundaries in [artifact flows](ci-artifact-flow.md). |
+| CI-08 | Require an independently accepted floor on prior `main` before qualification. Branches are nonperformance only. Performance requires protected `main` and both dedicated runners. Keep protected-tag checks separate. No release on bootstrap. |
+| CI-09 | Run the independently specified affected INV cases and callers without Kani. Compare expected vs executed IDs, counts, platforms, witnesses, mutations and artifact identities. Run the complete register for programme qualification. |
+
+**Qualification result vocabulary:** `passed`, `failed`, `skipped`, `unsupported`, `incomplete`, `missing_evidence`, `inconclusive`. Only `passed` satisfies a required row. Reject stale or mismatched artifacts, a required skip, a missing witness, a cancelled producer or a required upload failure. Preserve the first error; run independent producers even after an upload failure. Never run dependent consumers on absent outputs. Report intentional exclusions against the preselected scope, not as passes. Keep diagnostic output scrubbed, access-controlled and retained long enough for review.
+
+**Branch observations.** The [native platform workflow](../.github/workflows/native-platform-qualification.yml) is distinct from manual candidate qualification. For an authorized `qualification/rust-*` push, compare the event, checked-out source and workflow SHA. Require the [native tests](../crates/tirith/tests/platform_qualification.rs) `portable_platform_boundaries` and `native_powershell_profiles` on Linux, macOS and Windows, plus `signed_scoop_transition` and `windows_console_and_redirected` on Windows. Require exactly one non-skipped pass per selected invocation. Check the retained `native.json` for the correct platform, source, harness, binary, run and attempt before crediting any observation. Hosted Windows is not a standard-account Scoop installation. The separate Android ARM64 API 24 job is link-only. No hosted result is claimed here.
+
+**Candidate versus tag.** The [release workflow](../.github/workflows/release.yml) calls [candidate gates](../.github/workflows/candidate-gates.yml) and a separate candidate fuzz job on manual dispatch. The tag gate remains independent. Local dispatch fixtures do not qualify a release. Require the same applicable contracts and [fuzz targets](../.github/workflows/fuzz.yml) against the exact candidate, along with native shell/agent tests, native ARM, both dependency graphs, packaging, installed runtime checks and applicable performance gates. Record source, workflow, lockfile, binary and package digests. No publishing credentials, production signing, registry writes or release environment in this path. No result from an unrelated scheduled job qualifies.
+
+**CI-08 admission.** Local technical review is not the [independently accepted v4 floor](#verification-levels-and-independent-inventory) on prior `main`. Only after that floor exists and the run is separately authorized may a branch be used for **nonperformance, nonpublishing** qualification. For the scoped #295 correction select `performance_required=false`; this removes no console, contract, dependency or fuzz requirement. **Performance qualification is restricted to protected `main` with both dedicated runners.** A bootstrap or rehearsal cannot qualify a release.
+
+Require all three native caller selections, Windows ConPTY/PSReadLine and redirected controls, macOS PTY and profile controls, and [fresh library and CLI consumers for both pairs](#6-dependency-and-toolchain-track). Inspect every nested workflow for inherited secrets and write permissions; negative fixtures must reject either. Bind producers, verification, retained bytes and distinct upload receipts to **one immutable SHA, run and attempt**. Reject missing or mixed attempts and independently review the retained evidence. Neither a `main` push nor a branch rehearsal qualifies a different final SHA.
+
+At release, separately authorize the protected tag at the exact default-branch head, rerun tag-only enforcement and fuzz checks, and retain the release environment, signing, attestation and publication gates. Verify the downloaded public bytes and registry availability per the [release checklist](release-checklist.md). A partial publication is a hold for manual reconciliation, not permission to replace immutable artifacts.
+
+## 10. Execution order and working procedure
+
+IDs are stable, not a serial schedule. `Needs` lists prerequisite item outputs; `—` means independent after baseline selection. A lane can prepare fixtures in parallel with a prerequisite, but cannot accept its result before that prerequisite passes. Items 26–27 deliver the **inventory and checking mechanism** first, not completed verification of every future feature. Apply them incrementally per affected row. The scope and release rules below apply even when no numerical dependency is shown.
+
+All rows use the [reviewed base](#select-the-comparison-subjects) unless an attempt identifies a different subject. Owners are the [qualification workstreams](#qualification-responsibilities); **M** is the maintainer. A locator identifies where to exercise a requirement, not a passing gate or an artifact receipt. Keep [attempt history](#execution-record) separate from [staged observations](#pre-freeze-observations). Holds preserve existing protections; never roll back by accepting missing evidence.
+
+| ID | Needs | State · owner | Current scope and required outcome | Test or evidence locator | Rollback or hold |
+|---|---|---|---|---|---|
+| 01 | — | active · D | CI-01/02. Local fixtures do not establish hosted retention. Vary producer, report validity/absence and upload independently. Preserve first failure and run independent jobs. | [Workflow hygiene](../.github/scripts/test-workflow-hygiene.py), [retention](../.github/scripts/test-qualification-index.py) | Reject incomplete runs; revert retention changes as a unit. |
+| 02 | 01 | active · D | CI-03/04. The [fifth attempt](#fifth-hosted-attempt) passed the Windows and macOS editor controls. Repeat the independent native report check without relaxing its path or identity requirements. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
+| 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
+| 04 | — | blocked · E | DB-01/02. All registry keys retained on isolated 1.89. Three Go intervals remain unrepresentable in production. Require the missing independent trial proofs and a reader plan. | [Compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) `go_` fixtures, [DB-02 status](#4-threatdb-recovery) | Keep reviewed OpenSSF pin; allow independent source trials. |
+| 05 | — | active · E | DB-03, SEC-04. Two separate sources and exact recombination passed locally. Refetch and recompile before adoption. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
+| 06 | 04, 05 | blocked · E | DB-04. Review attribution authority, new rejections, compiler changes and the complete trial bundle before adoption. | [Candidate validation](../.github/scripts/validate-threatdb-candidates.py), [source holds](#4-threatdb-recovery) | Preserve accepted pins and `NOTICE`. No automatic adoption. |
+| 07 | — | active · M | SEC-01. Apply coordinated disclosure and route urgent corrections immediately to their scoped gate. | [Reporting policy](../SECURITY.md) | Withhold affected release pending disposition. |
+| 08 | 02, 27 | active · D | #296. [Private Windows image binding, junction retarget and cleanup](#third-hosted-attempt) passed against the signed previous executable. Still require installed Scoop and a later version. | [powershell_activation](../crates/tirith/tests/powershell_activation.rs), `profile_lifecycle` | Undo only managed changes; preserve existing profiles. |
+| 09 | — | active · M | #288. Separate shell, host and routed coverage. Limit Codex guidance to aligned sessions; warnings observed on the wire only. | [Coverage limits](enforcement-coverage.md), [host results](#installed-host-observations) | Withdraw unsupported claims. |
+| 10 | 07; 18 for #295 | blocked · M | Scope emergencies independently. The five-file #295 patch has 31 local passes, not CI-08 admission. Resolve affected dispositions and scoped gates. | [Candidate dispatch](../.github/scripts/test-candidate-gates.py), [patch boundary](#1-release-strategy) | Exclude breaking changes; no tag until scoped gates pass. |
+| 11 | 03, 27 | active · A | PERF-02 then PERF-03 separately. Paired allocation counts fell or tied; require protected timing improvement with unchanged decisions, obligations, diagnostics and audit. | `golden_fixtures`, `c19_cross_cutting`, `shell_false_positive_regressions`, [paired measurements](#signed-050-comparison) | Restore eager evaluation; isolate presentation changes. |
+| 12 | 03, 27 | active · A | PERF-04. Image counts differ by shell and fish version. Recheck exact framing, delivery and failure handling in each mode. | [Stage profiler](../scripts/profile-protected-shell.py), `shell_helper_portability`, `shell_conformance` | Keep capture and helper boundaries on failure. |
+| 13 | 03, 27 | active · B | PERF-05/06. Pressure and recovery passed locally. Verify exact accounting and fresh policy separately and together. PERF-07: retain writes. PERF-08: reject the service. | `receipt_registry_microprofile`, `policy_integration`, `immutable_worker_cost`, [pressure controls](#signed-050-comparison) | Retain exact accounting, durable writes and fresh checks. |
+| 14 | 27 | active · B | #281, INV-05/06/14/19. Require fresh sessions or authenticated recovery. Repeat the verified sibling race and write-failure controls on the frozen source. | `two_processes_consume_one_armed_receipt_exactly_once`, `local_audit_write_matrix_preserves_online_and_offline_preflight_decisions`, [native cases](#pre-freeze-observations) | Refuse uncertain recovery; require a fresh shell. |
+| 15 | 27 | active · M | #293, INV-13/15. Repeat the static wheel result with native facts, coverage gaps, caller action and positive controls. Do not execute artifacts. | [native_context](../crates/tirith/tests/native_context.rs), [earlier observations](#earlier-control-results) | Isolate classifier change; no package exception. |
+| 16 | 27 | active · M | Separate credential detector: distinguish delimiters from complete synthetic key material through callers. | [key_material](../crates/tirith/tests/key_material.rs), [earlier observations](#earlier-control-results) | Revert detector change alone; retain material controls. |
+| 17 | 03, 27 | active · A | #289, INV-07/09/12/16/18. Both isolated graphs passed 42 cases. Preserve request reductions, bounded cancellation and explicit coverage gaps. | `provider_request_diagnostics`, [offline effects](../scripts/certify-offline-effects.py), [network observations](#pre-freeze-observations) | Remove reuse independently; do not widen deadlines. |
+| 18 | 27; 02 for #294 | active · D | #294: compare native editing against an independent control. #295 separately: preserve trusted layout, sanitized output and JSON on Rust 1.83. | [Console](../scripts/certify-powershell-console.py), [remediation_layout](../crates/tirith/tests/remediation_layout.rs), [patch controls](#pre-freeze-observations) | Isolate redraw from rendering; never relax cursor checks. |
+| 19 | 27 | active · M | #255. Distinguish positionals, option values and later destinations. Qualify #302 literal clears separately from dynamic search lists. | [command_operand_contract](../crates/tirith/tests/command_operand_contract.rs), `curl_destination_extraction` | Revert each classification independently. |
+| 20 | 09, 27 | active · D | #288. Retain Codex override failure, controlled-provider Claude limits and isolated Hermes results. Require each installed route, host error, trust and single-enforcement control. | [Codex](../scripts/certify-codex-host.py), [gateway](../scripts/codex-upgrade-smoke.sh), [installed hosts](#installed-host-observations) | Exclude unqualified hosts; keep adapter claims separate. |
+| 21 | 03, 27 | blocked · M | Objectives missed despite natural startup teardown passing. Require protected `main`, both dedicated runners, full cohorts, complete macOS resources, CI-06/08/09 and all performance-class checks. | [Signed comparison](#signed-050-comparison), [protected workflow](../.github/workflows/shell-latency.yml), `check-bench-budgets.sh` | No speed claim or performance release from scaled trials. |
+| 22 | — | active · F | DEP-01. Separate locked and native 1.83 results from fresh published and packaged consumers and the opt-in 1.89 trial. | [Dependency matrix](../.github/workflows/dependency-health.yml), [consumer hold](#6-dependency-and-toolchain-track) | Retain published 1.83.0 floor and accepted locks. |
+| 23 | 22, 27 | active · F | DEP-02. Prioritize resolver migration; require system DNS, bounded failure, privacy, offline and address controls. A process ceiling is not a provider deadline. | [DNS](../crates/tirith-core/src/network/dns.rs), `offline_effect_contract` | Isolate resolver trial; retain long-wait regression. |
+| 24 | 22, 27 | active · F | DEP-03/04/05. Separate PDF, archive, time and server storage trials passed locally. Require integrated checks on the exact subject. | [Archive](../crates/tirith-core/src/artifact/archive.rs), parser and server storage tests | Hold unapproved compiler change; preserve storage rollback. |
+| 25 | 22, 27 | active · F | DEP-06/07, INV-02/03/20. Review the [four policy differences and originating-reader recoveries](#reader-comparisons-before-freeze). Keep the zero-exception proposal separate from the 1.83 graph. | [policy_migration_contract](../crates/tirith-core/tests/policy_migration_contract.rs), `test-dependency-health.py` | Hold incompatible APIs and date ranges for minor-line review. |
+| 26 | — | active · C | INV-01–21, RUST-01–04. Independent local review covered all 26 pending rows. Keep v4 unchanged and obtain independent acceptance on prior `main`. | [Inventory](../tests/fixtures/security/security-contracts.toml), `security_decisions`, [scope](#verification-levels-and-independent-inventory) | Reject unreviewed scope changes; bootstrap stays incomplete. |
+| 27 | 26 | active · C | RUST-05–09, CI-09. Local bounded replay does not close a row. Qualify the checker, matrices, witnesses, mutations and replay on the exact subject. | [Checker](../.github/scripts/test-security-contracts.py), [mutations](../scripts/test-contract-mutations.py), [interpretation limits](#immediate-evidence-crosswalk) | Reject missing or failing callers; require independent approval. |
+| 28 | 05 | active · E | DB-05. Local freshness fixtures passed. Require alerts on lag, failures and absent observations. Publication needs 06, applicable 27, authorized writes and a cold client. | [Source health](../.github/scripts/test-threatdb-source-health.py), [publication](../.github/scripts/test-threatdb-publication-transaction.py), [DB-05](#4-threatdb-recovery) | Keep verified generation and v1; reconcile partial pointer changes. |
+| 29 | 01, 05, 27 | blocked · D | SEC-02–04, CI-05/07. Four settings confirmed. Hold enforcement for checked publication and rollback; confirm tag and review authority separately. | [Release controls](../.github/scripts/check-release-controls.py), `test-dependency-health.py`, [read-back](#current-checkpoint) | No additional settings change or automation bypass. |
+| 30 | — | active · M | Map historical evidence now. Prepare the independent review handoff only on the frozen subject under section 11. | [Evidence index](../scripts/security-evidence-index.py), [ledger validator](security/remediation/validate_ledger.py) | Preserve history; withhold closure and handoff. |
+| 31 | 22, 27 | blocked · M | Keep the 1.83 floor. The 1.89 proposal needs approval for public types and recovery of unsupported historical dates. Contract 2 also bars live downgrade to the published contract-1 reader. Require CI-08/09 and a tested recovery path. | [Candidate gates](../.github/workflows/candidate-gates.yml), [reader rules](compatibility.md#persisted-state-and-rollback), `test-release-compatibility.py` | No floor, API or format cutover by default. |
+
+**Integration rules**
+
+1. Pick a single falsifiable change. Declare the affected INV IDs, V-tags, platforms, cases, exclusions and expected failure before editing production code. Land check-only prerequisites independently. For a correction, retain the failing reference; for an optimization, retain a passing comparable reference.
+2. Serialize changes to the same runtime boundary. Compare each optimization to its immediate accepted parent and the final combination to the original baseline. Review both the isolated delta and integrated candidate. Refresh evidence when its source, harness, configuration, artifact or platform changes.
+3. Require all applicable checks and callers to pass. During initial checker construction or an urgent fix before its deployment, the maintainer must independently enumerate and verify the same affected cases and retain exact-candidate evidence; do not waive or override any existing required check. The checker cannot certify its own bootstrap.
+4. Before freeze, update the checkpoint and each active item with ID, state, base, owner, affected files/surfaces, expectation, test locator, outcome, evidence reference, residual risk and rollback. Append failures as distinct attempts. No unrelated version bump or unapproved external action.
+
+### First checks by lane
+
+Run from the root of the selected checkout. These baseline entry points do not qualify the driver, verifier or candidate dispatch. Use the row-specific checks above as well. Do not run performance measurements alongside compilation on the same machine.
+
+| Lane | Focused first checks | Acceptance |
+|---|---|---|
+| A | `cargo build --locked --release -p tirith --bin tirith` in the baseline checkout; `cargo test --locked -p tirith --test shell_conformance --no-run` in the driver checkout | Pair binary and hooks as in section 2. Verify required shells, actual delivery and audit effects before collecting samples. Building the harness is not a measurement. |
+| B | `cargo test --locked -p tirith-core --lib bounded_receipt_transition_cover` and `cargo test --locked -p tirith --test shell_registration_recovery` | Separate model counts from native actions. Require a valid single consume as well as refused replay; then exercise interrupted storage and live sessions. |
+| C | `cargo test --locked -p tirith-core --test c00_contracts --test policy_integration` and `cargo test --locked -p tirith --test c00_cli_compatibility` | Capture the unchanged contracts. Check matrix outcomes independently; a test count is not a matrix count. |
+| D | `actionlint` on all workflows, `python3 .github/scripts/check-doc-links.py`, `python3 .github/scripts/test-workflow-hygiene.py`, `python3 scripts/test-certify-shell-package.py` and `python3 scripts/test-certify-powershell-hook.py` | Exercise report failure combinations and run native jobs separately. Record toolchain availability and gaps for 22. |
+| E | `python3 .github/scripts/threatdb_source_pins.py validate .github/threatdb-source-pins.json`, `python3 .github/scripts/test_threatdb_source_pins.py` and `python3 .github/scripts/test-threatdb-operations.py` | Validate inert controls before any network-backed candidate work. These commands do not authorize the watcher or publisher. |
+| F | `cargo +1.83.0 check --locked --workspace` and `cargo +1.89.0 check --locked --workspace` on the unchanged reference, then the [dependency matrix](#6-dependency-and-toolchain-track) | Record fresh published and packaged failures separately from locked results. Never switch the minimum compiler to make a probe pass. |
+| M | Apply the [reporting policy](../SECURITY.md) against supported release artifacts and historical dispositions. | Record ownership, scope and deadlines through the designated channel. Keep sensitive inputs out of public evidence. |
+
+For performance or contract work touching the engine, include `cargo test --locked -p tirith-core --test golden_fixtures --test c19_cross_cutting --test shell_false_positive_regressions`. For delivery changes include the affected CLI, shell conformance, session identity and privacy tests. Before a release, use the complete [release checklist](release-checklist.md), not this short list.
+
+## 11. Independent security review handoff
+
+**Handoff held · 2026-12-21 UTC.** The [fifth hosted attempt](#fifth-hosted-attempt) identifies an immutable branch revision, not an approved release. Its private historical index has no independently accepted exact-head crosswalk. Neither technical review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
+
+### Public review index
+
+Use the linked evidence for each question. The observations are pre-freeze, not one qualified build.
+
+| Review area | Question to resolve before handoff |
+|---|---|
+| 1. [Supported versions](../SECURITY.md#supported-versions) and [comparison subjects](#select-the-comparison-subjects) | Can each target's executable, hooks and package digest be traced to one reviewed source, toolchain and workflow attempt, separately from signed v0.5.0? |
+| 2. [Trust boundaries](threat-model.md#trust-boundaries) and [policy](../crates/tirith-core/src/policy.rs) | Which caller selects authority when the untrusted checkout, local cache and refreshed team policy disagree? Repeat the 36 overlays with actual consumers. |
+| 3. [Enforcement limits](enforcement-coverage.md) and [network observations](#pre-freeze-observations) | Do isolated online controls still exercise transport, offline checks prohibit it and unanswered lookups remain incomplete on the selected binary? |
+| 4. [Open issues](#7-issue-register) and [native evidence](../crates/tirith-core/src/artifact/native.rs) | Do `native_context` and `key_material` retain refusal for independent evidence without treating a capability alone as execution? Static inspection cannot establish safe execution. |
+| 5. [Remediation ledger](security/remediation/README.md) and [DeepSec programme](security/deepsec-remediation/README.md) | Which root, fix revision, affected consumer, shipped version if any and exact-head revalidation support each mapping? Preserve 135 source records → 131 initial roots and separately 549 historical records → 483 reviewed obligations. These overlap and are not current vulnerability counts. |
+| 6. [Rust contracts](#3-rust-only-security-contracts) and [inventory](#verification-levels-and-independent-inventory) | Can an independent reviewer reconstruct each required outcome against an accepted prior-`main` floor? Local discussion and bounded findings leave all 26 rows pending. |
+| 7. [Hook registration](shell-hook-conformance.md#execution-evidence-contract) and [receipt state](../crates/tirith-core/src/execution_state/shell_receipt.rs) | Does one receipt authorize once across sibling processes and real faults before and after each write? Can reconciliation and ACK preserve evidence without recovering permission? |
+| 8. [ThreatDB sources](#4-threatdb-recovery) and [reader rollout](threatdb-v2-rollout.md) | Who can authorize attribution and generation changes? Require the missing trial proofs, supported compilation, current input checks and reader replay. Registry retention is not adoption. |
+| 9. [Installed hosts](#installed-host-observations) and [MCP gateway](../crates/tirith/src/cli/gateway.rs) | Does each route invoke one gate, deliver the control once and prevent the refused launch or forward? Test managed settings, warning display and working-directory mismatches separately. |
+| 10. [Dated exceptions](../deny.toml) and [compatibility](#reader-comparisons-before-freeze) | Which exceptions remain current on both locks? Can fresh consumers build, and can the originating reader recover each rejected date without changing the record? |
+| 11. [Platform matrix](release-checklist.md#platform-and-host-evidence) and [console controls](../scripts/certify-powershell-console.py) | Which results are native observations rather than fixtures, cross-builds or skips? Keep Windows ConPTY, redirected input, actual Scoop delivery, physical Android and affected KDE/KIO sessions separate. |
+| 12. [Interactive measurements](#signed-050-comparison) and [full comparisons](release-checklist.md#performance-scope) | Does the full comparison exceed calibrated noise with all resource counters, including macOS, and unchanged enforcement? Natural startup exits and allocation samples alone cannot answer this. |
+| 13. [Worker experiment](../crates/tirith-core/tests/immutable_worker_cost.rs) and [execution boundaries](#execution-boundaries-and-work-items) | Can restart, stale input or a lost reply change authority or audit durability? Retain direct calls and every durable transition; no resident worker. |
+| 14. [Release controls](../.github/scripts/check-release-controls.py) and [retained evidence](ci-artifact-flow.md#candidate-evidence-and-retention) | Do protection and retained bytes independently match one exact eligible attempt? Which decisions need restricted review, and what evidence would change the disposition? |
+
+**Contract crosswalk.** For each INV-01–21 use the [production and caller map](#required-first-implementations) and the inventory's exact test locators. Attach RUST-01–04 authority, assumptions, effects and bounds; RUST-05–06 expected versus executed counts and branch witnesses; RUST-07–09 regression replay, differential results and mutation outcomes. Record exclusions and exact-candidate results by [V-tag](#verification-levels-and-independent-inventory). Finite enumeration, sampled callers, native observations and optional symbolic checks are distinct. For example, INV-05's 9,330 traces through depth five are established by a separate counter in the retained transcript, not by the libtest total or by 9,330 filesystem runs.
+
+**Confidential routing.** Publish only stable IDs and sanitized decisions. Follow the [reporting policy](../SECURITY.md#reporting-a-vulnerability) for restricted review. Never infer an individual disposition from historical totals.
+
+### Freeze and evidence protocol
+
+1. **Before freeze:** finish this register and all subject files for the selected scope. A qualification branch does not authorize a version bump. For a separately approved release candidate, finish version, lockfile and release-note updates and coordinate an authorized publishing pause covering scheduled, manual and in-flight manifest/index writes. Record the reviewed base, candidate SHA, subject-tree hash, workflow revision and scope in an external evidence record. Do not try to put a commit's own SHA into that commit.
+2. **At freeze:** stop editing this plan. The [validator](security/remediation/validate_ledger.py) excludes only `main.md`, `docs/security/remediation/**` and `docs/security/closure-evidence.json` from the subject hash. Neither this plan nor generated ThreatDB pointers are excluded. Do not broaden the exclusions. Any other committed change requires a new candidate and renewed qualification.
+3. **After freeze:** append attempts through the authorized evidence mechanism; put confidential material in separate restricted storage. Even a permitted ledger-only successor is a new Git SHA. Check ancestry and subject identity for ledger validation, then separately require exact-head CI and release evidence for the actual tag target. If the default branch moves, stop and reassess before tagging.
+4. **Handoff:** disclose the scoped evidence, open issues, limitations and untested platforms. A structural check is not closure. The historical `--release-candidate` gate requires every root at least `ready_to_merge` with exact stack evidence; `--merged-main` requires every root `merged_verified` with exact merge evidence and the committed closure bundle. Both reject active blockers and unresolved upstream candidates. Report unmet gates as such, never downgrade them to obtain a pass.
+5. **After the release window:** restore the authorized feed schedule, observe a deliberate run and record public artifact verification separately. Resume progress edits only in the next development cycle. If anything was partially published, follow the single-use version and recovery rules in the release checklist.
+
+Classify each item as reported, confirmed, implemented but unverified, verified on the candidate, shipped, duplicate, accepted limitation, invalidated or blocked on qualification. Map these reporting labels to the existing ledger rather than changing its schema. An imported `confirmed_open` row is reported, not a current reproduction; even `merged_verified` cannot establish shipment. Keep private reproductions, raw reports and sensitive validation materials in the agreed confidential channel, never in public source, logs or this file.
