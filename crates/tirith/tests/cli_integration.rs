@@ -4566,7 +4566,7 @@ fn powershell_and_nushell_hook_load_records_drive_status_hook_freshness() {
                 "--nocapture",
                 "--test-threads=1",
             ]);
-        let run = cmd.output().expect("run the shell stand-in");
+        let run = run_freshly_written_binary(&mut cmd);
         let stdout = String::from_utf8_lossy(&run.stdout);
         assert!(
             run.status.success() && stdout.contains("1 passed"),
@@ -9481,10 +9481,10 @@ fn run_freshly_written_binary(command: &mut Command) -> std::process::Output {
                     20 * u64::from(attempt.min(5) + 1),
                 ));
             }
-            Err(error) => panic!("failed to run the staged tirith binary: {error}"),
+            Err(error) => panic!("failed to run the staged executable: {error}"),
         }
     }
-    panic!("the staged tirith binary stayed busy for the whole retry budget: {last}");
+    panic!("the staged executable stayed busy for the whole retry budget: {last}");
 }
 
 #[cfg(unix)]
