@@ -53,7 +53,7 @@ class ConsoleProof(unittest.TestCase):
         if windows:
             self.second = self.root / 'redirected/report.json'
             self.control = 'redirected'
-            self.record('interactive', dict(editor.observations(), schema_version=1, platform=self.host,
+            self.record('interactive', dict(editor.observations(conpty=True), schema_version=1, platform=self.host,
                         passed=True, status='passed', scope='windows-conpty-psreadline',
                         workflow_event_revision=fixture.SOURCE, clipboard='private-text-fixture',
                         binary_sha256=self.pins['cli_sha'], powershell_sha256=self.pins['powershell_sha256'],
@@ -160,6 +160,33 @@ class ConsoleProof(unittest.TestCase):
                         'missing source': lambda r: r.pop('workflow_event_revision'),
                         'unset source': lambda r: r.update(workflow_event_revision=None),
                     })
+
+    def test_replay_binds_raw_conpty_coordinates_to_both_witnesses(self):
+        self.prepare('Windows')
+
+        def combining(report):
+            return next(row for row in report['results'] if row['case'] == 'combining-input')
+
+        self.reject_changes('interactive', {
+            'different PSReadLine': lambda r: r['console']['reference']['console'].update(psreadline='2.3.6'),
+            'different host geometry': lambda r: r['console']['reference']['console'].update(height=39),
+            'missing native control': lambda r: combining(r)['reference'].pop('column'),
+            'missing VT control': lambda r: combining(r)['reference'].pop('screen'),
+            'missing cursor provenance': lambda r: combining(r)['screen'].pop('absolute_column'),
+            'unobserved control': lambda r: combining(r)['reference'].update(probe_skipped='no live editor'),
+            'native drift': lambda r: combining(r).update(column=11),
+            'VT drift': lambda r: combining(r)['screen'].update(column=12, absolute_column=12),
+        })
+
+        self.prepare('macOS')
+
+        def split_carets(report):
+            host = report['editor_console']
+            host['psreadline'] = host['reference']['console']['psreadline'] = '2.4.5'
+            row = next(row for row in report['results'] if row['case'] == 'editor-combining-input')
+            row['column'] = row['reference']['column'] = 12
+
+        self.reject_changes('interactive', {'ConPTY readings under PTY': split_carets})
 
     def test_windows_headers_and_positive_counts_do_not_qualify(self):
         self.prepare('Windows')

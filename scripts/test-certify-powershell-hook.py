@@ -57,6 +57,40 @@ class TerminalObservation(unittest.TestCase):
         self.assertEqual(screen.view(2)['lines'][-1], "Output '界e\u0301!")
         self.assertIsNone(screen.view(2)['absolute_column'])
 
+    def test_conpty_cursor_probe_cannot_reuse_a_pre_placement_frame(self):
+        for late in (b'\x1b[40;13H', b'\x1b[12G', b'\x1b[40;', b'\xcc', b'\x1b[?25l'):
+            with self.subTest(late=late):
+                screen = harness.Screen()
+                trace = bytearray(('\x1b[40;1H' + harness.PROMPT + harness.PREFIX).encode())
+                screen.update(trace)
+                row = {'case': 'combining-input', 'screen': screen.view(2)}
+                def drain_after_file(ready, event):
+                    self.assertFalse(ready())
+                    trace.extend(late + b'\x1b]0;TirithProbe-7\x07')
+                    self.assertTrue(ready())
+
+                terminal = SimpleNamespace(screen=screen, trace=trace, wait=drain_after_file)
+                with self.assertRaisesRegex(ValueError, 'frame changed'):
+                    harness._confirm_conpty_frame(terminal, row, 7)
+
+    def test_conpty_requires_this_complete_probe_after_the_sample(self):
+        screen = harness.Screen()
+        trace = bytearray(b'\x1b]0;TirithProbe-7\x07PROBE> ')
+        screen.update(trace)
+        row = {'case': 'cursor', 'screen': screen.view(1)}
+
+        def drain(ready, event):
+            self.assertFalse(ready())
+            trace.extend(b'\x1b]0;TirithProbe-6\x07\x1b]2;TirithProbe-7')
+            self.assertFalse(ready())
+            trace.extend(b'\x1b\\')
+            self.assertTrue(ready())
+
+        terminal = SimpleNamespace(screen=screen, trace=trace, wait=drain)
+        harness._confirm_conpty_frame(terminal, row, 7)
+        self.assertEqual(screen.consumed, len(trace))
+        self.assertEqual(screen.view(1), row['screen'])
+
     def test_screen_tracks_redraw_and_not_invisible_prompt_or_stale_tail(self):
         screen = harness.Screen(24, 4)
         trace = bytearray(b'\x1b]0;PROBE> hidden\x07PROBE> stale\r\n>> anchorend\'')

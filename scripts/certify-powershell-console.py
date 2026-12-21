@@ -40,7 +40,7 @@ def validate_evidence(report):
     hook.validate_console(report['console'], report['pid'])
     validate_cleanup(report['console']['reference'])
     validate_cleanup(report)
-    hook.validate_editor(report.get('results'), report.get('final_effects'))
+    hook.validate_editor(report.get('results'), report.get('final_effects'), conpty=True)
     hook.validate_interactions(report.get('interactions'))
 
 
@@ -280,7 +280,7 @@ def certify(args, report):
         try:
             with ExitStack() as handles:
                 terminal.start(handles, pwsh, env)
-                hook.exercise_editor(terminal, data, terminal.process.pid, reference)
+                hook.exercise_editor(terminal, data, terminal.process.pid, reference, conpty=True)
         finally:
             data['final_effects'] = hook.effects(path)
 

@@ -10,18 +10,19 @@ spec.loader.exec_module(console)
 editor = console.hook
 
 
-def observations():
+def observations(*, conpty=False):
     # Complete synthetic observations, independent of the driver's case table.
     # No PowerShell, Windows API, or fake shell is involved in these tests.
     reads = 0
     control_prompt = 1
+    psreadline = '2.4.5' if conpty else '2.3.6'
 
     def request(line, cursor, start=-1, length=0):
         return {'raw': True, 'line': line, 'cursor': cursor,
                 'selection_start': start, 'selection_length': length}
 
     def sample(case, generation, line='', cursor=0, column=7, selection=(-1, 0),
-               display=(), paste=None):
+               display=(), paste=None, native_column=None):
         nonlocal reads, control_prompt
         if paste:
             reads += 1
@@ -33,8 +34,8 @@ def observations():
             part = ('>> ' if index else 'PROBE> ') + part
             rendered.extend(part[i:i + 48].rstrip(' ') for i in range(0, len(part), 48))
         row = {'case': case, 'status': 'blocks', 'generation': generation,
-               'line': line, 'cursor': cursor, 'column': column, 'row': 20,
-               'screen': {'row': 20, 'column': column, 'cursor_visible': True, 'lines': rendered,
+               'line': line, 'cursor': cursor, 'column': column if native_column is None else native_column, 'row': 39,
+               'screen': {'row': 39, 'column': column, 'cursor_visible': True, 'lines': rendered,
                           'absolute_column': None},
                'selection_start': selection[0], 'selection_length': selection[1],
                'paste_request': paste, 'clipboard_reads': reads,
@@ -57,7 +58,7 @@ def observations():
         'pid': 42, 'terminal_bytes': 8192, 'terminal_sha256': '1' * 64,
         'console': {'pid': 42, 'host': 'ConsoleHost', 'version': '7.5.0', 'width': 48, 'height': 40,
                     'user_interactive': True, 'input_redirected': False, 'output_redirected': False,
-                    'psreadline': '2.3.6', 'edit_mode': 'Windows', 'loaded': True, 'candidate': True,
+                    'psreadline': psreadline, 'edit_mode': 'Windows', 'loaded': True, 'candidate': True,
                     'integration': 'pwsh',
                     'reference': {
                         'pid': 41, 'final_effects': [], 'terminal_bytes': 4096, 'terminal_sha256': '2' * 64,
@@ -65,7 +66,7 @@ def observations():
                                     'output_drained': True},
                         'console': {'pid': 41, 'host': 'ConsoleHost', 'version': '7.5.0', 'width': 48, 'height': 40,
                                     'user_interactive': True, 'input_redirected': False, 'output_redirected': False,
-                                    'psreadline': '2.3.6', 'edit_mode': 'Windows', 'loaded': None,
+                                    'psreadline': psreadline, 'edit_mode': 'Windows', 'loaded': None,
                                     'integration': None, 'status': None, 'enter': 'AcceptLine', 'paste': 'Paste'}},
                     'unbound_refused': True, 'relative_refused': True, 'missing_refused': True,
                     'status': 'blocks', 'enter': 'CustomAction', 'paste': 'CustomAction'},
@@ -77,7 +78,8 @@ def observations():
             sample('edit-after-block', 3, editor.RETRY, len(editor.RETRY), 7 + len(editor.RETRY)),
             sample('cancel-after-block', 4, display=('PROBE>',)),
             sample('wide-input', 4, editor.WIDE, len(editor.WIDE), wide_column),
-            sample('combining-input', 4, editor.PREFIX, len(editor.PREFIX), wide_column + 1),
+            sample('combining-input', 4, editor.PREFIX, len(editor.PREFIX), wide_column + 1,
+                   native_column=12 if conpty else None),
             sample('multiline-paste', 4, text, point, 9,
                    paste=request(editor.PREFIX + editor.SUFFIX, len(editor.PREFIX))),
             sample('selection', 4, text, point - 1, 8, (point - 1, 1)),
@@ -210,6 +212,61 @@ class EvidenceControls(unittest.TestCase):
                 report['console']['reference'].update(change)
                 with self.assertRaises(ValueError):
                     console.validate_evidence(report)
+
+    def test_raw_conpty_control_and_hook_corroborate_distinct_carets(self):
+        report = observations(conpty=True)
+        screen = editor.Screen()
+        trace = bytearray(b'\x1b[40;1H')
+        for name, text, cursor, native, vt in (
+                ('wide-input', editor.PROMPT + editor.WIDE, 50, 10, 10),
+                ('combining-input', 'e\u0301', 52, 12, 11)):
+            row = next(r for r in report['results'] if r['case'] == name)
+            for byte in text.encode():
+                trace.append(byte)
+                screen.update(trace)
+            self.assertEqual(screen.view(2), row['reference']['screen'])
+            self.assertEqual((screen.row, screen.column, screen.absolute_column), (39, vt, None))
+            self.assertEqual((row['reference']['cursor'], row['reference']['column']), (cursor, native))
+            editor.validate_control(name, row['reference'], conpty=True)
+        console.validate_evidence(report)
+        with self.assertRaisesRegex(ValueError, 'combining-input'):
+            editor.validate_editor(report['results'], report['final_effects'])
+
+    def test_raw_conpty_rejects_drift_and_mixed_cursor_provenance(self):
+        for side in ('hook', 'control', 'both'):
+            for name, native, vt in (
+                    ('wide-input', {'column': 11}, {}),
+                    ('combining-input', {'column': 13}, {}),
+                    ('combining-input', {'column': 12.0}, {}),
+                    ('combining-input', {}, {'column': 10}),
+                    ('combining-input', {}, {'column': 12}),
+                    ('combining-input', {}, {'absolute_column': 11}),
+                    ('combining-input', {'row': 38}, {}),
+                    ('combining-input', {}, {'row': 38}),
+                    ('combining-input', {'cursor': 51}, {}),
+                    ('combining-input', {'probe_skipped': 'no live editor confirmed'}, {}),
+                    ('combining-input', {'redraw_failure': 'late cursor'}, {}),
+                    ('multiline-paste', {'column': 10}, {})):
+                with self.subTest(side=side, name=name, native=native, vt=vt):
+                    report = observations(conpty=True)
+                    row = next(r for r in report['results'] if r['case'] == name)
+                    for label, sample in (('hook', row), ('control', row['reference'])):
+                        if side in (label, 'both'):
+                            sample.update(native)
+                            sample['screen'].update(vt)
+                    with self.assertRaisesRegex(ValueError, name):
+                        console.validate_evidence(report)
+        # All three placements are independently valid, never interchangeable.
+        for control in (False, True):
+            for native, vt, absolute in ((11, 11, None), (12, 12, 12)):
+                with self.subTest(control=control, native=native, vt=vt):
+                    report = observations(conpty=True)
+                    row = next(r for r in report['results'] if r['case'] == 'combining-input')
+                    sample = row['reference'] if control else row
+                    sample['column'] = native
+                    sample['screen'].update(column=vt, absolute_column=absolute)
+                    with self.assertRaisesRegex(ValueError, 'combining-input'):
+                        console.validate_evidence(report)
 
     def test_combining_caret_must_match_both_native_observations_exactly(self):
         report = observations()

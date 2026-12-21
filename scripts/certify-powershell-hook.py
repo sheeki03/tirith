@@ -547,6 +547,15 @@ def editor_view(name):
     return lines, width - len(line[cursor:])  # ASCII-only suffixes
 
 
+def _counted_tail(lines, physical_column):
+    # Only a caret at the end of this visual row can use this measurement.
+    # Keep wide cells wide, but count a nonspacing mark in the host cursor.
+    last = lines[-1]
+    if physical_column == sum(map(cells, last)):
+        return sum(max(1, cells(char)) for char in last)
+    return None
+
+
 def matches_screen(view, lines, physical_column, reference=None):
     if not (isinstance(view, dict) and view.get('lines') == lines and view.get('cursor_visible') is True
             and 'absolute_column' in view
@@ -561,9 +570,7 @@ def matches_screen(view, lines, physical_column, reference=None):
         # Some PSReadLine versions explicitly position the trailing caret
         # counting nonspacing marks. Never give the glyphs extra VT cells.
         # Only the unhooked run can establish this host's actual placement.
-        last = lines[-1]
-        if (absolute != column or physical_column != sum(map(cells, last))
-                or column != sum(max(1, cells(char)) for char in last)):
+        if absolute != column or column != _counted_tail(lines, physical_column):
             return False
     return reference is None or (view['row'], column) == (reference['row'], reference['column'])
 
@@ -578,7 +585,8 @@ def validate_host(state, pid):
     require(state.get('input_redirected') is False and state.get('output_redirected') is False
             and state.get('user_interactive') is True, 'missing native console observations')
     require(state.get('host') == 'ConsoleHost' and state.get('version', '').startswith('7.')
-            and state.get('width') == WIDTH and state.get('height') == HEIGHT,
+            and type(state.get('width')) is int and state['width'] == WIDTH
+            and type(state.get('height')) is int and state['height'] == HEIGHT,
             'expected a narrow PowerShell 7 ConsoleHost')
     if state.get('psreadline') is None:
         raise Unsupported('psreadline_unavailable')
@@ -618,14 +626,24 @@ def check_buffer(name, state, line, cursor, start, length):
             name + ': selection differs')
 
 
-def validate_render(name, row, reference=None):
-    require(matches_screen(row.get('screen'), *editor_view(name), reference)
-            and type(row.get('column')) is int and type(row.get('row')) is int
-            and row['row'] == row['screen']['row'] and row['column'] == row['screen']['column'],
-            name + ': terminal redraw or native screen cursor differs')
+def validate_render(name, row, reference=None, *, conpty=False):
+    lines, physical = editor_view(name)
+    view, column = row.get('screen'), row.get('column')
+    error = name + ': terminal redraw or native screen cursor differs'
+    require(not {'redraw_failure', 'probe_skipped', 'probe_failure'} & row.keys()
+            and matches_screen(view, lines, physical, reference['screen'] if reference else None)
+            and type(row.get('row')) is int and row['row'] == view['row']
+            and type(column) is int and 0 <= column < WIDTH
+            and (reference is None or column == reference['column']), error)
+    if column != view['column']:
+        # ConPTY can emit the glyphs without an absolute move even though
+        # Console.CursorLeft counts the mark. Never infer a VT move from it.
+        # The hooked sample must reproduce BOTH independent control readings.
+        require(conpty and view['absolute_column'] is None and view['column'] == physical
+                and column == _counted_tail(lines, physical), error)
 
 
-def validate_control(name, row):
+def validate_control(name, row, *, conpty=False):
     generation, line, cursor = CASES[name]
     require(isinstance(row, dict) and row.get('case') == name
             and type(row.get('generation')) is int and row['generation'] == CONTROL_GENERATIONS.get(name, generation)
@@ -636,10 +654,10 @@ def validate_control(name, row):
     require(row.get('display', []) == expected_display, name + ': missing or unexpected unhooked display')
     selection = (cursor, 1) if name in ('selection', 'selected-refusal') else (-1, 0)
     check_buffer(name + ' control', row, line, cursor, *selection)
-    validate_render(name, row)
+    validate_render(name, row, conpty=conpty)
 
 
-def validate_editor(rows, final_effects):
+def validate_editor(rows, final_effects, *, conpty=False):
     error = 'incomplete or out-of-order console evidence'
     require(type(rows) is list and len(rows) == len(CASES), error)
     reads = 0
@@ -651,7 +669,7 @@ def validate_editor(rows, final_effects):
             require('reference' not in row, name + ': unexpected replacement control')
         else:
             reference = row.get('reference')
-            validate_control(name, reference)
+            validate_control(name, reference, conpty=conpty)
         generation, line, cursor = CASES[name]
         require(type(row.get('generation')) is int and row['generation'] == generation
                 and row.get('status') == 'blocks',
@@ -668,7 +686,7 @@ def validate_editor(rows, final_effects):
                     name + ': missing or unexpected paste observation')
         require(type(row.get('clipboard_reads')) is int and row['clipboard_reads'] == reads,
                 name + ': unexpected clipboard reads')
-        validate_render(name, row, reference['screen'])
+        validate_render(name, row, reference, conpty=conpty)
         require(displayed(name, row.get('display', [])), name + ': unexpected, absent or out-of-order terminal output')
         expected = ['typed', 'pasted'] if name == 'paste-enter-once' else ['typed']
         require(row.get('effects') == expected, name + ': unexpected command effects')
@@ -765,6 +783,9 @@ try {
         $global:ProbeRequest = $null
         $global:ProbeSample++
         Write-Probe "sample-${global:ProbeSample}" $state
+        # The probe file and ConPTY drain are independent channels. Fence the
+        # VT stream after reading the caret, without moving it or repainting.
+        if ($IsWindows) { [Console]::Title = "TirithProbe-${global:ProbeSample}" }
     }
 } finally { Write-Probe ready $ready }
 """
@@ -991,7 +1012,24 @@ def _finish_editor(terminal, seconds=10):
     terminal.wait_exit(seconds)
 
 
-def exercise_editor(terminal, report, pid, reference=None):
+def _confirm_conpty_frame(terminal, row, sample):
+    # The file can arrive before the drain thread sees the last placement.
+    # Require this sample's complete, output-ordered OSC title, not silence
+    # or a marker from an earlier sample. Screen ignores nonprinting titles.
+    screen, trace = terminal.screen, terminal.trace
+    start = screen.consumed
+    fence = re.compile(rb'\x1b\](?:0|2);TirithProbe-%d(?:\x07|\x1b\\)' % sample)
+    terminal.wait(lambda: fence.search(trace, start) is not None, row['case'] + ': ConPTY observation fence')
+    screen.update(trace)
+    count = len(row['screen']['lines'])
+    require(not screen.pending and not screen.decoder.getstate()[0]
+            and screen.view(count) == row['screen']
+            and (screen.display is None or (screen.display.fresh_prompt(screen.row + 1 - count)
+                                            and screen.display.tokens() == row['display'])),
+            row['case'] + ': terminal frame changed during cursor probe')
+
+
+def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
     path = terminal.path
     screen = terminal.screen
     active = reference is not None
@@ -1009,10 +1047,9 @@ def exercise_editor(terminal, report, pid, reference=None):
             (path / 'clipboard.txt').write_bytes(clipboard.encode('utf-8'))
         row = {'case': name}
         report['results'].append(row)
-        control_screen = None
+        control = None
         if active:
             control = controls['before-display' if name == 'refused-paste' else name]
-            control_screen = control['screen']
             if name != 'refused-paste':
                 row['reference'] = control
         prompt = name in (DISPLAYS if active else CONTROL_PROMPTS)
@@ -1041,7 +1078,7 @@ def exercise_editor(terminal, report, pid, reference=None):
             observed = screen.consumed
             row['screen'] = screen.view(len(lines))
             ready = (not screen.pending and not screen.decoder.getstate()[0]
-                     and matches_screen(row['screen'], lines, column, control_screen))
+                     and matches_screen(row['screen'], lines, column, control['screen'] if active else None))
             if prompt:
                 # Use the same frame as the editor check, not a fresh read
                 # from the ConPTY thread. The editor's own prompt must be new.
@@ -1060,8 +1097,12 @@ def exercise_editor(terminal, report, pid, reference=None):
             terminal.wait(visible, name + ': terminal output and editor redraw')
 
         _observe_redraw(row, wait_for_frame, terminal.is_running, probe)
-        if not active:
-            validate_control(name, row)
+        if conpty:
+            _confirm_conpty_frame(terminal, row, len(report['results']))
+        if active:
+            validate_render(name, row, control, conpty=conpty)
+        else:
+            validate_control(name, row, conpty=conpty)
 
     report['console'] = observation('ready')
     if active:
