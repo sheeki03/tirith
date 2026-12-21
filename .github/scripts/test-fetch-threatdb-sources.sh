@@ -7,6 +7,10 @@
 
 set -euo pipefail
 
+# The legacy stream oracle uses GNU sort -z and sha256sum as well.
+if [[ "$OSTYPE" == darwin* ]]; then
+  PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:/usr/local/opt/coreutils/libexec/gnubin:$PATH"
+fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 FETCH_SCRIPT="$SCRIPT_DIR/fetch-threatdb-sources.sh"
 # Fake git and registry responses below describe this immutable test snapshot.
@@ -18,7 +22,14 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 
 FAKE_BIN="$TEST_ROOT/bin"
 OUTPUT_ROOT="$TEST_ROOT/output"
-mkdir -p -- "$FAKE_BIN" "$OUTPUT_ROOT"
+mkdir -p -- "$FAKE_BIN" "$OUTPUT_ROOT/.verified"
+
+# The validator always uses its own private trial directory as both cwd and
+# output root. Keep the production no-argument path under test separately.
+fetch_in_output() (
+  cd -- "$THREATDB_FETCH_OUTPUT_DIR" || exit 64
+  THREATDB_FETCH_OUTPUT_DIR="$PWD" bash "$FETCH_SCRIPT" "$@"
+)
 
 # Guard the calibrated defaults so a reviewed OpenSSF snapshot cannot silently
 # become unbuildable again while both resource limits remain bounded.
@@ -59,6 +70,9 @@ if [[ "$*" == *sparse-checkout* ]]; then
   fi
   exit 0
 fi
+if [[ "$*" == *" fetch "* ]] && [[ "$2" == *"${FAKE_REVISION_FAILURE:-never-match}" ]]; then
+  exit 128
+fi
 if [[ "$*" == *" fetch "* ]] || [[ "$*" == *" checkout "* ]]; then
   exit 0
 fi
@@ -66,12 +80,16 @@ destination=${!#}
 mkdir -p -- "$destination/.git"
 case "$*" in
   *ossf/malicious-packages*)
-    mkdir -p -- "$destination/osv"
+    records="$destination/osv/malicious/npm"
+    if [ "${FAKE_OSSF_TREE:-}" = "inactive" ]; then
+      records="$destination/osv/withdrawn/npm"
+    fi
+    mkdir -p -- "$records"
     printf 'fixture license\n' > "$destination/LICENSE"
     printf 'fixture readme\n' > "$destination/README.md"
     # Keep fixture preparation comfortably below the timeout under test, even
     # while CI is compiling: avoid hundreds of command-substitution processes.
-    python3 - "$destination/osv" <<'PY'
+    python3 - "$records" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -84,7 +102,9 @@ for index in range(1, 101):
     }]}
     (root / f"{record_id}.json").write_text(json.dumps(record) + "\n")
 PY
-    ln -s MAL-2099-0001.json "$destination/osv/linked-record.json"
+    if [ "${FAKE_OSSF_TREE:-}" = "symlink" ]; then
+      ln -s MAL-2099-0001.json "$records/linked-record.json"
+    fi
     ;;
   *DataDog/malicious-software-packages-dataset*)
     mkdir -p -- "$destination/samples/npm" "$destination/samples/pypi"
@@ -97,9 +117,10 @@ PY
     printf 'fixture license\n' > "$destination/LICENSE"
     printf 'fixture readme\n' > "$destination/README.md"
     printf 'malicious_package,target_package,ecosystem,registry,classification,source\n' > "$destination/typosquats.csv"
-    for index in $(seq 1 100); do
+    for index in $(seq 1 99); do
       printf 'bad-%d,good-%d,npm,https://npmjs.org,other,fixture\n' "$index" "$index" >> "$destination/typosquats.csv"
     done
+    printf 'bad-100,good-100,npm,registry,other,fixture' >> "$destination/typosquats.csv"
     ;;
 esac
 if [[ "$*" == *"${FAKE_FETCH_FAILURE:-never-match}"* ]]; then
@@ -216,6 +237,10 @@ case "$url" in
   *known_exploited_vulnerabilities*) test "$max_filesize" = "67108864" ;;
   *) exit 64 ;;
 esac
+if [ "${output##*/}" = "${FAKE_EMPTY_FEED:-}" ]; then
+  : > "$output"
+  exit 0
+fi
 printf 'fixture for %s\n' "$url" > "$output"
 if [[ "$url" == *"${FAKE_FETCH_FAILURE:-never-match}"* ]]; then
   exit 42
@@ -239,7 +264,8 @@ shift
 case "$duration" in
   ''|*[!0-9]*) exit 64 ;;
 esac
-"$@" &
+# Background jobs would otherwise get /dev/null instead of Python's here-doc.
+"$@" <&0 &
 child=$!
 (
   sleeper=
@@ -420,6 +446,64 @@ do
   fi
 done
 
+check_empty_feeds() {
+  local feed label log
+  for feed in feodo.txt cisa-kev.json; do
+    case "$feed" in
+      feodo.txt) label="Feodo Tracker" ;;
+      cisa-kev.json) label="CISA KEV" ;;
+    esac
+    log="$TEST_ROOT/empty-$feed.log"
+    if PATH="$FAKE_BIN:$PATH" \
+       THREATDB_FETCH_OUTPUT_DIR="$OUTPUT_ROOT" \
+       THREATDB_COMPILER_BIN="$FAKE_BIN/tirith-threatdb-compile" \
+       THREATDB_FETCH_TIMEOUT_BIN="$FAKE_BIN/timeout" \
+       FAKE_EMPTY_FEED="$feed" FAKE_COMPILER_CALLED="$compile_reached" \
+       fetch_in_output "$@" >"$log" 2>&1; then
+      echo "empty $label response was accepted" >&2
+      exit 1
+    fi
+    if ! grep -Fq "::error::required $label feed is missing or empty" "$log" ||
+       grep -Fq "Fetched $label" "$log"; then
+      cat "$log" >&2
+      exit 1
+    fi
+    if (( $# )); then
+      test "$(<"$OUTPUT_ROOT/.fetch-step")" = "${feed%.*} required"
+    fi
+    if [ -e "$compile_reached" ] || [ -e "$OUTPUT_ROOT/tirith-threatdb-sources" ] ||
+       compgen -G "$OUTPUT_ROOT/.tirith-threatdb-fetch.*" >/dev/null; then
+      echo "empty $label response reached the compiler or escaped staging" >&2
+      exit 1
+    fi
+  done
+}
+check_empty_feeds
+check_empty_feeds --watcher - - -
+
+# Neither inactive MAL records nor a tree the compiler refuses may reach the
+# registry worker or escape the transaction.
+for invalid_tree in inactive symlink; do
+  if PATH="$FAKE_BIN:$PATH" \
+     THREATDB_FETCH_OUTPUT_DIR="$OUTPUT_ROOT" \
+     THREATDB_COMPILER_BIN="$FAKE_BIN/tirith-threatdb-compile" \
+     THREATDB_FETCH_TIMEOUT_BIN="$FAKE_BIN/timeout" \
+     FAKE_OSSF_TREE="$invalid_tree" FAKE_COMPILER_CALLED="$TEST_ROOT/invalid-tree-compiler" \
+     fetch_in_output --watcher - - -; then
+    echo "expected invalid OpenSSF tree to be refused: $invalid_tree" >&2
+    exit 1
+  fi
+  case "$invalid_tree" in
+    inactive) test "$(<"$OUTPUT_ROOT/.fetch-step")" = "ossf-mp active_records" ;;
+    symlink) test "$(<"$OUTPUT_ROOT/.fetch-step")" = "ossf-mp non_regular" ;;
+  esac
+  if [ -e "$TEST_ROOT/invalid-tree-compiler" ] || [ -e "$OUTPUT_ROOT/tirith-threatdb-sources" ] ||
+     compgen -G "$OUTPUT_ROOT/.tirith-threatdb-fetch.*" >/dev/null; then
+    echo "invalid OpenSSF tree reached the compiler or escaped staging" >&2
+    exit 1
+  fi
+done
+
 # A required source that never returns must be terminated by the wrapper's
 # deadline, cleaned from private staging, and block the compile continuation.
 status=0
@@ -467,12 +551,13 @@ if PATH="$FAKE_BIN:$PATH" \
    FAKE_SPARSE_STARTED="$sparse_started" \
    FAKE_SPARSE_TERMINATED="$sparse_terminated" \
    FAKE_COMPILER_CALLED="$sparse_compiler_called" \
-   bash "$FETCH_SCRIPT" >"$sparse_log" 2>&1; then
+   fetch_in_output --watcher - - - >"$sparse_log" 2>&1; then
   touch "$compile_reached"
 else
   status=$?
 fi
-if (( status == 0 )) || [ ! -s "$sparse_started" ] || [ ! -s "$sparse_terminated" ]; then
+test "$(<"$OUTPUT_ROOT/.fetch-step")" = "ossf-mp sparse"
+if (( status != 124 )) || [ ! -s "$sparse_started" ] || [ ! -s "$sparse_terminated" ]; then
   printf 'status=%s started=%s terminated=%s\n' "$status" \
     "$([ -s "$sparse_started" ] && echo yes || echo no)" \
     "$([ -s "$sparse_terminated" ] && echo yes || echo no)" >&2
@@ -646,11 +731,15 @@ test -d "$published/dd-mp/.git"
 test -d "$published/typosquats/.git"
 test -s "$published/feodo.txt"
 test -s "$published/cisa-kev.json"
+test ! -e "$published/feodo.txt.download"
+test ! -e "$published/cisa-kev.json.download"
 test -s "$published/registry-versions.json"
 test -s "$published/typosquats/typosquats.csv"
 
 # The resolved upstream revisions must be recorded on the success path only.
 test -s "$published/source-provenance.json"
+jq -e '.ossf_malicious_packages.files == 100 and .ecosystems_typosquatting_dataset.rows == 100' \
+  "$published/source-provenance.json" >/dev/null
 grep -Eq '"commit"[[:space:]]*:[[:space:]]*"54642f7ee96e780b046660519b028fefb635375a"' \
   "$published/source-provenance.json"
 grep -Eq '"compiler_version"[[:space:]]*:[[:space:]]*"0.3.3"' \
@@ -697,6 +786,103 @@ actual_ossf_digest=$(jq -r '.ossf_malicious_packages.content_sha256' \
   "$published/source-provenance.json")
 if [ "$actual_ossf_digest" != "$expected_ossf_digest" ]; then
   echo "single-process content digest is not provenance-compatible: expected $expected_ossf_digest, got $actual_ossf_digest" >&2
+  exit 1
+fi
+
+# Borrow one passed checkout. A sibling's Git error must preserve both its
+# exact exit status and our loan, but never a partially fetched source set.
+watch="$TEST_ROOT/watcher"
+mkdir -p -- "$watch/.verified"
+mv -- "$published/ossf-mp" "$watch/.verified/ossf-mp"
+record=osv/malicious/npm/MAL-2099-0001.json
+ln "$watch/.verified/ossf-mp/$record" "$TEST_ROOT/original-record"
+watch_fetch() {
+  PATH="$FAKE_BIN:$PATH" \
+  THREATDB_FETCH_OUTPUT_DIR="$watch" \
+  THREATDB_FETCH_TIMEOUT_BIN="$FAKE_BIN/timeout" \
+  THREATDB_COMPILER_BIN="$FAKE_BIN/tirith-threatdb-compile" \
+  FAKE_COMPILER_CALLED="$watch/registry-called" \
+  FAKE_FETCH_FAILURE=ossf/malicious-packages \
+  fetch_in_output "$@"
+}
+
+# No watcher argument: the publisher must still attempt a fresh OpenSSF clone.
+status=0
+watch_fetch >"$watch/publisher.log" 2>&1 || status=$?
+test "$status" = 41
+test ! -e "$watch/.fetch-step"
+test ! -e "$watch/tirith-threatdb-sources"
+
+status=0
+FAKE_REVISION_FAILURE=dd-mp watch_fetch --watcher "$actual_ossf_digest" - - \
+  >"$watch/revision.log" 2>&1 || status=$?
+test "$status" = 128
+test "$(<"$watch/.fetch-step")" = "dd-mp revision_fetch"
+test "$watch/.verified/ossf-mp/$record" -ef "$TEST_ROOT/original-record"
+test ! -e "$watch/registry-called"
+test ! -e "$watch/tirith-threatdb-sources"
+
+# Give each successful fake curl its own completion clock in its worker.
+# A timestamp taken by the parent (including after wait) or the registry
+# worker will instead see the later transaction clock. No real sleeps.
+cat > "$watch/completion-clock" <<'EOF'
+curl() {
+  command curl "$@" || return $?
+  case "$*" in
+    *ipblocklist*) fixture_completion=2026-09-03T23:56:00Z ;;
+    *known_exploited_vulnerabilities*) fixture_completion=2026-09-03T23:54:00Z ;;
+    *) return 64 ;;
+  esac
+}
+date() {
+  if [ "$*" = "-u +%Y-%m-%dT%H:%M:%SZ" ]; then
+    printf '%s\n' "${fixture_completion:-2026-09-03T23:59:00Z}"
+  else
+    command date "$@"
+  fi
+}
+EOF
+
+# No clone, no file-by-file copy, but new rolling inputs and provenance.
+BASH_ENV="$watch/completion-clock" watch_fetch --watcher "$actual_ossf_digest" - - \
+  >"$watch/success.log" 2>&1
+fresh="$watch/tirith-threatdb-sources"
+test "$fresh/ossf-mp/$record" -ef "$TEST_ROOT/original-record"
+test -s "$watch/registry-called"
+test -s "$fresh/feodo.txt"
+test -s "$fresh/cisa-kev.json"
+test -s "$fresh/registry-versions.json"
+test "$(jq -r '.ossf_malicious_packages.content_sha256' "$fresh/source-provenance.json")" = "$actual_ossf_digest"
+registry_time=$(jq -r '.registry_version_snapshot.retrieved_at' "$fresh/source-provenance.json")
+test "$registry_time" = "2026-09-03T23:59:00Z"
+check_download() {
+  local input="$fresh/$1" key=$2 completed=$3 digest
+  digest=$(sha256sum < "$input" | cut -d' ' -f1)
+  test "$(<"$input.download")" = "$digest $completed"
+  test "$(jq -r --arg key "$key" '.[$key].sha256' "$fresh/source-provenance.json")" = "$digest"
+  [[ "$completed" < "$registry_time" ]]
+}
+check_download feodo.txt feodo_tracker_ipblocklist 2026-09-03T23:56:00Z
+check_download cisa-kev.json cisa_known_exploited_vulnerabilities 2026-09-03T23:54:00Z
+jq -se 'all(.[]; .schema_version == 2 and
+  (.feodo_tracker_ipblocklist | has("retrieved_at") | not) and
+  (.cisa_known_exploited_vulnerabilities | has("retrieved_at") | not))' \
+  "$published/source-provenance.json" "$fresh/source-provenance.json" >/dev/null
+
+# A same-length edit does not trip the file/byte caps or change HEAD, but
+# must fail the recomputed digest before even the registry worker can run.
+mv -- "$fresh/ossf-mp" "$watch/.verified/ossf-mp"
+mv -- "$fresh" "$watch/previous"
+rm -- "$watch/registry-called"
+printf 'X' | dd of="$watch/.verified/ossf-mp/$record" bs=1 count=1 conv=notrunc 2>/dev/null
+status=0
+watch_fetch --watcher "$actual_ossf_digest" - - >"$watch/tamper.log" 2>&1 || status=$?
+test "$status" = 1
+test "$(<"$watch/.fetch-step")" = "ossf-mp reuse"
+test ! -e "$watch/registry-called"
+test ! -e "$fresh"
+if compgen -G "$watch/.tirith-threatdb-fetch.*" >/dev/null; then
+  echo "watcher rejection left private staging state" >&2
   exit 1
 fi
 

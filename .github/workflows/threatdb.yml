@@ -21,14 +21,11 @@ env:
   # updated. Keep it intact as a legacy client fallback; all new rolling state
   # is published through this replacement tag.
   THREATDB_RELEASE_TAG: threatdb-current
-  THREATDB_LEGACY_RELEASE_TAG: threatdb-latest
 
 jobs:
   build-threatdb:
-    # Hard guard: this job mutates GitHub releases and pushes HEAD:main, so it
-    # must be impossible from any non-default branch (e.g. a feature-branch
-    # workflow_dispatch). schedule/dispatch always use main's copy anyway.
-    if: github.ref == 'refs/heads/main'
+    # Only the existing main publisher may move the two discovery surfaces.
+    if: github.repository == 'sheeki03/tirith' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -37,80 +34,25 @@ jobs:
       # run_id and an older run can be rerun after a newer one has published.
       RUN_ID: ${{ github.run_id }}
       RUN_ATTEMPT: ${{ github.run_attempt }}
+      # A protected or unknown event ref vetoes direct publication. The
+      # transaction also reads live main and rulesets with the existing job
+      # token before moving discovery; this event signal alone cannot allow it.
+      THREATDB_REF_PROTECTED: ${{ github.ref_protected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Need full history so we can rebase on top of any commits that
-          # land on main while this build is running.
           fetch-depth: 0
+          persist-credentials: false
 
-      # A rerun executes the workflow and compiler from its ORIGINAL GITHUB_SHA.
-      # Refuse stale source before building, fetching untrusted feeds, or exposing
-      # the signing key. The only tolerated descendants are this workflow's own
-      # direct manifest/index commits: those change publication state, not compiler
-      # code, and scheduled runs commonly start while one is at the tip.
+      # Do not adopt even an apparent publication commit on a rerun. The only
+      # permitted descendant is the exact confirmed v1 change from this attempt.
       - name: Refuse stale workflow reruns
         id: stale_source
         run: |
           set -euo pipefail
-
-          git fetch --quiet origin main
-          CURRENT_MAIN=$(git rev-parse origin/main)
-          if [ "$GITHUB_SHA" = "$CURRENT_MAIN" ]; then
-            echo "Workflow source is current at $GITHUB_SHA"
-            exit 0
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$CURRENT_MAIN"; then
-            echo "::error::workflow source $GITHUB_SHA is not an ancestor of current main $CURRENT_MAIN; refusing stale publication"
-            exit 1
-          fi
-
-          if ! descendant_commits=$(git rev-list --reverse "$GITHUB_SHA..$CURRENT_MAIN"); then
-            echo "::error::failed to enumerate commits between workflow source and current main"
-            exit 1
-          fi
-          if [ -z "$descendant_commits" ]; then
-            echo "::error::main SHA differs but no descendant commits were found; refusing ambiguous stale publication"
-            exit 1
-          fi
-
-          while IFS= read -r commit; do
-            author_email=$(git show -s --format=%ae "$commit")
-            subject=$(git show -s --format=%s "$commit")
-            parent_count=$(git show -s --format=%P "$commit" | awk '{print NF}')
-            mapfile -t changed_paths < <(
-              git diff-tree --no-commit-id --name-only -r "$commit"
-            )
-
-            if [ "$author_email" != "41898282+github-actions[bot]@users.noreply.github.com" ] ||
-               [ "$parent_count" -ne 1 ] ||
-               [ "${#changed_paths[@]}" -ne 1 ]; then
-              echo "::error::main advanced to non-generated commit $commit; refusing stale publication"
-              exit 1
-            fi
-
-            case "${changed_paths[0]}" in
-              threatdb-manifest.json)
-                if [[ ! "$subject" =~ ^chore:\ update\ threatdb\ manifest\ to\ v[0-9]+$ ]]; then
-                  echo "::error::main advanced to unrecognized manifest commit $commit ($subject); refusing stale publication"
-                  exit 1
-                fi
-                ;;
-              threatdb-index-v2.json)
-                if [[ ! "$subject" =~ ^chore:\ update\ threatdb\ v2\ index\ to\ v[0-9]+$ ]] &&
-                   [ "$subject" != "chore: retire threatdb v2 index" ]; then
-                  echo "::error::main advanced to unrecognized v2-index commit $commit ($subject); refusing stale publication"
-                  exit 1
-                fi
-                ;;
-              *)
-                echo "::error::main advanced to unrecognized commit $commit (${changed_paths[0]}: $subject); refusing stale publication"
-                exit 1
-                ;;
-            esac
-          done <<< "$descendant_commits"
-
-          echo "Current main differs only by recognized threatdb publication commits; source remains current"
+          git fetch --quiet --no-tags origin refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       # Rollback kill-switch for the v2 channel. GitHub expression string
       # comparisons are case-insensitive, so exact activation is normalized in
@@ -178,6 +120,21 @@ jobs:
       # the upstream LICENSE + attribution as the other feeds do, and pass
       # `--digitalside <path>` in the "Compile threat database" step below.
 
+      # Pin both surfaces before allocating, and compare with them again before
+      # any mutation. Sealed-only installations or schema-v1 indexes require a
+      # separately reviewed migration to the mutable current release and signed
+      # schema-v2 baseline. Never manufacture an empty release on a read error.
+      - name: Snapshot signed primary, fallback and retained baseline
+        id: snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export THREATDB_TRANSACTION_DIR
+          THREATDB_TRANSACTION_DIR=$(mktemp -d "$RUNNER_TEMP/threatdb-transaction.XXXXXX")
+          echo "THREATDB_TRANSACTION_DIR=$THREATDB_TRANSACTION_DIR" >> "$GITHUB_ENV"
+          python3 .github/scripts/threatdb-publication-transaction.py workflow snapshot
+
       # Bail early if signing key is not configured
       - name: Check signing key
         id: signing_key
@@ -198,13 +155,9 @@ jobs:
       - name: Allocate monotonic signed sequence
         id: sequence
         env:
-          GH_TOKEN: ${{ github.token }}
           TIRITH_THREATDB_SIGNING_KEY: ${{ secrets.THREATDB_SIGNING_KEY }}
         run: |
           set -euo pipefail
-
-          STATE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$STATE_DIR"' EXIT
           MAX_SEQUENCE=0
           BEST_V1_SEQUENCE=-1
           BEST_V1_URL=""
@@ -222,7 +175,7 @@ jobs:
             local file="$1"
             local kind="$2"
             local label="$3"
-            local payload signature expected sequence manifest_version
+            local payload signature expected sequence
             local v1_url v1_sha v1_size v2_url v2_sha v2_size
 
             case "$kind" in
@@ -242,7 +195,7 @@ jobs:
                 ;;
               index)
                 jq -e '
-                  (.manifest_version == 1 or .manifest_version == 2) and
+                  (.manifest_version == 2) and
                   (.sequence | type == "number" and floor == . and . >= 0) and
                   (.assets | type == "array" and length == 2) and
                   ([.assets[] | select(.format == 1)] | length == 1) and
@@ -256,19 +209,7 @@ jobs:
                     (.size | type == "number" and floor == . and . > 0))) and
                   (.signature | type == "string")
                 ' "$file" >/dev/null
-                manifest_version=$(jq -er '.manifest_version' "$file")
-                case "$manifest_version" in
-                  # Read-only migration bridge: schema v1 indexes may already be
-                  # published and signed without manifest_version. They can seed
-                  # the monotonic allocator once, but every new publication below
-                  # is schema v2 and signs the version.
-                  1) payload=$(jq -cS 'del(.manifest_version, .signature)' "$file") ;;
-                  2) payload=$(jq -cS 'del(.signature)' "$file") ;;
-                  *)
-                    echo "::error::$label has unsupported manifest_version $manifest_version"
-                    exit 1
-                    ;;
-                esac
+                payload=$(jq -cS 'del(.signature)' "$file")
                 sequence=$(jq -er '.sequence' "$file")
                 v1_url=$(jq -er '.assets[] | select(.format == 1) | .url' "$file")
                 v1_sha=$(jq -er '.assets[] | select(.format == 1) | .sha256' "$file")
@@ -326,71 +267,18 @@ jobs:
             echo "Accepted $label sequence $sequence"
           }
 
-          # The checkout may be the original commit of an older rerun, so always
-          # inspect the current main branch explicitly rather than the worktree.
-          git fetch --quiet origin main
-          if git show origin/main:threatdb-manifest.json \
-              > "$STATE_DIR/main-manifest.json" 2>/dev/null; then
-            consider_signed_document \
-              "$STATE_DIR/main-manifest.json" manifest "main manifest"
-          fi
-          if git show origin/main:threatdb-index-v2.json \
-              > "$STATE_DIR/main-index.json" 2>/dev/null; then
-            consider_signed_document \
-              "$STATE_DIR/main-index.json" index "main v2 index"
-          fi
-
-          # The rolling release is a second publication surface. It can be ahead
-          # of main after a push failure, so both copies participate in the max.
-          # On the first run after the immutable-release migration, bootstrap
-          # only from the sealed legacy channel. Once the replacement exists,
-          # every later run must allocate from it.
-          ROLLING_STATE_TAG="$THREATDB_RELEASE_TAG"
-          if ! gh release view "$ROLLING_STATE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --json assets > "$STATE_DIR/release.json"; then
-            if git ls-remote --exit-code --tags origin \
-                "refs/tags/$THREATDB_RELEASE_TAG" >/dev/null 2>&1; then
-              echo "::error::$THREATDB_RELEASE_TAG tag exists but its release could not be inspected; refusing legacy bootstrap"
-              exit 1
+          # Reproduce each signature with the configured signer as well as the
+          # independent public-key check. Use only the captured allocation inputs.
+          for surface in main before; do
+            directory="$THREATDB_TRANSACTION_DIR/$surface"
+            consider_signed_document "$directory/threatdb-manifest.json" manifest "$surface manifest"
+            if [ -f "$directory/threatdb-index-v2.json" ]; then
+              consider_signed_document "$directory/threatdb-index-v2.json" index "$surface v2 index"
             fi
-            ROLLING_STATE_TAG="$THREATDB_LEGACY_RELEASE_TAG"
-            if ! gh release view "$ROLLING_STATE_TAG" --repo "$GITHUB_REPOSITORY" \
-                --json assets > "$STATE_DIR/release.json"; then
-              echo "::error::failed to inspect either rolling release; refusing to allocate from incomplete state"
-              exit 1
-            fi
-            echo "Bootstrapping $THREATDB_RELEASE_TAG from sealed $ROLLING_STATE_TAG"
-          fi
-
-          if [ -s "$STATE_DIR/release.json" ]; then
-            if ! jq -e '.assets | any(.name == "threatdb-manifest.json")' \
-                "$STATE_DIR/release.json" >/dev/null; then
-              echo "::error::rolling release exists without threatdb-manifest.json"
-              exit 1
-            fi
-            mkdir -p "$STATE_DIR/release"
-            gh release download "$ROLLING_STATE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --pattern threatdb-manifest.json --dir "$STATE_DIR/release" --clobber
-            consider_signed_document \
-              "$STATE_DIR/release/threatdb-manifest.json" manifest \
-              "rolling-release manifest"
-
-            if jq -e '.assets | any(.name == "threatdb-index-v2.json")' \
-                "$STATE_DIR/release.json" >/dev/null; then
-              gh release download "$ROLLING_STATE_TAG" --repo "$GITHUB_REPOSITORY" \
-                --pattern threatdb-index-v2.json --dir "$STATE_DIR/release" --clobber
-              consider_signed_document \
-                "$STATE_DIR/release/threatdb-index-v2.json" index \
-                "rolling-release v2 index"
-            fi
-            if jq -e '.assets | any(.name == "threatdb-baseline-v2.json")' \
-                "$STATE_DIR/release.json" >/dev/null; then
-              gh release download "$ROLLING_STATE_TAG" --repo "$GITHUB_REPOSITORY" \
-                --pattern threatdb-baseline-v2.json --dir "$STATE_DIR/release" --clobber
-              consider_signed_document \
-                "$STATE_DIR/release/threatdb-baseline-v2.json" index \
-                "retained non-discovery v2 baseline"
-            fi
+          done
+          if [ -f "$THREATDB_TRANSACTION_DIR/before/threatdb-baseline-v2.json" ]; then
+            consider_signed_document "$THREATDB_TRANSACTION_DIR/before/threatdb-baseline-v2.json" \
+              index "retained non-discovery v2 baseline"
           fi
 
           NOW_MILLIS=$(date +%s%3N)
@@ -402,7 +290,7 @@ jobs:
           if (( BUILD_SEQUENCE <= MAX_SEQUENCE )); then
             BUILD_SEQUENCE=$((MAX_SEQUENCE + 1))
           fi
-          if (( BUILD_SEQUENCE <= MAX_SEQUENCE )); then
+          if (( BUILD_SEQUENCE <= MAX_SEQUENCE || BUILD_SEQUENCE > 9007199254740990 )); then
             echo "::error::failed to allocate a sequence above $MAX_SEQUENCE"
             exit 1
           fi
@@ -410,8 +298,8 @@ jobs:
           echo "BUILD_SEQUENCE=$BUILD_SEQUENCE" >> "$GITHUB_ENV"
 
           # Materialize stable, signed-generation baselines independently of the
-          # new run-scoped output filenames. This directory must survive later
-          # workflow steps, unlike STATE_DIR (which is removed by the EXIT trap).
+          # new run-scoped output filenames. Keep private inputs separate from
+          # the public signed snapshots needed by both publication phases.
           # The compiler re-verifies each DB's embedded signature and sequence
           # before applying section-aware floors.
           PUBLISH_STATE_DIR=$(mktemp -d "${RUNNER_TEMP}/tirith-threatdb-publish.XXXXXX")
@@ -642,129 +530,24 @@ jobs:
           {"version":${BUILD_SEQUENCE},"sha256":"$SHA","size":$SIZE,"url":"$URL","signature":"$SIG"}
           EEOF
 
-      # The v1 asset + legacy manifest publish UNCONDITIONALLY and BEFORE the
-      # compiler-generated v2 index is independently validated/published. Thus a
-      # later v2-side failure (the version-tag preflight or an index validation
-      # error) cannot skip the v1 publish that old clients depend on.
-      - name: Publish release (v1 + legacy manifest)
+      # Each phase checks its proposed direct child and exact release state,
+      # stages immutable files without clobber, reads the fallback back, and
+      # leases main to just the checked parent -> candidate. A lost lease is a
+      # partial publication, never a reason to rebase or retry.
+      - name: Publish and confirm v1 fallback and primary manifest
         id: publish_legacy
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ env.THREATDB_RELEASE_TAG }}
-          prerelease: true
-          make_latest: false
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          name: "Threat DB (rolling)"
-          body: "Auto-updated threat-intelligence database (prerelease channel). Not a versioned download; tirith resolves it via the signed manifest. See #140."
-          files: |
-            tirith-threatdb-${{ github.run_id }}-${{ github.run_attempt }}.dat
-            threatdb-source-provenance-${{ github.run_id }}-${{ github.run_attempt }}.json
-            threatdb-manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/threatdb-publication-transaction.py workflow manifest
 
-      # Commit the legacy manifest's raw `main` copy UNCONDITIONALLY and BEFORE the v2
-      # index is generated: this raw file is the v1 client's PRIMARY discovery URL, so a
-      # later v2-side failure must never skip it (which would strand v1 clients on a
-      # stale manifest pointing at a since-pruned asset).
-      - name: Commit v1 manifest to main
-        id: commit_legacy
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add threatdb-manifest.json
-          if git diff --cached --quiet; then
-            echo "Manifest unchanged; nothing to commit."
-            exit 0
-          fi
-          git commit -m "chore: update threatdb manifest to v${BUILD_SEQUENCE}"
-          # Absorb any commits that landed on main during the build, then push.
-          git pull --rebase --autostash origin main
-          git push origin HEAD:main
-
-      # Disabling v2 retires BOTH discovery pointers before pruning can remove
-      # any referenced immutable data. Removing only the main copy would leave
-      # clients on the rolling-release fallback; removing data first would leave
-      # prune and clients following a dangling signed pointer.
-      - name: Retire rolling-release v2 index when disabled
+      # Rollback retains and authenticates both baseline databases, then retires
+      # fallback before primary. A missing Git index is not evidence of either.
+      - name: Retire v2 discovery while preserving the signed baseline
         id: retire_index
         if: ${{ env.ENABLE_THREATDB_V2 != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          STATE_DIR=$(mktemp -d)
-          trap 'rm -rf "$STATE_DIR"' EXIT
-          if ! gh release view "$THREATDB_RELEASE_TAG" --repo "${{ github.repository }}" \
-              --json assets > "$STATE_DIR/assets.json"; then
-            echo "::error::cannot inspect rolling release before v2-index retirement"
-            exit 1
-          fi
-          if [ -f threatdb-baseline-v2.json ]; then
-            gh release upload "$THREATDB_RELEASE_TAG" threatdb-baseline-v2.json \
-              --repo "${{ github.repository }}" --clobber
-            if ! gh release view "$THREATDB_RELEASE_TAG" --repo "${{ github.repository }}" \
-                --json assets > "$STATE_DIR/assets-with-baseline.json"; then
-              echo "::error::cannot verify retained v2 baseline publication"
-              exit 1
-            fi
-            if ! jq -e '.assets | any(.name == "threatdb-baseline-v2.json")' \
-                "$STATE_DIR/assets-with-baseline.json" >/dev/null; then
-              echo "::error::retained v2 baseline is absent; refusing discovery-pointer deletion"
-              exit 1
-            fi
-            mkdir -p "$STATE_DIR/verify-baseline"
-            if ! gh release download "$THREATDB_RELEASE_TAG" --repo "${{ github.repository }}" \
-                --pattern threatdb-baseline-v2.json \
-                --dir "$STATE_DIR/verify-baseline" --clobber; then
-              echo "::error::cannot read back retained v2 baseline"
-              exit 1
-            fi
-            if ! cmp -s threatdb-baseline-v2.json \
-                "$STATE_DIR/verify-baseline/threatdb-baseline-v2.json"; then
-              echo "::error::retained v2 baseline read-back differs; refusing discovery-pointer deletion"
-              exit 1
-            fi
-          fi
-          if jq -e '.assets | any(.name == "threatdb-index-v2.json")' \
-              "$STATE_DIR/assets.json" >/dev/null; then
-            gh release delete-asset "$THREATDB_RELEASE_TAG" threatdb-index-v2.json \
-              --repo "${{ github.repository }}" --yes
-            if ! gh release view "$THREATDB_RELEASE_TAG" --repo "${{ github.repository }}" \
-                --json assets > "$STATE_DIR/assets-after.json"; then
-              echo "::error::cannot verify rolling-release v2-index retirement"
-              exit 1
-            fi
-            if jq -e '.assets | any(.name == "threatdb-index-v2.json")' \
-                "$STATE_DIR/assets-after.json" >/dev/null; then
-              echo "::error::rolling-release v2 discovery pointer still exists after deletion"
-              exit 1
-            fi
-            echo "Retired rolling-release v2 discovery pointer."
-          else
-            echo "Rolling-release v2 discovery pointer is already retired."
-          fi
-
-      - name: Retire main v2 index when disabled
-        id: retire_main_index
-        if: ${{ env.ENABLE_THREATDB_V2 != 'true' }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase --autostash origin main
-          if ! git ls-files --error-unmatch threatdb-index-v2.json >/dev/null 2>&1; then
-            echo "Main v2 discovery pointer is already retired."
-            exit 0
-          fi
-          git rm threatdb-index-v2.json
-          git commit -m "chore: retire threatdb v2 index"
-          git push origin HEAD:main
-          git fetch --quiet origin main
-          if git cat-file -e origin/main:threatdb-index-v2.json 2>/dev/null; then
-            echo "::error::main v2 discovery pointer still exists after retirement push"
-            exit 1
-          fi
+        run: python3 .github/scripts/threatdb-publication-transaction.py workflow retire
 
       # Validate the compiler-signed multi-asset generation index for v2-capable
       # client discovery.
@@ -775,7 +558,7 @@ jobs:
       - name: Validate compiler-generated signed generation index
         id: validate_index
         # Gated by the ENABLE_THREATDB_V2 rollback switch (DB-C runbook). When false, the
-        # v2 index is not (re)generated; the v1 asset + legacy manifest below are
+        # v2 index is not (re)generated; the v1 asset + legacy manifest above are
         # untouched and still publish, so old clients keep updating.
         if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
         env:
@@ -791,9 +574,6 @@ jobs:
           V1_URL="https://github.com/sheeki03/tirith/releases/download/${THREATDB_RELEASE_TAG}/${V1_ASSET}"
           V2_URL="https://github.com/sheeki03/tirith/releases/download/${THREATDB_RELEASE_TAG}/${V2_ASSET}"
           SOURCE_PROVENANCE="threatdb-source-provenance-${RUN_ID}-${RUN_ATTEMPT}.json"
-          SOURCE_TRANSACTION_SHA=$(jq -er '.integrity_bindings.source_transaction_sha256' "$SOURCE_PROVENANCE")
-          REGISTRY_SNAPSHOT_SHA=$(jq -er '.integrity_bindings.registry_snapshot_sha256' "$SOURCE_PROVENANCE")
-          COMPILER_METADATA_SHA=$(jq -er '.integrity_bindings.compiler_metadata_sha256' "$SOURCE_PROVENANCE")
           # The minimum Tirith version that ships the v2-capable reader. A client
           # older than this skips the v2 asset and stays on v1 via the legacy
           # manifest. This is the floor introduced with DB-B/DB-C. It MUST equal
@@ -804,10 +584,8 @@ jobs:
           # Pre-flight: refuse to publish a v2 index whose min_tirith_version
           # points at a release tag that does not exist. Without this a typo (or a
           # not-yet-cut release) would gate the v2 asset behind a floor no client
-          # can ever satisfy, silently keeping the whole fleet on v1. Tags are not
-          # guaranteed to be present even with fetch-depth: 0, so fetch them first.
-          git fetch --tags --quiet
-          if ! git tag -l "v${V2_MIN_VERSION}" | grep -q .; then
+          # can ever satisfy. Consult the live exact ref rather than local tags.
+          if ! git ls-remote --exit-code --refs origin "refs/tags/v${V2_MIN_VERSION}" >/dev/null; then
             echo "::error::V2_MIN_VERSION=${V2_MIN_VERSION} has no matching release tag v${V2_MIN_VERSION}. Refusing to publish a v2 index gated behind a nonexistent release."
             exit 1
           fi
@@ -824,21 +602,28 @@ jobs:
             echo "::error::compiler-generated generation manifest has an invalid signature"
             exit 1
           fi
-          jq -e \
+          if ! jq -e \
             --argjson sequence "${BUILD_SEQUENCE}" \
-            --arg v1 "$V1_ASSET" \
-            --arg v2 "$V2_ASSET" \
-            --arg v1_url "$V1_URL" \
-            --arg v2_url "$V2_URL" \
+            --arg v1 "$V1_ASSET" --arg v2 "$V2_ASSET" \
+            --arg v1_url "$V1_URL" --arg v2_url "$V2_URL" \
+            --arg v1_sha "$V1_SHA" --arg v2_sha "$V2_SHA" \
+            --argjson v1_size "$V1_SIZE" --argjson v2_size "$V2_SIZE" \
             --arg min "$V2_MIN_VERSION" \
             '(.manifest_version == 2) and (.sequence == $sequence) and
              ((keys | sort) == ["assets", "manifest_version", "sequence", "signature"]) and
-             (.assets | length == 2) and
+             (.assets | type == "array" and length == 2) and
              ([.assets[].filename] | unique | length == 2) and
              ([.assets[].url] | unique | length == 2) and
-             ([.assets[] | select(.format == 1 and .filename == $v1 and .url == $v1_url and (.min_tirith_version | not))] | length == 1) and
-             ([.assets[] | select(.format == 2 and .filename == $v2 and .url == $v2_url and .min_tirith_version == $min)] | length == 1)' \
-            threatdb-index-v2.json >/dev/null
+             ([.assets[] | select(.format == 1 and .filename == $v1 and .url == $v1_url and
+                                  .sha256 == $v1_sha and .size == $v1_size and
+                                  (.min_tirith_version | not))] | length == 1) and
+             ([.assets[] | select(.format == 2 and .filename == $v2 and .url == $v2_url and
+                                  .sha256 == $v2_sha and .size == $v2_size and
+                                  .min_tirith_version == $min)] | length == 1)' \
+            threatdb-index-v2.json >/dev/null; then
+            echo "::error::signed generation index does not match the expected sequence and compiled v1/v2 assets"
+            exit 1
+          fi
 
           SOURCE_INTEGRITY="threatdb-source-integrity-${RUN_ID}-${RUN_ATTEMPT}.json"
           INTEGRITY_PAYLOAD=$(jq -cS 'del(.signature)' "$SOURCE_INTEGRITY")
@@ -914,322 +699,60 @@ jobs:
           verify_entry "$V2_ASSET"
           cp -- threatdb-index-v2.json threatdb-baseline-v2.json
 
-      # Publish to ONE rolling prerelease so the daily DB builds stop burying the
-      # v* binary releases past page 1 of the releases feed (issue #140). The .dat
-      # is run-scoped (immutable, never overwritten) to avoid an asset-swap race;
-      # the manifest is overwritten in place. The tag stays pinned where it was
-      # first created (we deliberately do NOT set target_commitish).
-      #
-      - name: Publish release (immutable v2 asset)
+      - name: Publish immutable v2 assets, retained baseline and checked index
         id: publish_v2
-        # Gated by the ENABLE_THREATDB_V2 rollback switch (DB-C runbook). When false, the
-        # v2 asset and index are not uploaded; the v1 step above still ran, so old
-        # clients keep updating. The v2 index file is only generated when the gate
-        # is on, so fail_on_unmatched_files stays meaningful here.
         if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ env.THREATDB_RELEASE_TAG }}
-          prerelease: true
-          make_latest: false
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: |
-            tirith-threatdb-v2-${{ github.run_id }}-${{ github.run_attempt }}.dat
-            threatdb-source-integrity-${{ github.run_id }}-${{ github.run_attempt }}.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/threatdb-publication-transaction.py workflow index
 
-      # Persist the last authenticated complete v2 generation under a filename
-      # clients never fetch. Publishing this before the discovery pointer means a
-      # later rollback can delete both live indexes without erasing the v2-only
-      # anti-drop baseline needed for safe reactivation.
-      - name: Publish release (retained non-discovery v2 baseline)
-        id: publish_baseline
-        if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ env.THREATDB_RELEASE_TAG }}
-          prerelease: true
-          make_latest: false
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: |
-            threatdb-baseline-v2.json
-
-      # Upload the authoritative signed generation pointer only after both of its
-      # immutable assets exist on the rolling release. A failed asset upload leaves
-      # the previous index untouched; clients never discover a partial generation.
-      - name: Publish release (signed generation index commit point)
-        id: publish_index
-        if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ env.THREATDB_RELEASE_TAG }}
-          prerelease: true
-          make_latest: false
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: |
-            threatdb-index-v2.json
-
-      # Push the v2 index update directly to main. Branch is unprotected and the bot
-      # has contents:write; the PR + auto-merge ceremony was unreliable (--auto silently
-      # no-ops when there are no required checks to gate on) and produced an unmerged
-      # backlog. The v2 index's PRIMARY discovery URL is its raw main copy at
-      # raw.githubusercontent.com/.../threatdb-index-v2.json (the release asset is only
-      # the fallback). The legacy manifest was already committed unconditionally above
-      # (before v2 generation), so a v2-side failure here cannot strand v1 clients.
-      # Committed ONLY when ENABLE_THREATDB_V2 is on: under the rollback switch the next cron run
-      # must stop re-committing the v2 index so a manual revert of it sticks.
-      - name: Commit v2 index to main
-        id: commit_index
-        if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add threatdb-index-v2.json
-          if git diff --cached --quiet; then
-            echo "v2 index unchanged; nothing to commit."
-            exit 0
-          fi
-          git commit -m "chore: update threatdb v2 index to v${BUILD_SEQUENCE}"
-          # Absorb any commits that landed on main during the build, then push.
-          git pull --rebase --autostash origin main
-          git push origin HEAD:main
-
-      # Keep only the newest N run-scoped DB assets on the rolling release so it
-      # doesn't accumulate one asset per day forever. Every asset referenced by
-      # either CURRENT published discovery document is protected even when an
-      # older workflow was rerun and its run_id sorts below the retention window.
-      # N=3 leaves slack for an in-flight client still holding a prior manifest.
-      # v1 and v2 assets are pruned as SEPARATE groups: their
-      # names put RUN_ID at different `-`-delimited fields
-      # (tirith-threatdb-<id>-<attempt>.dat vs tirith-threatdb-v2-<id>-<attempt>.dat),
-      # so a combined sort would misorder v2. The v1 regex excludes the v2 names
-      # by requiring digits immediately after the prefix.
       - name: Verify primary, fallback and a cold client before pruning
         id: cold_verify
         run: |
           set -euo pipefail
+          phase=retire
+          if [ "$ENABLE_THREATDB_V2" = true ]; then
+            phase=index
+          fi
           python3 .github/scripts/verify-threatdb-publication.py \
             --sequence "$BUILD_SEQUENCE" --v2 "$ENABLE_THREATDB_V2" \
+            --expected-directory "$THREATDB_TRANSACTION_DIR/$phase-post" \
+            --previous-directory "$THREATDB_TRANSACTION_DIR/before" \
             --verify-key crates/tirith/assets/keys/threatdb-verify.pub \
             --output "$RUNNER_TEMP/threatdb-publication-verification.json"
-          cold=$(mktemp -d "$RUNNER_TEMP/threatdb-cold-client.XXXXXX")
+          # Fresh, attempt-private paths that prune can independently reopen.
+          cold="$THREATDB_TRANSACTION_DIR/cold"
+          mkdir -m 700 "$cold"
           mkdir "$cold/config" "$cold/data" "$cold/state"
           export XDG_CONFIG_HOME="$cold/config" XDG_DATA_HOME="$cold/data" XDG_STATE_HOME="$cold/state"
           export TIRITH_THREATDB_PATH="$cold/data/tirith-threatdb.dat"
           export TIRITH_THREATDB_SUPPLEMENTAL_PATH="$cold/data/supplemental.dat"
           ./target/release/tirith threat-db update
           ./target/release/tirith threat-db health --json > "$RUNNER_TEMP/threatdb-cold-client-health.json"
-          jq -e --argjson sequence "$BUILD_SEQUENCE" \
-            '.signature_valid == true and .build_sequence == $sequence and .error == null' "$RUNNER_TEMP/threatdb-cold-client-health.json"
-          if [ "$ENABLE_THREATDB_V2" = true ]; then
-            jq -e '.freshness.source_evidence == "signature_verified_for_installed_database" and (.freshness.sources | length > 0)' "$RUNNER_TEMP/threatdb-cold-client-health.json"
-          fi
+          python3 .github/scripts/threatdb-publication-transaction.py workflow cold
 
       - name: Prune old threatdb assets
         id: prune
         # Keep recovery assets until both discovery surfaces and a cold client
         # verify. Repeated failures are visible in the run report and require
         # repair before pruning; a partially uploaded generation is not success.
-        if: ${{ success() && steps.cold_verify.outcome == 'success' }}
+        if: >-
+          success() && steps.publish_legacy.outcome == 'success' &&
+          ((env.ENABLE_THREATDB_V2 == 'true' && steps.publish_v2.outcome == 'success') ||
+           (env.ENABLE_THREATDB_V2 != 'true' && steps.retire_index.outcome == 'success')) &&
+          steps.cold_verify.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-          KEEP: "3"
-        run: |
-          set -euo pipefail
+        run: python3 .github/scripts/threatdb-publication-transaction.py workflow prune
 
-          # Fetch the asset list ONCE into a temp file with explicit failure
-          # handling. A process-substitution `mapfile < <(gh ... | sort | tail)`
-          # swallows a failed `gh release view` (the substitution's exit status is
-          # not seen by mapfile, and tail exits 0 on empty input), so a transient
-          # API error would silently prune nothing. Capturing it here turns that
-          # into a hard failure instead of a silent no-op.
-          STATE_DIR="$(mktemp -d)"
-          ASSETS_JSON="$STATE_DIR/assets.json"
-          trap 'rm -rf "$STATE_DIR"' EXIT
-          if ! gh release view "$THREATDB_RELEASE_TAG" --repo "${{ github.repository }}" \
-              --json assets > "$ASSETS_JSON"; then
-            echo "::error::prune: failed to fetch release assets via gh release view"
-            exit 1
-          fi
-
-          # Read back BOTH discovery surfaces that clients can consume after this
-          # run: raw main (primary) and the rolling release (fallback). Local
-          # worktree copies are insufficient: a failed publish/push can leave
-          # either surface ahead of the other. Pruning protects the union.
-          if ! jq -e '.assets | any(.name == "threatdb-manifest.json")' \
-              "$ASSETS_JSON" >/dev/null; then
-            echo "::error::prune: rolling release has no legacy manifest"
-            exit 1
-          fi
-          mkdir -p "$STATE_DIR/published/release" "$STATE_DIR/published/main"
-          if ! gh release download "$THREATDB_RELEASE_TAG" \
-              --repo "${{ github.repository }}" \
-              --pattern threatdb-manifest.json \
-              --dir "$STATE_DIR/published/release" --clobber; then
-            echo "::error::prune: failed to download the published legacy manifest"
-            exit 1
-          fi
-
-          if ! git fetch --quiet origin main; then
-            echo "::error::prune: failed to fetch the primary main discovery surface"
-            exit 1
-          fi
-          if ! git show origin/main:threatdb-manifest.json \
-              > "$STATE_DIR/published/main/threatdb-manifest.json"; then
-            echo "::error::prune: main has no readable legacy manifest"
-            exit 1
-          fi
-
-          declare -A PROTECTED_ASSETS=()
-          protect_asset() {
-            local asset="$1"
-            if [[ ! "$asset" =~ ^tirith-threatdb-([0-9]+-[0-9]+|v2-[0-9]+-[0-9]+)\.dat$ ]]; then
-              echo "::error::prune: discovery document references an invalid asset name: $asset"
-              exit 1
-            fi
-            if ! jq -e --arg asset "$asset" \
-                '.assets | any(.name == $asset)' "$ASSETS_JSON" >/dev/null; then
-              echo "::error::prune: discovery document references missing release asset: $asset"
-              exit 1
-            fi
-            PROTECTED_ASSETS["$asset"]=1
-          }
-
-          protect_manifest() {
-            local file="$1"
-            local label="$2"
-            local url asset
-            if ! url=$(jq -er \
-                'select(type == "object") | .url | select(type == "string" and length > 0)' \
-                "$file"); then
-              echo "::error::prune: $label has no valid asset URL"
-              exit 1
-            fi
-            asset="${url##*/}"
-            protect_asset "$asset"
-          }
-
-          protect_index() {
-            local file="$1"
-            local label="$2"
-            local references
-            if ! jq -e '
-                (type == "object") and
-                (.manifest_version == 1 or .manifest_version == 2) and
-                (.assets | type == "array" and length == 2) and
-                ([.assets[] | select(.format == 1)] | length == 1) and
-                ([.assets[] | select(.format == 2)] | length == 1) and
-                ([.assets[].filename] | unique | length == 2) and
-                ([.assets[].url] | unique | length == 2) and
-                all(.assets[];
-                  (.filename | type == "string" and length > 0) and
-                  (.url | type == "string" and length > 0) and
-                  (.sha256 | type == "string" and test("^[0-9A-Fa-f]{64}$")) and
-                  (.size | type == "number" and floor == . and . > 0))
-              ' "$file" >/dev/null; then
-              echo "::error::prune: $label has malformed asset references"
-              exit 1
-            fi
-            if ! references=$(jq -r '.assets[] | [.filename, .url] | @tsv' "$file"); then
-              echo "::error::prune: failed to extract $label asset references"
-              exit 1
-            fi
-            if [ -z "$references" ]; then
-              echo "::error::prune: $label yielded no asset references"
-              exit 1
-            fi
-            while IFS=$'\t' read -r filename url; do
-              local url_asset="${url##*/}"
-              if [ "$filename" != "$url_asset" ]; then
-                echo "::error::prune: $label filename/URL disagreement: $filename != $url_asset"
-                exit 1
-              fi
-              protect_asset "$filename"
-            done <<< "$references"
-          }
-
-          protect_manifest \
-            "$STATE_DIR/published/release/threatdb-manifest.json" \
-            "rolling-release legacy manifest"
-          protect_manifest \
-            "$STATE_DIR/published/main/threatdb-manifest.json" \
-            "main legacy manifest"
-
-          # The retained baseline is not a client discovery surface, but its
-          # referenced generation must remain downloadable so reactivation can
-          # verify bytes and apply v2-only anti-drop floors.
-          if jq -e '.assets | any(.name == "threatdb-baseline-v2.json")' \
-              "$ASSETS_JSON" >/dev/null; then
-            if ! gh release download "$THREATDB_RELEASE_TAG" \
-                --repo "${{ github.repository }}" \
-                --pattern threatdb-baseline-v2.json \
-                --dir "$STATE_DIR/published/release" --clobber; then
-              echo "::error::prune: failed to download the retained v2 baseline"
-              exit 1
-            fi
-            protect_index \
-              "$STATE_DIR/published/release/threatdb-baseline-v2.json" \
-              "retained non-discovery v2 baseline"
-          fi
-
-          # The release v2 channel is optional under the rollback switch. When
-          # present, require each explicit filename to agree with its URL and
-          # protect the referenced asset; malformed disagreement fails closed.
-          if jq -e '.assets | any(.name == "threatdb-index-v2.json")' \
-              "$ASSETS_JSON" >/dev/null; then
-            if ! gh release download "$THREATDB_RELEASE_TAG" \
-                --repo "${{ github.repository }}" \
-                --pattern threatdb-index-v2.json \
-                --dir "$STATE_DIR/published/release" --clobber; then
-              echo "::error::prune: failed to download the published v2 index"
-              exit 1
-            fi
-            protect_index \
-              "$STATE_DIR/published/release/threatdb-index-v2.json" \
-              "rolling-release v2 index"
-          fi
-
-          # main's v2 index is optional while the rollback switch is in use, but
-          # when it exists every one of its references remains live and must be
-          # protected even if the rolling release has already advanced.
-          if git cat-file -e origin/main:threatdb-index-v2.json 2>/dev/null; then
-            if ! git show origin/main:threatdb-index-v2.json \
-                > "$STATE_DIR/published/main/threatdb-index-v2.json"; then
-              echo "::error::prune: failed to read main's existing v2 index"
-              exit 1
-            fi
-            protect_index \
-              "$STATE_DIR/published/main/threatdb-index-v2.json" \
-              "main v2 index"
-          fi
-
-          # Select v1/v2 databases by their independent retention groups, then
-          # delete a generation's source provenance only when neither database
-          # format from that exact run+attempt remains. Discovery-protected DBs
-          # therefore retain their provenance even when older than KEEP.
-          if ! STALE_OUTPUT=$(
-            .github/scripts/select-threatdb-prune-assets.sh \
-              "$ASSETS_JSON" "$KEEP" "${!PROTECTED_ASSETS[@]}"
-          ); then
-            echo "::error::prune: failed to select stale DB/provenance assets"
-            exit 1
-          fi
-          STALE=()
-          if [ -n "$STALE_OUTPUT" ]; then
-            mapfile -t STALE <<< "$STALE_OUTPUT"
-          fi
-          if [ "${#STALE[@]}" -eq 0 ]; then
-            echo "Prune: nothing to delete."
-            exit 0
-          fi
-          for asset in "${STALE[@]}"; do
-            echo "Pruning stale asset: $asset"
-            gh release delete-asset "$THREATDB_RELEASE_TAG" "$asset" \
-              --repo "${{ github.repository }}" --yes
-          done
+      # A refused snapshot can itself expose a previous interrupted exchange.
+      # Once the attempt directory exists, observe both sides without retrying writes.
+      - name: Capture partial publication for reconciliation
+        id: interrupted
+        if: ${{ (failure() || cancelled()) && env.THREATDB_TRANSACTION_DIR != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/threatdb-publication-transaction.py workflow observe
 
       - name: Record publication and recovery outcome
         if: always()
@@ -1265,6 +788,7 @@ jobs:
             ${{ runner.temp }}/threatdb-run-report.json
             ${{ runner.temp }}/threatdb-upstream-observations.json
             ${{ runner.temp }}/threatdb-publication-verification.json
+            ${{ runner.temp }}/threatdb-transaction-readback.json
             ${{ runner.temp }}/threatdb-cold-client-health.json
           if-no-files-found: error
           retention-days: 30

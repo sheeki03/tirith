@@ -419,18 +419,19 @@ struct OsvRange {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-struct OsvEvent {
-    #[serde(default)]
-    introduced: Option<String>,
-    #[serde(default)]
-    fixed: Option<String>,
-    #[serde(default)]
-    last_affected: Option<String>,
-    #[serde(default)]
-    limit: Option<String>,
-    #[serde(default, flatten)]
-    extra: BTreeMap<String, serde_json::Value>,
+// An event is exactly one tagged string. In particular a null second key
+// must not turn a malformed closure into an unbounded `introduced: "0"`.
+// Reject unsupported shapes at projection time, after filtering withdrawn
+// records and unsupported ecosystems, without echoing feed-controlled keys.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OsvEvent {
+    Introduced(String),
+    Fixed(String),
+    LastAffected(String),
+    Limit(String),
+    #[serde(untagged)]
+    Unsupported(serde::de::IgnoredAny),
 }
 
 /// Entry-level `database_specific`. Legacy OSV exports carried a `type`
@@ -1592,23 +1593,17 @@ fn validate_osv_value(value: &str, label: &str) -> FeedResult<()> {
     Ok(())
 }
 
-fn parse_range_projection(
+// Keep the source semantics separate from what a signed package record can
+// express. A true package-wide claim does not erase its sibling intervals.
+fn parse_osv_intervals(
     ranges: &[OsvRange],
     ecosystem: Ecosystem,
-    path: &Path,
-) -> FeedResult<RangeProjection> {
-    if ranges.is_empty() {
-        return Ok(RangeProjection::None);
-    }
+) -> FeedResult<(bool, Vec<OsvInterval>)> {
     let mut intervals = Vec::new();
     let mut whole_package = false;
     for range in ranges {
         if !range.extra.is_empty() {
-            return Err(format!(
-                "{} has unsupported OSV range fields {:?}",
-                path.display(),
-                range.extra.keys().collect::<Vec<_>>()
-            ));
+            return Err("unsupported OSV range fields".to_string());
         }
         let supported_range_type = range.range_type == "ECOSYSTEM"
             || (range.range_type == "SEMVER"
@@ -1617,103 +1612,98 @@ fn parse_range_projection(
                     Ecosystem::Npm | Ecosystem::Crates | Ecosystem::Go
                 ));
         if !supported_range_type {
-            return Err(format!(
-                "{} uses unsupported confirmed OSV range type {:?}",
-                path.display(),
-                range.range_type
-            ));
+            return Err("unsupported confirmed OSV range type".to_string());
         }
         if range.events.is_empty() {
-            return Err(format!(
-                "{} has an OSV range without events",
-                path.display()
-            ));
+            return Err("OSV range without events".to_string());
         }
-        let mut open: Option<String> = None;
+        let mut open: Option<&str> = None;
+        let mut previous_close = None;
         for event in &range.events {
-            if !event.extra.is_empty() {
-                return Err(format!(
-                    "{} has unsupported OSV event fields {:?}",
-                    path.display(),
-                    event.extra.keys().collect::<Vec<_>>()
-                ));
-            }
-            let key_count = [
-                event.introduced.is_some(),
-                event.fixed.is_some(),
-                event.last_affected.is_some(),
-                event.limit.is_some(),
-            ]
-            .into_iter()
-            .filter(|present| *present)
-            .count();
-            if key_count != 1 {
-                return Err(format!(
-                    "{} has an OSV event with {key_count} recognized keys; expected exactly one",
-                    path.display()
-                ));
-            }
-            if let Some(introduced) = &event.introduced {
-                validate_osv_value(introduced, "introduced boundary")?;
-                if open.replace(introduced.clone()).is_some() {
-                    return Err(format!(
-                        "{} opens an OSV interval before closing the previous interval",
-                        path.display()
-                    ));
+            let (kind, close) = match event {
+                OsvEvent::Introduced(introduced) => {
+                    validate_osv_value(introduced, "introduced boundary")?;
+                    if open.replace(introduced).is_some() {
+                        return Err("OSV interval opened before closing the previous one".into());
+                    }
+                    if let Some((kind, end)) = previous_close {
+                        // A limit caps the entire range, not just one interval.
+                        if kind == RangeEndKind::Limit
+                            || introduced == "0"
+                            || compare_versions(ecosystem, end, introduced)? != Ordering::Less
+                        {
+                            return Err("unsupported or overlapping Go range events".into());
+                        }
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let (kind, close): (RangeEndKind, &str) = if let Some(value) = &event.fixed {
-                (RangeEndKind::Fixed, value.as_str())
-            } else if let Some(value) = &event.last_affected {
-                (RangeEndKind::LastAffected, value.as_str())
-            } else {
-                (
-                    RangeEndKind::Limit,
-                    event.limit.as_deref().unwrap_or_default(),
-                )
+                OsvEvent::Fixed(value) => (RangeEndKind::Fixed, value),
+                OsvEvent::LastAffected(value) => (RangeEndKind::LastAffected, value),
+                OsvEvent::Limit(value) => (RangeEndKind::Limit, value),
+                OsvEvent::Unsupported(serde::de::IgnoredAny) => {
+                    return Err("expected exactly one recognized string per OSV event".into());
+                }
             };
             validate_osv_value(close, "range closing boundary")?;
-            let introduced = open.take().ok_or_else(|| {
-                format!(
-                    "{} closes an OSV interval before introducing it",
-                    path.display()
-                )
-            })?;
+            let introduced = open
+                .take()
+                .ok_or_else(|| "OSV interval closed before introducing it".to_string())?;
+            if ecosystem == Ecosystem::Go {
+                if let Some((previous, _)) = previous_close {
+                    if kind != RangeEndKind::Limit && previous != kind {
+                        return Err("Go range mixes fixed and last_affected events".into());
+                    }
+                }
+                previous_close = Some((kind, close.as_str()));
+            }
             intervals.push(OsvInterval {
-                introduced,
-                end: Some((kind, close.to_string())),
+                introduced: introduced.to_owned(),
+                end: Some((kind, close.clone())),
             });
         }
         if let Some(introduced) = open {
             if introduced == "0" {
                 whole_package = true;
             } else {
-                // The signed database has no open-ended range encoding, so
-                // `>= introduced` is materialized against the audited registry
-                // snapshot like a closed interval: every currently published
-                // version at or above the boundary becomes an exact claim, a
-                // registry 404 becomes a whole-package claim, and a boundary
-                // the registry no longer lists is still emitted exactly. It is
-                // never silently broadened to all versions.
                 intervals.push(OsvInterval {
-                    introduced,
+                    introduced: introduced.to_owned(),
                     end: None,
                 });
             }
         }
     }
-    // A package-wide interval changes only the aggregate projection. It must
-    // not let malformed sibling intervals escape validation, because that
-    // would turn contradictory confirmed source data into a broader claim.
     for interval in &intervals {
         validate_interval_order(ecosystem, interval)?;
     }
+    Ok((whole_package, intervals))
+}
+
+fn parse_range_projection(
+    ranges: &[OsvRange],
+    ecosystem: Ecosystem,
+) -> FeedResult<RangeProjection> {
+    if ranges.is_empty() {
+        return Ok(RangeProjection::None);
+    }
+    let (whole_package, intervals) = parse_osv_intervals(ranges, ecosystem)?;
+    // Comparing two versions does not give us a complete universe of them.
+    // Gate before both the aggregate whole-package projection and the shared
+    // snapshot request planner, including when explicit versions coexist.
+    if ecosystem == Ecosystem::Go && !intervals.is_empty() {
+        let shape = if intervals.iter().any(|interval| interval.end.is_none()) {
+            "nonzero open"
+        } else {
+            "bounded"
+        };
+        return Err(format!(
+            "Go {shape} range is not safely representable in signed ThreatDB v1/v2: \
+             records store only exact versions or a whole-package flag, and Go proxy lists \
+             omit pseudo-versions. Keep the reviewed OpenSSF pin until a range-capable \
+             reader and writer are deployed."
+        ));
+    }
     if whole_package {
         return Ok(RangeProjection::WholePackage);
-    }
-    if intervals.is_empty() {
-        return Err(format!("{} produced no OSV intervals", path.display()));
     }
     Ok(RangeProjection::Bounded(intervals))
 }
@@ -1876,8 +1866,21 @@ fn collect_ossf(
             explicit_versions.sort();
             explicit_versions.dedup();
 
-            let projection = parse_range_projection(&affected.ranges, ecosystem, &path)
-                .map_err(|error| format!("unsupported_confirmed_shapes=1: {error}"))?;
+            let projection =
+                parse_range_projection(&affected.ranges, ecosystem).map_err(|error| {
+                    // Only carry a bounded MAL identifier into the diagnostic, not
+                    // an untrusted directory, module path, or arbitrary filename.
+                    let label = if file_id.len() <= 32
+                        && file_id[4..]
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || b == b'-')
+                    {
+                        file_id
+                    } else {
+                        "OpenSSF record"
+                    };
+                    format!("unsupported_confirmed_shapes=1: {label}: {error}")
+                })?;
             match projection {
                 RangeProjection::WholePackage => {
                     stats.direct_whole_package_claims += 1;
@@ -1892,9 +1895,7 @@ fn collect_ossf(
                         reference: reference.clone(),
                     });
                 }
-                // Only ecosystems with a pinned comparator reach here
-                // (parse_range_projection fails closed for the others), and
-                // those are exactly the ecosystems with a registry fetcher.
+                // Only ranges with a supported snapshot projection reach here.
                 RangeProjection::Bounded(intervals) => pending.push(PendingOssfClaim {
                     key,
                     explicit_versions,
@@ -1941,12 +1942,38 @@ fn collect_ossf(
     Ok((entries, pending, stats, all_indicators))
 }
 
+// OSV SEMVER events are bare; concrete Go module versions have a lowercase
+// `v`. Normalize only the comparison operands, never a module path or an
+// existing exact-version claim. Leave prerelease text (including pseudo-
+// versions) intact for core's bounded, case-sensitive SemVer comparator.
+fn compare_go_versions(left: &str, right: &str) -> Option<Ordering> {
+    fn body(version: &str) -> Option<&str> {
+        let body = version.strip_prefix('v').unwrap_or(version);
+        // Core also accepts npm spellings. Exclude uppercase/doubled prefixes,
+        // whitespace and noncanonical Go metadata; reserve space for `v`.
+        if body.len() >= MAX_OSV_VALUE_BYTES
+            || !body.as_bytes().first()?.is_ascii_digit()
+            || body.trim_end() != body
+            || body
+                .split_once('+')
+                .is_some_and(|(_, build)| build != "incompatible")
+        {
+            return None;
+        }
+        Some(body)
+    }
+    tirith_core::version_intent::compare_semver_public_versions(body(left)?, body(right)?)
+}
+
 fn compare_versions(ecosystem: Ecosystem, left: &str, right: &str) -> FeedResult<Ordering> {
     match ecosystem {
         Ecosystem::Npm => tirith_core::version_intent::compare_semver_public_versions(left, right)
             .ok_or_else(|| format!("unsupported npm version boundary {left:?} or {right:?}")),
         Ecosystem::PyPI => tirith_core::version_intent::compare_pep440_public_versions(left, right)
             .ok_or_else(|| format!("unsupported PyPI version boundary {left:?} or {right:?}")),
+        Ecosystem::Go => compare_go_versions(left, right).ok_or_else(|| {
+            "invalid Go version boundary: expected a concrete module SemVer".to_string()
+        }),
         other => Err(format!(
             "bounded OpenSSF ranges for {other} are not safely representable by the current pinned comparator"
         )),
@@ -1997,10 +2024,7 @@ fn validate_interval_order(ecosystem: Ecosystem, interval: &OsvInterval) -> Feed
         RangeEndKind::LastAffected => ordering != Ordering::Greater,
     };
     if !valid {
-        return Err(format!(
-            "contradictory affected interval {} .. {:?} {}",
-            interval.introduced, kind, end
-        ));
+        return Err(format!("contradictory affected interval ({kind:?} close)"));
     }
     Ok(())
 }
@@ -6842,9 +6866,8 @@ mod tests {
 
     #[test]
     fn nonzero_open_range_without_a_pinned_comparator_fails_closed_before_any_request() {
-        // crates.io and Go have no pinned comparator and no registry fetcher.
-        // A non-zero open tail there must keep failing closed at projection
-        // time (as in the parent commit), never reaching the registry path.
+        // crates.io lacks a pinned comparator. Go has precedence but no
+        // complete projection. Both must fail before registry access.
         for ecosystem in ["crates.io", "Go"] {
             let directory = tempfile::tempdir().unwrap();
             write_mal(
@@ -6871,6 +6894,240 @@ mod tests {
                 spy.calls.is_empty(),
                 "{ecosystem}: no registry request may be attempted"
             );
+        }
+    }
+
+    #[test]
+    fn go_ossf_ranges_compare_but_refuse_incomplete_projection() {
+        // Only the identifiers and event shapes are from the OpenSSF records.
+        // The module path and all candidate versions are inert test inputs.
+        for (id, events, inside, outside) in [
+            (
+                "MAL-2026-21125",
+                r#"[{"introduced":"0.2.0"}]"#,
+                ["v0.2.0", "v0.2.1-0.20260102030405-abcdefabcdef"],
+                ["v0.1.9", "v0.2.0-rc.1"],
+            ),
+            (
+                "MAL-2026-21955",
+                r#"[{"introduced":"0.1.3"}]"#,
+                ["v0.1.3", "v0.10.0"],
+                ["v0.1.2", "v0.1.3-0.20260102030405-abcdefabcdef"],
+            ),
+            (
+                "MAL-2026-21820",
+                r#"[{"introduced":"0"},{"fixed":"0.1.0"}]"#,
+                ["v0.0.0-20260102030405-abcdefabcdef", "v0.1.0-rc.1"],
+                ["v0.1.0", "v0.1.1"],
+            ),
+        ] {
+            let record = format!(
+                r#"{{
+                    "id":"{id}",
+                    "affected":[{{
+                        "package":{{"ecosystem":"Go","name":"example.invalid/Module"}},
+                        "ranges":[{{"type":"SEMVER","events":{events}}}]
+                    }}]
+                }}"#
+            );
+            let parsed: OsvEntry = serde_json::from_str(&record).unwrap();
+            let (whole, intervals) =
+                parse_osv_intervals(&parsed.affected[0].ranges, Ecosystem::Go).unwrap();
+            assert!(!whole, "{id}");
+            let [interval] = intervals.as_slice() else {
+                panic!("{id}: expected a single interval");
+            };
+            for version in inside {
+                assert!(
+                    interval_contains(Ecosystem::Go, interval, version).unwrap(),
+                    "{id}: {version}"
+                );
+            }
+            for version in outside {
+                assert!(
+                    !interval_contains(Ecosystem::Go, interval, version).unwrap(),
+                    "{id}: {version}"
+                );
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("osv/malicious/go");
+            write_mal(&root, &format!("{id}.json"), &record);
+            let mut spy = SpyRegistryVersions::default();
+            let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
+            assert!(spy.calls.is_empty(), "{id}: no version enumeration");
+            assert!(
+                error.contains("unsupported_confirmed_shapes=1")
+                    && error.contains(id)
+                    && error.contains("v1/v2")
+                    && error.contains("pseudo-versions")
+                    && error.contains("reviewed OpenSSF pin"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_interval_closures_respect_prerelease_and_pseudo_version_precedence() {
+        for (key, includes_end) in [("fixed", false), ("limit", false), ("last_affected", true)] {
+            let range: OsvRange = serde_json::from_value(serde_json::json!({
+                "type": "SEMVER",
+                "events": [{"introduced": "1.2.3-rc.2"}, {(key): "1.2.3"}]
+            }))
+            .unwrap();
+            let (_, intervals) = parse_osv_intervals(&[range], Ecosystem::Go).unwrap();
+            for (version, expected) in [
+                ("v1.2.3-RC.2", false),
+                ("v1.2.3-rc.1", false),
+                ("v1.2.3-rc.2", true),
+                ("v1.2.3-rc.2.0.20260102030405-abcdefabcdef", true),
+                ("v1.2.3-rc.10", true),
+                ("v1.2.3", includes_end),
+                ("v1.2.4-0.20260102030405-abcdefabcdef", false),
+            ] {
+                assert_eq!(
+                    interval_contains(Ecosystem::Go, &intervals[0], version).unwrap(),
+                    expected,
+                    "{key}: {version}"
+                );
+            }
+        }
+        assert_eq!(
+            compare_go_versions("2.0.0", "v2.0.0+incompatible"),
+            Some(Ordering::Equal)
+        );
+        let singleton: OsvRange = serde_json::from_str(
+            r#"{"type":"ECOSYSTEM","events":[{"introduced":"v0.0.0"},{"last_affected":"0.0.0"}]}"#,
+        )
+        .unwrap();
+        let (_, intervals) = parse_osv_intervals(&[singleton], Ecosystem::Go).unwrap();
+        assert!(interval_contains(Ecosystem::Go, &intervals[0], "v0.0.0").unwrap());
+        assert!(!interval_contains(Ecosystem::Go, &intervals[0], "v0.0.0-rc.1").unwrap());
+    }
+
+    #[test]
+    fn go_malformed_events_cannot_hide_behind_a_whole_package_claim() {
+        for events in [
+            r#"[]"#,
+            r#"[{"fixed":"1.2.0"}]"#,
+            r#"[{"introduced":"0","fixed":null}]"#,
+            r#"[{"introduced":"0","limit":"1.2.0"}]"#,
+            r#"[{"introduced":"0"},{"introduced":"1.2.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"0"}]"#,
+            r#"[{"introduced":"1.2.0"},{"fixed":"1.2.0"}]"#,
+            r#"[{"introduced":"1.2.0"},{"limit":"1.2.0"}]"#,
+            r#"[{"introduced":"1.2.0"},{"last_affected":"1.1.9"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"1.2.0"},{"introduced":"1.1.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"1.2.0"},{"introduced":"1.3.0"},{"last_affected":"1.4.0"}]"#,
+            r#"[{"introduced":"0"},{"limit":"1.2.0"},{"introduced":"1.3.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"V1.2.3"}]"#,
+            r#"[{"introduced":"vv1.2.3"}]"#,
+            r#"[{"introduced":"1.2"}]"#,
+            r#"[{"introduced":"1.02.3"}]"#,
+            r#"[{"introduced":"1.2.3-rc.01"}]"#,
+            r#"[{"introduced":"1.2.3+build"}]"#,
+            r#"[{"introduced":" 1.2.3"}]"#,
+            r#"[{"introduced":"1.2.3 "}]"#,
+        ] {
+            let ranges: Vec<OsvRange> = serde_json::from_str(&format!(
+                r#"[
+                    {{"type":"SEMVER","events":[{{"introduced":"0"}}]}},
+                    {{"type":"SEMVER","events":{events}}}
+                ]"#
+            ))
+            .unwrap();
+            // Distinguish invalid source data from a well-formed interval
+            // refused solely because it cannot be encoded.
+            assert!(
+                parse_osv_intervals(&ranges, Ecosystem::Go).is_err(),
+                "{events}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_refusal_is_sanitized_and_cannot_be_masked_by_exact_or_whole_claims() {
+        let directory = tempfile::tempdir().unwrap();
+        for (event, reason) in [
+            (r#"{"introduced":"1.0.0"}"#, "not safely representable"),
+            (
+                r#"{"introduced":"private\u202evalue"}"#,
+                "invalid Go version",
+            ),
+            (r#"{"private\u001b":"0"}"#, "exactly one"),
+        ] {
+            write_mal(
+                directory.path(),
+                "MAL-private.json",
+                &format!(
+                    r#"{{
+                        "id":"MAL-private",
+                        "affected":[{{
+                            "package":{{"ecosystem":"Go","name":"example.invalid/private"}},
+                            "versions":["v1.0.0"],
+                            "ranges":[
+                                {{"type":"SEMVER","events":[{{"introduced":"0"}}]}},
+                                {{"type":"SEMVER","events":[{event}]}}
+                            ]
+                        }}]
+                    }}"#
+                ),
+            );
+            let mut spy = SpyRegistryVersions::default();
+            let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
+            assert!(spy.calls.is_empty());
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("private") && error.is_ascii(), "{error}");
+            assert!(!error.chars().any(char::is_control), "{error}");
+        }
+    }
+
+    #[test]
+    fn go_whole_and_exact_claims_preserve_module_case_in_both_signed_formats() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let directory = tempfile::tempdir().unwrap();
+        write_mal(
+            directory.path(),
+            "MAL-2099-0041.json",
+            r#"{
+                "id":"MAL-2099-0041",
+                "affected":[
+                    {
+                        "package":{"ecosystem":"Go","name":"example.invalid/Module"},
+                        "ranges":[{"type":"SEMVER","events":[{"introduced":"0"}]}]
+                    },
+                    {
+                        "package":{"ecosystem":"Go","name":"example.invalid/module"},
+                        "versions":["v0.2.0"]
+                    }
+                ]
+            }"#,
+        );
+        let mut spy = SpyRegistryVersions::default();
+        let (claims, stats, _) =
+            parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap();
+        assert!(spy.calls.is_empty());
+        assert_eq!(stats.direct_whole_package_claims, 1);
+        let key = SigningKey::from_bytes(&[57; 32]);
+        for (format, packages) in [
+            (ThreatDbFormat::V1, project_v1_packages(claims.clone())),
+            (ThreatDbFormat::V2, preserve_v2_package_claims(claims)),
+        ] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            add_packages(&mut writer, &packages);
+            let bytes = writer.build_format(format, &key).unwrap();
+            verify_compiler_signature(&bytes, &key).unwrap();
+            let db = ThreatDb::from_bytes(bytes, 0).unwrap();
+            let lookup = |name, version| db.check_package(Ecosystem::Go, name, version);
+            assert!(lookup("example.invalid/Module", None).is_some());
+            assert!(lookup("example.invalid/Module", Some("v0.1.9")).is_some());
+            assert!(lookup("example.invalid/MODULE", Some("v0.2.0")).is_none());
+            assert!(lookup("example.invalid/module", None).is_none());
+            assert!(lookup("example.invalid/module", Some("v0.2.0")).is_some());
+            // An exact start alone misses this affected pseudo-version in
+            // the first open-tail fixture above. A whole flag hits v0.1.9.
+            let pseudo = "v0.2.1-0.20260102030405-abcdefabcdef";
+            assert!(lookup("example.invalid/module", Some(pseudo)).is_none());
         }
     }
 
