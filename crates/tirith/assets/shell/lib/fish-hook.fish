@@ -817,24 +817,12 @@ function _tirith_check_command
 end
 
 function _tirith_bind_enter
-    # Default/emacs mode — bind both the legacy escape codes (\r/\n) and
-    # the symbolic 'enter' name so the hook fires regardless of whether
-    # the terminal uses the kitty keyboard protocol (fish 4.0+).
-    bind \r _tirith_check_command
-    bind \n _tirith_check_command
-    bind enter _tirith_check_command 2>/dev/null  # fish 4.0+ symbolic name
-    # Vi insert mode
-    bind -M insert \r _tirith_check_command 2>/dev/null
-    bind -M insert \n _tirith_check_command 2>/dev/null
-    bind -M insert enter _tirith_check_command 2>/dev/null
-    # Vi default/normal mode (no -m insert to avoid Ghostty input freeze)
-    bind -M default \r _tirith_check_command 2>/dev/null
-    bind -M default \n _tirith_check_command 2>/dev/null
-    bind -M default enter _tirith_check_command 2>/dev/null
-    # Vi replace mode (no -m insert to avoid Ghostty input freeze)
-    bind -M replace \r _tirith_check_command 2>/dev/null
-    bind -M replace \n _tirith_check_command 2>/dev/null
-    bind -M replace enter _tirith_check_command 2>/dev/null
+    # Fish 4 names \r "enter". Fish 3 interprets that name as five
+    # ordinary keystrokes and would submit text while it was being typed.
+    for mode in default insert replace
+        builtin bind -M "$mode" \r _tirith_check_command
+        builtin bind -M "$mode" \n _tirith_check_command
+    end
 end
 
 # Bind immediately

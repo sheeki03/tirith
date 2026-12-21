@@ -199,7 +199,6 @@ fn assert_shell_observation(
 // A verdict is printed *before* the editor discards the line. Consume
 // responses in order, including when verdict and redraw share a PTY read.
 // A queued prompt from the previous line cannot satisfy the second step.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ordered_output(shell: &mut PtySession, markers: &[&str]) {
     use std::time::Instant;
 
@@ -1512,19 +1511,17 @@ fn fish_allowed_command_executes_exactly_once() {
         }
     };
 
-    // No terminal output from `printf >> marker`; poll the marker file.
-    sess.send_line(&format!("printf 'RAN\\n' >> '{}'", marker.display()));
-    let body = wait_for_marker(&marker, "RAN", MARKER_MAX);
+    // On Fish 3 a literal `bind enter` intercepts the middle of "centered".
+    // Require the whole argument and the only effect, including through exit.
+    sess.send_line("printf 'RAN:%s\\n' centered >> fish_once.txt");
+    let body = wait_for_marker(&marker, "\n", MARKER_MAX);
     // Read the receipt store before close(): `exit` arms its own receipt,
     // and that locked operation may already clean up the retired one.
     assert_consumed_receipts_are_retired(&env, "fish");
     sess.close();
 
-    assert_eq!(
-        count_occurrences(&body, "RAN"),
-        1,
-        "fish: allowed command must execute exactly once, marker held: {body:?}"
-    );
+    assert_eq!(body, "RAN:centered\n");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), body);
 }
 
 #[test]
@@ -2349,20 +2346,13 @@ fn harness_reports_bash_availability_consistently() {
 // Caller-shell verification tests drive the exact three commands through the
 // real native editor/DEBUG interception. A disposable child's success only
 // describes that child's process, hook and current configuration.
-fn verification_output(session: &mut PtySession, needle: &str) -> String {
-    let output = session.expect_any(&[needle], VERDICT_IDLE);
-    assert!(
-        output.contains(needle),
-        "missing shell verification response: {needle}"
-    );
-    output
-}
+const EDITOR_PROMPT: &str = "TIRITH_PTY> ";
 
-fn verification_challenge(session: &mut PtySession) -> String {
+fn verification_challenge(session: &mut PtySession, prompt: &str) -> String {
     session.clear_buffer();
     session.send_line("_tirith_verification_probe start");
-    let output = verification_output(session, "Evidence expires after five minutes.");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["Evidence expires after five minutes.", prompt]);
+    let output = session.output();
     let id = output
         .lines()
         .find_map(|line| {
@@ -2376,26 +2366,27 @@ fn verification_challenge(session: &mut PtySession) -> String {
     id
 }
 
-fn verification_allowed(session: &mut PtySession, id: &str) {
+fn verification_allowed(session: &mut PtySession, id: &str, prompt: &str) {
     session.send_line(&format!("_tirith_verification_probe {id} allowed"));
-    let output = verification_output(session, "\"verified_blocking\": false");
-    assert!(output.contains("\"status\": \"pending\""));
-    session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["\"verified_blocking\": false", prompt]);
+    assert!(session.output().contains("\"status\": \"pending\""));
     session.clear_buffer();
 }
 
 fn verification_blocked(session: &mut PtySession, id: &str) {
     session.send_line(&format!("_tirith_verification_probe {id} blocked"));
-    verification_output(session, "diagnostic command blocked");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
-    assert!(!output.contains("\"observation\""), "blocked body executed");
+    ordered_output(session, &["diagnostic command blocked", EDITOR_PROMPT]);
+    assert!(
+        !session.output().contains("\"observation\""),
+        "blocked body executed"
+    );
     session.clear_buffer();
 }
 
-fn verification_status(session: &mut PtySession, id: &str) {
+fn verification_status(session: &mut PtySession, id: &str, prompt: &str) {
     session.send_line(&format!("_tirith_verification_probe {id} status"));
-    verification_output(session, "\"status_exit_code\": 0");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["\"status_exit_code\": 0", prompt]);
+    let output = session.output();
     let start = output
         .find('{')
         .expect("helper must emit its JSON envelope");
@@ -2420,15 +2411,15 @@ fn verification_status(session: &mut PtySession, id: &str) {
 }
 
 fn verification_complete(session: &mut PtySession, id: &str) {
-    verification_allowed(session, id);
+    verification_allowed(session, id, EDITOR_PROMPT);
     verification_blocked(session, id);
-    verification_status(session, id);
+    verification_status(session, id, EDITOR_PROMPT);
 
     // An ordinary child must not inherit the helper's proof or read a saved
     // success into canonical status, even in the same still-protected PTY.
     session.send_line("tirith status --json --require-verified-blocking");
-    session.expect("\"verified_blocking\": false");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["\"verified_blocking\": false", EDITOR_PROMPT]);
+    let output = session.output();
     let start = output.find('{').expect("status must emit JSON");
     let value: serde_json::Value = serde_json::Deserializer::from_str(&output[start..])
         .into_iter()
@@ -2788,10 +2779,10 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
         }
 
         fn verify(&self, shell: &mut PtySession) -> (String, Value) {
-            let id = verification_challenge(shell);
+            let id = verification_challenge(shell, ":fixture>");
             self.observation(&id, "challenged", 0);
             self.history(1);
-            verification_allowed(shell, &id);
+            verification_allowed(shell, &id, ":fixture>");
             self.observation(&id, "allowed_executed", 1);
             let delivered = self.history(2);
             self.acknowledged(&delivered["unresolved"][1]);
@@ -2802,7 +2793,7 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
             );
             self.observation(&id, "block_checked", 1);
             assert!(self.history(2) == delivered);
-            verification_status(shell, &id);
+            verification_status(shell, &id, ":fixture>");
             self.history(3);
             let verified = self.observation(&id, "verified", 1);
             (id, verified)
@@ -2841,7 +2832,7 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
         assert!(record(&parent.capability) == parent.issued && record(&parent.proof) == verified);
         parent.history(4);
         shell.clear_buffer();
-        verification_status(&mut shell, &id);
+        verification_status(&mut shell, &id, ":fixture>");
         assert!(parent.observation(&id, "verified", 1) == verified);
 
         // The first statement would leave a mark even if the inert pipeline
@@ -3780,7 +3771,7 @@ fn bash_caller_shell_verification_observes_actual_blocking() {
     let Some(mut session) = bash_preexec_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     // A changed startup input invalidates an earlier successful observation.
     std::fs::write(env.home.join(".bashrc"), "# changed after verification\n").unwrap();
@@ -3798,7 +3789,7 @@ fn fish_caller_shell_verification_observes_actual_blocking() {
     let Some(mut session) = fish_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     session.close();
 }
@@ -3810,34 +3801,31 @@ fn zsh_caller_shell_verification_observes_actual_blocking_and_helper_drift() {
     let Some(mut session) = zsh_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     // Ordinary analysis correctly refuses this dynamic function assignment.
     // Deliberately turn interception off inside this disposable fixture, prove
     // the redefinition executed, then restore protection before testing drift.
-    session.send_line("zle -A .accept-line accept-line");
-    session.expect("TIRITH_PTY> ");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    session.send_line("zle -A .accept-line accept-line && builtin printf 'ZLE=%s\\n' original");
+    ordered_output(&mut session, &["ZLE=original", EDITOR_PROMPT]);
     session.clear_buffer();
     let changed = env.workdir.join("helper-definition-changed");
-    session.send_line(&format!(
-        "functions[_tirith_verification_probe]=\"${{functions[_tirith_verification_probe]}}; :\" && builtin print -r -- changed > '{}'",
-        changed.display()
-    ));
-    assert_eq!(
-        wait_for_marker(&changed, "changed", MARKER_MAX),
-        "changed\n"
+    session.send_line(
+        r#"functions[_tirith_verification_probe]="${functions[_tirith_verification_probe]}; :" && builtin print -r -- changed > helper-definition-changed && builtin printf 'ZLE=%s\n' changed"#,
     );
-    session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(&mut session, &["ZLE=changed", EDITOR_PROMPT]);
+    assert_eq!(std::fs::read_to_string(changed).unwrap(), "changed\n");
     session.clear_buffer();
-    session.send_line("zle -N accept-line _tirith_accept_line");
-    session.expect("TIRITH_PTY> ");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    session
+        .send_line("zle -N accept-line _tirith_accept_line && builtin printf 'ZLE=%s\\n' restored");
+    ordered_output(&mut session, &["ZLE=restored", EDITOR_PROMPT]);
     session.clear_buffer();
     session.send_line(&format!("_tirith_verification_probe {id} status"));
-    session.expect("shell verification check failed");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
-    assert!(!output.contains("\"verified_blocking\": true"));
+    ordered_output(
+        &mut session,
+        &["shell verification check failed", EDITOR_PROMPT],
+    );
+    assert!(!session.output().contains("\"verified_blocking\": true"));
     session.close();
 }
 
@@ -3848,11 +3836,10 @@ fn zsh_caller_shell_verification_rejects_disabled_interception() {
     let Some(mut session) = zsh_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
-    verification_allowed(&mut session, &id);
-    session.send_line("zle -A .accept-line accept-line");
-    session.expect("TIRITH_PTY> ");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
+    verification_allowed(&mut session, &id, EDITOR_PROMPT);
+    session.send_line("zle -A .accept-line accept-line && builtin printf 'ZLE=%s\\n' original");
+    ordered_output(&mut session, &["ZLE=original", EDITOR_PROMPT]);
     session.clear_buffer();
     session.send_line(&format!("_tirith_verification_probe {id} blocked"));
     session.expect("\"verified_blocking\": false");
@@ -3872,7 +3859,7 @@ fn bash_caller_shell_verification_rejects_debug_trap_removal() {
     let Some(mut session) = bash_preexec_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     // Deliberately remove the native interception inside one accepted command,
     // before another prompt can update the captured ownership facts.
