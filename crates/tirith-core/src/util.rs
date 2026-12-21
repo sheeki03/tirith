@@ -707,30 +707,21 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
 /// known domain, so a command holding thousands of URLs paid a quadratic table
 /// per pair (CORE-6).
 pub fn within_one_edit(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (short, long) = if a.len() <= b.len() {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    if long.len() - short.len() > 1 {
-        return false;
-    }
-    let prefix = short
-        .iter()
-        .zip(long.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    if short.len() == long.len() {
-        // One substitution: everything after the first mismatch must match.
-        short[prefix + 1..] == long[prefix + 1..]
-    } else {
-        // One insertion into `short`.
-        short[prefix..] == long[prefix + 1..]
+    let mut left = a.chars();
+    let mut right = b.chars();
+    loop {
+        let (a, b) = (left.as_str(), right.as_str());
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => continue,
+            _ => {
+                // At the first difference, consume one scalar on either side
+                // (insertion/deletion) or both (substitution). The rest must match.
+                return left.as_str() == b
+                    || a == right.as_str()
+                    || left.as_str() == right.as_str();
+            }
+        }
     }
 }
 
@@ -1557,6 +1548,13 @@ mod one_edit_tests {
             "a",
             "ab",
             "ba",
+            "aa",
+            "aaa",
+            "a\u{301}",
+            "a\u{10400}",
+            "\u{10400}b",
+            "a\u{10400}b",
+            "aßb",
             "abc",
             "acb",
             "abd",

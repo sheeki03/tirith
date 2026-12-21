@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::policy;
-use crate::util::levenshtein;
+use crate::util::within_one_edit;
 
 const MAGIC: &[u8; 8] = b"TIRITHDB";
 /// Highest on-disk format this binary can WRITE and is the newest it can READ.
@@ -951,6 +951,14 @@ fn package_name_preserves_spelling(eco: Ecosystem) -> bool {
         eco,
         Ecosystem::Npm | Ecosystem::RubyGems | Ecosystem::Go | Ecosystem::Maven
     )
+}
+
+fn popular_key(eco: Ecosystem, name: &str) -> std::borrow::Cow<'_, str> {
+    if package_name_preserves_spelling(eco) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(canonical_package_name(eco, name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2625,116 +2633,46 @@ impl ThreatDb {
             .and_then(|db| db.check_malicious_url(normalized_url))
     }
 
+    fn popular_names(&self, eco: Ecosystem) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+        (0..self.popular_index_count).filter_map(move |i| {
+            let base = self.popular_index_offset as usize + i as usize * POPULAR_INDEX_ENTRY_SIZE;
+            let offset = read_u32_le(&self.data, base)? as usize;
+            if Ecosystem::from_u8(*self.data.get(offset)?)? != eco {
+                return None;
+            }
+            let len = read_u16_le(&self.data, offset + 1)? as usize;
+            let start = offset + 3;
+            let name = std::str::from_utf8(self.data.get(start..start + len)?).ok()?;
+            Some(popular_key(eco, name))
+        })
+    }
+
     /// Whether `name` is itself a known-popular package in `eco`. Exact-match
     /// companion to [`check_popular_distance`], which instead flags near-misses.
     ///
     /// [`check_popular_distance`]: Self::check_popular_distance
     pub fn is_popular_package(&self, eco: Ecosystem, name: &str) -> bool {
-        let name = canonical_package_name(eco, name);
-        // Linear scan: the popular index is sorted by (ecosystem, name), not by
-        // hash, so a hash-keyed binary search would be unsound.
-        for i in 0..self.popular_index_count {
-            let base = self.popular_index_offset as usize + i as usize * POPULAR_INDEX_ENTRY_SIZE;
-            let data_off = match read_u32_le(&self.data, base) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-            let rec_eco = match self.data.get(data_off).and_then(|&b| Ecosystem::from_u8(b)) {
-                Some(e) => e,
-                None => continue,
-            };
-            if rec_eco != eco {
-                continue;
-            }
-            let name_len = match read_u16_le(&self.data, data_off + 1) {
-                Some(l) => l as usize,
-                None => continue,
-            };
-            let name_start = data_off + 3;
-            let name_end = name_start + name_len;
-            if name_end > self.data.len() {
-                continue;
-            }
-            if let Ok(popular_name) = std::str::from_utf8(&self.data[name_start..name_end]) {
-                if canonical_package_name(rec_eco, popular_name) == name {
-                    return true;
-                }
-            }
-        }
-        self.supplemental
-            .as_deref()
-            .map(|db| db.is_popular_package(eco, &name))
-            .unwrap_or(false)
+        let name = popular_key(eco, name);
+        self.popular_names(eco).any(|candidate| candidate == name)
+            || self
+                .supplemental
+                .as_deref()
+                .is_some_and(|db| db.is_popular_package(eco, &name))
     }
 
-    /// Find the closest popular package name within Levenshtein distance.
-    /// Returns `(popular_name, distance)` if distance <= 1.
+    /// First popular name exactly one Unicode scalar edit away. Prefer the
+    /// primary database to the supplemental overlay on ties.
     pub fn check_popular_distance(&self, eco: Ecosystem, name: &str) -> Option<(String, usize)> {
-        let name = canonical_package_name(eco, name);
-        // Linear scan is fine for ~5k short names.
-        let mut best: Option<(String, usize)> = None;
-        let max_distance = 1;
-
-        for i in 0..self.popular_index_count {
-            let base = self.popular_index_offset as usize + i as usize * POPULAR_INDEX_ENTRY_SIZE;
-            let data_off = match read_u32_le(&self.data, base) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-
-            // Popular record: ecosystem(u8) + name_len(u16 LE) + name(bytes).
-            let rec_eco = match self.data.get(data_off).and_then(|&b| Ecosystem::from_u8(b)) {
-                Some(e) => e,
-                None => continue,
-            };
-            if rec_eco != eco {
-                continue;
-            }
-
-            let name_len = match read_u16_le(&self.data, data_off + 1) {
-                Some(l) => l as usize,
-                None => continue,
-            };
-            let name_start = data_off + 3;
-            let name_end = name_start + name_len;
-            if name_end > self.data.len() {
-                continue;
-            }
-            let popular_name = match std::str::from_utf8(&self.data[name_start..name_end]) {
-                Ok(s) => canonical_package_name(rec_eco, s),
-                Err(_) => continue,
-            };
-
-            // Skip exact matches — the package itself is popular, not suspicious.
-            if popular_name == name {
-                continue;
-            }
-
-            let dist = levenshtein(&name, &popular_name);
-            if dist <= max_distance {
-                match &best {
-                    Some((_, d)) if dist < *d => {
-                        best = Some((popular_name.clone(), dist));
-                    }
-                    None => {
-                        best = Some((popular_name.clone(), dist));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let overlay = self
-            .supplemental
-            .as_deref()
-            .and_then(|db| db.check_popular_distance(eco, &name));
-
-        // Return whichever result has the smaller edit distance; prefer primary on tie.
-        match (best, overlay) {
-            (Some(a), Some(b)) if b.1 < a.1 => Some(b),
-            (Some(a), _) => Some(a),
-            (None, b) => b,
-        }
+        let name = popular_key(eco, name);
+        // Exact matches are excluded, so no later result can be closer.
+        self.popular_names(eco)
+            .find(|candidate| *candidate != name && within_one_edit(&name, candidate))
+            .map(|candidate| (candidate.into_owned(), 1))
+            .or_else(|| {
+                self.supplemental
+                    .as_deref()?
+                    .check_popular_distance(eco, &name)
+            })
     }
 
     /// Compare the signed primary alone, never its local supplemental overlay.
@@ -5281,6 +5219,50 @@ pub(crate) mod tests {
         let db = build_test_db(&key);
 
         assert!(db.check_typosquat(Ecosystem::PyPI, "reacct").is_none());
+    }
+
+    #[test]
+    fn popular_neighbors_respect_registry_order_and_layer_precedence() {
+        use crate::package_risk::{classify_name, NameVsPopular};
+
+        let key = SigningKey::from_bytes(&[18; 32]);
+        for (format, first) in [(ThreatDbFormat::V1, "cat"), (ThreatDbFormat::V2, "bat")] {
+            let mut primary = ThreatDbWriter::new(1_700_000_000, 1);
+            for name in ["bat", "Cat", "solo.base"] {
+                primary.add_popular(Ecosystem::PyPI, name);
+            }
+            primary.add_popular(Ecosystem::Npm, "a\u{10400}b");
+            let mut overlay = ThreatDbWriter::new(1_700_000_001, 1);
+            for name in ["aat", "hat", "solo-baseX"] {
+                overlay.add_popular(Ecosystem::PyPI, name);
+            }
+            let load = |writer: &mut ThreatDbWriter| {
+                ThreatDb::from_bytes(writer.build_format(format, &key).unwrap(), 0).unwrap()
+            };
+            let db = load(&mut primary).with_supplemental(Some(load(&mut overlay)));
+
+            // Only v2 folds case before sorting. A lower-sorting overlay name
+            // cannot displace the first primary neighbor in either format.
+            assert_eq!(
+                db.check_popular_distance(Ecosystem::PyPI, "hat"),
+                Some((first.into(), 1))
+            );
+            assert_eq!(
+                classify_name(Some(&db), Ecosystem::PyPI, "HAT"),
+                NameVsPopular::KnownPopular
+            );
+            // A primary exact match does not hide a different overlay neighbor.
+            assert_eq!(
+                db.check_popular_distance(Ecosystem::PyPI, "Solo__BASE"),
+                Some(("solo-basex".into(), 1))
+            );
+            assert_eq!(
+                db.check_popular_distance(Ecosystem::Npm, "ab"),
+                Some(("a\u{10400}b".into(), 1))
+            );
+            assert_eq!(db.check_popular_distance(Ecosystem::Npm, "Ab"), None);
+            assert_eq!(db.check_popular_distance(Ecosystem::RubyGems, "ab"), None);
+        }
     }
 
     #[test]
