@@ -32,8 +32,7 @@ unset TIRITH_INTEGRATION_VERSION TIRITH_INTEGRATION_SHELL
 # shell or terminal multiplexer must not join independent receipt ledgers.
 # The double-source guard above preserves this ID in the same live shell;
 # ordinary child commands still inherit it for that shell's correlation.
-# This shell-built value is the fallback; once the executable is pinned below,
-# `tirith __session-id` replaces its random part with an unpredictable one.
+# Use the shell-built fallback only until the pinned binary supplies a UUID.
 builtin printf -v TIRITH_SESSION_ID '%x-%x-%x-%x' \
   "$$" "${SECONDS:-0}" "${RANDOM:-0}" "${RANDOM:-0}"
 export TIRITH_SESSION_ID
@@ -55,12 +54,6 @@ if [[ -z "$_TIRITH_BIN" || ! -x "$_TIRITH_BIN" ]]; then
   TIRITH_STATUS=off
   return
 fi
-_tirith_session_suffix="$(command "$_TIRITH_BIN" __session-id 2>/dev/null)" \
-  || _tirith_session_suffix=""
-if [[ ${#_tirith_session_suffix} -eq 36 && "$_tirith_session_suffix" != *[^0-9a-f-]* ]]; then
-  builtin printf -v TIRITH_SESSION_ID '%x-%s' "$$" "$_tirith_session_suffix"
-fi
-unset _tirith_session_suffix
 
 # Protocol-v3 callbacks run after arbitrary commands may have changed PATH.
 # Prefer system helpers, then search the source-time PATH for non-FHS systems
@@ -96,6 +89,35 @@ for _tirith_helper in "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN";
 done
 unset _tirith_helper
 
+# Negotiate only the protocol and the public session ID here. Zsh preserves
+# NUL; a final marker protects the exact LF from command substitution.
+builtin unset _tirith_probe
+_tirith_probe=0
+() {
+  builtin setopt localoptions casematch extendedglob noxtrace
+  local -h +x reply suffix LC_ALL=C
+  if [[ -o interactive && $_TIRITH_V3_HELPERS_READY == 1 ]] \
+     && reply="$(command "$_TIRITH_BIN" __execution-receipt capability --require-cwd --new-session 2>/dev/null && builtin printf .)" \
+     && [[ "$reply" == 'TIRITH_EXECUTION_RECEIPT_PROTOCOL=3 '[0-9a-f](#c8)-[0-9a-f](#c4)-4[0-9a-f](#c3)-[89ab][0-9a-f](#c3)-[0-9a-f](#c12)$'\n.' ]]; then
+    suffix="${reply##* }"
+    builtin printf -v TIRITH_SESSION_ID '%x-%s' "$$" "${suffix%$'\n.'}"
+    _tirith_probe=3
+    return
+  fi
+
+  # Older executables need the two independent probes. Never reuse a
+  # partial response, or register against one that cannot consume --cwd.
+  suffix="$(command "$_TIRITH_BIN" __session-id 2>/dev/null)" || suffix=""
+  if [[ ${#suffix} -eq 36 && "$suffix" != *[^0-9a-f-]* ]]; then
+    builtin printf -v TIRITH_SESSION_ID '%x-%s' "$$" "$suffix"
+  fi
+  if [[ -o interactive && $_TIRITH_V3_HELPERS_READY == 1 ]] \
+     && reply="$(command "$_TIRITH_BIN" __execution-receipt capability --require-cwd 2>/dev/null && builtin printf .)" \
+     && builtin test "$reply" = $'TIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n.'; then
+    _tirith_probe=3
+  fi
+}
+
 # Legacy preflight also requires private capture files. If these prerequisites
 # are absent at startup, leave the user's Enter/paste bindings intact instead
 # of installing a hook that discards every command. Runtime capture failures
@@ -103,7 +125,7 @@ unset _tirith_helper
 if [[ -o interactive && ( -z "$_TIRITH_MKTEMP_BIN" || -z "$_TIRITH_RM_BIN" ) ]]; then
   builtin print -u2 -r -- "tirith: mktemp or rm unavailable; zsh hooks disabled — install these helpers and restart the shell"
   TIRITH_STATUS=off
-  unset _TIRITH_ZSH_LOADED
+  unset _TIRITH_ZSH_LOADED _tirith_probe
   return 0
 fi
 
@@ -303,15 +325,9 @@ _tirith_v3_counts_match() {
 # registration is rejected. Capture stdout/stderr through temp files from a
 # plain foreground command instead, and keep the failure reason for the
 # status warning below instead of discarding it.
-# The probe passes `--require-cwd` because _tirith_receipt_call always sends
-# `--cwd`: a pinned binary older than these hooks rejects the flag, so the hook
-# stays in the legacy flow rather than failing every receipt operation.
 _TIRITH_REGISTER_TRACE=0
 if [[ -o xtrace ]]; then builtin unsetopt xtrace; _TIRITH_REGISTER_TRACE=1; fi
-if [[ -o interactive ]] \
-   && [[ $_TIRITH_V3_HELPERS_READY -eq 1 ]] \
-   && _tirith_probe="$(command "$_TIRITH_BIN" __execution-receipt capability --require-cwd 2>/dev/null && builtin printf .)" \
-   && builtin test "$_tirith_probe" = $'TIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n.'; then
+if [[ "$_tirith_probe" == 3 ]]; then
   _tirith_register_out=""
   _tirith_register_err=""
   if _tirith_v3_new_capture_file _tirith_register_out _tirith_register_err; then

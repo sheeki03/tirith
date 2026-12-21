@@ -724,6 +724,138 @@ done
     }
 }
 
+#[test]
+fn only_a_complete_session_probe_can_select_the_registration_identity() {
+    const COMBINED: &str = "01234567-89ab-4cde-8f01-23456789abcd";
+    const LEGACY: &str = "76543210-ba98-4edc-9012-dcba98765432";
+    let mut candidates = shells();
+    if !candidates
+        .iter()
+        .any(|(_, path)| path == Path::new("/bin/bash"))
+    {
+        candidates.push(("bash", PathBuf::from("/bin/bash")));
+    }
+    for (family, shell) in candidates {
+        let root = fixture();
+        let native = root.path().join("checker");
+        let observer = r#"
+protocol=TIRITH_EXECUTION_RECEIPT_PROTOCOL=3
+case "$1:$2" in
+  __execution-receipt:capability)
+    shift 2
+    if [ "$FAMILY" != bash ]; then [ "$1" = --require-cwd ] || exit 2; shift; fi
+    if [ "$#" = 0 ]; then
+      [ "$SAMPLE" = older ] || [ "$SAMPLE" = ignores ] || exit 2
+      printf '%s\n' "$protocol"; exit 0
+    fi
+    [ "$*" = --new-session ] || exit 2
+    reply="$protocol @COMBINED@"
+    case "$SAMPLE" in
+      older) exit 2 ;;
+      bare|ignores) printf '%s\n' "$protocol" ;;
+      failed) printf '%s\n' "$reply"; exit 1 ;;
+      nul) printf '%s\000\n' "$reply" ;;
+      trailing) printf '%s\n\000' "$reply" ;;
+      variant) printf '%s 01234567-89ab-4cde-cf01-23456789abcd\n' "$protocol" ;;
+      extra) printf '%s\n\n' "$reply" ;;
+      short) printf '%s' "$reply" ;;
+      version) printf '%s 01234567-89ab-1cde-8f01-23456789abcd\n' "$protocol" ;;
+      uppercase) printf '%s 01234567-89AB-4cde-8f01-23456789abcd\n' "$protocol" ;;
+      *) printf '%s\n' "$reply" ;;
+    esac ;;
+  __session-id:) printf '%s\n' '@LEGACY@' ;;
+  env:snapshot) printf '%s\n' "$TIRITH_SESSION_ID" >> "$HOME/snapshot-$SAMPLE" ;;
+  __execution-receipt:register)
+    [ "$PPID" = "$6" ] || exit 1
+    printf '%s\n' "$TIRITH_SESSION_ID" >> "$HOME/registrations"
+    printf '%064d\n' 0
+    [ "$SAMPLE" != refused ] ;;
+esac"#;
+        executable(
+            &native,
+            &observer
+                .replace("@COMBINED@", COMBINED)
+                .replace("@LEGACY@", LEGACY),
+        );
+        let hook = quote(&pty_support::embedded_hook(&format!(
+            "{family}-hook.{family}"
+        )));
+        let source = format!("source {hook} --tirith-executable {}", quote(&native));
+        let registrations = root.path().join("registrations");
+        for sample in [
+            "current",
+            "older",
+            "ignores",
+            "refused",
+            "bare",
+            "failed",
+            "nul",
+            "trailing",
+            "variant",
+            "extra",
+            "short",
+            "version",
+            "uppercase",
+        ] {
+            fs::write(&registrations, b"").unwrap();
+            let script = if family == "fish" {
+                format!(
+                    r#"set -gx SAMPLE {sample}; set -gx FAMILY fish; set -gx TIRITH_SESSION_ID parent
+set -gx TMPDIR "$HOME"; set -gx PATH /usr/bin /bin
+{source}; {source}
+builtin printf '%x %s %s\n' $fish_pid "$TIRITH_SESSION_ID" "$_TIRITH_RECEIPT_PROTOCOL"
+"#
+                )
+            } else {
+                format!(
+                    r#"export SAMPLE={sample} FAMILY={family} TIRITH_SESSION_ID=parent TMPDIR="$HOME" PATH=/usr/bin:/bin
+export TIRITH_BASH_MODE=enter; _TIRITH_TEST_SKIP_HEALTH=1
+if [[ $FAMILY == zsh ]]; then setopt nocasematch; else shopt -s nocasematch; fi
+{source}; {source}
+builtin printf '%x %s %s\n' "$$" "$TIRITH_SESSION_ID" "$_TIRITH_RECEIPT_PROTOCOL"
+"#
+                )
+            };
+            let output = run(&shell, family, root.path(), true, &script);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let (pid, actual) = stdout.trim_end().split_once(' ').unwrap();
+            let combined = matches!(sample, "current" | "refused");
+            let id = format!("{pid}-{}", if combined { COMBINED } else { LEGACY });
+            let protocol = if matches!(sample, "current" | "older" | "ignores") {
+                3
+            } else {
+                0
+            };
+            assert_eq!(actual, format!("{id} {protocol}"), "{shell:?} {sample}");
+            // The asynchronous snapshot must observe the same final identity
+            // as registration, not the inherited or provisional shell value.
+            let snapshot = root.path().join(format!("snapshot-{sample}"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match fs::read_to_string(&snapshot) {
+                    Ok(value) if value.ends_with('\n') => {
+                        assert_eq!(value, format!("{id}\n"), "{shell:?} {sample}");
+                        break;
+                    }
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => panic!("{error}"),
+                    _ => {}
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "snapshot: {shell:?} {sample}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let attempts = fs::read_to_string(&registrations).unwrap();
+            if combined || protocol == 3 {
+                assert_eq!(attempts, format!("{id}\n"), "{shell:?} {sample}");
+            } else {
+                assert!(attempts.is_empty(), "{shell:?} {sample}");
+            }
+        }
+    }
+}
+
 // Run the real registration and checker in the same interactive shell. A
 // helper that omits the LF must be rejected before advertising v3, not on
 // every subsequent Enter. The editor adapters record the requested action.

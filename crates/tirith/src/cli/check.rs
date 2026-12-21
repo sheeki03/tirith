@@ -2627,9 +2627,14 @@ fn parse_receipt_consume_frame(bytes: &[u8]) -> Result<(&str, &str), String> {
     Ok((token, command))
 }
 
-pub fn receipt_capability() -> i32 {
+pub fn receipt_capability(new_session: bool) -> i32 {
     if cfg!(any(target_os = "linux", target_os = "macos")) {
-        println!("TIRITH_EXECUTION_RECEIPT_PROTOCOL=3");
+        const PROTOCOL: &str = "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3";
+        if new_session {
+            println!("{PROTOCOL} {}", tirith_core::session::new_session_id());
+        } else {
+            println!("{PROTOCOL}");
+        }
         0
     } else {
         eprintln!("tirith: strict shell execution receipts are unsupported on this platform");

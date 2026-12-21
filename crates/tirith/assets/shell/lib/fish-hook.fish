@@ -27,8 +27,8 @@ set -e TIRITH_INTEGRATION_VERSION; set -e TIRITH_INTEGRATION_SHELL
 # Each freshly loaded shell owns its session, even when its parent exported
 # an ID. The double-source guard preserves this value in the same live shell;
 # ordinary child commands still inherit it for that shell's correlation.
-# This shell-built value is the fallback; once the executable is pinned below,
-# `tirith __session-id` replaces its random part with an unpredictable one.
+# Keep this shell-built fallback until the startup probe or `__session-id`
+# provides an unpredictable suffix.
 set -gx TIRITH_SESSION_ID (builtin printf '%x-%x-%x-%x' \
     "$fish_pid" (builtin random) (builtin random) (builtin random))
 # Pin the executable before any repository command can mutate PATH. Refuse an
@@ -48,13 +48,15 @@ if not string match -q '/*' -- "$_TIRITH_BIN"; or not test -f "$_TIRITH_BIN"; or
     end
     set -g _TIRITH_BIN tirith
 end
-if string match -q '/*' -- "$_TIRITH_BIN"
-    set -g _tirith_session_suffix (command "$_TIRITH_BIN" __session-id 2>/dev/null)
-    if test (count $_tirith_session_suffix) -eq 1
-        and string match -qr '^[0-9a-f-]{36}$' -- "$_tirith_session_suffix"
-        set -gx TIRITH_SESSION_ID (builtin printf '%x-%s' "$fish_pid" "$_tirith_session_suffix")
+
+function _tirith_legacy_session_id
+    set -l fish_trace
+    string match -q '/*' -- "$_TIRITH_BIN"; or return
+    set -lu suffix (command "$_TIRITH_BIN" __session-id 2>/dev/null)
+    if test (count $suffix) -eq 1
+        and string match -qr '^[0-9a-f-]{36}$' -- "$suffix"
+        set -gx TIRITH_SESSION_ID (builtin printf '%x-%s' "$fish_pid" "$suffix")
     end
-    set -e _tirith_session_suffix
 end
 
 # Protocol-v3 callbacks run after arbitrary commands may have changed PATH.
@@ -100,6 +102,8 @@ if status is-interactive
     and begin
         test -z "$_TIRITH_MKTEMP_BIN"; or test -z "$_TIRITH_RM_BIN"; or test -z "$_TIRITH_SH_BIN"
     end
+    _tirith_legacy_session_id
+    functions -e _tirith_legacy_session_id
     builtin printf '%s\n' 'tirith: mktemp, rm or sh unavailable; fish hooks disabled — install these helpers and restart the shell' >&2
     set -g TIRITH_STATUS off
     set -e _TIRITH_FISH_LOADED
@@ -121,17 +125,6 @@ if not set -q TIRITH_SSH_REMOTE
         or set -q SSH_TTY
     end
     set -gx TIRITH_SSH_REMOTE 1
-end
-
-# M9 ch4 — record a shell-start environment snapshot for `tirith env diff`.
-# Exec a hidden tirith subcommand that reads ITS OWN inherited environment and
-# writes ONLY variable names + an 8-char value-hash prefix (never raw values,
-# never a recoverable hash) to <state-dir>/env_snapshot.json. The child
-# inherits this shell's exported env, so no value crosses an argv boundary or a
-# temp file. Interactive-only and backgrounded so it never blocks the prompt.
-if status is-interactive
-    command "$_TIRITH_BIN" env snapshot >/dev/null 2>&1 &
-    disown 2>/dev/null
 end
 
 # Output helper: write to stderr by default.
@@ -322,20 +315,21 @@ end
 # Reuse a private capture before registration or after reading diagnostics.
 # Wait for the direct child before appending the terminator. This preserves
 # even a final NUL or missing LF without mixing pipe writers or launching sh.
+# -q checks the frame; -g returns only the session UUID captured by the regex.
 function _tirith_v3_helper_matches
     set -l scratch "$argv[1]"
     test -f "$scratch"; and not test -L "$scratch"; and test -O "$scratch"; or return 1
-    command $argv[3..-1] >"$scratch" 2>/dev/null; or return 1
+    command $argv[4..-1] >"$scratch" 2>/dev/null; or return 1
     builtin printf '\000.' >>"$scratch"; or return 1
     set -lu fields (builtin string split0 < "$scratch")
     and test (count $fields) -eq 2
     and test "$fields[2]" = .
-    and builtin string match -rq "$argv[2]" -- "$fields[1]"
     and builtin true >"$scratch"
+    and builtin string match -r "$argv[2]" "$argv[3]" -- "$fields[1]"
 end
 
 function _tirith_v3_counts_match
-    LC_ALL=C _tirith_v3_helper_matches "$argv[2]" '\A[ \t]*'"$argv[3]"'[ \t]+'"$argv[4]"'[ \t]*\n\z' \
+    LC_ALL=C _tirith_v3_helper_matches "$argv[2]" -q '\A[ \t]*'"$argv[3]"'[ \t]+'"$argv[4]"'[ \t]*\n\z' \
         "$_TIRITH_WC_BIN" -lc < "$argv[1]"
 end
 
@@ -350,13 +344,38 @@ end
 # The empty function/block-local value suppresses fish tracing; "0" does not.
 begin
     set -l fish_trace
-if status is-interactive
-    and test $_TIRITH_V3_HELPERS_READY -eq 1
-    and set -l captures (_tirith_v3_new_capture_file pair)
-    and test (count $captures) -eq 2
-    set -l register_out "$captures[1]"
-    set -l register_err "$captures[2]"
-    if _tirith_v3_helper_matches "$register_out" '\ATIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n\z' \
+    set -lu register_out
+    set -lu register_err
+    set -l combined 0
+    if status is-interactive
+        and test $_TIRITH_V3_HELPERS_READY -eq 1
+        and set -lu captures (_tirith_v3_new_capture_file pair)
+        and test (count $captures) -eq 2
+        set register_out "$captures[1]"
+        set register_err "$captures[2]"
+        if set -lu suffix (_tirith_v3_helper_matches "$register_out" -g \
+                '\ATIRITH_EXECUTION_RECEIPT_PROTOCOL=3 ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\n\z' \
+                "$_TIRITH_BIN" __execution-receipt capability --require-cwd --new-session)
+            and test (count $suffix) -eq 1
+            set -gx TIRITH_SESSION_ID (builtin printf '%x-%s' "$fish_pid" "$suffix")
+            set combined 1
+        end
+    end
+    if test $combined -eq 0
+        _tirith_legacy_session_id
+    end
+    functions -e _tirith_legacy_session_id
+
+    # Background the `tirith env diff` snapshot only after exporting the
+    # final session ID, before registration or installation of the hook.
+    if status is-interactive
+        command "$_TIRITH_BIN" env snapshot >/dev/null 2>&1 &
+        disown 2>/dev/null
+    end
+
+if test -n "$register_out"
+    if test $combined -eq 1
+        or _tirith_v3_helper_matches "$register_out" -q '\ATIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n\z' \
             "$_TIRITH_BIN" __execution-receipt capability --require-cwd
         # The binary may fail after writing the bearer. Require success and
         # exactly one 64-byte lowercase hex line, never just a usable prefix.

@@ -6030,6 +6030,39 @@ fn shell_execution_receipt_capability_reports_protocol_v3() {
     assert_eq!(out.stdout, b"TIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn combined_capability_has_a_fresh_session_and_no_registration_effect() {
+    let state = tempfile::tempdir().unwrap();
+    let inherited = "01234567-89ab-4cde-8f01-23456789abcd";
+    let mut seen = std::collections::HashSet::from([inherited.to_owned()]);
+    for cwd in [false, true] {
+        let mut command = tirith();
+        command.args(["__execution-receipt", "capability"]);
+        if cwd {
+            command.arg("--require-cwd");
+        }
+        let out = command
+            .arg("--new-session")
+            .env("TIRITH_SESSION_ID", inherited)
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        let frame = String::from_utf8(out.stdout).unwrap();
+        let suffix = frame
+            .strip_prefix("TIRITH_EXECUTION_RECEIPT_PROTOCOL=3 ")
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        let uuid = uuid::Uuid::parse_str(suffix).unwrap();
+        assert_eq!(uuid.get_version_num(), 4);
+        assert_eq!(uuid.to_string(), suffix);
+        assert!(seen.insert(suffix.to_owned()));
+    }
+    assert!(fs::read_dir(state.path()).unwrap().next().is_none());
+}
+
 /// A packaged hook directory can be newer than the binary it is pinned to
 /// (`tirith init` prefers /usr/share/tirith/shell or TIRITH_SHELL_DIR). A
 /// binary that speaks protocol 3 but predates `--cwd` on consume/discard/
@@ -25378,6 +25411,27 @@ fn inherited_python_inspect_keeps_pipe_to_interpreter() {
     );
 }
 
+#[cfg(unix)]
+fn daemon_warmup_connections(
+    child: &mut std::process::Child,
+    state: &Path,
+) -> impl FnMut() -> std::os::unix::net::UnixStream {
+    let socket = state.join("tirith/daemon.sock");
+    let mut first = Some(
+        tirith_test_support::connect_test_daemon(
+            child,
+            &socket,
+            std::time::Duration::from_secs(20),
+        )
+        .expect("connect to the new daemon"),
+    );
+    move || {
+        first.take().unwrap_or_else(|| {
+            std::os::unix::net::UnixStream::connect(&socket).expect("reconnect to the daemon")
+        })
+    }
+}
+
 /// Bug 4 follow-up: `tirith check` answers through the persistent daemon by
 /// default, and the daemon analyzes for other shells. The inherited
 /// PYTHONINSPECT decision must come from the CLIENT's environment (it rides
@@ -25418,20 +25472,7 @@ fn daemon_check_uses_the_clients_python_inspect_not_the_daemons() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut daemon = KillOnDrop(daemon_cmd.spawn().expect("spawn daemon"));
-    let socket = state.join("tirith").join("daemon.sock");
-    let started = std::time::Instant::now();
-    while !socket.exists() {
-        assert!(
-            daemon.0.try_wait().expect("poll daemon").is_none(),
-            "daemon exited before binding its socket"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "daemon did not bind {}",
-            socket.display()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let mut connect = daemon_warmup_connections(&mut daemon.0, &state);
 
     let answered_by_daemon = |json: &serde_json::Value| {
         json["policy_path_used"]
@@ -25456,10 +25497,9 @@ fn daemon_check_uses_the_clients_python_inspect_not_the_daemons() {
     // These answers also show the daemon's own decision, with no client in
     // between.
     let project_cwd = fs::canonicalize(&project).expect("canonical project dir");
-    let ask_daemon = |python_inspect_inherited: bool| -> serde_json::Value {
+    let mut ask_daemon = |python_inspect_inherited: bool| -> serde_json::Value {
         use std::io::{BufRead as _, Write as _};
-        let mut stream =
-            std::os::unix::net::UnixStream::connect(&socket).expect("connect to the daemon");
+        let mut stream = connect();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(300)))
             .expect("bounded warm-up read");
@@ -25615,20 +25655,7 @@ fn daemon_check_uses_the_clients_cdpath_not_the_daemons() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut daemon = KillOnDrop(daemon_cmd.spawn().expect("spawn daemon"));
-    let socket = state.join("tirith").join("daemon.sock");
-    let started = std::time::Instant::now();
-    while !socket.exists() {
-        assert!(
-            daemon.0.try_wait().expect("poll daemon").is_none(),
-            "daemon exited before binding its socket"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "daemon did not bind {}",
-            socket.display()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let mut connect = daemon_warmup_connections(&mut daemon.0, &state);
 
     let answered_by_daemon = |json: &serde_json::Value| {
         json["policy_path_used"]
@@ -25649,10 +25676,9 @@ fn daemon_check_uses_the_clients_cdpath_not_the_daemons() {
     // also show the daemon's own decision, including for an older client
     // that does not send the field.
     let project_cwd = fs::canonicalize(&project).expect("canonical project dir");
-    let ask_daemon = |cdpath_inherited: Option<bool>| -> serde_json::Value {
+    let mut ask_daemon = |cdpath_inherited: Option<bool>| -> serde_json::Value {
         use std::io::{BufRead as _, Write as _};
-        let mut stream =
-            std::os::unix::net::UnixStream::connect(&socket).expect("connect to the daemon");
+        let mut stream = connect();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(300)))
             .expect("bounded warm-up read");

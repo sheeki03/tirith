@@ -80,6 +80,7 @@ unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND
 unset _TIRITH_RECEIPT_INSTANCE _TIRITH_RECEIPT_SHELL_PID _TIRITH_RECEIPT_FAMILY \
   _TIRITH_CAPTURE_LINE _TIRITH_PARSED_RECEIPT _TIRITH_RECEIPT_REGISTER_ERROR \
   _TIRITH_UNRESOLVED_RECEIPT _TIRITH_UNRESOLVED_RECEIPT_CWD _TIRITH_PIPE_BYTES
+unset _tirith_receipt_capture_file _tirith_receipt_error_file _tirith_session_suffix _TIRITH_REGISTER_TRACE
 # _TIRITH_TEST_*: only clear if inherited from environment (exported by parent).
 # Session-local values (set without export) are trusted test overrides.
 [[ "$(declare -p _TIRITH_TEST_SKIP_HEALTH 2>/dev/null)" =~ ^declare\ -[a-zA-Z]*x ]] && unset _TIRITH_TEST_SKIP_HEALTH
@@ -117,8 +118,8 @@ unset _tirith_inherited_state
 # shell or terminal multiplexer must not join independent receipt ledgers.
 # The double-source guard above preserves this ID in the same live shell;
 # ordinary child commands still inherit it for that shell's correlation.
-# This shell-built value is the fallback; once the executable is pinned below,
-# `tirith __session-id` replaces its random part with an unpredictable one.
+# The startup probe or legacy `__session-id` helper replaces the shell-built
+# suffix below. Both update this exported variable before registration.
 builtin printf -v TIRITH_SESSION_ID '%x-%x-%x-%x' \
   "$$" "${SECONDS:-0}" "${RANDOM:-0}" "${RANDOM:-0}"
 export TIRITH_SESSION_ID
@@ -158,14 +159,16 @@ if [[ $- == *i* && ( -z "$_TIRITH_BIN" || ! -x "$_TIRITH_BIN" ) ]]; then
   _tirith_restore_init_allexport
   return
 fi
-if [[ -n "$_TIRITH_BIN" && -x "$_TIRITH_BIN" ]]; then
+
+_tirith_legacy_session_id() {
+  [[ -n "$_TIRITH_BIN" && -x "$_TIRITH_BIN" ]] || return 0
+  local _tirith_session_suffix
   _tirith_session_suffix="$(builtin command "$_TIRITH_BIN" __session-id 2>/dev/null)" \
     || _tirith_session_suffix=""
   if [[ ${#_tirith_session_suffix} -eq 36 && "$_tirith_session_suffix" != *[^0-9a-f-]* ]]; then
     builtin printf -v TIRITH_SESSION_ID '%x-%s' "$$" "$_tirith_session_suffix"
   fi
-  unset _tirith_session_suffix
-fi
+}
 
 # Stock macOS Bash 3.2 runs an external command inside `$(...)` from a subshell.
 # Protocol-v3 receipt operations bind Tirith to its exact parent shell PID, so a
@@ -442,6 +445,26 @@ _tirith_receipt_parent_context_is_valid() {
      && "$$" == "$_TIRITH_RECEIPT_SHELL_PID" ]]
 }
 
+# Accept both fields together, only after checking the entire stdout frame.
+# Match ASCII literally even under a caller's locale and nocasematch setting.
+_tirith_probe_new_session() {
+  builtin command "$_TIRITH_BIN" __execution-receipt capability --new-session \
+    >|"$_tirith_receipt_capture_file" 2>/dev/null || return 1
+  _tirith_read_single_capture_line "$_tirith_receipt_capture_file" || return 1
+  local LC_ALL=C restore_nocase=0 rc=1
+  local pattern='^TIRITH_EXECUTION_RECEIPT_PROTOCOL=3 ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$'
+  if builtin shopt -q nocasematch; then
+    builtin shopt -u nocasematch
+    restore_nocase=1
+  fi
+  if [[ "$_TIRITH_CAPTURE_LINE" =~ $pattern ]]; then
+    builtin printf -v TIRITH_SESSION_ID '%x-%s' "$$" "${BASH_REMATCH[1]}"
+    rc=$?
+  fi
+  [[ $restore_nocase -eq 0 ]] || builtin shopt -s nocasematch
+  return "$rc"
+}
+
 # Registration output is a private capability, including when the caller
 # sources this file with xtrace enabled. Restore only that caller option.
 _TIRITH_REGISTER_TRACE=0
@@ -449,12 +472,17 @@ if [[ $- == *x* ]]; then builtin set +x; _TIRITH_REGISTER_TRACE=1; fi
 _tirith_receipt_capture_file=""
 _tirith_receipt_error_file=""
 _TIRITH_RECEIPT_REGISTER_ERROR=""
-if [[ $- == *i* ]]; then
-  if _tirith_new_capture_file _tirith_receipt_capture_file _tirith_receipt_error_file \
-     && builtin command "$_TIRITH_BIN" __execution-receipt capability \
-          >|"$_tirith_receipt_capture_file" 2>/dev/null \
-     && _tirith_read_single_capture_line "$_tirith_receipt_capture_file" \
-     && builtin test "$_TIRITH_CAPTURE_LINE" = "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3"; then
+if [[ $- == *i* && -n "$_TIRITH_WC_BIN" ]] \
+   && _tirith_new_capture_file _tirith_receipt_capture_file _tirith_receipt_error_file; then
+  # An older CLI may ignore --new-session. Probe it independently with the
+  # final session ID; neither field of a rejected response is usable.
+  if _tirith_probe_new_session || {
+    _tirith_legacy_session_id
+    builtin command "$_TIRITH_BIN" __execution-receipt capability \
+      >|"$_tirith_receipt_capture_file" 2>/dev/null \
+      && _tirith_read_single_capture_line "$_tirith_receipt_capture_file" \
+      && builtin test "$_TIRITH_CAPTURE_LINE" = "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3"
+  }; then
     : >| "$_tirith_receipt_capture_file"
     if ! builtin command "$_TIRITH_BIN" __execution-receipt register \
          --family bash --shell-pid "$_TIRITH_RECEIPT_SHELL_PID" \
@@ -473,15 +501,18 @@ if [[ $- == *i* ]]; then
       _TIRITH_RECEIPT_REGISTER_ERROR="tirith: invalid protocol-v3 registration response"
     fi
   fi
-  if [[ -n "$_tirith_receipt_error_file" ]]; then
-    if ! _tirith_remove_capture_file "$_tirith_receipt_capture_file" "$_tirith_receipt_error_file" >/dev/null 2>&1; then
-      _TIRITH_RECEIPT_PROTOCOL=0
-      _TIRITH_RECEIPT_INSTANCE=""
-      _TIRITH_RECEIPT_REGISTER_ERROR="tirith: shell receipt registration capture cleanup failed"
-    fi
-  elif [[ -n "$_tirith_receipt_capture_file" ]]; then
-    _tirith_remove_capture_file "$_tirith_receipt_capture_file" >/dev/null 2>&1 || :
+else
+  _tirith_legacy_session_id
+fi
+unset -f _tirith_probe_new_session _tirith_legacy_session_id
+if [[ -n "$_tirith_receipt_error_file" ]]; then
+  if ! _tirith_remove_capture_file "$_tirith_receipt_capture_file" "$_tirith_receipt_error_file" >/dev/null 2>&1; then
+    _TIRITH_RECEIPT_PROTOCOL=0
+    _TIRITH_RECEIPT_INSTANCE=""
+    _TIRITH_RECEIPT_REGISTER_ERROR="tirith: shell receipt registration capture cleanup failed"
   fi
+elif [[ -n "$_tirith_receipt_capture_file" ]]; then
+  _tirith_remove_capture_file "$_tirith_receipt_capture_file" >/dev/null 2>&1 || :
 fi
 unset _tirith_receipt_capture_file _tirith_receipt_error_file _TIRITH_CAPTURE_LINE
 if [[ $_TIRITH_REGISTER_TRACE == 1 ]]; then

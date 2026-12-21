@@ -74,14 +74,34 @@ const LONG_AFTER_HELP: &str = concat!(tasks_help_text!(), "\n\n", commands_by_ca
     after_help = TASKS_HELP,
     after_long_help = LONG_AFTER_HELP
 )]
-pub struct Cli {
+struct CommandLine<C: Subcommand> {
     /// Suppress low-value advisory output (clean "no issues" lines, shadow-binary
     /// warnings, tips). Never hides errors, verdicts, JSON, or security notices.
     #[arg(long, global = true)]
     quiet: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: C,
+}
+
+type Cli = CommandLine<Commands>;
+
+fn parse_cli(args: Vec<std::ffi::OsString>) -> Cli {
+    // Only an exact first subcommand selects the smaller graph. Clap owns
+    // global flags, help, trailing operands and errors on both paths.
+    if args
+        .get(1)
+        .and_then(|word| word.to_str())
+        .is_some_and(ShellCommands::has_subcommand)
+    {
+        let CommandLine { quiet, command } = CommandLine::<ShellCommands>::parse_from(args);
+        Cli {
+            quiet,
+            command: Commands::Shell(command),
+        }
+    } else {
+        Cli::parse_from(args)
+    }
 }
 
 /// Shared help text for the two `watch` spellings (`tirith watch …` and
@@ -254,6 +274,10 @@ enum ExecutionReceiptAction {
         /// failing every receipt operation.
         #[arg(long)]
         require_cwd: bool,
+        /// Append a fresh session UUID to the protocol line. This read-only
+        /// probe does not register the shell or issue a receipt capability.
+        #[arg(long)]
+        new_session: bool,
     },
     Register {
         #[arg(long, value_enum)]
@@ -305,16 +329,10 @@ enum ExecutionReceiptAction {
     },
 }
 
+// Preserve declaration order when flattened into the full command tree:
+// completion generators and the manual consume that tree directly.
 #[derive(Subcommand)]
-enum Commands {
-    /// Explicit read-only review of selected dependency, hook, AI and MCP files
-    Review {
-        /// Replace known-surface discovery with project-relative files
-        #[arg(long = "path")]
-        paths: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
+enum ShellCommands {
     /// Internal authenticated caller-shell diagnostic. Invoked only by the
     /// loaded shell helper with a narrowly scoped protocol-v3 capability.
     #[command(name = "__shell-verification", hide = true)]
@@ -484,6 +502,20 @@ Examples:
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Explicit read-only review of selected dependency, hook, AI and MCP files
+    Review {
+        /// Replace known-surface discovery with project-relative files
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(flatten)]
+    Shell(ShellCommands),
 
     /// Check pasted content for security issues
     #[command(after_help = "\
@@ -8296,28 +8328,16 @@ fn main() {
     }
 }
 
-fn run(raw_args: Vec<std::ffi::OsString>) {
-    // Reset SIGPIPE to default so piping to head/grep exits cleanly instead of panicking.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
-    // Consume exactly the OS arguments inspected above, including argv[0].
-    let cli = Cli::parse_from(raw_args);
-    cli::init_quiet(cli.quiet);
-    cli::audit_health::install_sink();
-
-    let exit_code = match cli.command {
-        Commands::Review { paths, json } => cli::project_review::run(paths, json),
-        Commands::ShellVerificationInternal {
+fn run_shell(command: ShellCommands) -> i32 {
+    match command {
+        ShellCommands::ShellVerificationInternal {
             action,
             id,
             channel,
         } => cli::shell_verification::run(&action, id.as_deref(), channel.into()),
-        Commands::ExecutionReceiptInternal { action } => match action {
-            ExecutionReceiptAction::Capability { require_cwd: _ } => {
-                cli::check::receipt_capability()
+        ShellCommands::ExecutionReceiptInternal { action } => match action {
+            ExecutionReceiptAction::Capability { new_session, .. } => {
+                cli::check::receipt_capability(new_session)
             }
             ExecutionReceiptAction::Register { family, shell_pid } => {
                 cli::check::register_receipt_instance(shell_pid, family.into())
@@ -8345,20 +8365,20 @@ fn run(raw_args: Vec<std::ffi::OsString>) {
                 cli::check::acknowledge_receipt_compat()
             }
         },
-        Commands::SessionIdInternal => {
+        ShellCommands::SessionIdInternal => {
             println!("{}", tirith_core::session::new_session_id());
             0
         }
-        Commands::HookPresenceInternal { family, shell_pid } => {
+        ShellCommands::HookPresenceInternal { family, shell_pid } => {
             cli::hook_freshness::register_presence(family.into(), shell_pid)
         }
-        Commands::Daemon { action } => match action {
+        ShellCommands::Daemon { action } => match action {
             DaemonAction::Start { detach } => cli::daemon::start(detach),
             DaemonAction::Stop => cli::daemon::stop(),
             DaemonAction::Status => cli::daemon::status(),
         },
 
-        Commands::Check {
+        ShellCommands::Check {
             shell,
             format,
             json,
@@ -8439,7 +8459,24 @@ fn run(raw_args: Vec<std::ffi::OsString>) {
                 }
             }
         }
+    }
+}
 
+fn run(raw_args: Vec<std::ffi::OsString>) {
+    // Reset SIGPIPE to default so piping to head/grep exits cleanly instead of panicking.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
+    // Consume exactly the OS arguments inspected above, including argv[0].
+    let cli = parse_cli(raw_args);
+    cli::init_quiet(cli.quiet);
+    cli::audit_health::install_sink();
+
+    let exit_code = match cli.command {
+        Commands::Review { paths, json } => cli::project_review::run(paths, json),
+        Commands::Shell(command) => run_shell(command),
         Commands::Paste {
             shell,
             format,
@@ -10650,7 +10687,7 @@ mod help_category_tests {
             use clap::Parser;
             let parsed_command = |argv: &[&str]| match super::Cli::try_parse_from(argv) {
                 Ok(Cli {
-                    command: Commands::Check { cmd, json, .. },
+                    command: Commands::Shell(super::ShellCommands::Check { cmd, json, .. }),
                     ..
                 }) => Ok((cmd, json)),
                 Ok(_) => panic!("{argv:?} parsed as another command"),
