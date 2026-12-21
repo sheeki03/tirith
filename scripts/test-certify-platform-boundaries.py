@@ -102,6 +102,13 @@ class Isolation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
+    def test_crlf_output_still_requires_one_unambiguous_document(self):
+        result = b'{\r\n  "version": "0.5.0"\r\n}\r\n'
+        self.assertEqual(boundary.document(result), {'version': '0.5.0'})
+        for extra in (result, b'partial\r\n', b'\r\n{}'):
+            with self.subTest(extra=extra), self.assertRaises(boundary.Gap):
+                boundary.document(result + extra)
+
     def test_missing_checker_cannot_qualify_native_controls_or_expose_paths(self):
         output = io.StringIO()
         with redirect_stdout(output):
@@ -278,6 +285,38 @@ class ExecutableIdentity(unittest.TestCase):
         row = self.virtual_probe(change)
         self.assertEqual(row['status'], 'failed')
         self.assertIn('executable identity changed', row['reason'])
+
+    def test_named_exe_must_match_the_open_handle_even_for_identical_bytes(self):
+        image = self.root / "Owner's tool.exe"
+        other = self.root / 'other.exe'
+        self.binary.rename(image)
+        shutil.copy2(image, other)
+        binary = boundary.Executable(image)
+        self.assertEqual(binary.pin(), hashlib.sha256(b'build A').hexdigest())
+        with other.open('rb') as stream:
+            with self.assertRaisesRegex(boundary.Gap, 'identity changed'):
+                binary.verify(stream)
+        with self.assertRaisesRegex(boundary.Gap, 'identity changed'):
+            binary.digest()
+
+    def test_first_failed_control_does_not_mask_later_refusals(self):
+        output = io.StringIO()
+        # A version-only process cannot satisfy any checker contract. Every
+        # independent control must still run and report its own check site.
+        with patch.object(subprocess, 'run', self.version), redirect_stdout(output):
+            code = boundary.main(['--binary', str(self.binary)])
+        self.assertEqual(code, 1)
+        self.assertNotIn(str(self.root), output.getvalue())
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['selected_controls'], 'incomplete')
+        self.assertEqual(report['records']['subject']['status'], 'passed')
+        for name in ('272.stdin', '266.malformed', '266.directory'):
+            row = report['records'][name]
+            self.assertEqual(row['status'], 'failed')
+            self.assertGreater(row['line'], 0)
+        self.assertIn('unknown option', report['records']['272.stdin']['reason'])
+        for name in ('266.malformed', '266.directory'):
+            self.assertIn('wrong action or exit', report['records'][name]['reason'])
 
     def test_same_version_replacement_before_first_control_is_not_launched(self):
         stdin_contract = boundary.stdin_contract

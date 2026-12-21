@@ -69,19 +69,36 @@ def require(condition, reason, status='failed'):
         raise Gap(reason, status)
 
 
+def failure(error, status, reason, **details):
+    # The driver can expose the check site without retaining tracebacks,
+    # exception text from the OS, user paths or a child's response.
+    row = {'status': status, 'reason': reason, **details}
+    # Fixture.check adds schema/action context to a Gap. Point at the actual
+    # failed decision check rather than that shared rethrow.
+    if isinstance(error.__cause__, Gap):
+        error = error.__cause__
+    trace = error.__traceback__
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        if code.co_filename == __file__ and code.co_name not in ('observe', 'require'):
+            row['line'] = trace.tb_lineno
+        trace = trace.tb_next
+    return row
+
+
 def observe(operation):
     try:
         return {'status': 'passed', **operation()}
     except Gap as error:
-        return {'status': error.status, 'reason': str(error)}
-    except FileNotFoundError:
-        return {'status': 'missing_evidence', 'reason': 'required input or executable unavailable'}
-    except subprocess.TimeoutExpired:
-        return {'status': 'inconclusive', 'reason': 'Tirith did not return before deadline'}
+        return failure(error, error.status, str(error))
+    except FileNotFoundError as error:
+        return failure(error, 'missing_evidence', 'required input or executable unavailable')
+    except subprocess.TimeoutExpired as error:
+        return failure(error, 'inconclusive', 'Tirith did not return before deadline')
     except OSError as error:
         if error.errno == errno.ENOTCONN:
-            return {'status': 'unsupported', 'reason': 'disconnected mount; no proven phantom lookup'}
-        return {'status': 'inconclusive', 'reason': 'local I/O unavailable', 'errno': error.errno}
+            return failure(error, 'unsupported', 'disconnected mount; no proven phantom lookup')
+        return failure(error, 'inconclusive', 'local I/O unavailable', errno=error.errno)
 
 
 def document(data):
@@ -131,11 +148,30 @@ def verdict(result, schema, action, pending=False, rule=None, *, policy_gate=Fal
 
 
 def file_identity(info):
-    # Windows infers execute bits from the .exe suffix on a pathname, but
-    # fstat sees only the handle. They aren't permissions on that platform.
-    mode = info.st_mode & ~0o111 if os.name == 'nt' else info.st_mode
-    return (info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns,
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns,
             info.st_ctime_ns, info.st_uid, info.st_gid, info.st_nlink)
+
+
+def named_image(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    entry = file_identity(info)
+    if os.name != 'nt':
+        return entry, entry
+    # Windows obtains by-name and by-handle metadata through different APIs.
+    # Even the execute bits are synthesized from a filename only for lstat.
+    # Pin both full views; compare the hashing handle to a fresh open of the
+    # name, and bracket that open with identical non-reparse directory entries.
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    with path.open('rb') as named:
+        opened = os.fstat(named.fileno())
+        after = path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or after.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or file_identity(after) != entry):
+            return None
+        return entry, file_identity(opened)
 
 
 class Executable:
@@ -147,18 +183,17 @@ class Executable:
         self.failure = None
 
     def pin(self):
-        info = self.path.lstat() if self.path.is_absolute() else None
-        require(info and stat.S_ISREG(info.st_mode) and os.access(self.path, os.X_OK),
+        self.identity = named_image(self.path) if self.path.is_absolute() else None
+        require(self.identity and os.access(self.path, os.X_OK),
                 'supply an absolute regular executable', 'missing_evidence')
-        self.identity = file_identity(info)
         return self.digest()
 
     def verify(self, stream=None):
         # A later restoration cannot qualify a run that already saw a change.
         if self.failure is None:
             try:
-                if (file_identity(self.path.lstat()) != self.identity
-                        or stream is not None and file_identity(os.fstat(stream.fileno())) != self.identity):
+                if (self.identity is None or named_image(self.path) != self.identity
+                        or stream is not None and file_identity(os.fstat(stream.fileno())) != self.identity[1]):
                     self.failure = 'Tirith executable identity changed'
             except OSError:
                 self.failure = 'Tirith executable identity unavailable after pinning'
@@ -204,8 +239,10 @@ class Fixture:
     def run(self, argv, stdin=b''):
         self.binary.verify()
         try:
-            return subprocess.run([self.binary.path, *argv], cwd=self.cwd, env=self.env, input=stdin,
-                                  capture_output=True, timeout=15)
+            # Pass the approved image separately from argv: on Windows this
+            # sets CreateProcessW's application name, regardless of cwd/drive.
+            return subprocess.run([self.binary.path, *argv], executable=self.binary.path,
+                                  cwd=self.cwd, env=self.env, input=stdin, capture_output=True, timeout=15)
         finally:
             self.binary.verify()
 
@@ -220,7 +257,7 @@ class Fixture:
         try:
             return verdict(result, schema, action, pending, rule, policy_gate=policy_gate)
         except Gap as error:
-            raise Gap(f'schema {schema}, expected {action}, exit {result.returncode}: {error}') from None
+            raise Gap(f'schema {schema}, expected {action}, exit {result.returncode}: {error}') from error
 
 
 def subject(fixture):
@@ -241,7 +278,7 @@ def stdin_contract(fixture):
         fixture.check(CLEAN, 'allow', schema=schema)
         fixture.check(PIPE, 'block', rule='curl_pipe_shell', schema=schema)
     for extra in ('', 'strict_warn: true\n', APPROVAL):
-        fixture.policy.write_text(REVIEW_POLICY + extra, encoding='utf-8')
+        fixture.policy.write_text(REVIEW_POLICY + extra, encoding='utf-8', newline='\n')
         for schema in (3, 4):
             fixture.check(REVIEW, 'warn', bool(extra), 'custom_rule_match', schema, policy_gate=extra == APPROVAL)
     return {'schemas': [3, 4], 'usage_exit': invalid.returncode,

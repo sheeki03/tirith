@@ -25,6 +25,12 @@ const IMAGE_CAP: u64 = 512 * 1024 * 1024;
 const OUTPUT_CAP: u64 = 2 * 1024 * 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// Libtest includes captured lines on failure. The workflow admits only fixed
+// phase identifiers, numeric locations and control statuses, never panic text.
+fn phase(name: &'static str) {
+    eprintln!("native-phase: {name}");
+}
+
 fn required(name: &str) -> String {
     let value = env::var(name).unwrap_or_else(|_| panic!("missing UTF-8 {name}"));
     assert!(
@@ -153,6 +159,14 @@ impl Image {
     }
 
     fn check(&self) {
+        #[cfg(windows)]
+        {
+            // A lease prevents replacing the leaf, not retargeting its parent.
+            // Compare the open volume/file IDs as well as timestamps and bytes.
+            use tirith_core::util::file_identity;
+            let named = open_read_no_follow_capped(&self.path, IMAGE_CAP).unwrap();
+            assert!(file_identity(&named).unwrap() == file_identity(&self.held).unwrap());
+        }
         for now in [
             self.held.metadata().unwrap(),
             fs::symlink_metadata(&self.path).unwrap(),
@@ -203,6 +217,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        phase("fixture");
         let source = pin("TIRITH_PLATFORM_SOURCE_SHA", 40);
         let attempt = if env::var_os("GITHUB_ACTIONS").is_some() {
             assert!(required("GITHUB_SHA") == source && required("GITHUB_WORKFLOW_SHA") == source);
@@ -251,8 +266,9 @@ impl Fixture {
             "tmp",
             "bin",
         ] {
-            fs::create_dir_all(work.path().join(dir)).unwrap();
+            fs::create_dir_all(native_path(work.path(), dir)).unwrap();
         }
+        phase("candidate");
         let cli = Image::approved("TIRITH_PLATFORM_BINARY", "TIRITH_PLATFORM_SHA256");
         let fixture = Self {
             root,
@@ -261,6 +277,7 @@ impl Fixture {
             source,
             attempt,
         };
+        phase("provenance");
         let version = fixture.json(&["version", "--provenance", "--json"], 0);
         assert!(
             version["version"] == VERSION
@@ -271,7 +288,7 @@ impl Fixture {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.work.path().join(name)
+        native_path(self.work.path(), name)
     }
 
     fn command(&self, image: &Image) -> Command {
@@ -316,22 +333,39 @@ impl Fixture {
         code: i32,
         seconds: u64,
     ) -> Output {
+        let (output, _) = self.capture(image, cmd, input, seconds);
+        assert_eq!(output.status.code(), Some(code), "unexpected native exit");
+        output
+    }
+
+    fn capture(
+        &self,
+        image: &Image,
+        cmd: &mut Command,
+        input: &[u8],
+        seconds: u64,
+    ) -> (Output, u32) {
         assert!(cmd.get_program() == image.path.as_os_str());
         image.check();
-        let output = self.bounded(cmd, input, code, seconds);
+        let output = Self::bounded(self.work.path(), cmd, input, seconds);
         image.check();
         output
     }
 
-    fn bounded(&self, cmd: &mut Command, input: &[u8], code: i32, seconds: u64) -> Output {
+    fn bounded(work: &Path, cmd: &mut Command, input: &[u8], seconds: u64) -> (Output, u32) {
         assert!(input.len() <= 512);
-        let stdout = tempfile::tempfile_in(self.work.path()).unwrap();
-        let stderr = tempfile::tempfile_in(self.work.path()).unwrap();
+        let stdout = tempfile::tempfile_in(work).unwrap();
+        let stderr = tempfile::tempfile_in(work).unwrap();
         cmd.stdin(Stdio::piped())
             .stdout(stdout.try_clone().unwrap())
             .stderr(stderr.try_clone().unwrap());
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut child = cmd.spawn().expect("native process did not start");
+        // Command is reusable: spawn borrows its Stdio and leaves both file
+        // clones open. On Windows the delete-on-close files otherwise survive
+        // until the caller drops cmd, which can be *after* work.close().
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let pid = child.id();
         let sent = child.stdin.take().unwrap().write_all(input);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -349,7 +383,6 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(15));
         };
         sent.unwrap();
-        assert_eq!(status.code(), Some(code), "unexpected native exit");
         let read = |mut file: File| {
             file.rewind().unwrap();
             let mut bytes = Vec::new();
@@ -357,11 +390,14 @@ impl Fixture {
             assert!(bytes.len() as u64 <= OUTPUT_CAP);
             bytes
         };
-        Output {
-            status,
-            stdout: read(stdout),
-            stderr: read(stderr),
-        }
+        (
+            Output {
+                status,
+                stdout: read(stdout),
+                stderr: read(stderr),
+            },
+            pid,
+        )
     }
 
     fn json(&self, args: &[&str], code: i32) -> Value {
@@ -372,7 +408,7 @@ impl Fixture {
         )
     }
 
-    fn exact(&self, image: &Image, cmd: &mut Command, name: &str, ignored: bool) {
+    fn exact(&self, image: &Image, cmd: &mut Command, name: &str, ignored: bool) -> u32 {
         cmd.args([
             "--exact",
             name,
@@ -385,28 +421,19 @@ impl Fixture {
         if ignored {
             cmd.arg("--ignored");
         }
-        let out = self.run(image, cmd, b"", 0, 180);
-        let text = std::str::from_utf8(&out.stdout).unwrap();
-        // Some CLI unit controls write JSON through stdout.lock() between the
-        // name and libtest's `ok`. Require the name and the single-pass summary.
-        let row = format!("test {name} ... ");
-        let mut rows = text.lines().filter(|line| line.starts_with("test "));
+        let (out, pid) = self.capture(image, cmd, b"", 180);
+        image.confirm();
         assert!(
-            out.stderr.is_empty()
-                && text
-                    .lines()
-                    .filter(|line| line.starts_with("running "))
-                    .eq(["running 1 test"])
-                && rows.next().is_some_and(|line| line.starts_with(&row))
-                && rows.next().is_some_and(|line| line
-                    .starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"))
-                && rows.next().is_none(),
+            out.status.success()
+                && out.stderr.is_empty()
+                && single_pass(std::str::from_utf8(&out.stdout).unwrap(), name),
             "missing exact native control: {name}"
         );
-        image.confirm();
+        pid
     }
 
     fn publish(self, test: &str, observations: Value) {
+        phase("publish");
         self.cli.confirm();
         let report = json!({"schema_version":1, "test":test, "platform":env::consts::OS,
             "architecture":env::consts::ARCH, "version":VERSION, "binary_sha256":self.cli.sha,
@@ -422,16 +449,99 @@ impl Fixture {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn captured_files_are_released_before_the_command_is_dropped() {
+    let work = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args(["--list", "--format", "terse"]);
+    let (out, _) = Fixture::bounded(work.path(), &mut cmd, b"", 10);
+    assert!(out.status.success() && !out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(fs::read_dir(work.path()).unwrap().count(), 0);
+    work.close().unwrap();
+    drop(cmd);
+}
+
+// Some CLI unit controls write JSON through stdout.lock() between the name
+// and libtest's `ok`. Require both the completion and the one-pass summary.
+// str::lines accepts LF and CRLF without trimming any other row contents.
+fn single_pass(text: &str, name: &str) -> bool {
+    let mut lines = text.lines().filter(|line| !line.is_empty());
+    if lines.next() != Some("running 1 test") {
+        return false;
+    }
+    let Some(first) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(&format!("test {name} ... ")))
+    else {
+        return false;
+    };
+    if first != "ok" {
+        if !first.starts_with('{') {
+            return false;
+        }
+        loop {
+            match lines.next() {
+                Some("ok") => break,
+                Some(line) if !line.starts_with("test ") && !line.starts_with("running ") => {}
+                _ => return false,
+            }
+        }
+    }
+    let summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ";
+    let Some((filtered, timing)) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(summary))
+        .and_then(|rest| rest.split_once(" filtered out;"))
+    else {
+        return false;
+    };
+    filtered.parse::<usize>().is_ok()
+        && (timing.is_empty() || timing.starts_with(" finished in "))
+        && lines.next().is_none()
+}
+
+#[test]
+fn exact_native_control_requires_completion_and_a_single_matching_pass() {
+    let summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.01s";
+    let transcript = |outcome: &str| {
+        format!("\r\nrunning 1 test\r\ntest probe ... {outcome}\r\n\r\n{summary}\r\n")
+    };
+    assert!(single_pass(&transcript("ok"), "probe"));
+    assert!(single_pass(
+        &transcript("{\r\n  \"state\": true\r\n}\r\nok"),
+        "probe"
+    ));
+    for outcome in [
+        "ignored",
+        "FAILED",
+        "{}",
+        "ok\r\ntest other ... ok",
+        "ok\r\nrunning 0 tests",
+    ] {
+        assert!(!single_pass(&transcript(outcome), "probe"));
+    }
+    assert!(!single_pass(&transcript("ok"), "other"));
+}
+
+// Windows verbatim paths do not translate forward slashes in appended names.
+fn native_path(root: &Path, name: &str) -> PathBuf {
+    let mut path = root.to_owned();
+    path.extend(name.split('/'));
+    path
+}
+
 fn source_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
-        .unwrap()
-        .join(name)
+        .unwrap();
+    native_path(root, name)
 }
 
 fn python(f: &Fixture) -> Image {
+    phase("python");
     let python = Image::approved("TIRITH_PLATFORM_PYTHON", "TIRITH_PLATFORM_PYTHON_SHA256");
     let version = f.run(
         &python,
@@ -440,6 +550,7 @@ fn python(f: &Fixture) -> Image {
         0,
         10,
     );
+    assert!(version.stderr.is_empty());
     let version = std::str::from_utf8(&version.stdout)
         .unwrap()
         .trim()
@@ -454,22 +565,58 @@ fn python(f: &Fixture) -> Image {
 fn portable_platform_boundaries() {
     let f = Fixture::new();
     let python = python(&f);
+    phase("boundary-controller");
     let controller = source_path("scripts/certify-platform-boundaries.py");
     let before = digest(&controller);
     let mut cmd = f.command(&python);
     #[cfg(windows)]
     cmd.env_remove("COMSPEC").env_remove("PATHEXT");
-    cmd.args(["-I", "-B"])
+    cmd.args(["-I", "-B", "-X", "utf8"])
         .arg(&controller)
         .arg("--binary")
         .arg(&f.cli.path);
     f.cli.check();
-    let out = f.run(&python, &mut cmd, b"", 0, 360);
-    assert!(out.stderr.is_empty() && digest(&controller) == before);
+    let (out, _) = f.capture(&python, &mut cmd, b"", 360);
+    phase("boundary-inputs");
+    assert!(digest(&controller) == before);
     python.confirm();
+    f.cli.check();
+    phase("boundary-report");
     let report = document(&out.stdout);
-    assert!(report["schema_version"] == 1 && report["selected_controls"] == "passed");
     let records = &report["records"];
+    for name in ["subject", "272.stdin", "266.malformed", "266.directory"] {
+        let row = &records[name];
+        let status = row["status"]
+            .as_str()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "passed"
+                        | "failed"
+                        | "skipped"
+                        | "incomplete"
+                        | "inconclusive"
+                        | "unsupported"
+                        | "missing_evidence"
+                )
+            })
+            .unwrap_or("invalid");
+        let line = row["line"].as_u64().unwrap_or_default();
+        eprintln!("native-boundary: {name} {status} {line}");
+    }
+    let platform = match env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    };
+    assert!(out.status.success(), "boundary controller failed");
+    assert!(out.stderr.is_empty(), "unexpected boundary diagnostics");
+    assert!(
+        report["schema_version"] == 1
+            && report["selected_controls"] == "passed"
+            && report["platform"] == platform
+            && records.as_object().unwrap().len() == 7
+    );
     assert!(
         records["subject"]
             == json!({"status":"passed", "binary_sha256":f.cli.sha, "version":VERSION})
@@ -494,6 +641,7 @@ fn portable_platform_boundaries() {
 }
 
 fn pwsh(f: &Fixture) -> Image {
+    phase("pwsh");
     let shell = Image::approved(
         "TIRITH_NATIVE_PROFILE_EXECUTABLE",
         "TIRITH_NATIVE_PROFILE_SHA256",
@@ -517,6 +665,7 @@ fn pwsh(f: &Fixture) -> Image {
 }
 
 fn activation_test(f: &Fixture) -> Image {
+    phase("activation-image");
     // The existing opt-ins use Cargo's embedded binary path, not an override.
     assert!(digest(Path::new(env!("CARGO_BIN_EXE_tirith"))) == f.cli.sha);
     Image::approved(
@@ -526,6 +675,7 @@ fn activation_test(f: &Fixture) -> Image {
 }
 
 fn previous(f: &Fixture) -> Image {
+    phase("published-image");
     // The operator, not this test or an archive-name lookup, authenticates the
     // published signature and supplies the extracted executable's digest.
     assert!(required("TIRITH_SCOOP_PREVIOUS_VERSION") == "0.5.0");
@@ -563,18 +713,31 @@ fn native_powershell_profiles() {
         "powershell_init_is_safe_to_source_twice_in_a_script_host",
         "scoop_current_sources_the_binary_only_install_in_windows_powershell",
     ];
+    // Both Windows activation controls use the SystemRoot Desktop image, not
+    // the Core host selected for the private Scoop transition.
     #[cfg(windows)]
-    let resolver = windows_host::profiles(&f, &shell);
+    let desktop = windows_host::desktop();
+    #[cfg(windows)]
+    let resolver = windows_host::profiles(&f, &shell, &desktop);
     for name in cases {
+        phase(name);
         let mut command = f.command(&tests);
+        #[cfg(unix)]
         command.env("TIRITH_NATIVE_PROFILE_EXECUTABLE", &shell.path);
+        #[cfg(windows)]
+        desktop.check();
         f.exact(&tests, &mut command, name, cfg!(unix));
     }
     shell.confirm();
     assert!(digest(Path::new(env!("CARGO_BIN_EXE_tirith"))) == f.cli.sha);
+    #[cfg(unix)]
     let observations = json!({"scope":"script_host", "pwsh_sha256":shell.sha, "activation_test_sha256":tests.sha, "exact":cases});
     #[cfg(windows)]
-    let observations = json!({"activation":observations, "profile_resolution":resolver});
+    let observations = {
+        desktop.confirm();
+        json!({"activation":{"scope":"script_host", "windows_powershell_sha256":desktop.sha,
+            "activation_test_sha256":tests.sha, "exact":cases}, "profile_resolution":resolver})
+    };
     f.publish("native_powershell_profiles", observations);
 }
 
@@ -586,6 +749,7 @@ fn signed_scoop_transition() {
     let tests = activation_test(&f);
     let old = previous(&f);
     let name = "scoop_upgrade_and_downgrade_select_the_exact_installed_release";
+    phase(name);
     let mut command = f.command(&tests);
     command
         .env("TIRITH_NATIVE_PROFILE_EXECUTABLE", &shell.path)
@@ -1022,13 +1186,13 @@ mod android {
         .unwrap();
         fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
         // A real positive effect, independent of the CLI's refusal metadata.
-        let control = f.bounded(
+        let (control, _) = Fixture::bounded(
+            f.work.path(),
             Command::new(&probe).env_clear().current_dir(f.path("work")),
             b"",
-            0,
             10,
         );
-        assert!(control.stdout.is_empty() && control.stderr.is_empty());
+        assert!(control.status.success() && control.stdout.is_empty() && control.stderr.is_empty());
         assert!(fs::read(&marker).unwrap() == b"x");
         for name in [
             "uv",
@@ -1277,43 +1441,69 @@ mod windows_host {
         cmd.env("HOME", absolute("USERPROFILE"))
     }
 
-    pub(super) fn profiles(f: &Fixture, shell: &Image) -> Value {
-        let test = Image::approved("TIRITH_PLATFORM_CLI_TEST", "TIRITH_PLATFORM_CLI_SHA256");
-        let desktop = Image::open(
-            absolute("SystemRoot").join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    pub(super) fn desktop() -> Image {
+        phase("desktop");
+        Image::open(
+            absolute("SystemRoot").join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
             pin("TIRITH_WINDOWS_POWERSHELL_SHA256", 64),
-        );
+        )
+    }
+
+    pub(super) fn profiles(f: &Fixture, shell: &Image, desktop: &Image) -> Value {
+        phase("resolver-image");
+        let test = Image::approved("TIRITH_PLATFORM_CLI_TEST", "TIRITH_PLATFORM_CLI_SHA256");
         let name = "cli::shell_target::native_tests::native_powershell_profile_matches_resolver";
         let mut observed = Vec::new();
-        for (edition, host, major) in [("pwsh", shell, 7), ("powershell", &desktop, 5)] {
+        for (edition, host, major) in [("pwsh", shell, 7), ("powershell", desktop, 5)] {
+            phase(if major == 7 {
+                "core-resolver"
+            } else {
+                "desktop-resolver"
+            });
             let destination = f.path(&format!("{edition}.json"));
             let mut cmd = f.command(&test);
+            // The trusted-child resolver checks protected install roots. These
+            // are machine locations, not a user PATH or an inherited profile.
+            for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+                if env::var_os(key).is_some() {
+                    cmd.env(key, absolute(key));
+                }
+            }
             personal(&mut cmd)
                 .env("TIRITH_NATIVE_PROFILE_TEST_SHA256", &test.sha)
                 .env("TIRITH_NATIVE_PROFILE_SHELL", edition)
                 .env("TIRITH_NATIVE_PROFILE_EXECUTABLE", &host.path)
                 .env("TIRITH_NATIVE_PROFILE_SHA256", &host.sha)
                 .env("TIRITH_NATIVE_PROFILE_REPORT", &destination);
-            f.exact(&test, &mut cmd, name, true);
+            let pid = f.exact(&test, &mut cmd, name, true);
             let report = read_document(&destination);
             let info = &report["observed"];
             assert!(
-                report["passed"] == true
+                report["schema_version"] == 1
+                    && report["passed"] == true
                     && report["status"] == "native_target_matched"
+                    && report["scope"] == "native_current_user_console_profile_resolution_only"
+                    && report["automatic_adapter_qualified"] == false
+                    && report.get("error").is_none()
                     && report["profile_unchanged"] == true
                     && report["profile_writes"] == false
                     && report["profile_loaded"] == false
                     && report["poisoned_user_module_not_loaded"] == true
                     && report["shell"] == edition
+                    && report["child"]["outcome"] == "completed"
+                    && report["child"]["success"] == true
                     && report["child"]["supervised_cleanup_confirmed"] == true
                     && report["startup_observation"]["passed"] == true
-                    && report["test_binary"]["pid"].is_u64()
+                    && report["startup_observation"]["raw_command_line_retained"] == false
+                    && report["test_binary"]["pid"] == pid
                     && report["startup_observation"]["queried_own_test_pid"]
                         == report["test_binary"]["pid"]
                     && report["test_binary"]["sha256"] == test.sha
                     && report["native_executable"]["sha256"] == host.sha
+                    && info["host_name"] == "ConsoleHost"
                     && info["major"] == major
-                    && (major == 7 || info["minor"] == 1)
+                    && ((major == 7 && info["edition"] == "Core")
+                        || (major == 5 && info["minor"] == 1 && info["edition"] == "Desktop"))
             );
             observed.push(json!({"host":edition, "major":major, "minor":info["minor"].as_u64().unwrap(), "executable_sha256":host.sha, "profile_unchanged":report["profile_unchanged"]}));
             host.confirm();
@@ -1338,7 +1528,9 @@ mod windows_host {
         let hook_pin = digest(&shipped);
         let fixture = source_path("scripts/certify-powershell-hook.py");
         let fixture_pin = digest(&fixture);
-        let mut evidence = Vec::new();
+        let mut runs = Vec::new();
+        // The redirected probe does not depend on a working ConPTY. Run both
+        // before admitting either report, even if the first controller failed.
         for (scope, controller) in [
             (
                 "windows-conpty-psreadline",
@@ -1346,10 +1538,14 @@ mod windows_host {
             ),
             ("noninteractive-only", fixture.clone()),
         ] {
+            phase(scope);
             let controller_pin = digest(&controller);
+            if scope == "noninteractive-only" {
+                assert!(controller_pin == fixture_pin);
+            }
             let root = f.path(scope);
             let mut cmd = f.command(&python);
-            cmd.args(["-I", "-B"])
+            cmd.args(["-I", "-B", "-X", "utf8"])
                 .arg(&controller)
                 .arg("--binary")
                 .arg(&f.cli.path)
@@ -1363,20 +1559,53 @@ mod windows_host {
             if scope == "noninteractive-only" {
                 cmd.arg("--noninteractive-only");
             }
-            let out = f.run(&python, &mut cmd, b"", 0, 360);
+            let (out, _) = f.capture(&python, &mut cmd, b"", 360);
+            let completed = out.status.success() && out.stderr.is_empty();
+            eprintln!(
+                "native-controller: {scope} {}",
+                if completed { "completed" } else { "failed" }
+            );
+            assert!(
+                digest(&controller) == controller_pin
+                    && digest(&fixture) == fixture_pin
+                    && digest(&shipped) == hook_pin
+            );
+            shell.confirm();
+            f.cli.confirm();
+            runs.push((scope, root, controller_pin, out));
+        }
+        python.confirm();
+        let mut evidence = Vec::new();
+        let mut platform = None;
+        for (scope, root, controller_pin, out) in runs {
+            phase(scope);
+            assert!(out.status.success() && out.stderr.is_empty());
             let result = document(&out.stdout);
             let path = root.join("report.json");
-            let report = read_document(&path);
+            assert!(Path::new(result["report"].as_str().unwrap()) == path);
+            let bytes = read_text_no_follow_capped(&path, OUTPUT_CAP).unwrap();
+            let report_sha = tirith_core::util::sha256_hex(&bytes);
+            let report = document(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+            let host_platform = report["platform"].as_str().unwrap();
+            assert!(
+                host_platform.starts_with("Windows-")
+                    && platform
+                        .get_or_insert_with(|| host_platform.to_owned())
+                        .as_str()
+                        == host_platform
+            );
             assert!(
                 report["schema_version"] == 1
                     && report["passed"] == true
                     && report["scope"] == scope
-                    && report["platform"].as_str().unwrap().starts_with("Windows-")
+                    && report["workflow_event_revision"] == f.source
                     && report["binary_sha256"] == f.cli.sha
                     && report["powershell_sha256"] == shell.sha
                     && report["hook_sha256"] == hook_pin
                     && report["harness_sha256"] == controller_pin
                     && report.get("failure").is_none()
+                    && report.get("failure_trace").is_none()
+                    && report.get("editor_reference").is_none()
                     && report.get("error").is_none()
             );
             let rows = report["results"].as_array().unwrap();
@@ -1389,7 +1618,6 @@ mod windows_host {
                 assert!(
                     result["status"] == "passed"
                         && report["status"] == "passed"
-                        && report["workflow_event_revision"] == f.source
                         && report["fixture_sha256"] == fixture_pin
                         && report["clipboard"] == "private-text-fixture"
                 );
@@ -1397,6 +1625,9 @@ mod windows_host {
                 assert!(
                     host["loaded"] == true
                         && host["candidate"] == true
+                        && host["status"] == "blocks"
+                        && host["integration"] == "pwsh"
+                        && host["pid"].as_u64().is_some_and(|pid| pid > 0)
                         && host["pid"] == report["pid"]
                         && host["input_redirected"] == false
                         && host["output_redirected"] == false
@@ -1407,6 +1638,7 @@ mod windows_host {
                         && host["reference"]["final_effects"] == json!([])
                 );
                 for run in [&report, &host["reference"]] {
+                    assert_eq!(run["cleanup"].as_object().unwrap().len(), 4);
                     assert!([
                         "leader_reaped",
                         "job_empty",
@@ -1451,18 +1683,21 @@ mod windows_host {
                 assert!(selected["selection_length"] == 1 && selected["cursor"].is_u64());
                 let interactions = report["interactions"].as_array().unwrap();
                 let sequence = [
-                    ("hard-block", 0),
-                    ("reject", 0),
-                    ("grant-reject-ack", 0),
-                    ("grant-and-ack", 1),
-                    ("timeout-reject-ack", 1),
-                    ("timeout-and-ack", 2),
-                    ("timeout-block", 2),
-                    ("ack-only", 3),
+                    ("hard-block", 0, 0, 0),
+                    ("reject", 1, 0, 0),
+                    ("grant-reject-ack", 1, 1, 0),
+                    ("grant-and-ack", 1, 1, 1),
+                    ("timeout-reject-ack", 1, 1, 1),
+                    ("timeout-and-ack", 1, 1, 2),
+                    ("timeout-block", 1, 0, 2),
+                    ("ack-only", 0, 1, 3),
                 ];
                 assert_eq!(interactions.len(), sequence.len());
-                for (row, (name, effects)) in interactions.iter().zip(sequence) {
-                    assert!(row["case"] == name && row["effects"] == effects);
+                for (row, (name, approval, ack, effects)) in interactions.iter().zip(sequence) {
+                    assert!(
+                        row == &json!({"case":name, "approval_prompts":approval,
+                        "ack_prompts":ack, "effects":effects})
+                    );
                 }
                 json!({"pwsh":version(&host["version"]), "psreadline":version(&host["psreadline"]),
                     "cursor":selected["cursor"], "selection_length":selected["selection_length"],
@@ -1470,6 +1705,8 @@ mod windows_host {
             } else {
                 assert!(
                     result["passed"] == true
+                        && report.get("status").is_none()
+                        && report.get("fixture_sha256").is_none()
                         && names
                             == [
                                 "noninteractive",
@@ -1488,25 +1725,24 @@ mod windows_host {
                             && state["status"] == "off"
                             && state["input_redirected"] == true
                             && state["output_redirected"] == true
-                            && state["before"].is_string()
+                            && state["user_interactive"].is_boolean()
+                            && state.get("integration") == Some(&Value::Null)
+                            && state.get("session") == Some(&Value::Null)
+                            && state["before"].as_str().is_some_and(|s| !s.is_empty())
                             && state["before"] == state["after"]
-                            && state["paste_before"].is_string()
+                            && state["paste_before"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
                             && state["paste_before"] == state["paste_after"]
                             && state["version"] == rows[0]["state"]["version"]
                     );
                 }
                 json!({"pwsh":version(&rows[0]["state"]["version"]), "loaded":rows[0]["state"]["loaded"]})
             };
-            evidence.push(json!({"scope":scope, "controller_sha256":controller_pin, "report_sha256":digest(&path), "cases":names, "observed":observed}));
-            assert!(
-                digest(&controller) == controller_pin
-                    && digest(&fixture) == fixture_pin
-                    && digest(&shipped) == hook_pin
-            );
-            shell.confirm();
-            f.cli.confirm();
+            assert!(digest(&path) == report_sha);
+            evidence.push(json!({"scope":scope, "controller_sha256":controller_pin, "report_sha256":report_sha, "cases":names, "observed":observed}));
         }
-        python.confirm();
+        phase("console-binding");
         assert!(evidence[0]["observed"]["pwsh"] == evidence[1]["observed"]["pwsh"]);
         json!({"scope":"staged_hook", "pwsh_sha256":shell.sha, "hook_sha256":hook_pin, "python_sha256":python.sha, "reports":evidence})
     }
@@ -1905,7 +2141,7 @@ function global:prompt {
                 && manifest["bin"] == "tirith.exe"
                 && receipt["architecture"] == "64bit"
         );
-        let manager = root.join("apps/scoop/current/bin/scoop.ps1");
+        let manager = native_path(root, "apps/scoop/current/bin/scoop.ps1");
         assert!(digest(&manager) == pin("TIRITH_SCOOP_MANAGER_SHA256", 64));
         let shims = root.join("shims");
         plain_directory(&shims);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive the shipped PowerShell 7 hook through Windows ConPTY, not redirected stdin."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes as ct
 import hashlib
 import importlib.util
@@ -77,7 +77,13 @@ def kernel32():
         raise hook.Unsupported('conpty_unavailable')
 
     def checked(value, function, args):
-        if not value:
+        # Services can legitimately have NULL standard handles. GetStdHandle
+        # reports failure with INVALID_HANDLE_VALUE, not NULL.
+        if function is kernel.GetStdHandle:
+            failed = value == w.HANDLE(-1).value
+        else:
+            failed = not value
+        if failed:
             raise ct.WinError(ct.get_last_error())
         return value
 
@@ -95,6 +101,8 @@ def kernel32():
     bind('InitializeProcThreadAttributeList', w.BOOL, ptr, dword, dword, ct.POINTER(size))
     bind('UpdateProcThreadAttribute', w.BOOL, ptr, dword, size, ptr, size, ptr, ptr)
     bind('DeleteProcThreadAttributeList', None, ptr)
+    bind('GetStdHandle', handle, dword)
+    bind('SetStdHandle', w.BOOL, dword, handle)
     bind('CreateProcessW', w.BOOL, w.LPCWSTR, w.LPWSTR, ptr, ptr, w.BOOL, dword, ptr, w.LPCWSTR,
          ct.POINTER(StartupInfoEx), ct.POINTER(ProcessInfo))
     bind('CreateJobObjectW', handle, ptr, w.LPCWSTR)
@@ -105,6 +113,23 @@ def kernel32():
     bind('GetExitCodeProcess', w.BOOL, handle, ct.POINTER(dword))
     bind('CloseHandle', w.BOOL, handle)
     return kernel
+
+
+@contextmanager
+def _console_stdio(get_handle, set_handle):
+    # Even with bInheritHandles=FALSE, Windows can duplicate a console
+    # parent's redirected standard handles into a console child. Leave
+    # STARTF_USESTDHANDLES off and let console attachment populate all
+    # three empty slots before .NET first inspects them. SetStdHandle
+    # changes the process table, not handle ownership. Launches here are
+    # serial; the drain thread reads only its own pipe descriptor.
+    with ExitStack() as restore:
+        for slot in (-10, -11, -12):  # STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            original = get_handle(slot)
+            if original is not None:
+                set_handle(slot, None)
+                restore.callback(set_handle, slot, original)
+        yield
 
 
 class Console:
@@ -197,13 +222,15 @@ class Console:
             args = [str(pwsh), '-NoLogo', '-NoProfile', '-NoExit', '-File', str(self.path / 'init.ps1')]
             command = ct.create_unicode_buffer(subprocess.list2cmdline(args))
             block = ct.create_unicode_buffer(''.join(f'{key}={env[key]}\0' for key in sorted(env, key=str.upper)))
-            # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-            api.CreateProcessW(str(pwsh), command, None, None, False, 0x80400, block, str(self.path),
-                               ct.byref(startup), ct.byref(self.process))
-            stack.callback(api.CloseHandle, self.process.process)
-            stack.callback(self.terminate)
-            api.CloseHandle(self.process.thread)
-            self.report['pid'] = self.process.pid
+            with _console_stdio(api.GetStdHandle, api.SetStdHandle):
+                # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+                api.CreateProcessW(str(pwsh), command, None, None, False, 0x80400, block, str(self.path),
+                                   ct.byref(startup), ct.byref(self.process))
+                # Own the child even if restoring a parent stream fails.
+                stack.callback(api.CloseHandle, self.process.process)
+                stack.callback(self.terminate)
+                api.CloseHandle(self.process.thread)
+                self.report['pid'] = self.process.pid
         finally:
             api.DeleteProcThreadAttributeList(attributes)
 

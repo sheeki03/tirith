@@ -90,6 +90,7 @@ jobs:
         with:
           python-version: '3.14'
       - name: Require every native control for this host and attempt
+        id: controls
         shell: pwsh
         env:
           TIRITH_PLATFORM_SOURCE_SHA: ${{ steps.source.outputs.commit }}
@@ -139,7 +140,8 @@ jobs:
               [IO.Compression.ZipFileExtensions]::ExtractToFile($member[0], $env:TIRITH_SCOOP_PREVIOUS_EXE)
             } finally { $archive.Dispose() }
             if ((Digest $env:TIRITH_SCOOP_PREVIOUS_EXE) -cne $env:TIRITH_SCOOP_PREVIOUS_SHA256) { throw 'Unapproved prior image' }
-            $env:TIRITH_WINDOWS_POWERSHELL_SHA256 = Digest (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe')
+            $desktop = Get-ImagePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+            $env:TIRITH_WINDOWS_POWERSHELL_SHA256 = Digest $desktop
             $cases += @('signed_scoop_transition', 'windows_console_and_redirected')
           }
           $env:TIRITH_NATIVE_PROFILE_EXECUTABLE = Get-ImagePath ([Environment]::ProcessPath) -Runtime
@@ -179,27 +181,143 @@ jobs:
           $env:TIRITH_PLATFORM_CLI_SHA256 = Digest $env:TIRITH_PLATFORM_CLI_TEST
           $env:TIRITH_PLATFORM_BINARY = Get-CargoImage 'tirith' 'bin' $false
           $env:TIRITH_PLATFORM_SHA256 = Digest $env:TIRITH_PLATFORM_BINARY
-          $records = foreach ($case in $cases) {
-            $path = Join-Path $root "$case.json"
-            if (Test-Path -LiteralPath $path) { throw 'Stale evidence' }
-            $lines = @(& $suite --exact $case --ignored --test-threads=1 --color never --format pretty)
-            if ($LASTEXITCODE -ne 0 -or @($lines -cmatch '^running ').Count -ne 1 -or $lines -cnotcontains 'running 1 test' -or
-                @($lines -cmatch '^test ').Count -ne 2 -or $lines -cnotcontains "test $case ... ok" -or
-                !($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;')) { throw "Missing or failed control: $case" }
-            $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
-            if ($record.schema_version -ne 1 -or $record.platform -ine $env:RUNNER_OS -or
-                $record.test -cne $case -or $record.source_sha -cne $env:GITHUB_SHA -or
-                $record.actions.run_id -ne [long]$env:GITHUB_RUN_ID -or $record.actions.run_attempt -ne [long]$env:GITHUB_RUN_ATTEMPT -or
-                $record.harness_sha256 -cne $driver -or $record.binary_sha256 -cne $env:TIRITH_PLATFORM_SHA256 -or
-                !$record.observations) { throw 'Unbound observation' }
-            $record
+          $architecture = @{ X64 = 'x86_64'; ARM64 = 'aarch64' }[$env:RUNNER_ARCH]
+          if (!$architecture -or ($IsWindows -and $architecture -cne 'x86_64')) { throw 'Unexpected native architecture' }
+          function Test-Integer($value, [long]$expected) {
+            ($value -is [long] -or $value -is [int]) -and $value -eq $expected
           }
-          if ($records.Count -ne $cases.Count -or (Digest $suite) -cne $driver -or (Digest $env:TIRITH_PLATFORM_BINARY) -cne $env:TIRITH_PLATFORM_SHA256) { throw 'Incomplete observation or changed candidate' }
-          ConvertTo-Json -InputObject $records -Depth 24 | Set-Content -LiteralPath (Join-Path $root 'native.json') -Encoding utf8NoBOM
+          function Assert-Candidate {
+            if ((Digest $suite) -cne $driver -or (Digest $env:TIRITH_PLATFORM_BINARY) -cne $env:TIRITH_PLATFORM_SHA256) {
+              throw 'Unbound native images'
+            }
+          }
+          # Never echo captured libtest output, a report body or an exception.
+          # Only these identifiers and bounded source coordinates can leave a
+          # failing case. A partial batch is never published as native.json.
+          $phases = @(
+            'fixture', 'candidate', 'provenance', 'python', 'boundary-controller', 'boundary-inputs', 'boundary-report',
+            'pwsh', 'desktop', 'activation-image', 'resolver-image', 'core-resolver', 'desktop-resolver', 'published-image',
+            'unix::red_296_pwsh_evaluates_the_complete_generated_init_stream',
+            'unix::scoop_replacement_and_cleanup_never_launch_an_unapproved_image',
+            'powershell_init_is_safe_to_source_twice_in_a_script_host',
+            'scoop_current_sources_the_binary_only_install_in_windows_powershell',
+            'scoop_upgrade_and_downgrade_select_the_exact_installed_release',
+            'windows-conpty-psreadline', 'noninteractive-only', 'console-binding', 'publish'
+          )
+          $records = [Collections.Generic.List[object]]::new()
+          $failures = [Collections.Generic.List[object]]::new()
+          foreach ($case in $cases) {
+            $phase = 'image-binding'
+            $location = $null
+            $details = @()
+            $controllers = @()
+            $code = $null
+            try {
+              Assert-Candidate
+              $phase = 'fresh-destination'
+              $path = Join-Path $root "$case.json"
+              if (Test-Path -LiteralPath $path) { throw 'Stale evidence' }
+              $phase = 'invocation'
+              $lines = @(& $suite --exact $case --ignored --test-threads=1 --color never --format pretty 2>&1)
+              $code = $LASTEXITCODE
+              $phase = 'libtest'
+              $rows = @($lines | Where-Object { $_ -cne '' })
+              if ($code -ne 0 -or @($lines | Where-Object { $_ -isnot [string] }).Count -ne 0 -or
+                  $rows.Count -ne 3 -or $rows[0] -cne 'running 1 test' -or
+                  $rows[1] -cne "test $case ... ok" -or
+                  $rows[2] -cnotmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;( finished in [0-9]+(\.[0-9]+)?s)?$') {
+                foreach ($line in $lines) {
+                  if ($line -cmatch '^native-phase: ([a-z0-9_:-]+)$' -and $phases -ccontains $Matches[1]) {
+                    $phase = $Matches[1]
+                  } elseif ($line -cmatch 'platform_qualification\.rs:([1-9][0-9]{0,5}):[0-9]+:') {
+                    $location = "platform_qualification.rs:$($Matches[1])"
+                  } elseif ($line -cmatch '^native-boundary: (subject|272\.stdin|266\.malformed|266\.directory) (passed|failed|skipped|incomplete|unsupported|inconclusive|missing_evidence|invalid) ([0-9]{1,6})$') {
+                    $details += [ordered]@{ control = $Matches[1]; status = $Matches[2]; controller_line = [int]$Matches[3] }
+                  } elseif ($line -cmatch '^native-controller: (windows-conpty-psreadline|noninteractive-only) (completed|failed)$') {
+                    $controllers += [ordered]@{ scope = $Matches[1]; invocation = $Matches[2] }
+                  }
+                }
+                throw 'Missing or failed exact control'
+              }
+              $phase = 'report'
+              $file = Get-Item -LiteralPath $path -Force
+              if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                  $file.Length -lt 1 -or $file.Length -gt 2MB) { throw 'Expected bounded evidence' }
+              $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+              $phase = 'report-binding'
+              if ($record -isnot [Collections.IDictionary] -or !(Test-Integer $record.schema_version 1) -or
+                  $record.platform -cne $env:RUNNER_OS.ToLowerInvariant() -or $record.architecture -cne $architecture -or
+                  $record.test -cne $case -or $record.source_sha -cne $env:GITHUB_SHA -or
+                  !(Test-Integer $record.actions.run_id $env:GITHUB_RUN_ID) -or
+                  !(Test-Integer $record.actions.run_attempt $env:GITHUB_RUN_ATTEMPT) -or
+                  $record.harness_sha256 -cne $driver -or $record.binary_sha256 -cne $env:TIRITH_PLATFORM_SHA256 -or
+                  $record.observations -isnot [Collections.IDictionary] -or !$record.observations.Count) { throw 'Unbound observation' }
+              $observed = $record.observations
+              switch -CaseSensitive ($case) {
+                'portable_platform_boundaries' {
+                  if ($observed.python_sha256 -cne $env:TIRITH_PLATFORM_PYTHON_SHA256 -or $observed.stdin.status -cne 'passed' -or
+                      $observed.malformed.status -cne 'passed' -or $observed.directory.status -cne 'passed') { throw 'Boundary evidence differs' }
+                }
+                'native_powershell_profiles' {
+                  if ($IsWindows) {
+                    $hosts = $observed.profile_resolution.hosts
+                    if ($observed.activation.windows_powershell_sha256 -cne $env:TIRITH_WINDOWS_POWERSHELL_SHA256 -or
+                        $observed.activation.activation_test_sha256 -cne $env:TIRITH_PLATFORM_ACTIVATION_SHA256 -or
+                        $observed.profile_resolution.cli_test_sha256 -cne $env:TIRITH_PLATFORM_CLI_SHA256 -or
+                        $hosts.Count -ne 2 -or $hosts[0].host -cne 'pwsh' -or $hosts[0].executable_sha256 -cne $env:TIRITH_NATIVE_PROFILE_SHA256 -or
+                        $hosts[1].host -cne 'powershell' -or $hosts[1].executable_sha256 -cne $env:TIRITH_WINDOWS_POWERSHELL_SHA256) { throw 'Windows profile images differ' }
+                  } elseif ($observed.pwsh_sha256 -cne $env:TIRITH_NATIVE_PROFILE_SHA256 -or
+                      $observed.activation_test_sha256 -cne $env:TIRITH_PLATFORM_ACTIVATION_SHA256) { throw 'Profile images differ' }
+                }
+                'signed_scoop_transition' {
+                  if ($observed.pwsh_sha256 -cne $env:TIRITH_NATIVE_PROFILE_SHA256 -or
+                      $observed.activation_test_sha256 -cne $env:TIRITH_PLATFORM_ACTIVATION_SHA256 -or
+                      $observed.previous_version -cne $env:TIRITH_SCOOP_PREVIOUS_VERSION -or
+                      $observed.previous_sha256 -cne $env:TIRITH_SCOOP_PREVIOUS_SHA256) { throw 'Transition images differ' }
+                }
+                'windows_console_and_redirected' {
+                  if ($observed.python_sha256 -cne $env:TIRITH_PLATFORM_PYTHON_SHA256 -or
+                      $observed.pwsh_sha256 -cne $env:TIRITH_NATIVE_PROFILE_SHA256 -or $observed.reports.Count -ne 2 -or
+                      $observed.reports[0].scope -cne 'windows-conpty-psreadline' -or
+                      $observed.reports[1].scope -cne 'noninteractive-only') { throw 'Console scope or images differ' }
+                }
+                default { throw 'Unknown observation' }
+              }
+              $phase = 'image-binding'
+              Assert-Candidate
+              $records.Add($record)
+              Write-Host "Observed $case"
+            } catch {
+              $failures.Add([ordered]@{test=$case; status='failed'; phase=$phase; source=$location; exit=$code; boundaries=$details; controllers=$controllers})
+              Write-Host "::error::Native control $case failed in $phase (exit=$code source=$location)"
+              foreach ($row in $details) {
+                $site = if ($row.controller_line) { " (certify-platform-boundaries.py:$($row.controller_line))" } else { '' }
+                Write-Host "$($row.control): $($row.status)$site"
+              }
+            }
+          }
+          try { Assert-Candidate } catch {
+            $records.Clear()
+            $failures.Add([ordered]@{status='failed'; phase='final-image-binding'})
+          }
+          $name = 'native.json'
+          $data = $records.ToArray()
+          if ($failures.Count -or $records.Count -ne $cases.Count) {
+            $name = 'partial.json'
+            $data = [ordered]@{schema_version=1; status='incomplete'; platform=$env:RUNNER_OS; source_sha=$env:GITHUB_SHA
+              run_id=[long]$env:GITHUB_RUN_ID; run_attempt=[long]$env:GITHUB_RUN_ATTEMPT; harness_sha256=$driver
+              binary_sha256=$env:TIRITH_PLATFORM_SHA256; required=$cases; failures=$failures.ToArray(); observations=$data}
+          }
+          $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $data -Depth 24))
+          $file = [IO.File]::Open((Join-Path $root $name), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+          try { $file.Write($bytes, 0, $bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
+          "evidence=$name" >> $env:GITHUB_OUTPUT
+          if ($name -ne 'native.json') { throw 'Incomplete native observations; see the sanitized control diagnostics' }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && (steps.controls.outputs.evidence == 'native.json' || steps.controls.outputs.evidence == 'partial.json') }}
         with:
           name: platform-${{ matrix.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/${{ env.BATCH }}/native.json
+          path: ${{ runner.temp }}/${{ env.BATCH }}/${{ steps.controls.outputs.evidence }}
           if-no-files-found: error
           retention-days: 7
 

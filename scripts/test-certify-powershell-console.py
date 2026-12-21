@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure admission controls for the Windows console evidence, not a native run."""
+"""Pure launch and admission controls for Windows console evidence, not a native run."""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -106,17 +106,46 @@ def observations():
     }
 
 
+class LaunchControls(unittest.TestCase):
+    def test_redirected_parent_streams_are_restored_even_on_launch_failure(self):
+        for original in ({-10: 8, -11: 12, -12: 12}, {-10: None, -11: 16, -12: 20}):
+            with self.subTest(original=original):
+                handles = original.copy()
+                with self.assertRaisesRegex(OSError, 'launch failed'):
+                    with console._console_stdio(handles.__getitem__, handles.__setitem__):
+                        self.assertEqual(handles, {-10: None, -11: None, -12: None})
+                        raise OSError('launch failed')
+                self.assertEqual(handles, original)
+
+    def test_partial_stream_setup_restores_already_detached_streams(self):
+        handles = {-10: 8, -11: 12, -12: 16}
+
+        def set_handle(slot, value):
+            if slot == -12 and value is None:
+                raise OSError('cannot detach stderr')
+            handles[slot] = value
+
+        with self.assertRaisesRegex(OSError, 'cannot detach stderr'):
+            with console._console_stdio(handles.__getitem__, set_handle):
+                self.fail('launched with a redirected stream')
+        self.assertEqual(handles, {-10: 8, -11: 12, -12: 16})
+
+
 class EvidenceControls(unittest.TestCase):
     def test_redirected_unavailable_and_inactive_are_distinct(self):
         for field, value, reason in (('input_redirected', True, 'redirected_console'),
                                      ('output_redirected', True, 'redirected_console'),
                                      ('user_interactive', False, 'noninteractive_desktop'),
                                      ('psreadline', None, 'psreadline_unavailable')):
-            with self.subTest(field=field):
-                report = observations()
-                report['console'][field] = value
-                with self.assertRaisesRegex(editor.Unsupported, reason):
-                    console.validate_evidence(report)
+            for reference in (False, True):
+                with self.subTest(field=field, reference=reference):
+                    report = observations()
+                    host = report['console']
+                    if reference:
+                        host = host['reference']['console']
+                    host[field] = value
+                    with self.assertRaisesRegex(editor.Unsupported, reason):
+                        console.validate_evidence(report)
         for field, value in (('input_redirected', None), ('loaded', False), ('candidate', 1),
                              ('width', 120), ('height', None), ('pid', 43),
                              ('unbound_refused', False), ('relative_refused', 1), ('missing_refused', None),
