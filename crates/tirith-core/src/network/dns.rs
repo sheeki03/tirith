@@ -149,10 +149,79 @@ fn complete_response(
     Ok(response)
 }
 
+// In Hickory 0.24, Name equality ignores the root dot but Hash includes it.
+// A single Hosts map can therefore merge two spellings on insertion, before
+// we can compare their answers. Partition *aliases*, not lines: a hosts row
+// may contain both forms. DNSBL continues to use the system resolver as-is.
+#[derive(Default)]
+struct ClassificationHosts {
+    bare: Hosts,
+    rooted: Hosts,
+}
+
+#[cfg(any(unix, windows, test))]
+impl ClassificationHosts {
+    fn from_system() -> Self {
+        #[cfg(unix)]
+        let file = std::fs::File::open("/etc/hosts");
+        #[cfg(windows)]
+        let file = {
+            let Some(root) = std::env::var_os("SystemRoot") else {
+                return Self::default();
+            };
+            std::fs::File::open(std::path::PathBuf::from(root).join(r"System32\drivers\etc\hosts"))
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file = Ok(io::empty());
+
+        file.and_then(Self::read).unwrap_or_default()
+    }
+
+    fn read(input: impl io::Read) -> io::Result<Self> {
+        use hickory_resolver::proto::rr::domain::TryParseIp;
+        use std::io::BufRead;
+
+        let mut hosts = Self::default();
+        for line in io::BufReader::new(input).lines() {
+            let line = line?;
+            let mut fields = line
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            let Some(address) = fields.next().and_then(|value| value.try_parse_ip()) else {
+                continue;
+            };
+            let kind = address.record_type();
+            for alias in fields {
+                let Ok(name) = alias.to_lowercase().parse::<Name>() else {
+                    continue;
+                };
+                let map = if name.is_fqdn() {
+                    &mut hosts.rooted
+                } else {
+                    &mut hosts.bare
+                };
+                let query = Query::query(name.clone(), kind);
+                // Retain one excess row so oversized answers still fail, but
+                // stop repeatedly copying an already oversized RRset.
+                if map
+                    .lookup_static_host(&query)
+                    .is_some_and(|answer| answer.records().len() > MAX_RESOLVED_ADDRESSES)
+                {
+                    continue;
+                }
+                map.insert(name, kind, Lookup::from_rdata(query, address.clone()));
+            }
+        }
+        Ok(hosts)
+    }
+}
+
 struct ClassificationLookup {
     client: CachingClient<CompleteResponses, ProtoError>,
     options: DnsRequestOptions,
-    hosts: Option<Hosts>,
+    hosts: Option<ClassificationHosts>,
 }
 
 impl ClassificationLookup {
@@ -174,7 +243,9 @@ impl ClassificationLookup {
                 options.preserve_intermediates,
             ),
             options: request,
-            hosts: options.use_hosts_file.then(Hosts::new),
+            hosts: options
+                .use_hosts_file
+                .then(ClassificationHosts::from_system),
         }
     }
 
@@ -195,15 +266,14 @@ impl ClassificationLookup {
             return Ok((None, None));
         };
 
-        // Hickory 0.24 keys hosts entries by the trailing dot as well as the
-        // labels. Keep the undotted spelling strictly within the static map.
+        // The undotted spelling is never handed to the network resolver.
         let mut relative = name.clone();
         relative.set_fqdn(false);
         let mut bare = Query::query(relative, RecordType::A);
         let mut dotted = Query::query(name.clone(), RecordType::A);
         let mut family = |kind| {
-            let a = hosts.lookup_static_host(bare.set_query_type(kind));
-            let b = hosts.lookup_static_host(dotted.set_query_type(kind));
+            let a = hosts.bare.lookup_static_host(bare.set_query_type(kind));
+            let b = hosts.rooted.lookup_static_host(dotted.set_query_type(kind));
             match (a, b) {
                 // Count equivalent mappings once, in the bare entry's connect order.
                 (Some(a), Some(b)) if !same_addresses(&a, &b) => Err(io::Error::new(
@@ -808,7 +878,7 @@ mod tests {
         for n in 1..MAX_RESOLVED_ADDRESSES {
             writeln!(data, "93.184.216.{n} full.test overflow.test").unwrap();
         }
-        let hosts = Hosts::default().read_hosts_conf(data.as_bytes()).unwrap();
+        let hosts = ClassificationHosts::read(data.as_bytes()).unwrap();
         Arc::get_mut(lookup).unwrap().hosts = Some(hosts);
         let ips = resolver.lookup_ips("mixed.test.").await.unwrap();
         let expected: [IpAddr; 2] = ["93.184.216.34".parse().unwrap(), "::1".parse().unwrap()];
@@ -832,7 +902,7 @@ mod tests {
             options.use_hosts_file = false;
             let mut lookup = ClassificationLookup::new(config, options);
             let data = b"10.0.0.1 private.test.\n::1 local.test\n93.184.216.34 public.test.\n";
-            lookup.hosts = Some(Hosts::default().read_hosts_conf(&data[..]).unwrap());
+            lookup.hosts = Some(ClassificationHosts::read(&data[..]).unwrap());
             Ok(AsyncSystemResolver(LookupSource::Classification(Arc::new(
                 lookup,
             ))))
@@ -866,12 +936,20 @@ mod tests {
              93.184.216.34 v4.test v4.test. v6.test\n\
              2001:abcd::1 v4.test. v6.test v6.test.\n\
              10.0.0.1 V4.test\n\
-             ::1 V6.test.\n",
+             ::1 V6.test.\n\
+             93.184.216.34 Duplicate.test. duplicate.test # not-an-alias.test\n\
+             10.0.0.1 duplicate.test.\n\
+             93.184.216.34 duplicate.test\n\
+             2001:abcd::1 duplicate.test.\n",
         );
         for _ in 0..=MAX_RESOLVED_ADDRESSES {
             data.push_str("93.184.216.34 over.test.\n");
         }
-        lookup.hosts = Some(Hosts::default().read_hosts_conf(data.as_bytes()).unwrap());
+        lookup.hosts = Some(ClassificationHosts::read(data.as_bytes()).unwrap());
+        assert!(matches!(
+            lookup.static_answers(&Name::from_ascii("not-an-alias.test.").unwrap()),
+            Ok((None, None))
+        ));
         let resolver = AsyncSystemResolver(LookupSource::Classification(Arc::new(lookup)));
         let expected: [IpAddr; 2] = [
             "93.184.216.34".parse().unwrap(),
@@ -890,10 +968,61 @@ mod tests {
             resolver.lookup_ips("ordered.test.").await.unwrap(),
             [IpAddr::from([93, 184, 216, 35]), expected[0], expected[1]]
         );
-        for host in ["v4.test.", "v6.test", "over.test"] {
-            let err = resolver.lookup_ips(host).await.unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{host}");
+        for host in [
+            "v4.test.",
+            "v6.test",
+            "over.test",
+            "duplicate.test",
+            "DUPLICATE.test.",
+        ] {
+            let result = resolver.lookup_ips(host).await;
+            assert_eq!(
+                result.as_ref().err().map(io::Error::kind),
+                Some(io::ErrorKind::InvalidData),
+                "{host}: {result:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn static_answers_only_query_missing_public_families() {
+        use std::future::ready;
+
+        let mut options = ResolverOpts::default();
+        options.use_hosts_file = false;
+        let mut lookup =
+            ClassificationLookup::new(ResolverConfig::from_parts(None, vec![], vec![]), options);
+        lookup.hosts = Some(
+            ClassificationHosts::read(&b"93.184.216.34 host.test\n2001:abcd::1 host.test.\n"[..])
+                .unwrap(),
+        );
+        let (v4, v6) = lookup
+            .static_answers(&Name::from_ascii("host.test.").unwrap())
+            .unwrap();
+        let expected = LookupEvidence::Addresses(vec![
+            "93.184.216.34".parse().unwrap(),
+            "2001:abcd::1".parse().unwrap(),
+        ]);
+        let no_query = || async { panic!("queried a family already supplied by the hosts file") };
+        assert_eq!(
+            classification_answer((v4.clone(), v6.clone()), no_query(), no_query())
+                .await
+                .unwrap(),
+            expected
+        );
+        let (v4, v6) = (v4.unwrap(), v6.unwrap());
+        assert_eq!(
+            classification_answer((Some(v4.clone()), None), no_query(), ready(Ok(v6.clone())))
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            classification_answer((None, Some(v6)), ready(Ok(v4)), no_query())
+                .await
+                .unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]
