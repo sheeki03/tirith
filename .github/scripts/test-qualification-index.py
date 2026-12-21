@@ -85,7 +85,15 @@ def cli_artifacts(version, source):
     targets.append((f'{source}#tirith-core@{version}', 'tirith_core', 'lib'))
     return ''.join(json.dumps(dict(reason='compiler-artifact', package_id=package,
                                    target=dict(name=name, kind=[kind]), features=['default'])) + '\n'
-                   for package, name, kind in targets)
+                   for package, name, kind in targets) + '{"reason":"build-finished","success":true}\n'
+
+
+def library_artifacts(version, source):
+    core = dict(reason='compiler-artifact', package_id=f'{source}#tirith-core@{version}',
+                target=dict(name='tirith_core', kind=['lib']), features=['default'])
+    root = dict(reason='compiler-artifact', package_id='path+file://<temp>/consumer#downstream@0.0.0',
+                target=dict(name='downstream', kind=['lib'], src_path='<temp>/consumer/src/lib.rs'), features=[])
+    return ''.join(json.dumps(row) + '\n' for row in (core, root, dict(reason='build-finished', success=True)))
 
 
 def api_types(graph):
@@ -1177,7 +1185,8 @@ class ProducerIndexes(Admission):
             if packaged:
                 commands.append(cargo_command('cargo +1.91.0 package --locked --no-verify --package tirith-core'))
             commands.extend([cargo_command(f'cargo +{compiler} generate-lockfile'),
-                             cargo_command(f'cargo +{compiler} check --locked')])
+                             cargo_command(f'cargo +{compiler} check --locked --lib --message-format=json --quiet')])
+            commands[-1]['output'] = library_artifacts(version, source)
             local = (f'[[package]]\nname = "tirith"\nversion = "{version}"\ndependencies = ["tirith-core"]\n\n').encode()
             api, resolved, dependencies = api_fixture(graph if packaged else 'published', compiler, core,
                                                       pins[name + '_api_source_sha256'])
@@ -1200,7 +1209,8 @@ class ProducerIndexes(Admission):
                        packaged_lock=retain(name + '-cli.packaged.Cargo.lock', embedded),
                        resolved_lock=retain(name + '-cli.Cargo.lock', consumer_lock(local, **core) + dependencies))
             lock = consumer_lock(DOWNSTREAM, version, source, checksum)
-            details[name] = dict(commands=commands, features='default', core_version=version, core=core, cli=cli, api=api,
+            details[name] = dict(commands=commands, features={'downstream': [], 'tirith-core': ['default']},
+                                 core_version=version, core=core, cli=cli, api=api,
                                  package_sha256=package if packaged else None, resolved_lock=retain(name + '.Cargo.lock', lock))
         doc = self.stage_cargo_lane('msrv-' + compiler, details, directory=directory, **pins)
         return doc, details
@@ -1230,6 +1240,41 @@ class ProducerIndexes(Admission):
                       [cargo_command('cargo +1.83.0 package --locked --no-verify --package tirith-core'), *commands[1:]]):
             self.repin_consumer(doc, 'packaged', dict(details['packaged'], commands=wrong))
             self.refused()
+
+    def test_msrv_fresh_library_requires_its_own_complete_compiler_output(self):
+        doc, details = self.stage_msrv()
+        for name in ('published', 'packaged'):
+            detail = details[name]
+            check = detail['commands'][-1]
+            core, root, end = check['output'].splitlines(keepends=True)
+            mixed = core + 'warning: fixture diagnostic\n{"reason":"compiler-message"}\n' + root + end
+            commands = [*detail['commands'][:-1], dict(check, output=mixed)]
+            self.repin_consumer(doc, name, dict(detail, commands=commands))
+            self.assertEqual(self.invoke()[0], 0)
+            other = details['packaged' if name == 'published' else 'published']
+            unlocked = dict(reason='compiler-artifact', package_id=f'registry+{CHECK.HEALTH.CRATES_IO}#other@1.0.0',
+                            target=dict(name='other', kind=['lib']), features=[])
+            for label, output in (
+                    ('no records', ''), ('wrong consumer', detail['cli']['commands'][-1]['output']),
+                    ('wrong registry', other['commands'][-1]['output']), ('missing root', core + end),
+                    ('missing core', root + end), ('missing finish', core + root), ('late root', core + end + root),
+                    ('duplicate core', core + check['output']), ('duplicate end', check['output'] + end),
+                    ('failed', core + root + end.replace('true', 'false')),
+                    ('unlocked', json.dumps(unlocked) + '\n' + check['output']),
+                    ('wrong kind', core + root.replace('"lib"', '"bin"') + end),
+                    ('wrong source', core + root.replace('/lib.rs', '/main.rs') + end),
+                    ('executable', core + json.dumps(dict(json.loads(root), executable='a-binary')) + '\n' + end),
+                    ('diagnostic only', mixed.replace(core, '')),
+                    ('wrong features', core.replace('"default"', '"test-network-seams"') + root + end),
+                    ('duplicate field', core.replace('"features":', '"features": [], "features":') + root + end)):
+                with self.subTest(case=name, change=label):
+                    commands = [*detail['commands'][:-1], dict(check, output=output)]
+                    self.repin_consumer(doc, name, dict(detail, commands=commands))
+                    self.refused()
+            self.repin_consumer(doc, name, dict(detail, features={'downstream': [], 'tirith-core': []}))
+            self.refused()
+            self.repin_consumer(doc, name, detail)
+            self.assertEqual(self.invoke()[0], 0)
 
     def test_msrv_api_requires_independent_source_selection_and_real_execution(self):
         doc, details = self.stage_msrv()

@@ -340,7 +340,7 @@ def passed_commands(detail):
 
 def consumer(root, name, detail, candidate_version, toolchain, pins):
     commands = passed_commands(detail)
-    argv = [['cargo', '+' + toolchain, 'generate-lockfile'], ['cargo', '+' + toolchain, 'check', '--locked']]
+    argv = [['cargo', '+' + toolchain, 'generate-lockfile'], ['cargo', '+' + toolchain, *HEALTH.LIBRARY_CHECK]]
     if name == 'packaged':
         version, graph = candidate_version, pins['api_graph']
         core_sha, cli_sha = pins['package_sha256'], pins['cli_package_sha256']
@@ -351,14 +351,18 @@ def consumer(root, name, detail, candidate_version, toolchain, pins):
         version, graph = HEALTH.PUBLISHED_CORE, 'published'
         core_sha, cli_sha = HEALTH.PUBLISHED_CORE_SHA256, HEALTH.PUBLISHED_CLI_SHA256
         require(detail['package_sha256'] is None, 'unexpected local package')
-    require([command['argv'] for command in commands] == argv and detail['features'] == 'default'
-            and detail['core_version'] == version, 'wrong consumer command or version')
+    require([command['argv'] for command in commands] == argv and detail['core_version'] == version
+            and all(len(command['output'].encode()) <= HEALTH.MAX_LOG for command in commands),
+            'wrong consumer command, output or version')
     lock = detail['resolved_lock']
     require(lock['path'] == name + '.Cargo.lock', 'wrong resolved lock path')
     path = root / lock['path']
     read(path, lock['sha256'], HEALTH.MAX_LOCK, digest_only=True)
     package = core_sha if name == 'packaged' else None
     require(detail['core'] == HEALTH.registry_identity(path, version, package), 'wrong resolved consumer')
+    artifacts = HEALTH.locked_artifacts(commands[-1]['output'], HEALTH.lock_packages(path), 'downstream')
+    features = HEALTH.compiled_features(artifacts, version, detail['core']['source'], 'downstream')
+    require(detail['features'] == features, 'wrong downstream feature evidence')
     HEALTH.check_cli_evidence(root, name, detail, version, toolchain, pins['package_toolchain'], core_sha, cli_sha)
     HEALTH.check_api_evidence(root, name, detail, version, toolchain, core_sha, pins[name + '_api_source_sha256'], graph)
 

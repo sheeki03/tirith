@@ -388,6 +388,35 @@ class ConsumerSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source"):
             HEALTH.registry_identity(lock, self.version, None)
 
+    def test_downstream_libraries_compile_against_their_own_registry(self):
+        checker = self.root / "consumer-check"
+        subprocess.run(["rustc", "--edition=2021", Path(__file__).with_name("dependency-consumer.rs"),
+                        "-o", checker], timeout=30, check=True)
+        for local in (False, True):
+            with self.subTest(local=local), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                scratch = Path(temp)
+                project = scratch / "consumer"
+                archive = self.archive()
+                checksum = HEALTH.consumer(project, self.version, archive if local else None)
+                if not local:
+                    checksum = HEALTH.stage_package(archive, project, self.version)
+                    (project / ".cargo/config.toml").write_text(
+                        '[source.crates-io]\nreplace-with = "staged"\n[source.staged]\ndirectory = "vendor"\n')
+                env = {**os.environ, "CARGO_HOME": str(scratch / "empty-cache"), "CARGO_NET_OFFLINE": "true",
+                       "CARGO_TARGET_DIR": str(scratch / "target")}
+                subprocess.run(["cargo", "generate-lockfile"], env=env, cwd=project, timeout=30, check=True)
+                result = subprocess.run(["cargo", *HEALTH.LIBRARY_CHECK], cwd=project, env=env,
+                                        capture_output=True, text=True, timeout=30, check=True)
+                source = "registry+" + (HEALTH.CANDIDATE if local else HEALTH.CRATES_IO)
+                lock = project / "Cargo.lock"
+                output = HEALTH.scrub(result.stdout, scratch)
+                artifacts = HEALTH.locked_artifacts(output, HEALTH.lock_packages(lock), "downstream")
+                self.assertEqual(HEALTH.compiled_features(artifacts, self.version, source, "downstream"),
+                                 {"tirith-core": ["default"], "downstream": []})
+                graph = scratch / "consumer.graph"
+                HEALTH.project_graph(graph, lock, HEALTH.compiler_artifacts(output))
+                subprocess.run([checker, graph, self.version, source, checksum, "downstream"], timeout=10, check=True)
+
     def test_published_consumer_requires_one_local_downstream_with_a_direct_edge(self):
         HEALTH.consumer(self.project, self.version)
         checksum = HEALTH.stage_package(self.archive(), self.project, self.version)
@@ -481,7 +510,7 @@ class ConsumerSource(unittest.TestCase):
         source = "registry+" + (HEALTH.CANDIDATE if staged else HEALTH.CRATES_IO)
         identity = HEALTH.cli_registry_identity(resolved, self.version, source, checksum)
         artifacts = list(HEALTH.compiler_artifacts(commands[-1]["output"]))
-        features = HEALTH.cli_features(artifacts, self.version, source)
+        features = HEALTH.compiled_features(artifacts, self.version, source, "tirith")
         self.assertEqual(features, {"tirith": ["default"], "tirith-core": ["default"]})
         if staged:
             checker = self.root / "consumer-check"
