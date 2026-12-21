@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 HELPER = Path(__file__).with_name("mixed_audit_native.py")
-HELPER_SHA = "913a3499bd78b39c6870b9dc280fcaad8a49739db7f2781bbfe914ff4db12e75"
+HELPER_SHA = "eafcfafdc0d08ac0c0b77f8486b4dbe483fa9b3da4f9fbfcacc0f4356f222496"
 TEST = "cli::control::lifecycle::native_fixture::pending_job_quiesce_and_identity_native_fixture"
 MARKER = "TIRITH_SERVICE_COORDINATION_RESULT "
 
