@@ -225,26 +225,36 @@ function _tirith_v3_new_capture_file
         set expected 2
     end
 
-    # Fish substitutions share the interactive umask. Isolate it once for
-    # both streams, with a NUL boundary between the two mktemp responses.
-    # Neither the command being checked nor any receipt data goes to sh.
-    set -l frames (begin
+    # Keep the umask local to sh. Have it sequence ALL writes, including
+    # the terminator: a Fish builtin writing to a piped block can overtake
+    # buffered output from the external command. Never put mktemp's bytes
+    # in a sh variable (it would lose NULs and trailing newlines).
+    set -l frames (
         command "$_TIRITH_SH_BIN" -c '
             command umask 077 || exit 1
             if [ "$3" = 2 ]; then
                 "$1" "$2" || exit 1
                 command printf "\000" || exit 1
             fi
-            exec "$1" "$2"
-        ' tirith-capture "$_TIRITH_MKTEMP_BIN" "$prefix"XXXXXXXX "$expected" 2>/dev/null
-        builtin printf '\000%s' $status
-    end | builtin string split0)
+            "$1" "$2" || exit 1
+            command printf "\000."
+        ' tirith-capture "$_TIRITH_MKTEMP_BIN" "$prefix"XXXXXXXX "$expected" 2>/dev/null | builtin string split0
+        builtin test "$pipestatus[1]" = 0
+    )
+    set -l create_status $status
     set -l valid 1
-    if test "$frames[-1]" != 0; or test (count $frames) -ne (builtin math $expected + 1)
+    # On failure the final field can itself be a created path. Drop only
+    # the actual terminator and inspect every candidate for safe rollback.
+    if test "$frames[-1]" = .
+        set -e frames[-1]
+    else
+        set valid 0
+    end
+    if test $create_status -ne 0; or test (count $frames) -ne $expected
         set valid 0
     end
     set -l files
-    for frame in $frames[1..-2]
+    for frame in $frames
         set -l lines (builtin string split -m1 \n -- "$frame")
         set -l file "$lines[1]"
         set -l suffix (builtin string sub -s -8 -- "$file")
@@ -253,14 +263,14 @@ function _tirith_v3_new_capture_file
             set valid 0
             continue
         end
-        if test -e "$file"; and not test -L "$file"
-            if not test -f "$file"; or not test -O "$file"; or test -s "$file"
-                set valid 0
-                continue
-            end
+        if test -L "$file"
+            set valid 0
+        else if not test -f "$file"; or not test -O "$file"; or test -s "$file"
+            set valid 0
+            continue
         end
         set -a files "$file"
-        if test "$frame" != "$file"\n; or test -L "$file"; or not test -r "$file"; or not test -w "$file"
+        if test "$frame" != "$file"\n; or not test -r "$file"; or not test -w "$file"
             set valid 0
         end
     end
@@ -280,7 +290,7 @@ function _tirith_v3_new_capture_file
     end
     if test $valid -ne 1; or test (count $files) -ne $expected
         if test (count $files) -gt 0
-            command "$_TIRITH_RM_BIN" -f -- $files >/dev/null 2>&1
+            _tirith_v3_remove_capture_files $files >/dev/null 2>&1
         end
         return 1
     end
@@ -309,16 +319,24 @@ function _tirith_v3_cleanup_registration_files
     _tirith_v3_remove_capture_files $captures >/dev/null 2>&1
 end
 
-# Preserve wc's LF and status at both registration and submission. An extra
-# NUL from the helper produces an invalid field rather than disappearing.
+# Reuse a private capture before registration or after reading diagnostics.
+# Wait for the direct child before appending the terminator. This preserves
+# even a final NUL or missing LF without mixing pipe writers or launching sh.
+function _tirith_v3_helper_matches
+    set -l scratch "$argv[1]"
+    test -f "$scratch"; and not test -L "$scratch"; and test -O "$scratch"; or return 1
+    command $argv[3..-1] >"$scratch" 2>/dev/null; or return 1
+    builtin printf '\000.' >>"$scratch"; or return 1
+    set -lu fields (builtin string split0 < "$scratch")
+    and test (count $fields) -eq 2
+    and test "$fields[2]" = .
+    and builtin string match -rq "$argv[2]" -- "$fields[1]"
+    and builtin true >"$scratch"
+end
+
 function _tirith_v3_counts_match
-    set -lu counts (begin
-        LC_ALL=C command "$_TIRITH_WC_BIN" -lc 2>/dev/null < "$argv[1]"
-        builtin printf '\000%s' $status
-    end | builtin string split0)
-    and test (count $counts) -eq 2
-    and test "$counts[2]" = 0
-    and builtin string match -rq '\A[ \t]*'"$argv[2]"'[ \t]+'"$argv[3]"'[ \t]*\n\z' -- "$counts[1]"
+    LC_ALL=C _tirith_v3_helper_matches "$argv[2]" '\A[ \t]*'"$argv[3]"'[ \t]+'"$argv[4]"'[ \t]*\n\z' \
+        "$_TIRITH_WC_BIN" -lc < "$argv[1]"
 end
 
 # Protocol-v3 registration. The Rust side binds the receipt capability to its
@@ -334,17 +352,12 @@ begin
     set -l fish_trace
 if status is-interactive
     and test $_TIRITH_V3_HELPERS_READY -eq 1
-    and set -l probe (begin
-        command "$_TIRITH_BIN" __execution-receipt capability --require-cwd 2>/dev/null
-        builtin printf '\000%s' $status
-    end | builtin string split0)
-    and test (count $probe) -eq 2
-    and test "$probe[2]" = 0
-    and test "$probe[1]" = TIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n
-    set -l captures (_tirith_v3_new_capture_file pair)
-    if test $status -eq 0; and test (count $captures) -eq 2
-        set -l register_out "$captures[1]"
-        set -l register_err "$captures[2]"
+    and set -l captures (_tirith_v3_new_capture_file pair)
+    and test (count $captures) -eq 2
+    set -l register_out "$captures[1]"
+    set -l register_err "$captures[2]"
+    if _tirith_v3_helper_matches "$register_out" '\ATIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n\z' \
+            "$_TIRITH_BIN" __execution-receipt capability --require-cwd
         # The binary may fail after writing the bearer. Require success and
         # exactly one 64-byte lowercase hex line, never just a usable prefix.
         if not command "$_TIRITH_BIN" __execution-receipt register \
@@ -354,7 +367,7 @@ if status is-interactive
             if test -z "$_TIRITH_RECEIPT_REGISTER_ERROR"
                 set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: shell receipt registration failed without a diagnostic"
             end
-        else if _tirith_v3_counts_match "$register_out" 1 65
+        else if _tirith_v3_counts_match "$register_out" "$register_err" 1 65
             and IFS= builtin read -g _TIRITH_RECEIPT_INSTANCE <"$register_out"
             and builtin string match -rq '\A[0-9a-f]{64}\z' -- "$_TIRITH_RECEIPT_INSTANCE"
             set -g _TIRITH_RECEIPT_PROTOCOL 3
@@ -362,11 +375,11 @@ if status is-interactive
             set -gu _TIRITH_RECEIPT_INSTANCE ""
             set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: invalid protocol-v3 registration response"
         end
-        if not _tirith_v3_cleanup_registration_files "$register_out" "$register_err"
-            set -g _TIRITH_RECEIPT_PROTOCOL 0
-            set -gu _TIRITH_RECEIPT_INSTANCE ""
-            set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: shell receipt registration capture cleanup failed"
-        end
+    end
+    if not _tirith_v3_cleanup_registration_files "$register_out" "$register_err"
+        set -g _TIRITH_RECEIPT_PROTOCOL 0
+        set -gu _TIRITH_RECEIPT_INSTANCE ""
+        set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: shell receipt registration capture cleanup failed"
     end
 end
 end
@@ -589,9 +602,9 @@ function _tirith_check_command
         set -lu receipt_token ""
         set -l counts_valid 0
         if test $rc -eq 1
-            _tirith_v3_counts_match "$outfile" 0 0; and not test -s "$outfile"; and set counts_valid 1
+            _tirith_v3_counts_match "$outfile" "$errfile" 0 0; and not test -s "$outfile"; and set counts_valid 1
         else
-            _tirith_v3_counts_match "$outfile" 1 90; and set counts_valid 1
+            _tirith_v3_counts_match "$outfile" "$errfile" 1 90; and set counts_valid 1
         end
         IFS= builtin read receipt_line < "$outfile"
         set -l first_line_status $status

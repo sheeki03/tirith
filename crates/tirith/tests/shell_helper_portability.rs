@@ -583,6 +583,7 @@ fn receipt_checks_require_one_exact_pinned_line_and_byte_count() {
         ("split_number", "discard"),
         ("expression", "discard"),
         ("count_nul", "discard"),
+        ("count_trailing_nul", "discard"),
         ("count_cr", "discard"),
         ("count_extra_lf", "discard"),
         ("count_missing_lf", "discard"),
@@ -605,6 +606,7 @@ case "$SAMPLE" in
     split_number) printf '1 9 0\n' ;;
     expression) printf '1 9*10\n' ;;
     count_nul) printf '1 90\n\0000' ;;
+    count_trailing_nul) printf '1 90\n\000' ;;
     count_cr) printf '1 90\r\n' ;;
     count_extra_lf) printf '1 90\n\n' ;;
     count_missing_lf) printf '1 90' ;;
@@ -995,13 +997,14 @@ esac
 if [ -n "$ACTIVE" ]; then
     if [ "$role" = rm ]; then event "rm:$(($# - 2))"; else event "$role"; fi
     case "$role:$SAMPLE" in
-        mktemp:partial|mktemp:duplicate|mktemp:hardlink|mktemp:symlink|mktemp:outside|mktemp:extra|mktemp:missing|mktemp:nul|mktemp:no_lf|mktemp:first_no_lf|mktemp:first_nul)
+        mktemp:partial|mktemp:duplicate|mktemp:hardlink|mktemp:symlink|mktemp:outside|mktemp:extra|mktemp:missing|mktemp:nul|mktemp:no_lf|mktemp:first_no_lf|mktemp:first_nul|mktemp:first_partial)
             if [ ! -e "$HOME/first" ]; then
                 first=$("$HOME/fixed/mktemp" "$@") || fail creation
                 printf '%s\n' "$first" > "$HOME/first"
                 case "$SAMPLE" in
                     first_no_lf) printf '%s' "$first"; exit 0 ;;
                     first_nul) printf '%s\n\000' "$first"; exit 0 ;;
+                    first_partial) printf '%s\n' "$first"; exit 7 ;;
                 esac
                 printf '%s\n' "$first"
                 exit 0
@@ -1010,7 +1013,7 @@ if [ -n "$ACTIVE" ]; then
                 IFS= read -r first < "$HOME/first" || fail first
                 next="${TMPDIR%/}/tmp00000001"
                 case "$SAMPLE" in
-                    first_no_lf|first_nul) exec "$HOME/fixed/mktemp" "$@" ;;
+                    first_no_lf|first_nul|first_partial) exec "$HOME/fixed/mktemp" "$@" ;;
                     partial) "$HOME/fixed/mktemp" "$@"; exit 7 ;;
                     extra) "$HOME/fixed/mktemp" "$@"; printf 'junk\n'; exit 0 ;;
                     nul) "$HOME/fixed/mktemp" "$@"; printf '\000'; exit 0 ;;
@@ -1317,7 +1320,7 @@ command "$HOME/good bin/ordinary"
     #[test]
     fn invalid_first_capture_cannot_borrow_the_second_frame() {
         for (family, shell) in enter_shells() {
-            for sample in ["first_no_lf", "first_nul"] {
+            for sample in ["first_no_lf", "first_nul", "first_partial"] {
                 // Some shells stop before calling mktemp a second time.
                 // submit also requires complete rollback of every creation.
                 let events = submit(family, &shell, sample);

@@ -238,7 +238,7 @@ zle() {{ builtin printf '%s\\n' "$*" >> {fixture.q(fixture.root / 'editor')}; }}
         invoke = "_tirith_accept_line"
     else:
         names = ["_tirith_check_command", "_tirith_v3_new_capture_file", "_tirith_v3_remove_capture_files",
-                 "_tirith_v3_counts_match", "_tirith_receipt_call", "_tirith_receipt_discard_or_retain",
+                 "_tirith_v3_helper_matches", "_tirith_v3_counts_match", "_tirith_receipt_call", "_tirith_receipt_discard_or_retain",
                  "_tirith_unresolved_receipt_cleanup"]
         stubs = f"""function commandline
  if test (count $argv) -eq 0; builtin printf '%s\\n' {fixture.q(fixture.command)}
@@ -289,7 +289,7 @@ function _tirith_verification_state; builtin printf '%s\\n' {fixture.q(STATE)}; 
 def capture_umask(fixture):
     """Real capture helpers retain private files without changing caller masks."""
     create = "_tirith_new_capture_file" if fixture.family == "bash" else "_tirith_v3_new_capture_file"
-    definitions = fixture.definitions([create])
+    definitions = fixture.definitions([create, "_tirith_v3_remove_capture_files"] if fixture.family == "fish" else [create])
     if fixture.family == "fish":
         body = f"set -l capture ({create})\nset -l result $status\n"
     else:
@@ -308,7 +308,17 @@ def capture_umask(fixture):
     else:
         owned.require(lines[1] == "CAPTURE=", "failed capture returned a pathname")
         if fixture.capture_failure in ("missing", "symlink", "created-then-exit"):
-            owned.require(sum(item["role"] == "rm" for item in events) == 1, "invalid capture was not cleaned up")
+            removals = [item for item in events if item["role"] == "rm"]
+            if fixture.capture_failure == "missing":
+                owned.require(not removals, "removed a name never created by the helper")
+            else:
+                owned.require(len(removals) == 1, "invalid capture was not cleaned up")
+            remaining = list(fixture.root.glob("tmp*"))
+            if fixture.capture_failure == "symlink":
+                owned.require(len(remaining) == 1 and not remaining[0].is_symlink() and remaining[0].is_file(),
+                              "cleanup must remove the symlink and preserve its target")
+            else:
+                owned.require(not remaining, "invalid capture left a file behind")
 
 
 def fish_paste_umask(fixture):

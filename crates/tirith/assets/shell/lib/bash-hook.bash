@@ -1064,7 +1064,7 @@ _tirith_extract_trap_body() {
   local specification="${1:-}" signal="${2:-}"
   local prefix="trap -- '" suffix="' $signal" encoded quote_escape quartet char i=0
   _TIRITH_EXTRACTED_TRAP=""
-  [[ "$signal" == "DEBUG" && "$specification" == "$prefix"*"$suffix" ]] || return 1
+  [[ ( "$signal" == DEBUG || "$signal" == EXIT ) && "$specification" == "$prefix"*"$suffix" ]] || return 1
   encoded="${specification#"$prefix"}"
   encoded="${encoded%"$suffix"}"
 
@@ -1114,13 +1114,10 @@ _tirith_read_debug_trap_capture() {
   return 0
 }
 
-_tirith_install_debug_trap() {
+_tirith_prepare_debug_chain() {
   [[ "${_TIRITH_DEBUG_TRAP_CAPTURE_READY:-0}" == "1" ]] || return 1
   local current="${_TIRITH_CAPTURED_DEBUG_TRAP_SPEC:-}"
-  if [[ "$current" == "trap -- '_tirith_debug_trampoline' DEBUG" ]]; then
-    _TIRITH_DEBUG_TRAP_INSTALLED=1
-    return 0
-  fi
+  [[ "$current" == "trap -- '_tirith_debug_trampoline' DEBUG" ]] && return 0
   # A wrapper, comment, or string that merely mentions the private function is
   # not proof of ownership. Chaining it could recurse into Tirith or let an
   # unrelated handler impersonate an already-installed hook.
@@ -1131,8 +1128,6 @@ _tirith_install_debug_trap() {
     _tirith_extract_trap_body "$current" DEBUG || return 1
     _TIRITH_PREV_DEBUG_TRAP="$_TIRITH_EXTRACTED_TRAP"
   fi
-  builtin trap '_tirith_debug_trampoline' DEBUG || return 1
-  _TIRITH_DEBUG_TRAP_INSTALLED=1
   return 0
 }
 
@@ -1192,7 +1187,7 @@ _tirith_finalize_debug_trap_capture() {
     _tirith_output "tirith: bash preexec hook was not installed because DEBUG-trap ownership could not be checked safely"
     return 1
   fi
-  if ! _tirith_install_debug_trap; then
+  if ! _tirith_prepare_debug_chain; then
     _tirith_remove_capture_file "$_TIRITH_DEBUG_OWNERSHIP_FILE" >/dev/null 2>&1 || true
     _TIRITH_DEBUG_OWNERSHIP_FILE=""
     _TIRITH_DEBUG_TRAP_CAPTURE_READY=2
@@ -1204,7 +1199,11 @@ _tirith_finalize_debug_trap_capture() {
     _tirith_output "tirith: bash preexec hook was not installed because the existing DEBUG trap could not be chained safely; existing debugger state was left unchanged"
     return 1
   fi
+  return 0
+}
 
+_tirith_activate_preexec() {
+  _TIRITH_DEBUG_TRAP_INSTALLED=1
   if [[ "${_TIRITH_PREEXEC_ENFORCE_PENDING:-0}" == "1" ]]; then
     _TIRITH_PREEXEC_ENFORCE_PENDING=0
     _TIRITH_PREEXEC_ENFORCE=1
@@ -1715,9 +1714,7 @@ _tirith_preexec() {
   fi
 
   # Keep the caller's line number for block carryover and fragment scans
-  # when history cannot be trusted. It is not a whole-line identity: Bash
-  # can fire DEBUG again on entry to the EXIT trap with the same command
-  # and history entry but a different BASH_LINENO.
+  # when history cannot be trusted. It is not a whole-line identity.
   local line_id="${1:-${BASH_LINENO[${#BASH_LINENO[@]}-1]:-0}}"
 
   local _tirith_prev_internal="${_TIRITH_BASH_INTERNAL:-0}"
@@ -2202,7 +2199,9 @@ _TIRITH_DEBUG_CAPTURE_FILE=""
 _TIRITH_DEBUG_OWNERSHIP_FILE=""
 _TIRITH_DEBUG_TRAP_OWNERSHIP_OK=0
 _TIRITH_PREEXEC_ENFORCE_PENDING=0
-_TIRITH_PREEXEC_BOOTSTRAP_COMMAND='if [[ "${_TIRITH_DEBUG_TRAP_CAPTURE_READY:-0}" == "0" ]]; then builtin trap -p DEBUG >|"$_TIRITH_DEBUG_CAPTURE_FILE" 2>/dev/null; _tirith_finalize_debug_trap_capture; fi; if [[ "${_TIRITH_DEBUG_TRAP_INSTALLED:-0}" == "1" ]]; then builtin trap -p DEBUG >|"$_TIRITH_DEBUG_OWNERSHIP_FILE" 2>/dev/null; _tirith_verify_debug_trap_ownership; fi; _tirith_restore_prompt_status'
+# Bash 3.2 restores a caller's DEBUG trap when a function returns. Both
+# capture and first installation must happen in the top-level prompt.
+_TIRITH_PREEXEC_BOOTSTRAP_COMMAND='if [[ "${_TIRITH_DEBUG_TRAP_CAPTURE_READY:-0}" == "0" ]]; then builtin trap -p DEBUG >|"$_TIRITH_DEBUG_CAPTURE_FILE" 2>/dev/null; if _tirith_finalize_debug_trap_capture; then if builtin trap "_tirith_debug_trampoline" DEBUG; then _tirith_activate_preexec; else _tirith_session_lost_debug_trap; fi; fi; fi; if [[ "${_TIRITH_DEBUG_TRAP_INSTALLED:-0}" == "1" ]]; then builtin trap -p DEBUG >|"$_TIRITH_DEBUG_OWNERSHIP_FILE" 2>/dev/null; _tirith_verify_debug_trap_ownership; fi; _tirith_restore_prompt_status'
 
 
 if [[ -n "${TIRITH_BASH_MODE:-}" ]]; then
@@ -2976,10 +2975,16 @@ _TIRITH_PREV_EXIT_TRAP=""
 if _tirith_extract_trap_body "$_tirith_prev_exit_spec" EXIT; then
   _TIRITH_PREV_EXIT_TRAP="$_TIRITH_EXTRACTED_TRAP"
 fi
+# At EOF Bash can fire DEBUG for the first command of EXIT after the final
+# prompt cleared our decision cache, with the last typed line still in
+# history. Retire preexec *before* that fire: a function definition, unlike
+# an assignment or a call to a teardown helper, does not itself fire DEBUG.
+# Leave the trampoline and the user's chained DEBUG callback in place,
+# without carrying a warn-only decision across real prompts.
 if [[ -n "$_TIRITH_PREV_EXIT_TRAP" ]]; then
-  builtin trap '_tirith_exit_trampoline' EXIT
+  builtin trap '_tirith_preexec() { _TIRITH_PREEXEC_PHASE=off; }; _tirith_exit_trampoline' EXIT
 else
-  builtin trap '_tirith_exit_summary' EXIT
+  builtin trap '_tirith_preexec() { _TIRITH_PREEXEC_PHASE=off; }; _tirith_exit_summary' EXIT
 fi
 unset _tirith_prev_exit_spec _TIRITH_EXTRACTED_TRAP
 

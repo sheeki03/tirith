@@ -49,6 +49,7 @@ if [[ -n "${{PREEXEC_FRAME:-}}" ]]; then
       [[ "$PREEXEC_FRAME" != legacy ]] || exit 64
       printf 'TIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n'; exit 0 ;;
     __execution-receipt:register) printf '%064d\n' 0; exit 0 ;;
+    warnings:--summary) exit 0 ;;
     check:*)
       if [[ "$*" == *"--execution-receipt bash-preexec"* ]]; then
         case "$PREEXEC_FRAME" in
@@ -1217,9 +1218,9 @@ sh -c 'touch {{sentinels}}/early_return_leak' BLOCK_TOKEN-early-return
 fn install_debug_trap_is_idempotent() {
     let (_out, stderr, _inv, _tmp) = run_with_sentinels(
         r#"
-_tirith_install_debug_trap
-_tirith_install_debug_trap
-_tirith_install_debug_trap
+builtin eval -- "$_TIRITH_PREEXEC_BOOTSTRAP_COMMAND"
+builtin eval -- "$_TIRITH_PREEXEC_BOOTSTRAP_COMMAND"
+builtin eval -- "$_TIRITH_PREEXEC_BOOTSTRAP_COMMAND"
 trap -p DEBUG | grep -c '_tirith_debug_trampoline' >&2
 "#,
         &[("TIRITH_BASH_MODE", "preexec")],
@@ -1506,13 +1507,25 @@ fn preexec_completed_block_requires_warn_only_and_empty_stdout() {
     ] {
         // Lose the cleanup helper only after DEBUG ownership was established.
         // Keep any residue inside the disposable fixture.
-        let prompt = if frame == "cleanup" {
-            "PROMPT_COMMAND='_TIRITH_RM_BIN=\"$TMPDIR_FOR_TESTS/missing\"'; "
+        let cleanup = if frame == "cleanup" {
+            r#"_TIRITH_RM_BIN="$TMPDIR_FOR_TESTS/missing""#
         } else {
             ""
         };
+        // Bracket the same two submissions in both streams. The final prompt
+        // precedes EOF; the EXIT summary must run without a third decision.
         let script = format!(
-            "export TMPDIR=\"$TMPDIR_FOR_TESTS\"; {prompt}source {}\n{line}\n{line}\n",
+            r#"export TMPDIR="$TMPDIR_FOR_TESTS"
+mkdir -p "$XDG_STATE_HOME/tirith/sessions"
+prompt_boundary() {{
+    {cleanup}
+    printf 'prompt\n' >> "$TMPDIR/tirith.log"
+    printf 'prompt\n'
+}}
+PROMPT_COMMAND=prompt_boundary; source {}; : > "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.json"
+{line}
+{line}
+"#,
             shell_escape(&hook_path())
         );
         let (stdout, stderr, calls) = run_bash_script(
@@ -1533,6 +1546,19 @@ fn preexec_completed_block_requires_warn_only_and_empty_stdout() {
             .collect();
         let expected = if fallback { 4 } else { 2 };
         assert_eq!(checks.len(), expected, "{frame} {enforce}: {calls:?}");
+        let per_prompt = (expected / 2, usize::from(frame == "token"), 0);
+        let intervals = calls.split(|call| call == "prompt").map(|interval| {
+            let count = |op: &str| interval.iter().filter(|call| call.contains(op)).count();
+            (
+                count(" check "),
+                count("__execution-receipt discard"),
+                count("warnings --summary"),
+            )
+        });
+        assert!(
+            intervals.eq([(0, 0, 0), per_prompt, per_prompt, (0, 0, 1)]),
+            "{frame} {enforce}: expected startup, two independent prompt decisions and one EXIT summary: {calls:?}"
+        );
         for (index, check) in checks.iter().enumerate() {
             assert!(check.ends_with(line), "{frame}: {check}");
             assert_eq!(
@@ -1562,10 +1588,62 @@ fn preexec_completed_block_requires_warn_only_and_empty_stdout() {
         assert_eq!(
             stdout,
             if enforce == "1" {
-                ""
+                "prompt\nprompt\nprompt\n"
             } else {
-                "observed\ntail\nobserved\ntail\n"
+                "prompt\nobserved\ntail\nprompt\nobserved\ntail\nprompt\n"
             }
+        );
+    }
+}
+
+#[test]
+fn existing_exit_handler_runs_once_without_rechecking_the_last_prompt() {
+    for debug in ["", "trap 'true' DEBUG"] {
+        let line = "printf 'observed\\n'; printf 'tail\\n'";
+        let handler = shell_escape(
+            "printf '%s\\n' \"caller's exit\"\nprintf 'exit\\n' >> \"$TMPDIR/tirith.log\"",
+        );
+        let script = format!(
+            r#"export TMPDIR="$TMPDIR_FOR_TESTS"
+mkdir -p "$XDG_STATE_HOME/tirith/sessions"
+trap {handler} EXIT
+{debug}
+source {}; : > "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.json"
+{line}
+{line}
+"#,
+            shell_escape(&hook_path())
+        );
+        let (stdout, stderr, calls) = run_bash_script(
+            &script,
+            &[
+                ("TIRITH_BASH_MODE", "preexec"),
+                ("PREEXEC_FRAME", "completed"),
+            ],
+        );
+        assert_eq!(
+            stdout, "observed\ntail\nobserved\ntail\ncaller's exit\n",
+            "{stderr}"
+        );
+        let operations: Vec<_> = calls
+            .iter()
+            .filter_map(|call| {
+                if call.contains(" check ") {
+                    assert!(call.ends_with(line));
+                    Some("check")
+                } else if call == "exit" {
+                    Some("exit")
+                } else if call.ends_with("warnings --summary") {
+                    Some("summary")
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            operations,
+            ["check", "check", "exit", "summary"],
+            "prior DEBUG: {debug:?}; calls: {calls:?}; {stderr}"
         );
     }
 }
@@ -1723,8 +1801,8 @@ fn warn_only_does_not_dedupe_identical_commands_across_prompts() {
         .iter()
         .filter(|i| i.contains("--warn-only") && i.contains("repeated_cmd"))
         .count();
-    assert!(
-        scan_count >= 2,
+    assert_eq!(
+        scan_count, 2,
         "warn-only must scan each prompt's repeated command (got {scan_count}); \
          invocations: {invocations:#?}"
     );
