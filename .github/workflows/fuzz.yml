@@ -6,6 +6,10 @@ on:
     - cron: "0 3 * * 1" # Monday 3am UTC
   workflow_dispatch:
   workflow_call:
+    outputs:
+      observations:
+        description: Successful candidate fuzz runs, keyed by the executed target
+        value: ${{ toJSON(jobs.fuzz.outputs) }}
 
 # Replace only superseded PR checks. Other events get a unique run group so
 # neither running nor pending scheduled, dispatched, or release-gate work is
@@ -22,6 +26,23 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
+    # Matrix jobs merge outputs by key, not by completion order. Each leg
+    # publishes only its own witness; there is no shared "last attempt".
+    outputs:
+      url_parser: ${{ steps.witness.outputs.url_parser }}
+      tokenizer_posix: ${{ steps.witness.outputs.tokenizer_posix }}
+      tokenizer_fish: ${{ steps.witness.outputs.tokenizer_fish }}
+      tokenizer_powershell: ${{ steps.witness.outputs.tokenizer_powershell }}
+      extractor: ${{ steps.witness.outputs.extractor }}
+      normalizer: ${{ steps.witness.outputs.normalizer }}
+      byte_scanner: ${{ steps.witness.outputs.byte_scanner }}
+      artifact_wheel: ${{ steps.witness.outputs.artifact_wheel }}
+      npm_artifact: ${{ steps.witness.outputs.npm_artifact }}
+      lexical_path: ${{ steps.witness.outputs.lexical_path }}
+      npm_command: ${{ steps.witness.outputs.npm_command }}
+      task_envelope: ${{ steps.witness.outputs.task_envelope }}
+      web3_command: ${{ steps.witness.outputs.web3_command }}
+      workflow_artifact: ${{ steps.witness.outputs.workflow_artifact }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +63,9 @@ jobs:
           - workflow_artifact
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
@@ -53,12 +76,14 @@ jobs:
         run: cargo +nightly-2026-06-01 install cargo-fuzz --version 0.13.2 --locked
 
       - name: Preflight locked fuzz dependencies
+        id: preflight
         run: |
           git ls-files --error-unmatch fuzz/Cargo.lock
           cargo +nightly-2026-06-01 fetch --manifest-path fuzz/Cargo.toml --locked
           git diff --exit-code -- fuzz/Cargo.lock
 
       - name: Run fuzzer
+        id: execute
         run: |
           cd fuzz
           fuzz_args=(-max_total_time=300)
@@ -73,8 +98,29 @@ jobs:
           RUSTFLAGS: "-C debuginfo=0"
 
       - name: Verify fuzz lockfile is unchanged
+        id: lock
         if: always()
         run: git diff --exit-code -- fuzz/Cargo.lock
+
+      - name: Bind the executed target to this dispatch
+        id: witness
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TARGET: ${{ matrix.target }}
+          CHECKOUT_SHA: ${{ steps.checkout.outputs.commit }}
+          PREFLIGHT: ${{ steps.preflight.outcome }}
+          EXECUTION: ${{ steps.execute.outcome }}
+          LOCK: ${{ steps.lock.outcome }}
+        run: |
+          set -euo pipefail
+          test "$PREFLIGHT" = success
+          test "$EXECUTION" = success
+          test "$LOCK" = success
+          [[ "$CHECKOUT_SHA" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          jq -nr '
+            {target:env.TARGET, result:env.EXECUTION, source_sha:env.CHECKOUT_SHA,
+             workflow_sha:env.GITHUB_WORKFLOW_SHA, run_id:env.GITHUB_RUN_ID, run_attempt:env.GITHUB_RUN_ATTEMPT}
+            | "\(env.TARGET)=\(tojson)"' >> "$GITHUB_OUTPUT"
 
       - name: Upload crash artifacts
         if: failure()

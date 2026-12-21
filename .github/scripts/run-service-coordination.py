@@ -8,7 +8,7 @@ Usage: run-service-coordination.py <evidence-dir>
 run from the repository root. Writes <evidence-dir>/selected-test.json and the
 native evidence under <evidence-dir>/native.
 """
-import hashlib
+import importlib.util
 import json
 import pathlib
 import subprocess
@@ -20,17 +20,15 @@ def main():
         raise SystemExit(__doc__)
     output = pathlib.Path(sys.argv[1])
     source = pathlib.Path.cwd().resolve()
-    records = [json.loads(line) for line in (output / "cargo.jsonl").read_text().splitlines()]
-    selected = [r for r in records if r.get("reason") == "compiler-artifact"
-                and r.get("executable") and r.get("profile", {}).get("test") is True
-                and r.get("target", {}).get("name") == "tirith"
-                and pathlib.Path(r["manifest_path"]).resolve() == source / "crates/tirith/Cargo.toml"]
-    if len(selected) != 1:
-        raise SystemExit("expected one current Tirith CLI test executable")
-    binary = pathlib.Path(selected[0]["executable"]).resolve(strict=True)
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    spec = importlib.util.spec_from_file_location(
+        "native", pathlib.Path(__file__).with_name("qualification-evidence.py"))
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    selected = native.resolver.select_artifact((output / "cargo.jsonl").read_text(encoding="utf-8"), source)
+    binary = pathlib.Path(selected["executable"])
+    digest = native.executable_sha(source, binary)
     (output / "selected-test.json").write_text(json.dumps({
-        "cargo_artifact": selected[0], "sha256": digest,
+        "cargo_artifact": selected, "sha256": digest,
         "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "scope": "instrumented test fixture, not signed replacement or release qualification",
     }, indent=2) + "\n")

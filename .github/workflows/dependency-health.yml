@@ -1,0 +1,168 @@
+name: Dependency health
+
+on:
+  schedule:
+    - cron: "23 5 * * 3"
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      observations:
+        description: Conclusions and retained records for each dependency and compiler lane
+        value: ${{ toJSON(jobs) }}
+
+permissions:
+  contents: read
+
+# Read-only observations of one revision. These are not release, native runtime
+# or fuzz qualifications. Never share targets, registry caches or credentials.
+jobs:
+  observe:
+    name: ${{ matrix.mode }} (${{ matrix.rust }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      policy: ${{ steps.witness.outputs.policy }}
+      deny: ${{ steps.witness.outputs.deny }}
+      msrv_183: ${{ steps.witness.outputs.msrv_183 }}
+      msrv_189: ${{ steps.witness.outputs.msrv_189 }}
+      development: ${{ steps.witness.outputs.development }}
+      release: ${{ steps.witness.outputs.release }}
+      fuzz: ${{ steps.witness.outputs.fuzz }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: policy, rust: "1.97.0" } # offline registry fixture only
+          - { mode: deny, rust: "1.97.0" }
+          - { mode: msrv, rust: "1.83.0", slot: msrv_183 }
+          - { mode: msrv, rust: "1.89.0", slot: msrv_189 }
+          - { mode: development, rust: stable }
+          - { mode: release, rust: "1.97.0" }
+          - { mode: fuzz, rust: nightly-2026-06-01 }
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_DENY_VERSION: "0.20.2"
+      PACKAGE_TOOLCHAIN: "1.97.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        id: rust
+        timeout-minutes: 4
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: ${{ matrix.mode == 'development' && 'clippy' || '' }}
+
+      - name: Install the same packaging Cargo for both consumer probes
+        if: matrix.mode == 'msrv'
+        id: packager
+        timeout-minutes: 4
+        run: rustup toolchain install "$PACKAGE_TOOLCHAIN" --profile minimal --no-self-update
+
+      - name: Install locked cargo-deny locally to this job
+        if: matrix.mode == 'deny'
+        id: deny
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          cargo install cargo-deny --version "=$CARGO_DENY_VERSION" --locked --root "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/cargo-deny" --version | grep -Fx "cargo-deny $CARGO_DENY_VERSION"
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+
+      - name: Record checks, including unavailable prerequisites
+        id: probe
+        # Setup + probe take at most 36 minutes. The script stops Cargo
+        # two minutes before this backstop to retain partial diagnostics.
+        timeout-minutes: ${{ matrix.mode == 'deny' && 16 || 26 }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          MODE: ${{ matrix.mode }}
+          TOOLCHAIN: ${{ matrix.rust }}
+          RUST_STATUS: ${{ steps.rust.outcome }}
+          DENY_STATUS: ${{ steps.deny.outcome }}
+          PACKAGER_STATUS: ${{ steps.packager.outcome }}
+        run: >-
+          python3 -B .github/scripts/dependency-health.py "$MODE"
+          --toolchain "$TOOLCHAIN" --output "$RUNNER_TEMP/dependency-health"
+
+      - name: Exercise advisory drift and isolated registry resolution
+        timeout-minutes: 2
+        if: ${{ !cancelled() && matrix.mode == 'policy' && steps.rust.outcome == 'success' }}
+        run: python3 -B .github/scripts/test-dependency-health.py
+
+      - name: Replay the fresh library, normalized CLI and executed API observations
+        if: matrix.mode == 'msrv'
+        id: replay
+        timeout-minutes: 2
+        env:
+          CHECKOUT_SHA: ${{ steps.checkout.outputs.commit }}
+          TOOLCHAIN: ${{ matrix.rust }}
+          # Both compilers exercise the supported source on this branch.
+          API_GRAPH: supported
+        run: |
+          set -euo pipefail
+          test "$CHECKOUT_SHA" = "$GITHUB_SHA"
+          git diff --quiet "$GITHUB_SHA" --
+          probe_pin() {
+            git show "$GITHUB_SHA:tools/qualification/consumer_$1.rs" | sha256sum | cut -d' ' -f1
+          }
+          published=$(probe_pin supported)
+          packaged=$(probe_pin "$API_GRAPH")
+          # Repackage without a network fetch or any producer-selected bytes.
+          # The public comparison uses the checker's reviewed archive pins.
+          target="$RUNNER_TEMP/consumer-reference"
+          mkdir "$target"
+          cargo "+$PACKAGE_TOOLCHAIN" package --locked --offline --no-verify \
+            --package tirith-core --package tirith --target-dir "$target"
+          python3 -IB .github/scripts/check-qualification-index.py observe-msrv \
+            --evidence "$RUNNER_TEMP/dependency-health" --archives "$target/package" \
+            --toolchain "$TOOLCHAIN" --packager "$PACKAGE_TOOLCHAIN" --api-graph "$API_GRAPH" \
+            --published-api-source-sha256 "$published" --packaged-api-source-sha256 "$packaged"
+
+      - name: Require both original, tracked lockfiles
+        timeout-minutes: 1
+        if: always()
+        run: |
+          git ls-files --error-unmatch Cargo.lock fuzz/Cargo.lock
+          git diff --exit-code "$GITHUB_SHA" -- Cargo.lock fuzz/Cargo.lock
+
+      - name: Retain this lane's evidence, including partial results
+        id: keep
+        timeout-minutes: 4
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dependency-health-${{ matrix.mode }}-${{ matrix.rust }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-health/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Bind the upload to the observed cases and their evidence
+        id: witness
+        timeout-minutes: 1
+        env:
+          SLOT: ${{ matrix.slot || matrix.mode }}
+          PROBE: ${{ steps.probe.outcome }}
+          MODE: ${{ matrix.mode }}
+          REPLAY: ${{ steps.replay.outcome }}
+          UPLOAD: ${{ toJSON(steps.keep.outputs) }}
+        run: |
+          set -euo pipefail
+          test "$PROBE" = success
+          if [[ "$MODE" == msrv ]]; then test "$REPLAY" = success; fi
+          cd "$RUNNER_TEMP/dependency-health"
+          jq -e '
+            (.records | length > 0) and all(.records[];
+              .status == "passed" and .source_sha == env.GITHUB_SHA and
+              .run_id == env.GITHUB_RUN_ID and .run_attempt == env.GITHUB_RUN_ATTEMPT and
+              .platform == "Linux-x86_64" and (.evidence_location | test("^[a-z-]+\\.json$")) and
+              (.evidence_digest | test("^[0-9a-f]{64}$")))' index.json > /dev/null
+          jq -r '.records[] | "\(.evidence_digest)  \(.evidence_location)"' index.json | sha256sum --check --strict
+          jq -er --argjson upload "$UPLOAD" '
+            {run_attempt:env.GITHUB_RUN_ATTEMPT, cases:[.records[].case_id], upload:$upload}
+            | "\(env.SLOT)=\(tojson)"' index.json >> "$GITHUB_OUTPUT"

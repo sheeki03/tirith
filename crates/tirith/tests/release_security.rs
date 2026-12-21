@@ -204,6 +204,58 @@ fn assert_workflow_uses_are_immutable(
     }
 }
 
+// Index only ordinary workflow files, under the exact local `jobs.*.uses`
+// spelling. Never resolve a reference from workflow YAML as a filesystem path.
+type Workflows = std::collections::BTreeMap<String, serde_yaml::Value>;
+
+static WORKFLOWS: std::sync::LazyLock<Workflows> = std::sync::LazyLock::new(|| {
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let mut workflows = Workflows::new();
+    for entry in std::fs::read_dir(&directory).expect("read workflow directory") {
+        let entry = entry.expect("read workflow directory entry");
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(std::ffi::OsStr::to_str),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        assert!(
+            entry.file_type().unwrap().is_file(),
+            "workflow path must be a regular file: {}",
+            path.display()
+        );
+        let workflow = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let document = serde_yaml::from_str(&workflow)
+            .unwrap_or_else(|error| panic!("parse {} as YAML: {error}", path.display()));
+        let name = entry
+            .file_name()
+            .into_string()
+            .expect("UTF-8 workflow name");
+        workflows.insert(format!("./.github/workflows/{name}"), document);
+    }
+    assert!(
+        !workflows.is_empty(),
+        "no workflows in {}",
+        directory.display()
+    );
+    workflows
+});
+
+fn action_revision<'a>(steps: &'a serde_yaml::Value, action: &str) -> &'a str {
+    let mut revisions = steps.as_sequence().unwrap().iter().filter_map(|step| {
+        let (name, revision) = step["uses"].as_str()?.split_once('@')?;
+        name.eq_ignore_ascii_case(action).then_some(revision)
+    });
+    let revision = revisions
+        .next()
+        .unwrap_or_else(|| panic!("missing {action}"));
+    assert!(revisions.next().is_none(), "ambiguous {action} revision");
+    revision
+}
+
 #[test]
 fn github_automation_keeps_all_action_references_immutably_pinned() {
     let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -213,35 +265,25 @@ fn github_automation_keeps_all_action_references_immutably_pinned() {
         serde_yaml::from_str(&action).expect("composite action must be valid YAML");
     assert_composite_action_uses_are_immutable(&action_path, &document);
 
-    let workflows_path = repository_root.join(".github/workflows");
-    let mut workflow_paths: Vec<_> = std::fs::read_dir(&workflows_path)
-        .expect("read workflow directory")
-        .map(|entry| entry.expect("read workflow directory entry").path())
-        .filter(|path| {
-            matches!(
-                path.extension().and_then(std::ffi::OsStr::to_str),
-                Some("yml" | "yaml")
-            )
-        })
-        .collect();
-    workflow_paths.sort();
-    assert!(
-        !workflow_paths.is_empty(),
-        "no GitHub Actions workflows found under {}",
-        workflows_path.display()
-    );
+    for (path, document) in WORKFLOWS.iter() {
+        assert_workflow_uses_are_immutable(std::path::Path::new(path), document);
+    }
 
-    for workflow_path in workflow_paths {
-        assert!(
-            workflow_path.is_file(),
-            "workflow path must be a regular file: {}",
-            workflow_path.display()
-        );
-        let workflow = std::fs::read_to_string(&workflow_path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", workflow_path.display()));
-        let document: serde_yaml::Value = serde_yaml::from_str(&workflow)
-            .unwrap_or_else(|error| panic!("parse {} as YAML: {error}", workflow_path.display()));
-        assert_workflow_uses_are_immutable(&workflow_path, &document);
+    // All three entry points ship from one repository. A reviewed pin bump
+    // must cover the composite uploader and both analysis modes together.
+    let uploader = action_revision(
+        &document["runs"]["steps"],
+        "github/codeql-action/upload-sarif",
+    );
+    let jobs = &WORKFLOWS["./.github/workflows/codeql.yml"]["jobs"];
+    for job in ["analyze", "local"] {
+        for action in ["github/codeql-action/init", "github/codeql-action/analyze"] {
+            assert_eq!(
+                action_revision(&jobs[job]["steps"], action),
+                uploader,
+                "{job}: {action}"
+            );
+        }
     }
 }
 
@@ -280,23 +322,275 @@ fn mutable_docker_tags_are_not_immutable_pins() {
     assert!(uses_is_immutably_pinned(
         "actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5"
     ));
-    assert!(uses_is_immutably_pinned(
-        "github/codeql-action/upload-sarif@f3712979fa5f215279b101dd0a2e3bdfb4353324"
+    assert!(!uses_is_immutably_pinned(
+        "github/codeql-action/upload-sarif@v4"
     ));
     assert!(!uses_is_immutably_pinned("actions/checkout@v7"));
     assert!(!uses_is_immutably_pinned("actions/checkout@main"));
     assert!(!uses_is_immutably_pinned("actions/checkout"));
 }
 
+fn workflow_dependencies(job: &serde_yaml::Mapping) -> HashSet<&str> {
+    yaml_key(job, "needs")
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_str().unwrap())
+        .collect()
+}
+
+fn mentions_secrets(expression: &str) -> bool {
+    expression
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|word| word.eq_ignore_ascii_case("secrets"))
+}
+
+fn references_secret(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::Mapping(map) => map.iter().any(|(key, value)| {
+            // `if` allows expressions without the usual delimiters.
+            (key.as_str() == Some("if") && value.as_str().is_some_and(mentions_secrets))
+                || references_secret(value)
+        }),
+        serde_yaml::Value::Sequence(items) => items.iter().any(references_secret),
+        serde_yaml::Value::String(text) => text
+            .split_once("${{")
+            .is_some_and(|(_, tail)| mentions_secrets(tail)),
+        _ => false,
+    }
+}
+
+fn contents_read_only(value: &serde_yaml::Value) -> bool {
+    value.as_mapping().is_some_and(|map| {
+        map.len() == 1 && map.get("contents").and_then(serde_yaml::Value::as_str) == Some("read")
+    })
+}
+
+fn check_read_only_job(workflow: &str, name: &str, job: &serde_yaml::Value) -> Result<(), String> {
+    for forbidden in ["environment", "secrets", "continue-on-error"] {
+        if job.get(forbidden).is_some() {
+            return Err(format!("{workflow}:{name} sets {forbidden}"));
+        }
+    }
+    if job
+        .get("permissions")
+        .is_some_and(|p| !contents_read_only(p))
+    {
+        return Err(format!("{workflow}:{name} overrides read-only permissions"));
+    }
+    if references_secret(job) {
+        return Err(format!("{workflow}:{name} uses a secret"));
+    }
+    let Some(steps) = job.get("steps") else {
+        return Ok(());
+    };
+    for step in steps.as_sequence().expect("workflow steps") {
+        let Some((action, _)) = step["uses"].as_str().and_then(|s| s.split_once('@')) else {
+            continue;
+        };
+        if !action.eq_ignore_ascii_case("actions/checkout") {
+            continue;
+        }
+        let inputs = &step["with"];
+        // Only the independent comparison trees can differ from the event
+        // commit. Neither they nor the candidate may keep Git credentials.
+        let expected = match (workflow, inputs["path"].as_str()) {
+            ("./.github/workflows/security-contracts.yml", Some("reviewed")) if name == "base" => {
+                "refs/heads/main"
+            }
+            ("./.github/workflows/security-contracts.yml", Some("reviewed")) => {
+                "${{ needs.base.outputs.sha }}"
+            }
+            ("./.github/workflows/shell-latency.yml", Some("baseline")) => {
+                "${{ env.BASELINE_SHA }}"
+            }
+            ("./.github/workflows/shell-latency.yml", Some("reviewed")) => {
+                "${{ needs.inputs.outputs.driver }}"
+            }
+            _ => "${{ github.sha }}",
+        };
+        if inputs["ref"].as_str() != Some(expected)
+            || inputs["persist-credentials"].as_bool() != Some(false)
+        {
+            return Err(format!("{workflow}:{name} has an unsafe checkout"));
+        }
+    }
+    Ok(())
+}
+
+// Only release.yml mixes qualification and publication. Follow every local
+// reusable job below the selected roots, including conditionally run gates.
+fn check_candidate_graph<'a>(
+    workflows: &'a Workflows,
+    path: &'a str,
+    release_jobs: Option<&HashSet<&str>>,
+    stack: &mut Vec<&'a str>,
+) -> Result<(), String> {
+    if stack.contains(&path) || stack.len() >= 10 {
+        return Err(format!("cyclic or over-deep workflow call to {path}"));
+    }
+    let root = workflows
+        .get(path)
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or_else(|| format!("unresolved local workflow {path}"))?;
+    if !root.get("permissions").is_some_and(contents_read_only) {
+        return Err(format!("{path} must default to contents: read only"));
+    }
+    if release_jobs.is_none() {
+        let call = root
+            .get("on")
+            .and_then(|events| events.get("workflow_call"))
+            .ok_or_else(|| format!("{path} is not a reusable workflow"))?;
+        if call.get("secrets").is_some() {
+            return Err(format!("{path} accepts secrets"));
+        }
+    }
+    if root
+        .iter()
+        .any(|(key, value)| key.as_str() != Some("jobs") && references_secret(value))
+    {
+        return Err(format!("{path} uses a workflow-level secret"));
+    }
+
+    stack.push(path);
+    for (name, job) in yaml_key(root, "jobs").as_mapping().expect("workflow jobs") {
+        let name = name.as_str().expect("workflow job ID");
+        if release_jobs.is_some_and(|selected| !selected.contains(name)) {
+            continue;
+        }
+        check_read_only_job(path, name, job)?;
+        if let Some(target) = job.get("uses") {
+            let target = target
+                .as_str()
+                .ok_or_else(|| format!("{path}:{name} invalid workflow"))?;
+            check_candidate_graph(workflows, target, None, stack)?;
+        }
+    }
+    stack.pop();
+    Ok(())
+}
+
+#[test]
+fn candidate_graph_rejects_nested_inherited_secrets_and_write_permissions() {
+    // Inert YAML: every mutation starts with the same valid graph, and must
+    // fail for the specific authority change, not a missing file or job.
+    const ENTRY: &str = "./.github/workflows/entry.yml";
+    const MIDDLE: &str = "./.github/workflows/middle.yml";
+    const LEAF: &str = "./.github/workflows/leaf.yml";
+    let fixture = || {
+        serde_yaml::from_str::<Workflows>(
+            r#"
+./.github/workflows/entry.yml:
+  on: {workflow_call: {}}
+  permissions: {contents: read}
+  jobs:
+    optional:
+      if: github.ref == 'refs/heads/main'
+      uses: ./.github/workflows/middle.yml
+./.github/workflows/middle.yml:
+  on: {workflow_call: {}}
+  permissions: {contents: read}
+  jobs:
+    call:
+      uses: ./.github/workflows/leaf.yml
+./.github/workflows/leaf.yml:
+  on: {workflow_call: {}}
+  permissions: {contents: read}
+  jobs:
+    probe:
+      runs-on: ubuntu-24.04
+      steps:
+        - run: echo checked
+"#,
+        )
+        .unwrap()
+    };
+    let check =
+        |workflows: &Workflows| check_candidate_graph(workflows, ENTRY, None, &mut Vec::new());
+    check(&fixture()).unwrap();
+
+    let mut inherited = fixture();
+    inherited.get_mut(MIDDLE).unwrap()["jobs"]["call"]["secrets"] = "inherit".into();
+    assert_eq!(
+        check(&inherited).unwrap_err(),
+        format!("{MIDDLE}:call sets secrets")
+    );
+
+    let mut writable = fixture();
+    writable.get_mut(LEAF).unwrap()["jobs"]["probe"]["permissions"] =
+        serde_yaml::from_str("{contents: read, id-token: write}").unwrap();
+    assert_eq!(
+        check(&writable).unwrap_err(),
+        format!("{LEAF}:probe overrides read-only permissions")
+    );
+
+    let mut defaults = fixture();
+    defaults.get_mut(LEAF).unwrap()["permissions"]["contents"] = "write".into();
+    assert_eq!(
+        check(&defaults).unwrap_err(),
+        format!("{LEAF} must default to contents: read only")
+    );
+
+    let mut secret = fixture();
+    secret.get_mut(LEAF).unwrap()["jobs"]["probe"]["steps"][0]["env"]["INPUT"] =
+        "${{ secrets['EXAMPLE'] }}".into();
+    assert_eq!(
+        check(&secret).unwrap_err(),
+        format!("{LEAF}:probe uses a secret")
+    );
+}
+
+#[test]
+fn codeql_limits_upload_authority_to_protected_main_and_same_repository_prs() {
+    const PATH: &str = "./.github/workflows/codeql.yml";
+    let workflow = &WORKFLOWS[PATH];
+    let events: serde_yaml::Value = serde_yaml::from_str(
+        "push: {branches: [main, 'qualification/rust-*']}\npull_request: {branches: [main]}",
+    )
+    .unwrap();
+    assert_eq!(workflow["on"], events);
+    assert!(contents_read_only(&workflow["permissions"]));
+    assert!(!references_secret(workflow));
+    let jobs = workflow["jobs"].as_mapping().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let analyze = workflow_job(jobs, "analyze");
+    let permissions: serde_yaml::Value =
+        serde_yaml::from_str("{contents: read, security-events: write}").unwrap();
+    assert_eq!(yaml_key(analyze, "permissions"), &permissions);
+    assert!(!analyze.contains_key("environment"));
+    assert!(!analyze.contains_key("secrets"));
+    assert_eq!(
+        yaml_key(analyze, "if").as_str(),
+        Some(concat!(
+            "github.repository == 'sheeki03/tirith' && ",
+            "((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && !github.event.deleted) || ",
+            "(github.event_name == 'pull_request' && github.base_ref == 'main' && ",
+            "github.event.pull_request.head.repo.full_name == github.repository && ",
+            "github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))"
+        ))
+    );
+
+    let local = &workflow["jobs"]["local"];
+    check_read_only_job(PATH, "local", local).unwrap();
+    for step in local["steps"].as_sequence().unwrap() {
+        let Some(action) = step["uses"].as_str() else {
+            continue;
+        };
+        match action.split_once('@').unwrap().0 {
+            "actions/checkout" | "github/codeql-action/init" => {}
+            "github/codeql-action/analyze" => {
+                assert_eq!(step["with"]["upload"].as_str(), Some("never"));
+                assert_eq!(step["with"]["upload-database"].as_bool(), Some(false));
+            }
+            _ => panic!("unapproved action in local-only analysis: {action}"),
+        }
+    }
+}
+
 #[test]
 fn release_workflow_keeps_manual_dispatch_non_publishing() {
-    let workflow_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".github/workflows/release.yml");
-    let workflow = std::fs::read_to_string(&workflow_path).expect("read release workflow");
-    let document: serde_yaml::Value =
-        serde_yaml::from_str(&workflow).expect("release workflow must be valid YAML");
-    let root = document
+    const RELEASE: &str = "./.github/workflows/release.yml";
+    let root = WORKFLOWS[RELEASE]
         .as_mapping()
         .expect("release workflow root mapping");
 
@@ -343,29 +637,23 @@ fn release_workflow_keeps_manual_dispatch_non_publishing() {
         );
     }
 
-    // Manual dispatch must offer no inputs. Publication is gated on
-    // `github.event_name == 'push'` below, so no dispatch option can turn it
-    // on; a knob that looks like it might is worse than no knob, because a
-    // release engineer reading it would believe the default is what protects
-    // them rather than the event gate.
+    // Dispatch can request additional checks, never a different revision,
+    // publication permission, or a bypass of a mandatory gate.
     let dispatch = yaml_key(triggers, "workflow_dispatch");
-    assert!(
-        dispatch.is_null()
-            || dispatch
-                .as_mapping()
-                .is_some_and(|mapping| mapping.is_empty()),
-        "manual dispatch must declare no inputs, got {dispatch:?}"
-    );
+    let inputs = dispatch["inputs"].as_mapping().expect("dispatch inputs");
+    assert_eq!(inputs.len(), 1);
+    let performance = yaml_key(inputs, "performance_required");
+    assert_eq!(performance["type"].as_str(), Some("boolean"));
+    assert_eq!(performance["required"].as_bool(), Some(false));
+    assert_eq!(performance["default"].as_bool(), Some(false));
 
-    // These jobs only build or validate artifacts. Every other current or future
-    // job is part of the fuzz, package-attestation, or publication boundary and
-    // must require a real push event as well as a v* ref. This catches a manual
-    // dispatch that selects an existing tag: `github.ref` alone is not an
-    // adequate publication gate.
+    // Shared producers and the dispatch-only jobs have no publication
+    // authority. All other jobs (including the independent tag fuzz gate)
+    // require a real push event, even for a dispatch selecting a version tag.
     const PUBLICATION_GATE: &str =
         "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
 
-    let dry_run_jobs: HashSet<&str> = [
+    let validation_jobs: HashSet<&str> = [
         "enforcement-check",
         "completions",
         "build",
@@ -375,7 +663,6 @@ fn release_workflow_keeps_manual_dispatch_non_publishing() {
         "build-deb",
         "build-rpm",
         "rpm-runtime-compat",
-        "release-validation",
         "npm-package-validation",
     ]
     .into_iter()
@@ -383,12 +670,86 @@ fn release_workflow_keeps_manual_dispatch_non_publishing() {
     let jobs = yaml_key(root, "jobs")
         .as_mapping()
         .expect("release workflow jobs mapping");
+    let validation = workflow_job(jobs, "release-validation");
+    let candidate = workflow_job(jobs, "candidate-qualification");
+    let candidate_fuzz = workflow_job(jobs, "candidate-fuzz-gate");
+    let required = workflow_job(jobs, "candidate-required-gates");
+    let tag_fuzz = workflow_job(jobs, "fuzz-gate");
+    assert_eq!(yaml_key(validation, "if").as_str(), Some("always()"));
+    assert_eq!(workflow_dependencies(validation), validation_jobs);
+    let candidate_gates = HashSet::from([
+        "candidate-fuzz-gate",
+        "candidate-required-gates",
+        "release-validation",
+        "npm-package-validation",
+        "build-deb",
+        "build-rpm",
+    ]);
+    assert_eq!(workflow_dependencies(candidate), candidate_gates);
+    let publication = workflow_dependencies(workflow_job(jobs, "release"));
+    for gate in ["fuzz-gate", "release-validation", "attest-packages"] {
+        assert!(publication.contains(gate), "release bypasses {gate}");
+    }
+    for gate in [
+        "candidate-fuzz-gate",
+        "candidate-required-gates",
+        "candidate-qualification",
+    ] {
+        assert!(!publication.contains(gate), "publication depends on {gate}");
+    }
+    assert_eq!(
+        yaml_key(candidate, "if").as_str(),
+        Some("always() && github.event_name == 'workflow_dispatch'")
+    );
+    for gate in [candidate_fuzz, required] {
+        assert_eq!(
+            yaml_key(gate, "if").as_str(),
+            Some("github.event_name == 'workflow_dispatch'")
+        );
+        assert!(gate.get("needs").is_none());
+    }
+    assert_eq!(
+        yaml_key(required, "uses").as_str(),
+        Some("./.github/workflows/candidate-gates.yml")
+    );
+    let forwarded = yaml_key(required, "with").as_mapping().unwrap();
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(
+        yaml_key(forwarded, "performance_required").as_str(),
+        Some("${{ inputs.performance_required }}")
+    );
+    assert_eq!(
+        yaml_key(tag_fuzz, "needs").as_str(),
+        Some("release-authority")
+    );
+    for fuzz in [candidate_fuzz, tag_fuzz] {
+        assert_eq!(
+            yaml_key(fuzz, "uses").as_str(),
+            Some("./.github/workflows/fuzz.yml")
+        );
+    }
+    let fuzz = WORKFLOWS["./.github/workflows/fuzz.yml"]
+        .as_mapping()
+        .unwrap();
+    let fuzz_events = yaml_key(fuzz, "on").as_mapping().unwrap();
+    // The caller can read observations but cannot select a revision, a
+    // subset of targets, or pass credentials.
+    let call = yaml_key(fuzz_events, "workflow_call").as_mapping().unwrap();
+    assert_eq!(call.len(), 1);
+    assert!(yaml_key(call, "outputs")["observations"].is_mapping());
+    let fuzz_jobs = yaml_key(fuzz, "jobs").as_mapping().unwrap();
+    assert!(workflow_job(fuzz_jobs, "fuzz").get("if").is_none());
+
+    let mut read_only = validation_jobs;
+    read_only.extend(candidate_gates);
+    read_only.insert("candidate-qualification");
+    check_candidate_graph(&WORKFLOWS, RELEASE, Some(&read_only), &mut Vec::new()).unwrap();
     for (job_name, job) in jobs {
         let job_name = job_name.as_str().expect("string release job name");
-        if dry_run_jobs.contains(job_name) {
+        let job = job.as_mapping().expect("release job mapping");
+        if read_only.contains(job_name) {
             continue;
         }
-        let job = job.as_mapping().expect("release job mapping");
         let condition = yaml_key(job, "if")
             .as_str()
             .expect("publication job condition");
@@ -449,6 +810,380 @@ fn release_workflow_keeps_manual_dispatch_non_publishing() {
         !release_runs.contains("--certificate-identity-regexp"),
         "release verification must not broaden signer authority with an identity regexp"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_qualification_rejects_missing_skipped_and_failed_dependencies() {
+    const ATTEMPT: &str = "${{ needs.candidate-required-gates.outputs.run_attempt }}";
+    const ARTIFACT: &str = "${{ needs.candidate-required-gates.outputs.artifact_id }}";
+    const DIGEST: &str = "${{ needs.candidate-required-gates.outputs.artifact_digest }}";
+    const RETENTION: &str = "${{ steps.retain.outcome }}";
+    const RECEIPTS: &str = "${{ needs.candidate-required-gates.outputs.artifact_receipts }}";
+    const PERFORMANCE: &str = "${{ inputs.performance_required }}";
+    const FUZZ: &str = "${{ needs.candidate-fuzz-gate.outputs.observations }}";
+    const RELEASE: &str = "${{ needs.release-validation.outputs.observations }}";
+    const IDENTITIES: &str = "${{ steps.identities.outcome }}";
+    const RETAIN_ID: &str = "${{ steps.retain.outputs.artifact-id }}";
+    const RETAIN_URL: &str = "${{ steps.retain.outputs.artifact-url }}";
+    const RETAIN_DIGEST: &str = "${{ steps.retain.outputs.artifact-digest }}";
+    const HELPER: &str =
+        "${{ steps.evidence_helper.outcome == 'success' && steps.evidence_helper.outputs.path || '' }}";
+    const HELPER_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.github/scripts/release-candidate-evidence.py"
+    );
+
+    let sha = "a".repeat(40);
+    let digest = "c".repeat(64);
+    let retained = "d".repeat(64);
+    let upload_url = "https://github.com/example/tirith/actions/runs/77/artifacts/12346";
+    // The non-performance dispatch retains 11 native artifacts, 7 probes,
+    // 2 consoles and 3 decision reports in addition to the platform index.
+    let mut uploads: Vec<_> = (1..=23)
+        .map(|id| {
+            serde_json::json!({"artifact-id": id.to_string(), "artifact-digest": format!("{id:064x}")})
+        })
+        .collect();
+    uploads.push(serde_json::json!({"artifact-id": "12345", "artifact-digest": digest}));
+    let receipts = serde_json::to_string(&uploads).unwrap();
+    let missing_upload = serde_json::to_string(&uploads[1..]).unwrap();
+    uploads[0]["artifact-digest"] = digest.as_str().into();
+    let duplicate_digest = serde_json::to_string(&uploads).unwrap();
+    // The manifest, not the workflow under test, selects required targets.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/Cargo.toml");
+    let fuzz: toml::Value = std::fs::read_to_string(manifest).unwrap().parse().unwrap();
+    let witness = |target: &str| {
+        serde_json::json!({
+            "target": target, "result": "success", "source_sha": sha,
+            "workflow_sha": sha, "run_id": "77", "run_attempt": "2"
+        })
+    };
+    let mut observations = serde_json::Map::new();
+    for bin in fuzz["bin"].as_array().unwrap() {
+        let target = bin["name"].as_str().unwrap();
+        observations.insert(target.to_owned(), witness(target).to_string().into());
+    }
+    let observations = serde_json::to_string(&observations).unwrap();
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows/release.yml");
+    let workflow: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let jobs = workflow["jobs"].as_mapping().unwrap();
+    // Exercise the gate with the actual workflow matrix, independently of
+    // the Python verifier's required set and of the job output declarations.
+    let mut release = serde_json::Map::new();
+    for name in ["enforcement-check", "completions"] {
+        release.insert(name.to_string(), witness(name));
+    }
+    for name in [
+        "build",
+        "smoke-test",
+        "native-arm-runtime",
+        "linux-runtime-compat",
+        "rpm-runtime-compat",
+    ] {
+        let matrix = &workflow["jobs"][name]["strategy"]["matrix"];
+        let rows = matrix.get("include").unwrap_or_else(|| &matrix["target"]);
+        for row in rows.as_sequence().unwrap() {
+            let subject = if let Some(target) = row.as_str().or_else(|| row["target"].as_str()) {
+                target.to_owned()
+            } else {
+                let distro = row["distro"].as_str().unwrap();
+                match row["arch"].as_str() {
+                    Some(arch) => format!("{distro}-{arch}"),
+                    None => distro.to_owned(),
+                }
+            };
+            let leg = format!("{name}-{subject}");
+            let receipt = witness(&leg);
+            assert!(release.insert(leg, receipt).is_none());
+        }
+    }
+    let release_observations = serde_json::to_string(&release).unwrap();
+    let native_arm = "native-arm-runtime-aarch64-unknown-linux-gnu";
+    release.get_mut(native_arm).unwrap()["run_attempt"] = "1".into();
+    let stale_arm = serde_json::to_string(&release).unwrap();
+    for (name, step_name) in [
+        (
+            "release-validation",
+            "Require every build, package, and runtime gate",
+        ),
+        ("candidate-qualification", "Require every candidate gate"),
+    ] {
+        let job = workflow_job(jobs, name);
+        let gate = yaml_key(job, "steps")
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"].as_str() == Some(step_name))
+            .unwrap();
+        if name == "candidate-qualification" {
+            assert_eq!(gate["if"].as_str(), Some("always()"));
+        } else {
+            assert!(gate.get("if").is_none());
+        }
+        assert!(gate.get("continue-on-error").is_none());
+        let inputs = gate["env"].as_mapping().unwrap();
+        let script = gate["run"].as_str().unwrap();
+        let run = |changed: &str, result: &str, workflow_sha: &str| {
+            let mut command = std::process::Command::new("bash");
+            command
+                .args(["--noprofile", "--norc", "-c", script])
+                .env_clear()
+                .env("GITHUB_SHA", &sha)
+                .env("GITHUB_WORKFLOW_SHA", workflow_sha)
+                .env("GITHUB_REPOSITORY", "example/tirith")
+                .env("GITHUB_SERVER_URL", "https://github.com")
+                .env("GITHUB_RUN_ID", "77")
+                .env("GITHUB_RUN_ATTEMPT", "2");
+            for (variable, binding) in inputs {
+                let value = match binding.as_str().unwrap() {
+                    key if key == changed => result,
+                    ATTEMPT => "2",
+                    ARTIFACT => "12345",
+                    DIGEST => digest.as_str(),
+                    FUZZ => observations.as_str(),
+                    RELEASE => release_observations.as_str(),
+                    RECEIPTS => receipts.as_str(),
+                    PERFORMANCE => "false",
+                    HELPER => HELPER_PATH,
+                    RETAIN_ID => "12346",
+                    RETAIN_URL => upload_url,
+                    RETAIN_DIGEST => retained.as_str(),
+                    _ => "success",
+                };
+                command.env(variable.as_str().unwrap(), value);
+            }
+            command.output().unwrap().status.success()
+        };
+        assert!(run("", "", &sha), "{name} rejected successful checks");
+        for dependency in yaml_key(job, "needs").as_sequence().unwrap() {
+            let dependency = dependency.as_str().unwrap();
+            let binding = format!("${{{{ needs.{dependency}.result }}}}");
+            for result in ["", "skipped", "failure", "cancelled"] {
+                assert!(
+                    !run(&binding, result, &sha),
+                    "{name} accepted {dependency}={result:?}"
+                );
+            }
+        }
+        if name == "candidate-qualification" {
+            assert!(!run("", "", &"b".repeat(40)), "workflow revision drift");
+            for (binding, invalid) in [
+                (RETENTION, "skipped"),
+                (RETENTION, "failure"),
+                (IDENTITIES, "failure"),
+                (IDENTITIES, "skipped"),
+                (FUZZ, "{}"),
+                (RELEASE, ""),
+                (RELEASE, "{}"),
+                (RELEASE, stale_arm.as_str()),
+                (HELPER, ""),
+                (RECEIPTS, "[]"),
+                (RECEIPTS, missing_upload.as_str()),
+                (RECEIPTS, duplicate_digest.as_str()),
+                (PERFORMANCE, "true"),
+                (PERFORMANCE, ""),
+                (RETAIN_ID, ""),
+                (RETAIN_URL, ""),
+                (RETAIN_DIGEST, ""),
+                (RETAIN_DIGEST, digest.as_str()),
+                (ATTEMPT, ""),
+                (ATTEMPT, "1"),
+                (ARTIFACT, ""),
+                (ARTIFACT, "0"),
+                (DIGEST, ""),
+                (DIGEST, "not-a-digest"),
+                (DIGEST, &"0".repeat(64)),
+            ] {
+                assert!(!run(binding, invalid, &sha), "accepted {binding}={invalid}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_package_admission_survives_unrelated_smoke_failure_only_on_dispatch() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows/release.yml");
+    let workflow: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let jobs = workflow["jobs"].as_mapping().unwrap();
+    for name in ["build-deb", "build-rpm"] {
+        let package = workflow_job(jobs, name);
+        let needs = workflow_dependencies(package);
+        // Evaluate the workflow's boolean guard with Bash's matching string
+        // and logical operators. Supply the Actions-only operands for a run
+        // with successful completions and a version-tag ref.
+        let condition = yaml_key(package, "if")
+            .as_str()
+            .unwrap()
+            .replace("github.event_name", "$event")
+            .replace("startsWith(github.ref, 'refs/tags/v')", "1 == 1")
+            .replace("!cancelled()", "$smoke != cancelled")
+            .replace(
+                "success()",
+                "$smoke == success && $build == success && $metadata == success",
+            )
+            .replace("needs.completions.result", "$metadata")
+            .replace("needs.completions.outputs.receipt", "$receipt")
+            .replace("needs.build.result", "$build")
+            .replace(
+                "fromJSON(needs.build.outputs.x86_64-unknown-linux-gnu).result",
+                "$linux",
+            )
+            .replace("needs.build.outputs.x86_64-unknown-linux-gnu", "$linux");
+        let guard = format!("[[ {condition} ]]");
+        let metadata = if needs.contains("completions") {
+            "success"
+        } else {
+            ""
+        };
+        for (event, smoke, build, linux, receipt, expected) in [
+            (
+                "workflow_dispatch",
+                "failure",
+                "success",
+                "success",
+                "yes",
+                0,
+            ),
+            (
+                "workflow_dispatch",
+                "skipped",
+                "failure",
+                "success",
+                "yes",
+                0,
+            ),
+            (
+                "workflow_dispatch",
+                "skipped",
+                "success",
+                "success",
+                "yes",
+                0,
+            ),
+            (
+                "workflow_dispatch",
+                "cancelled",
+                "success",
+                "success",
+                "yes",
+                1,
+            ),
+            (
+                "workflow_dispatch",
+                "skipped",
+                "cancelled",
+                "success",
+                "yes",
+                1,
+            ),
+            (
+                "workflow_dispatch",
+                "skipped",
+                "skipped",
+                "success",
+                "yes",
+                1,
+            ),
+            (
+                "workflow_dispatch",
+                "skipped",
+                "failure",
+                "failure",
+                "yes",
+                1,
+            ),
+            ("workflow_dispatch", "skipped", "failure", "", "yes", 1),
+            ("workflow_dispatch", "skipped", "success", "success", "", 1),
+            ("pull_request", "failure", "success", "success", "yes", 1),
+            ("push", "failure", "success", "success", "yes", 1),
+            ("push", "success", "success", "", "", 0),
+            ("pull_request", "success", "success", "", "", 0),
+        ] {
+            let smoke_status = if needs.contains("smoke-test") {
+                smoke
+            } else {
+                "success"
+            };
+            let status = std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", &guard])
+                .env_clear()
+                .env("event", event)
+                .env("metadata", metadata)
+                .env("receipt", receipt)
+                .env("build", if needs.contains("build") { build } else { "" })
+                .env("linux", if needs.contains("build") { linux } else { "" })
+                .env("smoke", smoke_status)
+                .status()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(expected),
+                "{name}: {event}, smoke={smoke}, build={build}, linux={linux}, receipt={receipt}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn candidate_package_checksums_reject_stale_or_ambiguous_packages() {
+    use sha2::{Digest, Sha256};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows/release.yml");
+    let workflow: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let jobs = workflow["jobs"].as_mapping().unwrap();
+    for (job, step, package, stale) in [
+        (
+            "build-deb",
+            "Identify candidate Debian package",
+            "tirith_1.2.3_amd64.deb",
+            "tirith_1.2.2_amd64.deb",
+        ),
+        (
+            "build-rpm",
+            "Identify candidate RPM package",
+            "tirith-1.2.3-1.el9.x86_64.rpm",
+            "tirith-1.2.2-1.el9.x86_64.rpm",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("candidate output [1]");
+        let script = named_step_run(workflow_job(jobs, job), step);
+        let run = || {
+            std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", script])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("PACKAGE_VERSION", "1.2.3")
+                .env("GITHUB_OUTPUT", &output)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let stale = dir.path().join(stale);
+        std::fs::write(&stale, b"old package").unwrap();
+        assert!(!run(), "{job} accepted a different version");
+        std::fs::write(dir.path().join(package), package).unwrap();
+        assert!(!run(), "{job} ignored an extra upload subject");
+        assert!(!output.exists());
+        std::fs::remove_file(stale).unwrap();
+        assert!(run(), "{job} rejected the single current package");
+        let digest = Sha256::digest(package.as_bytes());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            format!("checksum={digest:x}  {package}\n")
+        );
+    }
 }
 
 // The two exercised release jobs run on Ubuntu. On Windows, the `bash.exe`

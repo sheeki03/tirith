@@ -1,0 +1,399 @@
+name: Candidate platform gates
+
+on:
+  workflow_call:
+    inputs:
+      performance_required:
+        description: Require protected shell comparisons and the engine and allocation ceilings
+        type: boolean
+        default: false
+    outputs:
+      artifact_id:
+        description: Retained platform index, only after all required proofs pass
+        value: ${{ jobs.aggregate.outputs.artifact_id }}
+      artifact_digest:
+        description: SHA-256 of the retained platform index artifact
+        value: ${{ jobs.aggregate.outputs.artifact_digest }}
+      artifact_receipts:
+        description: Validated platform upload IDs and SHA-256 digests, including the index
+        value: ${{ jobs.aggregate.outputs.artifact_receipts }}
+      run_attempt:
+        description: Attempt that produced and retained the accepted observations
+        value: ${{ jobs.aggregate.outputs.run_attempt }}
+
+permissions:
+  contents: read
+
+# Local workflow references resolve at the caller's commit. There is no ref,
+# evidence URL, approval override or credential input to this workflow.
+jobs:
+  identity:
+    name: Require one immutable release dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ github.sha }}
+      workflow_sha: ${{ github.workflow_sha }}
+      run_id: ${{ github.run_id }}
+      run_attempt: ${{ github.run_attempt }}
+      checksums: ${{ steps.pin.outputs.checksums }}
+      version: ${{ steps.workspace.outputs.version }}
+    env:
+      PERFORMANCE_REQUIRED: ${{ inputs.performance_required }}
+    steps:
+      - name: Admit only the manual release caller and its own revision
+        id: admit
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$PERFORMANCE_REQUIRED" == true || "$PERFORMANCE_REQUIRED" == false ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          if [[ "$PERFORMANCE_REQUIRED" == true ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the admitted checkout before reading its workspace version
+        id: workspace
+        env:
+          CHECKOUT_SHA: ${{ steps.checkout.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$CHECKOUT_SHA" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          helper=.github/scripts/collect-candidate-gates.py
+          [[ -f "$helper" && ! -L "$helper" ]]
+          python3 -IB "$helper" version >> "$GITHUB_OUTPUT"
+      - name: Bind the selected workflows, inventory and available lockfiles
+        id: pin
+        run: |
+          set -euo pipefail
+          files=(.github/workflows/{release,fuzz,candidate-gates,ci,dependency-health,powershell-console,security-contracts}.yml
+                 tests/fixtures/security/security-contracts.toml)
+          if [[ "$PERFORMANCE_REQUIRED" == true ]]; then
+            files+=(.github/workflows/shell-latency.yml)
+          fi
+          # Missing locks hold the final exact-set check, not independent observations.
+          for lock in Cargo.lock fuzz/Cargo.lock; do
+            if [[ -f "$lock" && ! -L "$lock" && -r "$lock" ]]; then
+              files+=("$lock")
+            else
+              echo "::warning file=$lock::Required lock unavailable; retaining partial evidence only"
+            fi
+          done
+          shasum -a 256 "${files[@]}" | jq -Rnr '
+            [inputs | split("  ") | {key:.[1], value:.[0]}] | from_entries
+            | "checksums=\(tojson)"' >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: identity
+    uses: ./.github/workflows/ci.yml
+
+  dependencies:
+    needs: identity
+    uses: ./.github/workflows/dependency-health.yml
+
+  powershell:
+    needs: identity
+    uses: ./.github/workflows/powershell-console.yml
+
+  inventory:
+    needs: identity
+    uses: ./.github/workflows/security-contracts.yml
+
+  performance:
+    needs: identity
+    if: inputs.performance_required
+    uses: ./.github/workflows/shell-latency.yml
+
+  # bench.yml also publishes a baseline. Use only its read-only measurements
+  # and the same committed budget checkers; never call its publication graph.
+  ceilings:
+    needs: identity
+    if: inputs.performance_required
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      run_attempt: ${{ github.run_attempt }}
+      engine: ${{ steps.engine.outcome }}
+      allocations: ${{ steps.allocations.outcome }}
+      upload: ${{ toJSON(steps.keep.outputs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        id: toolchain
+        with:
+          toolchain: stable
+      - name: Enforce absolute engine budgets
+        id: engine
+        run: |
+          set -euo pipefail
+          cargo bench --locked --bench perf -- --output-format bencher | tee bench-output.txt
+          ./scripts/check-bench-budgets.sh bench-output.txt
+      - name: Enforce allocation ceilings independently
+        id: allocations
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo bench --locked -p tirith-core --bench resource_counts -- \
+            --output "$GITHUB_WORKSPACE/resource-allocations.json" \
+            --ceilings "$GITHUB_WORKSPACE/crates/tirith-core/benches/resource_ceilings.json"
+          test -s resource-allocations.json
+      - name: Retain measurements including partial results
+        id: keep
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: candidate-ceilings-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            bench-output.txt
+            resource-allocations.json
+          if-no-files-found: error
+          retention-days: 30
+
+  aggregate:
+    name: Require complete platform evidence and retention
+    if: always()
+    needs: [identity, ci, dependencies, powershell, inventory, performance, ceilings]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      artifact_id: ${{ steps.require.outputs.artifact_id }}
+      artifact_digest: ${{ steps.require.outputs.artifact_digest }}
+      artifact_receipts: ${{ steps.require.outputs.artifact_receipts }}
+      run_attempt: ${{ steps.require.outputs.run_attempt }}
+    steps:
+      # Capture the dispatch even if admission or the collector checkout fails.
+      - name: Retain observed outcomes, not an assertion of approval
+        id: dispatch
+        if: always()
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          PERFORMANCE_REQUIRED: ${{ inputs.performance_required }}
+        run: |
+          set -euo pipefail
+          directory="$RUNNER_TEMP/platforms"
+          mkdir "$directory"
+          jq -e --argjson performance "$PERFORMANCE_REQUIRED" '
+            {schema_version:1, scope:"CI-08 platform observations before retention; not release approval",
+             source_sha:env.GITHUB_SHA, workflow_sha:env.GITHUB_WORKFLOW_SHA,
+             run_id:env.GITHUB_RUN_ID, run_attempt:env.GITHUB_RUN_ATTEMPT,
+             performance_required:$performance, gates:map_values(.result),
+             exclusions:(
+               [{case_id:"codex-host", status:"unsupported", evidence_digest:null,
+                 evidence_location:null, reason:"No pinned Codex host; local gateway controls are not a host run"},
+                {case_id:"claude-host", status:"unsupported", evidence_digest:null,
+                 evidence_location:null, reason:"No pinned Claude host; adapter controls are not a host run"},
+                {case_id:"ci-clippy-and-deny", status:"skipped",
+                 reason:"Replaced by mandatory locked development and both deny probes"}]
+               + (if $performance then [] else [{case_id:"performance", status:"skipped",
+                   reason:"Not selected for this dispatch"}] end)
+             )}' <<< "$RESULTS" > "$directory/dispatch.json"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        if: ${{ !cancelled() && steps.dispatch.outcome == 'success' && needs.identity.result == 'success' && needs.identity.outputs.source_sha == github.sha }}
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Collect nested observations from the admitted dispatch
+        id: collect
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          CHECKOUT_SHA: ${{ steps.checkout.outputs.commit }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          [[ "$CHECKOUT_SHA" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          helper=.github/scripts/collect-candidate-gates.py
+          [[ -f "$helper" && ! -L "$helper" ]]
+          python3 -IB "$helper" collect
+
+      - name: Upload platform observations even for failed or incomplete producers
+        if: always()
+        id: keep
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: candidate-platforms-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platforms/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Require exact coverage, independent review and distinct receipts including this index
+        id: require
+        if: always()
+        env:
+          COLLECT: ${{ steps.collect.outcome }}
+          RETENTION: ${{ steps.keep.outcome }}
+          RECEIPT: ${{ toJSON(steps.keep.outputs) }}
+          IDENTITY: ${{ toJSON(needs.identity.outputs) }}
+          PERFORMANCE_REQUIRED: ${{ inputs.performance_required }}
+          TIRITH_LATENCY_DRIVER_SHA: ${{ vars.TIRITH_LATENCY_DRIVER_SHA }}
+          TIRITH_LATENCY_OBSERVER_SHA256: ${{ vars.TIRITH_LATENCY_OBSERVER_SHA256 }}
+          TIRITH_LATENCY_DEDICATED_LINUX: ${{ vars.TIRITH_LATENCY_DEDICATED_LINUX }}
+        run: |
+          set -euo pipefail
+          test "$COLLECT" = success
+          test "$RETENTION" = success
+          jq -er --argjson receipt "$RECEIPT" --argjson performance "$PERFORMANCE_REQUIRED" '
+            def require($ok; $reason):
+              if $ok then . else error($reason + "; rerun all candidate jobs in one attempt") end;
+            def exact($names): type == "object" and keys == ($names | sort);
+            def successful($names): exact($names) and all(.[]; . == "success");
+            def current: .run_attempt == env.GITHUB_RUN_ATTEMPT;
+            def digest: type == "string" and test("\\A[0-9a-f]{64}\\z") and (test("^0+$") | not);
+            def revision: type == "string" and test("\\A[0-9a-f]{40}\\z") and (test("^0+$") | not);
+            def native($platform; $reports; $uploads):
+              ["openclaw","ipython","npm_launcher"] as $clients |
+              ($clients + $reports + $uploads + ["inputs","reports","summary"] +
+                (if $platform == "Windows" then ["installer","windows_runner"] else ["unix_workspace","unix_cli"] end) +
+                (if $platform == "Linux" then
+                   ["offline_tools","capsule_receipt","capsule","offline","offline_report","offline_gate","adapters"] else [] end)) as $steps |
+              exact(["run_attempt","binary_sha256","summary","adapters","clients","reports","outcomes","uploads"] +
+                    (if $platform == "Linux" then ["offline"] else [] end)) and
+              current and .summary == "success" and (.binary_sha256 | digest) and
+              (.clients | successful($clients)) and
+              (.outcomes as $results | all($steps[]; $results[.] == "success")) and
+              .reports.qualification_id == ([$platform,env.GITHUB_SHA,env.GITHUB_RUN_ID,env.GITHUB_RUN_ATTEMPT] | join("-")) and
+              (.reports | del(.qualification_id) | exact($reports) and all(.[]; . == "valid")) and
+              (.uploads | exact($uploads));
+            def probe($lane; $names):
+              exact(["run_attempt","cases","upload"]) and current and
+              (.cases | type == "array" and sort == ([$names[] | $lane + "/" + .] | sort));
+            def console($host; $scope):
+              exact(["platform","scope","source_sha","workflow_sha","run_id","run_attempt","binary_sha256","reports","upload"]) and
+              .platform == $host and .scope == $scope and current and .run_id == env.GITHUB_RUN_ID and
+              .source_sha == env.GITHUB_SHA and .workflow_sha == env.GITHUB_WORKFLOW_SHA and
+              (.binary_sha256 | digest) and (.reports | type == "array" and length == 2 and all(.[]; digest));
+            def reviewed($base; $identity; $platform; $count):
+              ($platform == "x86_64-unknown-linux-gnu") as $linux |
+              exact(["base_sha","mode","run_attempt","platform","inventory_version","inventory_sha256",
+                     "base_inventory_sha256","checker_sha256","lock_sha256","version","callers","callers_sha256",
+                     "expected","exercised","upload"] + (if $linux then ["status","decisions_sha256"] else [] end)) and
+              current and .base_sha == $base.sha and .mode == $base.mode and .platform == $platform and
+              .inventory_version == 4 and .inventory_sha256 == $identity.checksums["tests/fixtures/security/security-contracts.toml"] and
+              .lock_sha256 == $identity.checksums["Cargo.lock"] and .version == $identity.version and
+              (.base_inventory_sha256 | digest) and (.checker_sha256 | digest) and
+              .callers == "passed" and .expected == $count and .exercised == $count and (.callers_sha256 | digest) and
+              (if $linux then .status == "passed" and (.decisions_sha256 | digest) else true end);
+            def latency($lock):
+              .key as $lane | .value |
+              "3a1a806ce4f20f824f6dccdb0898b8f8345ad39c" as $development |
+              exact(["lane","source_sha","run_attempt","driver_sha","qualification","activation","resource_source",
+                     "observer_sha256","report_sha256","cohort_count","cohorts_sha256","baseline_kind","baseline_sha",
+                     "baseline_target","baseline_lock_sha256","baseline_archive_sha256","baseline_manifest_sha256",
+                     "baseline_binary_sha256","baseline_hook_sha256","candidate_binary_sha256","candidate_hook_sha256",
+                     "candidate_lock_sha256","database_sha256","database_sequence","runner_label",
+                     "artifact-id","artifact-digest","artifact-url"]) and
+              current and .lane == $lane and .qualification == "passed" and .activation == "managed-init" and
+              .source_sha == env.GITHUB_SHA and .driver_sha == env.TIRITH_LATENCY_DRIVER_SHA and
+              (.driver_sha | revision) and ([.driver_sha,.source_sha,.baseline_sha,$development] | unique | length == 4) and
+              .baseline_kind == "published-v0.5.0" and .baseline_sha == "474eb36e848db48df42dd3522900ebf1dfb938b3" and
+              .baseline_lock_sha256 == "c530f7189a5c690b843121961fe4c56707854d877a9b8f621b7162422468bdb4" and
+              .baseline_manifest_sha256 == "23c1d44411e32c0cabb4107743e509af2c64981779b1854e099e953fb472c9d6" and
+              .candidate_lock_sha256 == $lock and .candidate_binary_sha256 != .baseline_binary_sha256 and
+              .cohort_count == 36 and (.database_sequence | type == "number" and . > 0 and . <= 9007199254740990 and . == floor) and
+              all(.report_sha256,.observer_sha256,.cohorts_sha256,.database_sha256,.baseline_hook_sha256,
+                  .candidate_hook_sha256,.candidate_binary_sha256; digest) and
+              (if $lane == "macos_zsh" then
+                 .baseline_target == "aarch64-apple-darwin" and .runner_label == "tirith-latency-macos-arm64" and
+                 .baseline_archive_sha256 == "9de9d965cb528adb46bacca37f879347b075487b99119ad7dc1e732bdfd9c5f5" and
+                 .baseline_binary_sha256 == "e86179e44459fef0d0e8790cf1c12ccc9729b870557ebbd68adfee4eff6c6bbc" and
+                 .resource_source == "independent" and .observer_sha256 == env.TIRITH_LATENCY_OBSERVER_SHA256
+               else
+                 .baseline_target == "x86_64-unknown-linux-gnu" and .resource_source == "linux-strace" and
+                 .runner_label == "tirith-latency-linux-x64" and
+                 .baseline_archive_sha256 == "e2a87b1fbb967e8d37bc9c3c19bcd97f7979c9253e2f600d9293fce4d86d07ce" and
+                 .baseline_binary_sha256 == "f85be2e601d26e2995bc85c9df7a85a2fff141f7166153b7e0f82a037a2a8835"
+               end);
+            def retained:
+              .["artifact-id"] as $id | ($id | type == "string" and test("\\A[1-9][0-9]{0,18}\\z")) and
+              (.["artifact-digest"] | digest) and
+              .["artifact-url"] == (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY +
+                "/actions/runs/" + env.GITHUB_RUN_ID + "/artifacts/" + $id);
+
+            (if $performance then "success" else "skipped" end) as $optional |
+            (["release","fuzz","candidate-gates","ci","dependency-health","powershell-console","security-contracts"] +
+              (if $performance then ["shell-latency"] else [] end) | map(".github/workflows/" + . + ".yml")) as $workflows |
+            require(.gates == {identity:"success",ci:"success",dependencies:"success",powershell:"success",
+                               inventory:"success",performance:$optional,ceilings:$optional}; "required gate did not run successfully") |
+            require(current and .run_id == env.GITHUB_RUN_ID and .source_sha == env.GITHUB_SHA and
+                    .workflow_sha == .source_sha and .workflow_sha == env.GITHUB_WORKFLOW_SHA and
+                    .performance_required == $performance and (.identity | current) and
+                    .identity == (env.IDENTITY | fromjson | .checksums |= fromjson) and
+                    (.identity.version | type == "string" and length > 0) and
+                    .identity.run_id == .run_id and .identity.source_sha == .source_sha and .identity.workflow_sha == .workflow_sha and
+                    (.identity.checksums | exact($workflows + ["Cargo.lock","fuzz/Cargo.lock","tests/fixtures/security/security-contracts.toml"])
+                     and all(.[]; digest));
+                    "inconsistent dispatch or missing workflow and lockfile digests") |
+            require(.ci.clippy == "skipped" and .ci.deny == "skipped" and
+                    (.ci | del(.clippy,.deny) | successful(["workflow-integrity","fmt","test","bash-53","msrv","android",
+                      "install-script","artifact-roundtrip-produce","artifact-roundtrip-verify","action-runtime-validation"])) and
+                    .roundtrip_attempt == .run_attempt and (.installer | exact(["Linux","macOS"]) and all(.[]; . == env.GITHUB_RUN_ATTEMPT));
+                    "incomplete CI or installer matrix") |
+            ["targets","hook"] as $reports | ["keep_targets","keep_hook"] as $uploads |
+            require((.native | exact(["Linux","macOS","Windows"])) and .native.Linux.adapters == "success" and
+                    (.native.Linux | native("Linux"; $reports + ["trace","private_env","receipts","unix_inventory","coordination"];
+                                            $uploads + ["keep_shell","keep_unix","keep_offline"]) and
+                      .offline.producer == "success" and .offline.verification == "success" and .offline.status == "passed" and
+                      .offline.binary_sha256 == .binary_sha256 and (.offline.harness_sha256 | digest) and
+                      (.offline.report_sha256 | digest)) and
+                    (.native.macOS | native("macOS"; $reports + ["unix_inventory","coordination"]; $uploads + ["keep_unix"])) and
+                    (.native.Windows | native("Windows"; $reports + ["windows_workspace"]; $uploads + ["keep_windows"]));
+                    "incomplete native shell, agent adapter, offline, workspace or retention proof") |
+            ["workspace-default","workspace-all","published","packaged","lock-integrity"] as $msrv |
+            require(.dependency_jobs == {observe:"success"} and
+                    (.probes | exact(["policy","deny","msrv_183","msrv_189","development","release","fuzz"]) and
+                      (.policy | probe("policy"; ["parity","reviews"])) and
+                      (.deny | probe("deny-1.97.0"; ["workspace","fuzz","lock-integrity"])) and
+                      (.msrv_183 | probe("msrv-1.83.0"; $msrv)) and (.msrv_189 | probe("msrv-1.89.0"; $msrv)) and
+                      (.development | probe("development-stable"; ["clippy","lock-integrity"])) and
+                      (.release | probe("release-1.97.0"; ["cli","core-package","lock-integrity"])) and
+                      (.fuzz | probe("fuzz-nightly-2026-06-01"; ["compile-bins","lock-integrity"])));
+                    "missing or unexpected dependency, deny or toolchain probe") |
+            require((.console_jobs | successful(["evidence-controls","native"])) and
+                    (.consoles | exact(["Windows","macOS"]) and
+                      (.Windows | console("Windows"; "windows-conpty-psreadline")) and
+                      (.macOS | console("macOS"; "posix-terminal-only")) and
+                      ([.[].reports[]] | unique | length == 4));
+                    "missing interactive PowerShell or control evidence") |
+            .identity as $identity | .inventory_base as $base |
+            require((.inventory_jobs | successful(["fixtures","base","decisions"])) and
+                    ($base | exact(["sha","mode","run_attempt"]) and current and .mode == "reviewed" and
+                     (.sha | revision) and .sha != env.GITHUB_SHA) and
+                    (.decisions | exact(["Linux","macOS","Windows"]) and
+                      (.Linux | reviewed($base; $identity; "x86_64-unknown-linux-gnu"; 243)) and
+                      (.macOS | reviewed($base; $identity; "aarch64-apple-darwin"; 242)) and
+                      (.Windows | reviewed($base; $identity; "x86_64-pc-windows-msvc"; 168)) and
+                      (map([.base_inventory_sha256,.checker_sha256]) | unique | length == 1) and
+                      ([.[].callers_sha256,.Linux.decisions_sha256] | unique | length == 4));
+                    "bootstrap, unreviewed inventory or missing decisions or callers cannot qualify") |
+            require(if $performance then
+                      env.TIRITH_LATENCY_DEDICATED_LINUX == "true" and
+                      (.latency | exact(["macos_zsh","linux_bash","linux_zsh","linux_fish"]) and
+                        all(to_entries[]; latency($identity.checksums["Cargo.lock"])) and
+                        (map([.database_sha256,.database_sequence]) | unique | length == 1) and
+                        ([.[].report_sha256,.[].cohorts_sha256] | unique | length == 8)) and
+                      (.ceilings | exact(["run_attempt","engine","allocations","upload"]) and
+                       current and .engine == "success" and .allocations == "success")
+                    else .latency == {} and .ceilings == {} end; "incomplete performance scope") |
+
+            [.native[].uploads[], .probes[].upload, .consoles[].upload, .decisions[].upload,
+             (if $performance then .latency[], .ceilings.upload else empty end), $receipt] as $all |
+            require(all($all[]; retained) and ($all | map(.["artifact-id"]) | unique | length) == ($all | length) and
+                    ($all | map(.["artifact-digest"]) | unique | length) == ($all | length);
+                    "missing, invalid or duplicate artifact receipt") |
+            ($all | map({"artifact-id":.["artifact-id"], "artifact-digest":.["artifact-digest"]})) as $receipts |
+            "artifact_id=\($receipt["artifact-id"])\nartifact_digest=\($receipt["artifact-digest"])\nrun_attempt=\(.run_attempt)\nartifact_receipts=\($receipts | tojson)"
+          ' "$RUNNER_TEMP/platforms/index.json" >> "$GITHUB_OUTPUT"
+          echo 'CI-08 platform evidence: **passed**. This is not host certification or release approval.' >> "$GITHUB_STEP_SUMMARY"
