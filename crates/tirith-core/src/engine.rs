@@ -7195,8 +7195,9 @@ mod tests {
 
     impl HermeticTier1Environment {
         fn new() -> Self {
-            let mut global = tirith_test_support::GlobalStateGuard::new()
-                .expect("isolate process-global Tier-1 state");
+            // Fresh paths alone leave a prior DB visible until its next mtime
+            // check. Losing it between readings changes the charged package walk.
+            let mut global = crate::threatdb::tests::isolated_global_state();
             for name in [
                 "TIRITH_SERVER_URL",
                 "TIRITH_API_KEY",
