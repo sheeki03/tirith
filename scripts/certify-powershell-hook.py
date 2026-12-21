@@ -39,6 +39,14 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n')
 
 
+def report_location(requested, written):
+    # The native caller binds the exact path it supplied. Resolving a Windows
+    # temporary directory can expand a short name or change its case.
+    selected = requested.absolute() / 'report.json'
+    require(selected.samefile(written), 'report destination changed')
+    return str(selected)
+
+
 def fixture(root, name, binary):
     path = root / name
     path.mkdir(mode=0o700)
@@ -1577,7 +1585,8 @@ def main():
     if not args.noninteractive_only and os.name != 'posix':
         parser.error('the interactive terminal runner currently requires a native POSIX PTY')
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    args.output = args.output.resolve()
+    root = args.output.resolve(strict=True)
+    report_path = root / 'report.json'
     report = {'schema_version': 1, 'platform': platform.platform(),
               'workflow_event_revision': os.environ.get('GITHUB_SHA'),
               'binary_sha256': digest(binary), 'powershell_sha256': digest(pwsh),
@@ -1588,21 +1597,22 @@ def main():
         if not args.noninteractive_only:
             _require_pty_observation()  # Refuse the full run before launching even the redirected cases.
         if not args.interactive_only:
-            inactive_cases(args.output, pwsh, binary, hook, report['results'])
+            inactive_cases(root, pwsh, binary, hook, report['results'])
         if not args.noninteractive_only:
             if not args.interactive_only:
-                inactive_terminal_cases(args.output, pwsh, binary, hook, report['results'])
+                inactive_terminal_cases(root, pwsh, binary, hook, report['results'])
             report['metadata_faults'] = []
-            interactive_case(args.output, pwsh, binary, hook, report['results'], faults=report['metadata_faults'])
-            native_editor_cases(args.output, pwsh, binary, hook, report)
+            interactive_case(root, pwsh, binary, hook, report['results'], faults=report['metadata_faults'])
+            native_editor_cases(root, pwsh, binary, hook, report)
         assert digest(binary) == report['binary_sha256'] and digest(pwsh) == report['powershell_sha256'] and digest(hook) == report['hook_sha256']
         report['passed'] = True
     except Exception as error:
         report['failure'] = str(error)
         report['failure_trace'] = traceback.format_exc(limit=8)
     finally:
-        write_json(args.output / 'report.json', report)
-    print(json.dumps({'passed': report['passed'], 'cases': len(report['results']), 'report': str(args.output / 'report.json')}))
+        write_json(report_path, report)
+    print(json.dumps({'passed': report['passed'], 'cases': len(report['results']),
+                      'report': report_location(args.output, report_path)}))
     return 0 if report['passed'] else 1
 
 
