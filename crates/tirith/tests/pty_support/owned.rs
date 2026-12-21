@@ -431,8 +431,23 @@ fn darwin_pids(pids: &mut Vec<i32>, group: Option<i32>) -> io::Result<()> {
 // positively identified process outside BOTH ownership boundaries can use this
 // path. Its birth still has to match on the fresh process list.
 #[cfg(target_os = "macos")]
-fn protected_process(pid: i32, leader: i32) -> io::Result<Process> {
+pub(super) fn protected_birth(
+    pid: i32,
+    leader: i32,
+    after_header: Option<&mut dyn FnMut()>,
+) -> io::Result<Option<Birth>> {
     use std::mem::{size_of, MaybeUninit};
+
+    // A PID can disappear between any two lookups. Return no identity, not
+    // an exclusion: members_exited still requires a complete fresh list.
+    fn lookup_error() -> io::Result<Option<Birth>> {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
 
     // sys/sysctl.h: kinfo_proc begins with extern_proc (sys/proc.h). Its
     // leading union holds p_starttime, followed by two pointers and p_flag
@@ -468,7 +483,10 @@ fn protected_process(pid: i32, leader: i32) -> io::Result<Process> {
         )
     };
     if result != 0 {
-        return Err(io::Error::last_os_error());
+        return lookup_error();
+    }
+    if len == 0 {
+        return Ok(None); // KERN_PROC_PID returned no record.
     }
     if !(size_of::<ProcHeader>()..=size_of::<Buffer>()).contains(&len) {
         return Err(io::Error::other("incomplete native process header"));
@@ -482,21 +500,21 @@ fn protected_process(pid: i32, leader: i32) -> io::Result<Process> {
     {
         return Err(io::Error::other("invalid native process header"));
     }
+    if let Some(after_header) = after_header {
+        after_header();
+    }
     let group = unsafe { libc::getpgid(pid) };
     if group < 0 {
-        return Err(io::Error::last_os_error());
+        return lookup_error();
     }
     let session = unsafe { libc::getsid(pid) };
     if session < 0 {
-        return Err(io::Error::last_os_error());
+        return lookup_error();
     }
     if group == 0 || session == 0 || group == leader || session == leader {
         return Err(io::Error::other("cannot exclude protected PTY member"));
     }
-    Ok(Process {
-        birth: (info.start.tv_sec as u64, info.start.tv_usec as u64),
-        member: None,
-    })
+    Ok(Some((info.start.tv_sec as u64, info.start.tv_usec as u64)))
 }
 
 #[cfg(target_os = "macos")]
@@ -519,7 +537,12 @@ fn process_status(pid: i32, leader: i32) -> io::Result<Option<Process>> {
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::ESRCH | libc::ENOENT) => return Ok(None),
-            Some(libc::EPERM) => return protected_process(pid, leader).map(Some),
+            Some(libc::EPERM) => {
+                return Ok(protected_birth(pid, leader, None)?.map(|birth| Process {
+                    birth,
+                    member: None,
+                }));
+            }
             Some(0) => {}
             _ => return Err(error),
         }

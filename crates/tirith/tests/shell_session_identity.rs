@@ -441,6 +441,42 @@ IFS= read -r release <&3 || printf 'expired\n' >&3"#,
         (startup, watch)
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_disappearing_process_cannot_supply_an_exclusion() {
+        use std::os::unix::process::CommandExt;
+
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "read -r line || exit 0"])
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let session = unsafe { libc::getsid(pid) };
+        let unrelated = pid.max(session) + 1;
+        let outside = owned::protected_birth(pid, unrelated, None);
+        let group_member = owned::protected_birth(pid, pid, None);
+        let session_member = owned::protected_birth(pid, session, None);
+
+        // Child::wait closes our pipe. Reap between sysctl and getpgid,
+        // or before asserting if the header lookup failed.
+        let mut exit = None;
+        let vanished =
+            owned::protected_birth(pid, unrelated, Some(&mut || exit = Some(child.wait())));
+        let reached_header = exit.is_some();
+        let status = exit.unwrap_or_else(|| child.wait()).unwrap();
+        assert!(status.success() && reached_header);
+        assert!(session > 0 && session != pid);
+        assert!(outside.unwrap().is_some());
+        assert!(group_member.is_err() && session_member.is_err());
+        assert!(vanished.unwrap().is_none());
+        assert!(owned::protected_birth(pid, unrelated, None)
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn deadline_stops_nested_shell_but_not_another_startup() {
         let (mut stalled, mut witness) = blocked_nested_shell(false);
