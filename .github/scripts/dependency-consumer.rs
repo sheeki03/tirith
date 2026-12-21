@@ -1,4 +1,4 @@
-//! Cross-check Cargo's compiler artifacts against the resolved CLI or API lock.
+//! Cross-check Cargo's compiler artifacts against the fresh library, CLI or seeded API lock.
 //! The CI adapter decodes TOML and JSON, then supplies tab-separated, single-line
 //! records. This executable needs only the selected rustc, not a second graph.
 
@@ -15,6 +15,7 @@ const BINS: [&str; 3] = [
 ];
 
 const API: &str = "tirith-graph-consumer";
+const DOWNSTREAM: &str = "downstream";
 
 fn check(
     input: &str,
@@ -25,6 +26,7 @@ fn check(
 ) -> Result<(), &'static str> {
     let (root, root_version, root_features, targets): (_, _, _, &[&str]) = match graph {
         None => ("tirith", version, r#"["default"]"#, &BINS),
+        Some(DOWNSTREAM) => (DOWNSTREAM, "0.0.0", "[]", &[DOWNSTREAM]),
         Some("published") => (API, "0.0.0", r#"["published"]"#, &[API]),
         Some("supported" | "proposed") => (API, "0.0.0", "[]", &[API]),
         _ => return Err("unknown consumer graph"),
@@ -32,7 +34,12 @@ fn check(
     let consumer = format!("path+file://<temp>/consumer#{root}@{root_version}");
     let core = format!("{source}#tirith-core@{version}");
     let mut locked = HashSet::new();
-    let mut bins = targets.iter().copied().collect::<HashSet<_>>();
+    let root_kind = if root == DOWNSTREAM {
+        r#"["lib"]"#
+    } else {
+        r#"["bin"]"#
+    };
+    let mut remaining = targets.iter().copied().collect::<HashSet<_>>();
     let mut library = false;
     for line in input.lines() {
         let mut fields = line.split('\t');
@@ -51,11 +58,7 @@ fn check(
                 let (name, resolved, registry, digest) = (first, second, third, last);
                 let id = if name == root {
                     if resolved != root_version || !registry.is_empty() || !digest.is_empty() {
-                        return Err(if graph.is_some() {
-                            "wrong API consumer root"
-                        } else {
-                            "wrong normalized CLI root"
-                        });
+                        return Err("wrong consumer root");
                     }
                     consumer.clone()
                 } else {
@@ -89,12 +92,8 @@ fn check(
                     if features != root_features {
                         return Err("unexpected production features");
                     }
-                    if kind != r#"["bin"]"# || !bins.remove(name) {
-                        return Err(if graph.is_some() {
-                            "unexpected API target"
-                        } else {
-                            "unexpected CLI target"
-                        });
+                    if kind != root_kind || !remaining.remove(name) {
+                        return Err("unexpected consumer target");
                     }
                 } else if id == core {
                     if features != r#"["default"]"# {
@@ -110,12 +109,8 @@ fn check(
             _ => return Err("unknown Cargo projection"),
         }
     }
-    if !library || !bins.is_empty() {
-        return Err(if graph.is_some() {
-            "missing compiled core or API binary"
-        } else {
-            "missing compiled core or CLI binary"
-        });
+    if !library || !remaining.is_empty() {
+        return Err("missing compiled core or consumer target");
     }
     Ok(())
 }
@@ -193,8 +188,32 @@ mod tests {
         let missing = input.lines().take(5).collect::<Vec<_>>().join("\n");
         assert_eq!(
             check(&missing, "1.2.3", SOURCE, SUM, None),
-            Err("missing compiled core or CLI binary")
+            Err("missing compiled core or consumer target")
         );
+    }
+
+    #[test]
+    fn downstream_requires_both_libraries_from_the_selected_graph() {
+        let input = format!(
+            "lock\tdownstream\t0.0.0\t\t\nlock\ttirith-core\t1.2.3\t{SOURCE}\t{SUM}\n\
+             artifact\t{SOURCE}#tirith-core@1.2.3\ttirith_core\t[\"lib\"]\t[\"default\"]\n\
+             artifact\tpath+file://<temp>/consumer#downstream@0.0.0\tdownstream\t[\"lib\"]\t[]\n"
+        );
+        let verify = |text: &str| check(text, "1.2.3", SOURCE, SUM, Some(DOWNSTREAM));
+        assert_eq!(verify(&input), Ok(()));
+        for line in input.lines().filter(|s| s.starts_with("artifact")) {
+            assert!(verify(&input.replace(&format!("{line}\n"), "")).is_err());
+            assert!(verify(&format!("{input}{line}\n")).is_err());
+        }
+        for (from, to) in [
+            ("downstream\t[\"lib\"]", "downstream\t[\"bin\"]"),
+            ("[\"default\"]", "[]"),
+            ("\t[]\n", "\t[\"default\"]\n"),
+            (SOURCE, PUBLIC),
+            ("#tirith-core@1.2.3", "#tirith-core@1.2.2"),
+        ] {
+            assert!(verify(&input.replace(from, to)).is_err(), "{from}");
+        }
     }
 
     #[test]
@@ -215,7 +234,7 @@ mod tests {
         let other = input.replace(&format!("\t{API}\t[\"bin\"]"), "\ttirith\t[\"bin\"]");
         assert_eq!(
             check(&other, "1.2.3", SOURCE, SUM, Some("proposed")),
-            Err("unexpected API target")
+            Err("unexpected consumer target")
         );
     }
 }
