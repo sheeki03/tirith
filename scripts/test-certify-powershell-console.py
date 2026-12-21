@@ -58,7 +58,7 @@ def observations(*, conpty=False):
         'pid': 42, 'terminal_bytes': 8192, 'terminal_sha256': '1' * 64,
         'console': {'pid': 42, 'host': 'ConsoleHost', 'version': '7.5.0', 'width': 48, 'height': 40,
                     'user_interactive': True, 'input_redirected': False, 'output_redirected': False,
-                    'input_code_page': 65001, 'output_code_page': 65001,
+                    'input_code_page': 65001, 'output_code_page': 65001, 'cell_columns': [1, 3, 5],
                     'psreadline': psreadline, 'edit_mode': 'Windows', 'loaded': True, 'candidate': True,
                     'integration': 'pwsh',
                     'reference': {
@@ -67,7 +67,7 @@ def observations(*, conpty=False):
                                     'output_drained': True},
                         'console': {'pid': 41, 'host': 'ConsoleHost', 'version': '7.5.0', 'width': 48, 'height': 40,
                                     'user_interactive': True, 'input_redirected': False, 'output_redirected': False,
-                                    'input_code_page': 65001, 'output_code_page': 65001,
+                                    'input_code_page': 65001, 'output_code_page': 65001, 'cell_columns': [1, 3, 5],
                                     'psreadline': psreadline, 'edit_mode': 'Windows', 'loaded': None,
                                     'integration': None, 'status': None, 'enter': 'AcceptLine', 'paste': 'Paste'}},
                     'unbound_refused': True, 'relative_refused': True, 'missing_refused': True,
@@ -253,10 +253,53 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(screen.view(2), row['reference']['screen'])
             self.assertEqual((screen.row, screen.column, screen.absolute_column), (39, vt, None))
             self.assertEqual((row['reference']['cursor'], row['reference']['column']), (cursor, native))
-            editor.validate_control(name, row['reference'], conpty=True)
+            editor.validate_control(name, row['reference'], conpty_mark=0)
         console.validate_evidence(report)
         with self.assertRaisesRegex(ValueError, 'combining-input'):
             editor.validate_editor(report['results'], report['final_effects'])
+
+    def test_console_cell_measurement_precedes_and_constrains_the_entire_edit(self):
+        report = observations(conpty=True)
+        host = report['console']
+        reference = host['reference']['console']
+        for sample in (host, reference):
+            for bad in (None, [True, 3, 5], [1, 3, 5.0], [1, 2, 5], [1, 3, 4], [1, 3, 6]):
+                sample['cell_columns'] = bad
+                with self.assertRaisesRegex(ValueError, 'cell measurements'):
+                    console.validate_evidence(report)
+            sample['cell_columns'] = [1, 3, 5]
+        host['cell_columns'] = reference['cell_columns'] = [1, 3, 6]
+        with self.assertRaisesRegex(ValueError, 'combining-input'):
+            console.validate_evidence(report)
+        for row in report['results']:
+            for view in (row, row.get('reference')):
+                if not view:
+                    continue
+                if row['case'] == 'combining-input':
+                    view['screen']['column'] = 12
+                if '\n' in view['line']:
+                    view['screen']['lines'][1:3] = [
+                        "Output '界e\u0301 wide 界 and combining e\u0301 across a w", 'rapped line']
+        console.validate_evidence(report)
+        # Native caret and buffer identity cannot excuse duplicated text.
+        for view in (report['results'][7], report['results'][7]['reference']):
+            view['screen']['lines'][1] += ' w'
+        with self.assertRaisesRegex(ValueError, 'multiline-paste: terminal redraw'):
+            console.validate_evidence(report)
+
+    def test_conpty_absolute_repaint_uses_measured_cells_across_chunk_boundaries(self):
+        # Repainting the final two cells must overwrite, not append to, ' w'.
+        part = "Output '界e\u0301 wide 界 and combining e\u0301 across a w"
+        trace = bytearray()
+        console_cells = editor.Screen(mark_width=1)
+        physical = editor.Screen()
+        for byte in (part + '\x1b[47G w\r\nrapped line').encode():
+            trace.append(byte)
+            console_cells.update(trace)
+            physical.update(trace)
+        self.assertEqual(physical.view(2)['lines'], [part + ' w', 'rapped line'])
+        self.assertEqual(console_cells.view(2)['lines'], [part, 'rapped line'])
+        self.assertEqual(console_cells.view(2)['column'], 11)
 
     def test_multiline_repaint_cannot_substitute_glyphs_even_if_both_hosts_agree(self):
         # The observed lossy repaint preserved the wrap, caret and editor

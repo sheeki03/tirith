@@ -248,9 +248,9 @@ def displayed(name, tokens):
     return isinstance(tokens, list) and tuple(tokens) == DISPLAYS.get(name, ())
 
 
-def cells(char):
+def cells(char, mark_width=0):
     if unicodedata.combining(char):
-        return 0
+        return mark_width
     return 2 if unicodedata.east_asian_width(char) in 'WF' else 1
 
 
@@ -348,8 +348,9 @@ class _Display:
 
 class Screen:
     """Track the VT cells emitted by ConsoleHost, including POSIX cursor queries."""
-    def __init__(self, width=WIDTH, height=HEIGHT):
+    def __init__(self, width=WIDTH, height=HEIGHT, *, mark_width=0):
         self.width, self.height = width, height
+        self.mark_width = mark_width
         self.lines = [[' '] * width for _ in range(height)]
         self.row = self.column = self.consumed = 0
         self.absolute_column = None
@@ -501,7 +502,7 @@ class Screen:
                 self.wrap = False
             elif char >= ' ' and char != '\x7f':
                 self.absolute_column = None
-                size = cells(char)
+                size = cells(char, self.mark_width)
                 if not size:
                     pos = self.column if self.wrap else max(0, self.column - 1)
                     self.lines[self.row][pos] += char
@@ -528,7 +529,7 @@ class Screen:
                 'lines': [''.join(line).rstrip(' ') for line in self.lines[start:self.row + 1]]}
 
 
-def editor_view(name):
+def editor_view(name, mark_width=0):
     # In every fixture the caret and the remaining suffix fit on the last
     # visual row. Count the prompt only once on wraps, again after a real LF.
     _, line, cursor = CASES[name]
@@ -537,7 +538,7 @@ def editor_view(name):
         text = PROMPT if index == 0 else '>> '
         width = len(text)
         for char in part:
-            size = cells(char)
+            size = cells(char, mark_width)
             if width + size > WIDTH:
                 lines.append(text.rstrip(' '))
                 text, width = '', 0
@@ -567,9 +568,8 @@ def matches_screen(view, lines, physical_column, reference=None):
     if absolute is not None and (type(absolute) is not int or absolute != column):
         return False
     if column != physical_column:
-        # Some PSReadLine versions explicitly position the trailing caret
-        # counting nonspacing marks. Never give the glyphs extra VT cells.
-        # Only the unhooked run can establish this host's actual placement.
+        # An editor may count a mark in the trailing caret even on a
+        # zero-width host. Only explicit placement can move the VT caret.
         if absolute != column or column != _counted_tail(lines, physical_column):
             return False
     return reference is None or (view['row'], column) == (reference['row'], reference['column'])
@@ -592,21 +592,26 @@ def validate_host(state, pid, *, conpty=False):
         require(all(type(state.get(key)) is int and state[key] == 65001
                     for key in ('input_code_page', 'output_code_page')),
                 'expected UTF-8 console input and output')
+        columns = state.get('cell_columns')
+        require(type(columns) is list and all(type(n) is int for n in columns)
+                and columns in ([1, 3, 5], [1, 3, 6]), 'invalid ConPTY cell measurements')
     if state.get('psreadline') is None:
         raise Unsupported('psreadline_unavailable')
     require(isinstance(state['psreadline'], str) and state['psreadline'] and state.get('edit_mode') == 'Windows',
             'unexpected PSReadLine version or keyboard mode')
+    return columns[-1] - 5 if conpty else None
 
 
 def validate_control_host(state, pid, *, conpty=False):
-    validate_host(state, pid, conpty=conpty)
+    width = validate_host(state, pid, conpty=conpty)
     require(state.get('enter') == 'AcceptLine' and state.get('paste') == 'Paste'
             and all(key in state and state[key] is None for key in ('loaded', 'integration', 'status')),
             'expected unhooked PSReadLine')
+    return width
 
 
 def validate_console(state, pid, *, conpty=False):
-    validate_host(state, pid, conpty=conpty)
+    width = validate_host(state, pid, conpty=conpty)
     require(all(state.get(key) is True for key in ('unbound_refused', 'relative_refused', 'missing_refused')),
             'hook accepted activation without a usable absolute checker')
     require(state.get('candidate') is True and state.get('loaded') is True
@@ -617,9 +622,11 @@ def validate_console(state, pid, *, conpty=False):
     require(isinstance(control, dict) and isinstance(control.get('console'), dict)
             and control.get('pid') != pid and control.get('final_effects') == [],
             'missing independent, effect-free editor control')
-    validate_control_host(control['console'], control.get('pid'), conpty=conpty)
+    reference_width = validate_control_host(control['console'], control.get('pid'), conpty=conpty)
+    require(width == reference_width, 'editor control and hooked host cell measurements differ')
     require(all(control['console'][key] == state[key] for key in ('version', 'psreadline')),
             'editor control and hooked host versions differ')
+    return width
 
 
 def check_buffer(name, state, line, cursor, start, length):
@@ -630,8 +637,8 @@ def check_buffer(name, state, line, cursor, start, length):
             name + ': selection differs')
 
 
-def validate_render(name, row, reference=None, *, conpty=False):
-    lines, physical = editor_view(name)
+def validate_render(name, row, reference=None, *, conpty_mark=None):
+    lines, physical = editor_view(name, conpty_mark or 0)
     view, column = row.get('screen'), row.get('column')
     error = name + ': terminal redraw or native screen cursor differs'
     require(not {'redraw_failure', 'probe_skipped', 'probe_failure'} & row.keys()
@@ -643,11 +650,11 @@ def validate_render(name, row, reference=None, *, conpty=False):
         # ConPTY can emit the glyphs without an absolute move even though
         # Console.CursorLeft counts the mark. Never infer a VT move from it.
         # The hooked sample must reproduce BOTH independent control readings.
-        require(conpty and view['absolute_column'] is None and view['column'] == physical
+        require(conpty_mark == 0 and view['absolute_column'] is None and view['column'] == physical
                 and column == _counted_tail(lines, physical), error)
 
 
-def validate_control(name, row, *, conpty=False):
+def validate_control(name, row, *, conpty_mark=None):
     generation, line, cursor = CASES[name]
     require(isinstance(row, dict) and row.get('case') == name
             and type(row.get('generation')) is int and row['generation'] == CONTROL_GENERATIONS.get(name, generation)
@@ -658,10 +665,10 @@ def validate_control(name, row, *, conpty=False):
     require(row.get('display', []) == expected_display, name + ': missing or unexpected unhooked display')
     selection = (cursor, 1) if name in ('selection', 'selected-refusal') else (-1, 0)
     check_buffer(name + ' control', row, line, cursor, *selection)
-    validate_render(name, row, conpty=conpty)
+    validate_render(name, row, conpty_mark=conpty_mark)
 
 
-def validate_editor(rows, final_effects, *, conpty=False):
+def validate_editor(rows, final_effects, *, conpty_mark=None):
     error = 'incomplete or out-of-order console evidence'
     require(type(rows) is list and len(rows) == len(CASES), error)
     reads = 0
@@ -673,7 +680,7 @@ def validate_editor(rows, final_effects, *, conpty=False):
             require('reference' not in row, name + ': unexpected replacement control')
         else:
             reference = row.get('reference')
-            validate_control(name, reference, conpty=conpty)
+            validate_control(name, reference, conpty_mark=conpty_mark)
         generation, line, cursor = CASES[name]
         require(type(row.get('generation')) is int and row['generation'] == generation
                 and row.get('status') == 'blocks',
@@ -690,7 +697,7 @@ def validate_editor(rows, final_effects, *, conpty=False):
                     name + ': missing or unexpected paste observation')
         require(type(row.get('clipboard_reads')) is int and row['clipboard_reads'] == reads,
                 name + ': unexpected clipboard reads')
-        validate_render(name, row, reference, conpty=conpty)
+        validate_render(name, row, reference, conpty_mark=conpty_mark)
         require(displayed(name, row.get('display', [])), name + ': unexpected, absent or out-of-order terminal output')
         expected = ['typed', 'pasted'] if name == 'paste-enter-once' else ['typed']
         require(row.get('effects') == expected, name + ': unexpected command effects')
@@ -764,6 +771,14 @@ try {
         if ($ready.input_code_page -ne 65001 -or $ready.output_code_page -ne 65001) {
             throw 'Expected UTF-8 console input and output'
         }
+        # Measure the console before loading either editor. A nonspacing
+        # mark occupies a cell in legacy console mode but not in wcwidth.
+        $ready.cell_columns = @(
+            foreach ($text in @('A', 'A界', "A界e`u{0301}Z")) {
+                [Console]::Write("`r$text")
+                [Console]::CursorLeft
+            }
+        )
     }
     Import-Module PSReadLine -ErrorAction Stop
     $ready.psreadline = (Get-Module PSReadLine).Version.ToString()
@@ -1081,7 +1096,7 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
             if not active:
                 generation = CONTROL_GENERATIONS.get(name, generation)
             require(observation(f'prompt-{generation}') == generation, name + ': missing prompt invocation')
-        lines, column = editor_view(name)
+        lines, column = editor_view(name, screen.mark_width)
         ready = False
 
         def visible():
@@ -1116,16 +1131,19 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
         if conpty:
             _confirm_conpty_frame(terminal, row, len(report['results']))
         if active:
-            validate_render(name, row, control, conpty=conpty)
+            validate_render(name, row, control, conpty_mark=conpty_mark)
         else:
-            validate_control(name, row, conpty=conpty)
+            validate_control(name, row, conpty_mark=conpty_mark)
 
     report['console'] = observation('ready')
     if active:
         report['console']['reference'] = {k: v for k, v in reference.items() if k != 'results'}
-        validate_console(report['console'], pid, conpty=conpty)
+        conpty_mark = validate_console(report['console'], pid, conpty=conpty)
     else:
-        validate_control_host(report['console'], pid, conpty=conpty)
+        conpty_mark = validate_control_host(report['console'], pid, conpty=conpty)
+    if conpty:
+        require(screen.consumed == 0, 'ConPTY output consumed before cell measurement')
+        screen.mark_width = conpty_mark
     require(observation('prompt-1') == 1, 'missing first prompt invocation')
 
     def initial_prompt():
