@@ -325,14 +325,10 @@ pub fn looks_secret_shaped(s: &str) -> bool {
     // high entropy (a real random secret), so a long lowercase word or a repeated
     // run does not trip it.
     let len = s.chars().count();
-    if len >= 32
+    len >= 32
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && shannon_entropy_bits_per_char(s) >= 4.0
-    {
-        return true;
-    }
-    false
 }
 
 /// Byte ranges occupied by structurally recognized private-key blocks. This is

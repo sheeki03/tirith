@@ -1392,14 +1392,7 @@ fn should_skip_file(
         }
     }
 
-    if negated_includes.iter().any(|p| {
-        tirith_core::scan::matches_ignore_pattern(file_name, p)
-            || tirith_core::scan::matches_ignore_pattern(file_path, p)
-    }) {
-        return true;
-    }
-
-    false
+    matches(&negated_includes)
 }
 
 #[cfg(test)]

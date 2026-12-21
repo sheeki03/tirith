@@ -705,11 +705,7 @@ fn covered_by_header_sigv4(input: &str, m: &regex::Match) -> bool {
         .map(|i| sig_value_start + i)
         .unwrap_or(header_value.len());
     let sig_value = header_value[sig_value_start..sig_value_end].trim();
-    if sig_value.is_empty() {
-        return false;
-    }
-
-    true
+    !sig_value.is_empty()
 }
 
 /// Last byte position in `haystack` where `needle` occurs, ASCII-case-insensitive.
@@ -794,10 +790,8 @@ fn is_random(s: &[u8]) -> bool {
         return false;
     }
     let contains_num = s.iter().any(|b| b.is_ascii_digit());
-    if !contains_num && p < 1.0 / 1e4 {
-        return false;
-    }
-    true
+    // An unordered score is not below either rejection threshold.
+    contains_num || p >= 1.0 / 1e4 || p.is_nan()
 }
 
 static BIGRAMS: Lazy<HashSet<&'static [u8]>> = Lazy::new(|| {

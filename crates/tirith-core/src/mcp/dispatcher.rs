@@ -744,13 +744,9 @@ fn write_response(output: &mut impl Write, resp: &JsonRpcResponse) -> bool {
             &fallback
         };
 
-    if serde_json::to_writer(&mut *output, response).is_err()
-        || writeln!(output).is_err()
-        || output.flush().is_err()
-    {
-        return false;
-    }
-    true
+    serde_json::to_writer(&mut *output, response).is_ok()
+        && writeln!(output).is_ok()
+        && output.flush().is_ok()
 }
 
 #[cfg(test)]

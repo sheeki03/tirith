@@ -216,10 +216,7 @@ pub(crate) fn byte_findings(scan: ByteScan<'_>) -> Vec<Finding> {
             .filter(|d| {
                 let is_zwj_or_zwnj =
                     d.description.contains("U+200D") || d.description.contains("U+200C");
-                if is_zwj_or_zwnj && is_joining_script_context(input, d.offset) {
-                    return false;
-                }
-                true
+                !(is_zwj_or_zwnj && is_joining_script_context(input, d.offset))
             })
             .collect();
 

@@ -3001,11 +3001,7 @@ fn path_is_security_relevant(path: &Path) -> bool {
 
     // Workflow YAML lives under `.github/workflows/`.
     let lossy = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    if lossy.contains(".github/workflows/") && (name.ends_with(".yml") || name.ends_with(".yaml")) {
-        return true;
-    }
-
-    false
+    lossy.contains(".github/workflows/") && (name.ends_with(".yml") || name.ends_with(".yaml"))
 }
 
 /// Build the `AnalysisIncomplete` findings for a set of coverage gaps under
