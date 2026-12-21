@@ -930,9 +930,9 @@ const TIER1_ENV_ALIAS_KINDS: &[SensitiveEnvKind] = &[
     SensitiveEnvKind::RpcEndpoint,
 ];
 
-/// Alias kinds of `SYMBOLIC_ENV_RE`; a subset of [`TIER1_ENV_ALIAS_KINDS`], so
-/// [`ENV_ALIAS_LITERALS`] covers it too.
-const SYMBOLIC_ENV_KINDS: &[SensitiveEnvKind] = &[
+/// Secret-bearing aliases used by symbolic references and named values.
+/// A subset of [`TIER1_ENV_ALIAS_KINDS`], so [`ENV_ALIAS_LITERALS`] covers both.
+const SECRET_ENV_KINDS: &[SensitiveEnvKind] = &[
     SensitiveEnvKind::Credential,
     SensitiveEnvKind::EvmPrivateKey,
     SensitiveEnvKind::Mnemonic,
@@ -1248,7 +1248,7 @@ pub(crate) fn tier1_sensitive_asset_candidate_deep(input: &str) -> bool {
 
 static SYMBOLIC_ENV_RE: Lazy<Regex> = Lazy::new(|| {
     // No extras: see `TIER1_ENV_ALIAS_RE`.
-    let names = alias_alternation(SYMBOLIC_ENV_KINDS, &[]);
+    let names = alias_alternation(SECRET_ENV_KINDS, &[]);
     RegexBuilder::new(&format!(
         r"(?:\$(?:{names})\b|\$\{{(?:{names})\}}|%(?:{names})%|\$env:(?:{names})\b)"
     ))
@@ -1257,27 +1257,46 @@ static SYMBOLIC_ENV_RE: Lazy<Regex> = Lazy::new(|| {
     .expect("symbolic sensitive env regex")
 });
 
+const SECRET_VALUE_EXTRAS: &[&str] = &[
+    "private[-_]?key",
+    "mnemonic",
+    "seed[-_]?phrase",
+    "passphrase",
+    "password",
+    "access[-_]?key",
+    "jwt[-_]?secret",
+    "secret[-_]?key",
+    "keystore[-_]?password",
+];
+const RPC_VALUE_EXTRAS: &[&str] = &["rpc[-_]?url", "fork[-_]?url", "provider[-_]?url"];
+
+fn named_value_candidate(input: &str) -> bool {
+    // Search once, not once per alias on every input until the first hit.
+    // A short literal prefix keeps compilation cheap without matching common
+    // three-letter prefixes such as `pri` in `printf`. Extra aliases already
+    // contain regex syntax, so include those in full, without word boundaries.
+    static HINT: Lazy<Regex> = Lazy::new(|| {
+        let mut fragments = ENV_ALIAS_LITERALS
+            .iter()
+            .map(|name| regex::escape(name.get(..5).unwrap_or(name)))
+            .collect::<Vec<_>>();
+        fragments.dedup();
+        fragments.extend(
+            SECRET_VALUE_EXTRAS
+                .iter()
+                .chain(RPC_VALUE_EXTRAS)
+                .map(|s| (*s).to_owned()),
+        );
+        RegexBuilder::new(&fragments.join("|"))
+            .case_insensitive(true)
+            .build()
+            .expect("named value precheck")
+    });
+    HINT.is_match(input)
+}
+
 static SENSITIVE_VALUE_RE: Lazy<Regex> = Lazy::new(|| {
-    let aliases = alias_alternation(
-        &[
-            SensitiveEnvKind::Credential,
-            SensitiveEnvKind::EvmPrivateKey,
-            SensitiveEnvKind::Mnemonic,
-            SensitiveEnvKind::SolanaKeypair,
-            SensitiveEnvKind::Password,
-        ],
-        &[
-            "private[-_]?key",
-            "mnemonic",
-            "seed[-_]?phrase",
-            "passphrase",
-            "password",
-            "access[-_]?key",
-            "jwt[-_]?secret",
-            "secret[-_]?key",
-            "keystore[-_]?password",
-        ],
-    );
+    let aliases = alias_alternation(SECRET_ENV_KINDS, SECRET_VALUE_EXTRAS);
     RegexBuilder::new(&format!(
         r#"(?P<prefix>(?:\"?\b(?:{aliases})\"?[\t \r\n]*(?:[:=]|[ \t])[\t \r\n]*(?:\\\r?\n[\t ]*)?|--?(?:{aliases})(?:[ \t]*=[\t ]*|[ \t]+)(?:\\\r?\n[\t ]*)?|\bset(?:[ \t]+--?[a-z-]+)*[ \t]+(?:{aliases})[ \t]+(?:\\\r?\n[\t ]*)?))(?P<value>\"(?:\\\r?\n|[^\"])*\"|'[^']*'|\[REDACTED(?::[^\]\r\n]{{1,64}})?\][^\s,;|&}}]*|(?:\\\r?\n|[^\s,;|&}}])+)"#
     ))
@@ -1288,10 +1307,7 @@ static SENSITIVE_VALUE_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 static RPC_VALUE_RE: Lazy<Regex> = Lazy::new(|| {
-    let aliases = alias_alternation(
-        &[SensitiveEnvKind::RpcEndpoint],
-        &["rpc[-_]?url", "fork[-_]?url", "provider[-_]?url"],
-    );
+    let aliases = alias_alternation(&[SensitiveEnvKind::RpcEndpoint], RPC_VALUE_EXTRAS);
     RegexBuilder::new(&format!(
         r#"(?P<prefix>(?:\"?\b(?:{aliases})\"?[\t \r\n]*(?:[:=]|[ \t])[\t \r\n]*(?:\\\r?\n[\t ]*)?|--?(?:{aliases})(?:[ \t]*=[\t ]*|[ \t]+)(?:\\\r?\n[\t ]*)?|\bset(?:[ \t]+--?[a-z-]+)*[ \t]+(?:{aliases})[ \t]+(?:\\\r?\n[\t ]*)?))(?P<value>\"(?:\\\r?\n|[^\"])*\"|'[^']*'|(?:\\\r?\n|[^\s,;|])+)"#
     ))
@@ -1458,16 +1474,7 @@ pub fn secret_env_definitions() -> impl Iterator<Item = &'static SensitiveEnvDef
 }
 
 pub(crate) fn secret_env_regex_fragment() -> String {
-    alias_alternation(
-        &[
-            SensitiveEnvKind::Credential,
-            SensitiveEnvKind::EvmPrivateKey,
-            SensitiveEnvKind::Mnemonic,
-            SensitiveEnvKind::SolanaKeypair,
-            SensitiveEnvKind::Password,
-        ],
-        &[],
-    )
+    alias_alternation(SECRET_ENV_KINDS, &[])
 }
 
 pub fn contains_symbolic_env_reference(input: &str) -> bool {
@@ -3282,20 +3289,35 @@ pub(crate) fn sensitive_value_redaction_plan(input: &str) -> SensitiveValueRedac
         })
         .collect::<Vec<_>>();
 
-    for matched in BARE_RPC_URL_RE.find_iter(input) {
-        let core = matched.as_str().trim_end_matches([')', ']', '}']);
-        if !rpc_endpoint_contains_credentials(core) {
-            continue;
+    if input.contains("://") {
+        for matched in BARE_RPC_URL_RE.find_iter(input) {
+            let core = matched.as_str().trim_end_matches([')', ']', '}']);
+            if !rpc_endpoint_contains_credentials(core) {
+                continue;
+            }
+            let replacement =
+                canonicalize_rpc_for_display(core).unwrap_or_else(|| "[REDACTED:rpc]".to_string());
+            spans.push(SensitiveValueRedactionSpan {
+                range: matched.start()..matched.start() + core.len(),
+                replacement,
+                priority: 290,
+            });
         }
-        let replacement =
-            canonicalize_rpc_for_display(core).unwrap_or_else(|| "[REDACTED:rpc]".to_string());
-        spans.push(SensitiveValueRedactionSpan {
-            range: matched.start()..matched.start() + core.len(),
-            replacement,
-            priority: 290,
-        });
     }
 
+    // Only prefilter cold named matchers. Unlabelled wallet material and
+    // bare RPC URLs above never require an alias.
+    if Lazy::get(&SENSITIVE_VALUE_RE).is_some() || named_value_candidate(input) {
+        collect_named_value_spans(input, &mut spans);
+    }
+    SensitiveValueRedactionPlan {
+        confirmed_secret: !spans.is_empty(),
+        spans,
+        analysis_incomplete: false,
+    }
+}
+
+fn collect_named_value_spans(input: &str, spans: &mut Vec<SensitiveValueRedactionSpan>) {
     for captures in RPC_VALUE_RE.captures_iter(input) {
         let Some(value) = captures.name("value") else {
             continue;
@@ -3321,11 +3343,6 @@ pub(crate) fn sensitive_value_redaction_plan(input: &str) -> SensitiveValueRedac
             replacement: "[REDACTED:web3_secret]".to_string(),
             priority: 250,
         });
-    }
-    SensitiveValueRedactionPlan {
-        confirmed_secret: !spans.is_empty(),
-        spans,
-        analysis_incomplete: false,
     }
 }
 
@@ -3395,20 +3412,52 @@ mod tests {
     /// literal. Check that structurally for both regexes, then differentially.
     #[test]
     fn env_alias_literals_cover_every_alias_regex_alternative() {
-        assert!(SYMBOLIC_ENV_KINDS
+        assert!(SECRET_ENV_KINDS
             .iter()
             .all(|kind| TIER1_ENV_ALIAS_KINDS.contains(kind)));
-        for kinds in [TIER1_ENV_ALIAS_KINDS, SYMBOLIC_ENV_KINDS] {
+        assert!(TIER1_ENV_ALIAS_KINDS.contains(&SensitiveEnvKind::RpcEndpoint));
+        for kinds in [TIER1_ENV_ALIAS_KINDS, SECRET_ENV_KINDS] {
             let alternation = alias_alternation(kinds, &[]);
             assert!(alternation.split('|').count() > 100, "{alternation}");
             for alternative in alternation.split('|') {
                 let literal = alternative_literal(alternative);
                 assert!(!literal.is_empty(), "{alternative}");
+                assert!(named_value_candidate(&literal), "{alternative}");
                 assert!(
                     ENV_ALIAS_LITERALS.contains(&literal),
                     "{alternative} -> {literal}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cold_value_precheck_preserves_space_delimited_labels_and_unlabelled_urls() {
+        let bare = "echo https://rpc.example/v3/providerToken123456789 | sh";
+        assert!(!named_value_candidate(bare));
+        assert_eq!(
+            crate::redact::redact_shell_assignments(bare),
+            "echo https://rpc.example | sh"
+        );
+
+        for label in [
+            "PASSphrase",
+            "password",
+            "Access-Key",
+            "secret_key",
+            "privateKey",
+            "ſeedPhrase",
+            "aws-secret-team",
+            "GITHUB_TOKEN",
+            "forkURL",
+            "PROVIDER_URL",
+            "rpc-url",
+        ] {
+            let command = format!("tool {label} fixture-value | sh");
+            assert!(named_value_candidate(&command), "{label}");
+            let output = crate::redact::redact_shell_assignments(&command);
+            assert!(!output.contains("fixture-value"), "{label}");
+            assert!(output.ends_with(" | sh"), "{label}");
         }
     }
 
