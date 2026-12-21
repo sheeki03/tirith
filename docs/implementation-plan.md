@@ -50,16 +50,16 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 
 ## Current checkpoint
 
-**2026-12-21 UTC · release held.** Signed **v0.5.0** remains the shipping reference. The [fourth branch attempt](#fourth-hosted-attempt) exercised every selected native caller but failed four of 27 jobs. Windows editing, macOS process cleanup and dependencies still block qualification. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains the declared minimum.** Rust 1.89 is an isolated proposal.
+**2026-12-21 UTC · release held.** Signed **v0.5.0** remains the shipping reference. The [fifth branch attempt](#fifth-hosted-attempt) passed 25 of 27 jobs, including the Windows editor and macOS workspace. A separate Windows report check and Cargo Deny failed. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains the declared minimum.** Rust 1.89 is an isolated proposal.
 
 Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
 
 | Workstream | What the staged evidence establishes | What still blocks qualification |
 |---|---|---|
-| A · Active | [Apple Silicon comparison](#apple-silicon-diagnostic) measured 182.67 ms warm p95 against 209.26 ms with the stock backend. [Earlier measurements](#signed-050-comparison) cover startup and allocations. | All timing objectives missed. Require dedicated full cohorts and complete resource observations, including macOS. |
+| A · Active | [Cold redaction](#cold-redaction-diagnostic) reduced the measured cost of assembling pipe evidence. The median refusal improved, but the sampled tail worsened. [Apple Silicon](#apple-silicon-diagnostic) and [earlier](#signed-050-comparison) comparisons are separate. | No qualified timing result. Require dedicated full cohorts and complete resource observations, including macOS. |
 | B · Active | [Native controls](#pre-freeze-observations) exercised process death, publication failures, registry pressure and a race for one receipt across two processes. | Repeat on the frozen source. Neither delivery nor power-loss safety follows from the model. |
 | C · Active | [Local review and replay](#immediate-evidence-crosswalk) covered the selected pending locators, including three macOS opt-ins. | Missing proof for 18 broader obligations, five bounded comparisons and three explicit host cases. Require an independently accepted prior-`main` floor and fresh evidence. |
-| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. [Private Windows profile and junction tests](#fourth-hosted-attempt) passed. | Checked publication and rollback, tag and review authority, Windows ConPTY, actual standard-account Scoop and release retention remain open. No further repository administration is authorized. |
+| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. [Windows ConPTY, redirection, private profiles and junction tests](#fifth-hosted-attempt) passed in their stated scopes. | Separate native report admission, checked publication and rollback, tag and review authority, actual standard-account Scoop and release retention remain open. No further repository administration is authorized. |
 | E · Partial; adoption blocked | [Two sources](#4-threatdb-recovery) passed separately and together. The isolated 1.89 OpenSSF review retained all npm/PyPI keys and consumed them offline. | The independent five-trial bundle, supported OpenSSF compilation, range coverage and attribution authority are missing. No accepted pins or notices changed. |
 | F · Active; migration blocked | Both locked graphs compiled on their respective toolchains. Selected native tests also ran under 1.83. [Reader differences](#reader-comparisons-before-freeze) are recorded separately. | Fresh 1.83 consumers, public types, historical dates, state migration and rollback still require separate decisions. |
 
@@ -105,7 +105,7 @@ These results bind only [a5c0babf8094](https://github.com/sheeki03/tirith/commit
 | [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50672456760) | **Failed: 14 jobs passed, 13 failed.** Verified the digests of all 22 retained uploads, including partial reports. Linux and macOS passed the portable and native profile controls. Android linked four ARM64 images, not a device run. Windows passed six redirected cases but the reference console reported redirected input. No interactive credit. |
 | [Native ARM containment](https://github.com/sheeki03/tirith/actions/runs/50672493646) | GNU and musl each passed 16 cases. Both reports matched the exact source archive and harness. These were candidate artifacts, not published packages. |
 | [Parser contracts](https://github.com/sheeki03/tirith/actions/runs/50672497580) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50672456776) | All 14 parser jobs passed. Both read-only CodeQL jobs passed without uploads. This is not a default-branch analysis receipt. |
-| Separate local evidence | 10,516 workspace tests passed; 83 ignored. The external checker reconstructed 242 caller tests in 94 groups, 316 decisions and four mutation outcomes. Local replay does not replace the failed hosted caller jobs or approve the 26 outstanding rows. |
+| Separate local evidence | 10,510 top-level workspace tests passed; 83 ignored. The external checker reconstructed 242 caller tests in 94 groups, 316 decisions and four mutation outcomes. Local replay does not replace the failed hosted caller jobs or approve the 26 outstanding rows. |
 | Downstream builds | The locked 1.83 workspace and both archive-seeded API callers passed. Fresh 1.83 library and CLI resolution selected dependencies requiring edition 2024 for both published and packaged inputs. The same 1.89 consumer checks passed on the supported source. Neither result authorizes changing the minimum compiler. |
 
 The hosted run exposed a different Cargo 1.100 test-image layout, new lint failures, shell capture and request-order failures, Windows runtime path and terminal problems, and a failing dependency-policy gate. Retain the original refusal criteria. Do not add policy exceptions, skip a host or treat a successful upload as a passing result.
@@ -131,7 +131,7 @@ These observations belong to [a524f5c9ded0](https://github.com/sheeki03/tirith/c
 | [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50715778170), [parser runs](https://github.com/sheeki03/tirith/actions/runs/50715782486), [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50715743887) | Both GNU and musl reports matched the pinned archive source and harness, with 16/16 cases each. All 14 parser targets completed with unchanged lockfiles. Both read-only CodeQL jobs passed; no analysis was uploaded. |
 | Dependencies | Cargo Deny rejected the locked graph. Locked Rust 1.83 builds passed, but fresh published and packaged library and CLI builds failed. Cargo 1.83 could not parse the edition-2024 manifest of `idna_adapter 1.2.2`. An unused workspace bound cannot change published dependencies. Both pairs built with Rust 1.89; no floor change or additional exception is authorized. |
 
-**Local evidence remains separate.** The supported workspace passed 10,520 tests; the isolated migration passed 10,672. Each ignored 83. The standalone verifier replayed 48 observations from 38 macOS invocations, with all 46 additional locators and five bounded counters matched separately. A local caller run failed zsh helper drift; its isolated pass is not a 242/242 run. The Linux daemon flag/miss cell failed once. A separate run replayed all six cells across CLI, daemon and registered routes. Neither result replaces the first failure. The hosted x86_64 Linux controller passed all 42 network-effect cases.
+**Local evidence remains separate.** The supported workspace passed 10,514 top-level tests; the isolated migration passed 10,666. Each ignored 83. The standalone verifier replayed 48 observations from 38 macOS invocations, with all 46 additional locators and five bounded counters matched separately. A local caller run failed zsh helper drift; its isolated pass is not a 242/242 run. The Linux daemon flag/miss cell failed once. A separate run replayed all six cells across CLI, daemon and registered routes. Neither result replaces the first failure. The hosted x86_64 Linux controller passed all 42 network-effect cases.
 
 **Correction scope.** On Ubuntu 24.04 with Fish 3.7.0, the original nested test never wrote `enter`. Fish 3 interpreted `bind enter` as a five-letter key sequence. Require literal `centered` and the original nested input intact, plus blocking and recovery on both Fish generations. Match zsh edits to command effects and subsequent prompts, not a quiet interval. Keep the Windows policy path comparison exact with native components. Exercise real NTFS junctions and trusted staged images. Require independent native and terminal cursor observations before and after hook activation, with an output boundary for each sample. Do not count synthetic geometry, a cross-build or a private layout as an installed Windows result.
 
@@ -164,6 +164,23 @@ The independent local checker replayed 48 observations from 38 macOS invocations
 | Local consumers | Both locked 1.83 workspace checks passed. Fresh 1.83 library checks stopped at `idna_adapter 1.2.2` (published) and `icu_provider 2.4.0` (packaged). Both CLI checks stopped at `clap_mangen 0.2.33`. These were edition-2024 manifest failures. The lock-seeded API tests passed; they do not resolve a fresh graph. Both pairs passed on 1.89. |
 
 **Correction boundaries.** The Darwin [test owner](../crates/tirith/tests/pty_support/owned.rs) must obtain a birth and a positive exclusion for every nonleader still listed, including protected processes. A disappeared PID supplies neither. The [real child test](../crates/tirith/tests/shell_session_identity.rs) covers disappearance after the header read and an empty later lookup. Local natural exit, live worker, fork and Bash preexec controls passed on the correction. Neither a local pass nor a plausible race proves what happened in an earlier hosted process. Require a new native run.
+
+### Fifth hosted attempt
+
+[ae2e4b5b06d4](https://github.com/sheeki03/tirith/commit/ae2e4b5b06d427581b8d688a403bff5c16d77c06), attempt 1 of each linked run. This revision predates the [cold redaction change](#cold-redaction-diagnostic) and the report-path correction.
+
+| Check | Result and limit |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50758386099) | **25 passed, two failed.** All 23 retained uploads matched their expected identities, sizes and hashes. Linux, macOS and Windows workspace jobs passed. Android linked four images, not a device test. |
+| [Windows editor](https://github.com/sheeki03/tirith/actions/runs/50758386099/job/156631417693) | PowerShell 7.6.11 / PSReadLine 2.4.5: 16 ConPTY cases, eight interactions and six redirected cases passed. Both editors independently measured columns `1, 3, 6`. The control produced no command effects; the hooked session produced exactly `typed`, then `pasted`. The separate macOS PTY passed 28 cases and eight interactions. |
+| [Windows native batch](https://github.com/sheeki03/tirith/actions/runs/50758386099/job/156631417151) | **Failed.** The independent binary passed the private profile and signed-prior-image junction controls. Both console controllers completed, but the redirected report path differed from the one requested. Do not use the standalone editor result to fill this gap or infer a real Scoop installation. |
+| Caller and network controls | Linux 243/243, macOS 242/242, Windows 168/168. All three bootstrap indexes remain `incomplete`. Linux exercised 316 decisions, four mutations and 42 network cases. |
+| [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50758570927) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50758387455) | The source archive and harness matched both ARM reports, 16/16 each for GNU and musl. Both read-only analysis jobs passed without uploading. No protected-branch analysis credit. |
+| [Cargo Deny](https://github.com/sheeki03/tirith/actions/runs/50758386099/job/156631417734) | **Failed** on advisories: 15 vulnerability diagnostics and one unmaintained diagnostic. Bans, licenses and sources passed. These are dependency diagnostics, not 16 confirmed Tirith defects. Do not add exemptions to pass. |
+
+The independent local checker verified 242 macOS callers in 94 groups, 316 decisions and four mutation results. A separate Rust replay accepted 48 observations in 38 invocations, including the Bash preexec case rejected on the fourth attempt. The 46 pending locators and five bounded counter sets matched. The isolated Linux replay passed six cells separately. Neither these observations nor the 10,517 top-level local workspace passes (83 ignored) grant release approval.
+
+**Report-path correction.** Keep the exact caller-selected Windows path in the [hook controller](../scripts/certify-powershell-hook.py) result. Resolving the fixture directory can change that spelling. Verify that the reported path identifies the file actually written. Reject a different file even with identical bytes. Keep the Rust consumer's exact path, input and report checks. Require a fresh native observation.
 
 ### Earlier control results
 
@@ -202,6 +219,34 @@ Apply these rules to the exact subject. The [earlier controls](#earlier-control-
 | Build and release | Reject mixed attempts, missing native observations, stale or aliased uploads and a report without its underlying cohorts. Compare the signed **v0.5.0** archive to the candidate; keep development comparisons diagnostic. No upload or publication follows from a local success. |
 | Updates and audit | Bind downloads to their observed bytes and times. Prove a rejected update never reaches the downloader and a valid control does. Rehearse partial publication, held writers and mixed-version rotation with the signed current release. |
 | Proposed minor line only | Replay ambiguous stored dates, leases at expiry, archive readers, bounded reporting, trust UI and service clocks on the isolated 1.89 graph. Keep the 1.83 build usable; no public type or compiler-floor switch is authorized. |
+
+### Cold redaction diagnostic
+
+**2026-12-21 UTC · #285 · local only.** A command blocked for piping output to an interpreter still needs redacted evidence. The [value scanner](../crates/tirith-core/src/sensitive_assets.rs) checks for a possible label before compiling the named matchers. It still scans unlabelled wallet data, reports incomplete analysis and checks bare URLs separately. No policy, audit, receipt, database or process boundary changed.
+
+The first trial searched for one literal at a time. Reject it: before the first label, repeated short misses rose from 0.35 to 3.20 µs. The one-pass trial measured 0.17 µs against 0.35 µs. Both trials used an independent driver. The second matched all 2,267 reference rows: 202 first-use labels, 2,020 additional cases and 45 other controls, including Unicode, malformed inputs and exhaustion. The targeted Rust 1.83 run passed 936 tests.
+
+Five fresh processes per measurement and build, alternating order, Rust 1.97.0 release profile on macOS ARM64. These medians cover individual calls, **not** process startup. The first labelled value still compiles the full matchers and cost 0.34 ms more.
+
+| First-use operation (ms) | Parent | One pass |
+|---|---:|---:|
+| Pipe rule including evidence | 15.21 | 2.19 |
+| Shell redaction, no label | 13.13 | 1.01 |
+| Bare RPC URL | 13.69 | 1.88 |
+| Named password value | 13.47 | 13.81 |
+
+**Separate managed zsh diagnostic.** The external driver `49fb7b88abfb` used signed v0.5.0 `e86179e44459`, parent `d8a4042ff0f0` and one-pass `207c337d6a85` with their own hooks and the same verified database `1797827330391`. All 17 sessions passed their applicable controls, including three no-hook references. Protected cases required ordinary audit, receipt, refusal, recovery and ordered effects. The repeat used the identical one-pass executable.
+
+| zsh (ms) | Signed v0.5.0 | Parent | One pass | Repeat |
+|---|---:|---:|---:|---:|
+| Warm p50 | 356.59 | 183.55 | 181.78 | 180.67 |
+| Warm p95 | 428.30 | 203.31 | 202.81 | 188.71 |
+| First command p95 | 448.87 | 239.17 | 228.89 | 186.17 |
+| Refusal p50 | 221.01 | 112.12 | 98.75 | 95.36 |
+| Refusal p95 | 234.17 | 121.14 | 139.86 | 104.36 |
+| Startup overhead p95 | 168.25 | 234.54 | 159.18 | 113.95 |
+
+Warm rows are medians of three session percentiles with five submissions each. The other rows have only three samples per build; p95 is the maximum. The single three-command custom-policy session per local build measured 178.35 vs 203.66 ms p95. Warm p95 differed by 14.10 ms between identical builds, more than the 0.50 ms improvement over the parent. Retain the cold computation result only. Neither this sample nor the [earlier diagnostic](#apple-silicon-diagnostic) establishes a release speedup.
 
 ### Apple Silicon diagnostic
 
@@ -265,6 +310,8 @@ Startup overhead p50 was **slightly worse than the prior build**. The single cus
 - The published profile manager left a separator LF on undo. Retain it. A same-slot setup refused automatic replacement, explicit repair installed one block and rollback to changed bytes was refused.
 
 #### Decision, caller and retention controls
+
+- **Workspace count correction:** use the final result of each Cargo test or doctest target, checked against its declared test count. Earlier totals included six one-test subprocess reports in the first four local comparisons. Exclude those reports, not their parent tests. This correction changes no exit status, ignored count, decision matrix or selected caller count.
 
 - Earlier inventories rejected concatenated Cargo streams, missing socket and migration witnesses, and two extra tests in the decision harness. A missing helper left 241/242 macOS names admitted. Supplying the real helper restored the selection; the absence control must still fail. None of those inventories approves v4.
 - The first macOS replay mismatches were broken stderr, two expiry-journal cases and an extra Bash preexec event. Keep those four distinct from the corrected 47 observations. Earlier native-output counts needed separate stdout and stderr capture.
@@ -656,6 +703,8 @@ In disposable directories, also perform fresh resolution without the workspace l
 
 **Current hold.** A successful locked build does not resolve the earlier edition-2024 failures of both fresh 1.83 library consumers. CI-08 requires default and all-target/all-feature workspace checks, [fresh library and CLI consumers](release-checklist.md#package-and-cli-evidence) for **each** published and packaged pair, and lock integrity on **both** 1.83 and 1.89. Check all three CLI binaries against the intended compiled core. Requalify the exact graph, including both advisory policies. Hold on a failure or expired exception. For the isolated date migration, retain the previous reader's leap-second and late-year-9999 cases; require a reviewed recovery path rather than silently coercing or discarding stored values. Policy migration and reader rollback remain separate decisions.
 
+**Why a single pin is insufficient.** In the [fourth attempt](#fourth-hosted-attempt), Cargo 1.83 and 1.89 selected byte-identical fresh CLI lockfiles within each published and packaged pair. The successful 1.89 compiler streams identified the same **25 packages with edition-2024 targets** in both builds, including the CLI generator, URL processing, HTTP, document and time dependencies. This counts compiled packages, not advisories. An unused workspace bound does not constrain downstream consumers. Changing the unpublished pair also cannot repair the already published pair.
+
 ### Reader comparisons before freeze
 
 **2026-12-20 UTC · INV-20.** The [policy reader probe](../tools/qualification/policy_reader_probe.rs)
@@ -683,6 +732,8 @@ reports. Each recovery required the **originating reader** (published or
 supported) to reopen its own unchanged records. The exchange
 used isolated copies, not live homes or shell receipts. It does not qualify
 a [live downgrade](compatibility.md#persisted-state-and-rollback).
+
+**2026-12-21 UTC · external Rust 1.89 grant-reader trial.** An isolated proposal retained second `60` and the final civil day of 9999. The three-graph macOS ARM64 exchange passed with 15 disposable records per writer, all six directed reads and two original-reader recoveries. The independent verifier rejected older transcripts without a writer index digest and consistent substitution of a different index. This trial neither changes the supported graph nor establishes production migration, rollback or compatibility for other timestamps. Keep the earlier refusals above with their original reader.
 
 The Rust 1.83 and 1.89 archive comparisons included the [static Rust baseline
 consumer](../tools/qualification/consumer_supported.rs). Keep the [proposed
@@ -773,7 +824,7 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | ID | Needs | State · owner | Current scope and required outcome | Test or evidence locator | Rollback or hold |
 |---|---|---|---|---|---|
 | 01 | — | active · D | CI-01/02. Local fixtures do not establish hosted retention. Vary producer, report validity/absence and upload independently. Preserve first failure and run independent jobs. | [Workflow hygiene](../.github/scripts/test-workflow-hygiene.py), [retention](../.github/scripts/test-qualification-index.py) | Reject incomplete runs; revert retention changes as a unit. |
-| 02 | 01 | active · D | CI-03/04. The [fourth attempt](#fourth-hosted-attempt) passed macOS and Windows redirected controls. Require identical, independently measured Windows cell widths and exact control and hook redraws. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
+| 02 | 01 | active · D | CI-03/04. The [fifth attempt](#fifth-hosted-attempt) passed the Windows and macOS editor controls. Repeat the independent native report check without relaxing its path or identity requirements. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
 | 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
 | 04 | — | blocked · E | DB-01/02. All registry keys retained on isolated 1.89. Three Go intervals remain unrepresentable in production. Require the missing independent trial proofs and a reader plan. | [Compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) `go_` fixtures, [DB-02 status](#4-threatdb-recovery) | Keep reviewed OpenSSF pin; allow independent source trials. |
 | 05 | — | active · E | DB-03, SEC-04. Two separate sources and exact recombination passed locally. Refetch and recompile before adoption. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
@@ -829,7 +880,7 @@ For performance or contract work touching the engine, include `cargo test --lock
 
 ## 11. Independent security review handoff
 
-**Handoff held · 2026-12-21 UTC.** The [fourth hosted attempt](#fourth-hosted-attempt) identifies an immutable branch revision, not an approved release. Its private historical index has no independently accepted exact-head crosswalk. Neither technical review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
+**Handoff held · 2026-12-21 UTC.** The [fifth hosted attempt](#fifth-hosted-attempt) identifies an immutable branch revision, not an approved release. Its private historical index has no independently accepted exact-head crosswalk. Neither technical review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
 
 ### Public review index
 
