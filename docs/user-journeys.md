@@ -272,8 +272,11 @@ tirith update --dry-run
 Use the owning package manager's update command for package-managed
 installations. A self-replaceable personal installation can use `tirith update`;
 a saved rollback uses `tirith update --rollback`. Review the candidate identity
-and compatibility first. For Bash, Zsh and Fish, open a new terminal after
-replacement and check the loaded hook with `tirith status`.
+and compatibility first. For Bash, Zsh and Fish, open a **new terminal** after
+replacement and check the loaded hook with `tirith status`. Re-sourcing does
+not update a running hook. If you set `TIRITH_SHELL_DIR`, check that it selects
+the matching scripts or unset it before starting the new shell. A protocol
+number alone does not guarantee the same recovery behavior.
 
 ### Before changing a PowerShell profile
 

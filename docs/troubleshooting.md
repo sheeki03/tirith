@@ -16,7 +16,30 @@ If hooks are not found:
 1. Ensure `tirith` is in your PATH when the hook is sourced. Bash, zsh, and
    fish resolve and pin that executable for the lifetime of the shell session.
 2. Run `eval "$(tirith init)"` and check for error messages (if you use multiple shells, prefer `tirith init --shell bash|zsh|fish`)
-3. Set `TIRITH_SHELL_DIR` to point to your shell hooks directory explicitly
+3. For Bash, zsh and fish, `tirith init` uses the requested packaged script
+   only when it matches the running CLI. Otherwise it uses a verified private
+   copy without changing the package. If that copy cannot be written, fix the
+   data directory or reinstall the matching package before trying again.
+4. `TIRITH_SHELL_DIR` explicitly selects an external bundle. If `init` warns
+   that it differs, unset the override or install the matching scripts. Open
+   a new terminal; do not rely on re-sourcing an already loaded hook.
+
+`doctor --compat --json` reports the on-disk `hook_source`. `packaged` and
+`materialized` distinguish the installed directory from a verified private
+copy. `stale` means the private copy failed verification; `unavailable`
+means no matching directory was selected. `explicit` and `explicit_mismatch`
+identify an override, even under the data directory. For Bash, Fish and
+zsh, `explicit_unavailable` means the override lacks a readable regular
+script for that shell. `init` fails without printing activation code. Unset
+the override or install the missing script.
+
+If `shell` or `shell/lib` in the data directory shares either directory
+with a package, `init` uses `bundled/shell` instead. This also protects a
+packaged `tirith.sh` whose `lib` directory is missing. If neither location
+is separate, or the data root itself is a package directory, `init` stops.
+Reinstall matching scripts or choose a separate user data directory.
+These reports describe files on disk, not the running terminal.
+Diagnosis never repairs files.
 
 ## Filing a bug report: `tirith doctor --bundle`
 
@@ -491,7 +514,11 @@ the reason and any independent findings. Policy can make this warning block.
   providers' caches. Safe Browsing needs a separately configured key.
 - `tirith check --offline` or `TIRITH_OFFLINE=1` uses existing runtime
   caches, not DNS or HTTP, for these checks. A missing or expired package
-  answer remains incomplete. When Safe Browsing is configured, eligible
+  answer remains incomplete. If the warning also says `local cache deadline
+  had elapsed`, the lookup was out of time when Tirith ruled out a network
+  request. It does not establish whether a usable entry existed. Check fewer
+  packages at once and keep any independent findings.
+  When Safe Browsing is configured, eligible
   URLs still produce `analysis_incomplete` offline, even on a cache hit.
   Loopback and private addresses are excluded locally and do not, by
   themselves, trigger that gap. Other URL rules and lookup caps still apply.

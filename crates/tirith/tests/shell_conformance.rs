@@ -2481,6 +2481,10 @@ mod live_sessions {
 
     impl Fixture {
         fn new(mode: &'static str) -> Option<Self> {
+            Self::with_activation(mode, SOURCE)
+        }
+
+        fn with_activation(mode: &'static str, activation: &str) -> Option<Self> {
             let preexec = matches!(mode, "bash_preexec_enforced" | "bash_preexec_warn_only");
             let family = if preexec { "bash" } else { mode };
             let (program, args, hook, evidence_prefix): (_, &[&str], _, _) = match family {
@@ -2584,7 +2588,7 @@ PS1="${1}:fixture>""#,
                     r#"{prompt}
 test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 10
 builtin printf '%s\n' "$TIRITH_SESSION_ID" > "{report}"
-{SOURCE}
+{activation}
 test "$_TIRITH_RECEIPT_PROTOCOL" = 3 || exit 11
 test "$FIXTURE_CHANNEL" = bash-preexec || test "$TIRITH_STATUS" = blocks || exit 15
 test "$FIXTURE_CHANNEL" != bash-enter || test "$TIRITH_BASH_EFFECTIVE_MODE" = enter || exit 16
@@ -2815,6 +2819,48 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
             &format!("_tirith_verification_probe {id} status"),
             &format!("shell verification check failed; command blocked: {reason}"),
         );
+    }
+
+    #[test]
+    fn managed_bash_verification_tracks_the_private_hook_after_an_upgrade() {
+        let install = r#"startup=$("$FIXTURE_BIN" --quiet init --shell bash) || exit 19
+eval "$startup" || exit 20
+test "$_TIRITH_BIN" = "$FIXTURE_BIN" || exit 21"#;
+        let Some(mut f) = Fixture::with_activation("bash", install) else {
+            return;
+        };
+        let prefix = f.env.home.canonicalize().unwrap().join("install");
+        let image = prefix.join("bin/tirith");
+        let package = prefix.join("share/tirith/shell/lib/bash-hook.bash");
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        fs::copy(pty_support::tirith_bin(), &image).unwrap();
+        let old = b"return 61\n";
+        fs::write(&package, old).unwrap();
+        f.env
+            .unset("TIRITH_SHELL_DIR")
+            .set("FIXTURE_BIN", image.to_str().unwrap());
+
+        let (mut shell, owner) = f.spawn("upgraded", INHERITED);
+        let private = f.env.data_home.join("tirith/shell/lib/bash-hook.bash");
+        assert!(fs::read(&private).unwrap() == fs::read(embedded_hook("bash-hook.bash")).unwrap());
+        let (id, proof) = owner.verify(&mut shell);
+        let ledger = owner.history(3);
+
+        // Replacing the selected copy must invalidate the observation even
+        // while the registered process and its in-memory hook are unchanged.
+        fs::write(&private, old).unwrap();
+        rejected_status(&mut shell, &id, "caller-shell verification context changed");
+        assert!(record(&owner.proof) == proof && owner.history(3) == ledger);
+        assert_eq!(fs::read(&private).unwrap(), old);
+        assert_eq!(fs::read(&package).unwrap(), old);
+        shell.send_line(EFFECT);
+        f.effects(&[&owner]);
+        let delivered = owner.last(4, EFFECT);
+        owner.acknowledged(&delivered["unresolved"][3]);
+        shell.close();
+        owner.logged_out(&delivered);
+        f.effects(&[&owner]);
     }
 
     fn nested_and_drift(family: &'static str) {

@@ -740,7 +740,7 @@ impl PreparedShell {
     }
 
     fn prepare_nushell_source(&mut self) -> Result<String, String> {
-        if let Some(directory) = crate::cli::init::find_hook_dir_readonly() {
+        if let (_, Some(directory)) = crate::cli::init::find_hook_dir_readonly("nushell") {
             let directory = directory
                 .canonicalize()
                 .map_err(|_| "Nushell hook directory is unavailable")?;
