@@ -1009,40 +1009,34 @@ fn append_to_audit_log_unobserved(
 /// re-canonicalization on read reproduces the bytes hashed on write regardless
 /// of the stored line's key order.
 fn canonical_json_string(v: &serde_json::Value) -> String {
-    let mut out = String::new();
-    canon_write(v, &mut out);
-    out
+    serde_json::to_string(&Canonical(v)).expect("JSON values have string keys and finite numbers")
 }
 
-fn canon_write(v: &serde_json::Value, out: &mut String) {
-    match v {
-        serde_json::Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut first = true;
-            for k in keys {
-                if !first {
-                    out.push(',');
+struct Canonical<'a>(&'a serde_json::Value);
+
+impl Serialize for Canonical<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::Object(map) => {
+                // The default map is sorted, but dependency feature unification
+                // can enable preserve_order, including for nested objects.
+                if map.keys().is_sorted() {
+                    serializer.collect_map(map.iter().map(|(key, value)| (key, Canonical(value))))
+                } else {
+                    let mut entries: Vec<_> = map.iter().collect();
+                    entries.sort_unstable_by_key(|(key, _)| *key);
+                    serializer.collect_map(
+                        entries
+                            .into_iter()
+                            .map(|(key, value)| (key, Canonical(value))),
+                    )
                 }
-                first = false;
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                canon_write(&map[k], out);
             }
-            out.push('}');
-        }
-        serde_json::Value::Array(arr) => {
-            out.push('[');
-            for (i, e) in arr.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canon_write(e, out);
+            serde_json::Value::Array(values) => {
+                serializer.collect_seq(values.iter().map(Canonical))
             }
-            out.push(']');
+            scalar => scalar.serialize(serializer),
         }
-        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
     }
 }
 
@@ -3132,6 +3126,14 @@ mod tests {
         assert_eq!(
             canonical_json_string(&v),
             r#"{"a":{"y":[3,2,1],"z":2},"b":1}"#
+        );
+        let nested = serde_json::json!({
+            "z": [null, -0.0, u64::MAX, true],
+            "a": [{"é": "\n\t\"\\", "\0": 1, "e\u{301}": []}, {}]
+        });
+        assert_eq!(
+            canonical_json_for_hash(&nested),
+            r#"{"a":[{"\u0000":1,"é":[],"é":"\n\t\"\\"},{}],"z":[null,-0.0,18446744073709551615,true]}"#
         );
         // line_hash is independent of key order and of the `sig` field.
         let h1 = line_hash(r#"{"a":1,"b":2}"#).unwrap();
