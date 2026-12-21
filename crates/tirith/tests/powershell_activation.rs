@@ -68,16 +68,54 @@ fn evaluate_twice(state: &GlobalStateGuard, shell: &Path, profile: &Path, refuse
     }
 }
 
+#[track_caller]
+fn init_success(output: Output) -> Output {
+    #[cfg(windows)]
+    if !output.status.success() {
+        // The native error contains paths. Report only a fixed failure class.
+        let error = std::str::from_utf8(&output.stderr)
+            .unwrap_or_default()
+            .lines()
+            .next_back()
+            .unwrap_or_default();
+        let class = if error.ends_with("executable or parent path grants broad write access") {
+            "image ACL"
+        } else if error.ends_with("executable has an untrusted owner or ancestor owner") {
+            "image owner"
+        } else if error.starts_with("tirith: cannot bind PowerShell to the running executable:") {
+            "image selection"
+        } else if error.starts_with("tirith: cannot validate executable ") {
+            "image revalidation"
+        } else if error.starts_with("tirith: PowerShell ")
+            || error.starts_with("tirith: cannot verify the native PowerShell path")
+        {
+            "PowerShell path representation"
+        } else {
+            "unclassified"
+        };
+        panic!("PowerShell init failed ({class}): {}", output.status);
+    }
+    success(output)
+}
+
 #[cfg(windows)]
 #[test]
 fn powershell_init_is_safe_to_source_twice_in_a_script_host() {
     let state = fixture();
-    let init = state
-        .apply_to_command(&mut Command::new(env!("CARGO_BIN_EXE_tirith")))
-        .args(["init", "--shell", "powershell"])
-        .output()
-        .unwrap();
-    source_stream(&state, &windows_powershell(), &success(init).stdout);
+    // Cargo's hosted checkout/target can have an untrusted owner or a broadly
+    // writable ancestor. Exercise current-image validation from a private
+    // installation, retaining the matching external hook supplied by fixture().
+    let source = Path::new(env!("CARGO_BIN_EXE_tirith"));
+    let image = stage(&state.roots().home, env!("CARGO_PKG_VERSION"), source);
+    let pin = sha256(source);
+    with_pinned_image(&image, &pin, || {
+        let init = state
+            .apply_to_command(&mut Command::new(&image))
+            .args(["init", "--shell", "powershell"])
+            .output()
+            .unwrap_or_else(|_| panic!("could not launch staged PowerShell init"));
+        source_stream(&state, &windows_powershell(), &init_success(init).stdout);
+    });
 }
 
 #[cfg(windows)]
@@ -162,8 +200,61 @@ fn stage(app: &Path, version: &str, source: &Path) -> PathBuf {
     let dir = app.join(version);
     fs::create_dir_all(&dir).unwrap();
     let image = dir.join("tirith.exe");
+    #[cfg(windows)]
+    {
+        // Create a fresh file with the fixture directory's inherited security,
+        // not a link or a copy of the build tree's security metadata.
+        use std::io::Read as _;
+        let mut input = fs::File::open(source)
+            .unwrap_or_else(|_| panic!("could not open init image"))
+            .take(metadata.len() + 1);
+        let mut output = fs::File::create_new(&image)
+            .unwrap_or_else(|_| panic!("could not create staged init image"));
+        assert!(
+            std::io::copy(&mut input, &mut output).ok() == Some(metadata.len()),
+            "incomplete or changed init image"
+        );
+    }
+    #[cfg(not(windows))]
     fs::copy(source, &image).unwrap();
     image
+}
+
+#[cfg(windows)]
+fn with_pinned_image(image: &Path, pin: &str, run: impl FnOnce()) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use tirith_core::util::{
+        file_identity, open_read_no_follow_capped, sha256_from_handle, HashOutcome,
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    // Hold the verified bytes against writes and deletion through activation.
+    // A parent (including Scoop's junction) can still change independently.
+    const CAP: u64 = 512 * 1024 * 1024;
+    let held = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(image)
+        .unwrap_or_else(|_| panic!("could not hold staged init image"));
+    let identity =
+        file_identity(&held).unwrap_or_else(|_| panic!("could not identify staged init image"));
+    let checked_file = || {
+        let named = open_read_no_follow_capped(image, CAP)
+            .unwrap_or_else(|_| panic!("invalid staged init image"));
+        assert!(
+            file_identity(&named).ok() == Some(identity),
+            "staged init image identity changed"
+        );
+        named
+    };
+    let digest = sha256_from_handle(checked_file(), CAP);
+    assert!(
+        matches!(digest, Ok(HashOutcome::Digest(hash)) if hash == pin),
+        "staged init image digest differs"
+    );
+    run();
+    drop(checked_file());
 }
 
 fn sha256(image: &Path) -> String {
@@ -179,17 +270,7 @@ fn select(state: &GlobalStateGuard, app: &Path, version: &str, pin: &str) -> Pat
     #[cfg(unix)]
     std::os::unix::fs::symlink(app.join(version), &current).unwrap();
     #[cfg(windows)]
-    {
-        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
-        success(
-            state
-                .apply_to_command(&mut Command::new(cmd))
-                .current_dir(app)
-                .args(["/d", "/c", "mklink", "/J", "current", version])
-                .output()
-                .unwrap(),
-        );
-    }
+    tirith_test_support::create_junction(&current, &app.join(version)).unwrap();
     let image = current.join("tirith.exe");
     let selected = app.join(version).join("tirith.exe").canonicalize().unwrap();
     assert!(image.canonicalize().unwrap() == selected);
@@ -219,7 +300,7 @@ fn unlink_current(app: &Path) {
 }
 
 fn package_init(state: &GlobalStateGuard, image: &Path, edition: &str) -> Vec<u8> {
-    let output = success(
+    let output = init_success(
         state
             .apply_to_command(&mut Command::new(image))
             .args(["--quiet", "init", "--shell", edition])
@@ -237,7 +318,7 @@ fn source_package(state: &GlobalStateGuard, shell: &Path, image: &Path, edition:
 // The complete opt-in stream must also leave a script host inactive. Render
 // twice through the same private profile, without a prior native command.
 fn source_inactive_prompt(state: &GlobalStateGuard, shell: &Path, image: &Path) {
-    let output = success(
+    let output = init_success(
         state
             .apply_to_command(&mut Command::new(image))
             .args(["--quiet", "init", "--shell", "pwsh", "--prompt-status"])
@@ -268,8 +349,11 @@ fn scoop_current_sources_the_binary_only_install_in_windows_powershell() {
     let version = env!("CARGO_PKG_VERSION");
     let source = Path::new(env!("CARGO_BIN_EXE_tirith"));
     stage(&app, version, source);
-    let image = select(&state, &app, version, &sha256(source));
-    source_package(&state, &windows_powershell(), &image, "powershell");
+    let pin = sha256(source);
+    let image = select(&state, &app, version, &pin);
+    with_pinned_image(&image, &pin, || {
+        source_package(&state, &windows_powershell(), &image, "powershell");
+    });
     unlink_current(&app);
     assert!(!image.exists());
     fs::remove_dir_all(app.join(version)).unwrap();
@@ -423,11 +507,14 @@ fn scoop_upgrade_and_downgrade_select_the_exact_installed_release() {
     };
     stage(&app, new, candidate);
     let image = select(&state, &app, new, &candidate_pin);
-    source_inactive_prompt(&state, &shell, &image);
     #[cfg(windows)]
-    source_package(&state, &shell, &image, "pwsh");
+    with_pinned_image(&image, &candidate_pin, || {
+        source_inactive_prompt(&state, &shell, &image);
+        source_package(&state, &shell, &image, "pwsh");
+    });
     #[cfg(unix)]
     let (retained, approved) = {
+        source_inactive_prompt(&state, &shell, &image);
         // The unsealed release invocation cannot authenticate a replacement.
         // Inspect it without ever evaluating it against the new bytes.
         assert_eq!(fs::read_to_string(&profile).unwrap(), released);

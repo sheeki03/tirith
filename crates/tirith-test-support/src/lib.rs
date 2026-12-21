@@ -417,6 +417,73 @@ impl Drop for GlobalStateGuard {
     }
 }
 
+/// Create a real NTFS directory junction between private fixture paths.
+/// `mklink /J` rejects some runner paths. A mount point, unlike a Windows
+/// symlink, needs no privilege. Remove the junction with `remove_dir`.
+#[cfg(windows)]
+pub fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    // The NT substitute name must be absolute and use native separators,
+    // even when a test built its path with a slash-separated suffix.
+    let target = target.canonicalize()?;
+    let plain = target
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .filter(|s| Path::new(s).is_absolute())
+        .ok_or_else(|| io::Error::other("expected a local drive path for the junction"))?;
+
+    // REPARSE_DATA_BUFFER, then the mount point's four byte offsets/lengths
+    // and its two NUL-terminated UTF-16 names. Windows is little-endian.
+    let mut buffer = vec![0u16; 8];
+    buffer.extend(r"\??\".encode_utf16());
+    buffer.extend(plain.encode_utf16());
+    let substitute = (buffer.len() - 8) * 2;
+    buffer.push(0);
+    buffer.extend(plain.encode_utf16());
+    buffer.push(0);
+    let size = buffer.len() * 2;
+    if size > 16 * 1024 {
+        return Err(io::Error::other(
+            "junction exceeds the reparse buffer limit",
+        ));
+    }
+    buffer[0..2].copy_from_slice(&[3, 0xA000]); // IO_REPARSE_TAG_MOUNT_POINT
+    buffer[2] = (size - 8) as u16;
+    buffer[5] = substitute as u16;
+    buffer[6] = (substitute + 2) as u16;
+    buffer[7] = (size - 16 - substitute - 4) as u16;
+
+    std::fs::create_dir(link)?;
+    let dir = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(link)?;
+    let mut returned = 0;
+    // SAFETY: the directory and input buffer outlive this synchronous call.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(dir.as_raw_handle()),
+            FSCTL_SET_REPARSE_POINT,
+            Some(buffer.as_ptr().cast()),
+            size as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|e| io::Error::other(format!("set junction: {e}")))
+}
+
 /// Paths [`remove_at_exit`] deletes when the test process exits, with the pid
 /// that registered them.
 #[cfg(unix)]

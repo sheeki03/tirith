@@ -253,9 +253,20 @@ impl Fixture {
                 "root must be one search-path component"
             );
         }
+        // The runner's evidence volume need not be a trusted installation
+        // root. Nested activation fixtures stage real binaries under TMP, so
+        // keep their working files on the account's native temporary volume.
+        #[cfg(windows)]
+        let work_parent = {
+            let path = env::temp_dir();
+            windows_host::plain_directory(&path);
+            path
+        };
+        #[cfg(not(windows))]
+        let work_parent = &root;
         let work = tempfile::Builder::new()
             .prefix("probe-")
-            .tempdir_in(&root)
+            .tempdir_in(work_parent)
             .unwrap();
         for dir in [
             "work/.git",

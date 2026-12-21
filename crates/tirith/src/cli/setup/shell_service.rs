@@ -1307,19 +1307,7 @@ mod tests {
             #[cfg(unix)]
             std::os::unix::fs::symlink(app.join(version), &current).unwrap();
             #[cfg(windows)]
-            {
-                // A directory junction, not a privileged Windows symlink.
-                // Only fixed relative names reach cmd; the fixture is its cwd.
-                let cmd =
-                    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
-                let result = state
-                    .apply_to_command(&mut std::process::Command::new(cmd))
-                    .current_dir(&app)
-                    .args(["/d", "/c", "mklink", "/J", "current", version])
-                    .output()
-                    .unwrap();
-                assert!(result.status.success(), "{result:?}");
-            }
+            tirith_test_support::create_junction(&current, &app.join(version)).unwrap();
             if let Some(held) = previous {
                 assert!(held.revalidate().is_err(), "stale selection on {version}");
             }
