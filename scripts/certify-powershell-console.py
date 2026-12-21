@@ -13,6 +13,7 @@ import re
 import subprocess
 import threading
 import time
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('native', ROOT / '.github/scripts/qualification-evidence.py')
@@ -284,20 +285,38 @@ def certify(args, report):
         finally:
             data['final_effects'] = hook.effects(path)
 
-    reference = {'results': [], 'cleanup': {}}
-    try:
-        path, env, _ = hook.editor_fixture(root, 'editor-reference', pwsh)
-        run(path, env, reference)
-        validate_cleanup(reference)
-        path, env, executable = hook.editor_fixture(root, 'interactive', pwsh, binary, source)
-        hook.require(digest(executable) == report['binary_sha256'], 'staged binary differs from candidate')
-        run(path, env, report, reference)
-        validate_evidence(report)
-    except Exception:
-        report['editor_reference'] = reference
-        raise
+    reference = report['editor_reference'] = {'results': [], 'cleanup': {}}
+    path, env, _ = hook.editor_fixture(root, 'editor-reference', pwsh)
+    run(path, env, reference)
+    validate_cleanup(reference)
+    path, env, executable = hook.editor_fixture(root, 'interactive', pwsh, binary, source)
+    hook.require(digest(executable) == report['binary_sha256'], 'staged binary differs from candidate')
+    run(path, env, report, reference)
+    finish_evidence(report, inputs, executable)
+
+
+def finish_evidence(report, inputs, executable):
+    validate_evidence(report)
     hook.require(all(digest(path) == report[key] for key, path in inputs.items())
                  and digest(executable) == report['binary_sha256'], 'native inputs changed')
+    # A late input mismatch still needs the reference progress in the failure
+    # record. Success already carries the paired samples in each edit.
+    del report['editor_reference']
+
+
+def failure_context(error, report):
+    # The native batch discards fixture files. Give it source coordinates
+    # and progress counters, never an exception message, path or screen.
+    source, line = 'unknown', 0
+    for frame, number in traceback.walk_tb(error.__traceback__):
+        code = frame.f_code
+        if code.co_filename == __file__:
+            source, line = 'console', number
+        elif code.co_filename == hook.__file__ and code.co_name != 'require':
+            source, line = 'hook', number
+    reference = report.get('editor_reference', {})
+    return {'source': source, 'line': line, 'reference': len(reference.get('results', [])),
+            'interactions': len(report.get('interactions', []))}
 
 
 def main():
@@ -311,17 +330,18 @@ def main():
     report = {'schema_version': 1, 'platform': platform.platform(), 'scope': 'windows-conpty-psreadline',
               'workflow_event_revision': os.environ.get('GITHUB_SHA'), 'clipboard': 'private-text-fixture',
               'results': [], 'cleanup': {}, 'passed': False, 'status': 'failed'}
+    summary = {'report': str(args.output / 'report.json')}
     try:
         certify(args, report)
         report.update(passed=True, status='passed')
-    except hook.Unsupported as error:
-        report.update(status='unsupported', failure=str(error))
     except Exception as error:
+        if isinstance(error, hook.Unsupported):
+            report['status'] = 'unsupported'
         report['failure'] = str(error)[:2048]
+        summary['diagnostic'] = failure_context(error, report)
     finally:
         hook.write_json(args.output / 'report.json', report)
-    print(json.dumps({'status': report['status'], 'cases': len(report['results']),
-                      'report': str(args.output / 'report.json')}))
+    print(json.dumps(dict(summary, status=report['status'], cases=len(report['results']))))
     return 0 if report['passed'] else 1
 
 

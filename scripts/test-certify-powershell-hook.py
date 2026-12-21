@@ -18,6 +18,19 @@ spec.loader.exec_module(harness)
 
 
 class TerminalObservation(unittest.TestCase):
+    def test_first_prompt_needs_an_empty_effect_free_editor_in_both_hosts(self):
+        for active in (False, True):
+            initial = dict(line='', cursor=0, selection_start=-1, selection_length=0, generation=1,
+                           clipboard_reads=0, paste_request=None, status='blocks' if active else None)
+            harness.check_initial_editor(initial, active, [])
+            for changed in (dict(line='leftover'), dict(cursor=1), dict(selection_start=0),
+                            dict(selection_length=1), dict(generation=2), dict(generation=True),
+                            dict(clipboard_reads=1), dict(paste_request={}), dict(status='degraded')):
+                with self.subTest(active=active, changed=changed), self.assertRaises(ValueError):
+                    harness.check_initial_editor(initial | changed, active, [])
+            with self.assertRaises(ValueError):
+                harness.check_initial_editor(initial, active, ['typed'])
+
     def test_split_cursor_queries_track_wide_combining_and_wrapped_input(self):
         screen = harness.Screen(10, 4)
         trace = bytearray()

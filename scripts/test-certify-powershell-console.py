@@ -2,6 +2,7 @@
 """Pure launch and admission controls for Windows console evidence, not a native run."""
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location('console', Path(__file__).with_name('certify-powershell-console.py'))
@@ -111,6 +112,39 @@ def observations(*, conpty=False):
 
 
 class LaunchControls(unittest.TestCase):
+    def test_failed_reference_reports_only_source_coordinates_and_progress(self):
+        report = {'editor_reference': {'results': [{'case': 'allowed-once', 'line': 'private text'}]}}
+        try:
+            editor.check_buffer('private label', {'line': 'private text'}, '', 0, -1, 0)
+        except ValueError as error:
+            context = console.failure_context(error, report)
+        else:
+            self.fail('unexpected buffer accepted')
+        self.assertGreater(context.pop('line'), 0)
+        self.assertEqual(context, {'source': 'hook', 'reference': 1, 'interactions': 0})
+
+    def test_input_drift_after_both_editors_retains_reference_progress(self):
+        report = observations(conpty=True)
+        report['editor_reference'] = {'results': [row['reference'] for row in report['results']
+                                                  if 'reference' in row]}
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / 'candidate'
+            staged = Path(directory) / 'staged'
+            image.write_bytes(b'initial')
+            staged.write_bytes(image.read_bytes())
+            report['binary_sha256'] = console.digest(image)
+            inputs = {'binary_sha256': image}
+            for changed in (image, staged):
+                with self.subTest(changed=changed.name):
+                    changed.write_bytes(b'different')
+                    with self.assertRaisesRegex(ValueError, 'native inputs changed') as failed:
+                        console.finish_evidence(report, inputs, staged)
+                    progress = console.failure_context(failed.exception, report)
+                    self.assertEqual((progress['reference'], progress['interactions']), (15, 8))
+                    changed.write_bytes(b'initial')
+            console.finish_evidence(report, inputs, staged)
+            self.assertNotIn('editor_reference', report)
+
     def test_redirected_parent_streams_are_restored_even_on_launch_failure(self):
         for original in ({-10: 8, -11: 12, -12: 12}, {-10: None, -11: 16, -12: 20}):
             with self.subTest(original=original):

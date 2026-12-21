@@ -73,19 +73,32 @@ def fixture(root, name, binary):
     return path, env, executable
 
 
+# File appearance is the observation barrier. Set-Content can expose the
+# destination while it is still empty. Only the rolling prompt is replaced.
+WRITE_PROBE = r"""
+function global:Write-Probe($Name, $Value, [switch]$Replace) {
+    $ErrorActionPreference = 'Stop'
+    $dest = [IO.Path]::Combine($global:ProbeRoot, "$Name.json")
+    [IO.File]::WriteAllText("$dest.tmp", (ConvertTo-Json -Compress -InputObject $Value))
+    if ($Replace) { [IO.File]::Move("$dest.tmp", $dest, $true) }
+    else { [IO.File]::Move("$dest.tmp", $dest) }
+}
+"""
+
+
 def state_script(hook, executable, output):
     return (
         "Import-Module PSReadLine -ErrorAction Stop; "
         "$before=(Get-PSReadLineKeyHandler -Chord Enter).Function; "
         "$pasteBefore=(Get-PSReadLineKeyHandler -Chord Ctrl+v).Function; . " + quote(hook) +
         " -TirithExecutable " + quote(executable) + "; "
-        "[pscustomobject]@{version=$PSVersionTable.PSVersion.ToString();"
+        "$global:ProbeRoot = " + quote(output.parent) + "; " + WRITE_PROBE +
+        "Write-Probe " + quote(output.stem) + " ([pscustomobject]@{version=$PSVersionTable.PSVersion.ToString();"
         "user_interactive=[Environment]::UserInteractive;input_redirected=[Console]::IsInputRedirected;output_redirected=[Console]::IsOutputRedirected;before=$before;"
         "after=(Get-PSReadLineKeyHandler -Chord Enter).Function;"
         "paste_before=$pasteBefore;paste_after=(Get-PSReadLineKeyHandler -Chord Ctrl+v).Function;"
         "status=$global:TIRITH_STATUS;loaded=$global:_TIRITH_PS_LOADED;"
-        "integration=$env:TIRITH_INTEGRATION_SHELL;session=$env:TIRITH_SESSION_ID} "
-        "| ConvertTo-Json -Compress | Set-Content -Encoding UTF8 " + quote(output)
+        "integration=$env:TIRITH_INTEGRATION_SHELL;session=$env:TIRITH_SESSION_ID})"
     )
 
 
@@ -744,14 +757,9 @@ CONTROL_SETUP = r"""
 # The only input substitution is a private raw string. Enter and Ctrl+V
 # belong to the shipped hook. Ctrl+C must never copy even a stray selection
 # to the desktop. Ctrl+G samples the editor without asking it to repaint.
-PROBE = BUFFER_PROBE + r"""
+PROBE = BUFFER_PROBE + WRITE_PROBE + r"""
 $ErrorActionPreference = 'Stop'
 $global:ProbeRoot = $PSScriptRoot
-function global:Write-Probe($Name, $Value) {
-    $dest = [IO.Path]::Combine($global:ProbeRoot, "$Name.json")
-    [IO.File]::WriteAllText("$dest.tmp", (ConvertTo-Json -Compress -InputObject $Value))
-    [IO.File]::Move("$dest.tmp", $dest)
-}
 function global:Get-Clipboard {
     param([switch]$Raw)
     $global:ProbeReads++
@@ -800,7 +808,8 @@ try {
     $ready.enter = (Get-PSReadLineKeyHandler -Chord Enter).Function
     $ready.paste = (Get-PSReadLineKeyHandler -Chord Ctrl+v).Function
     $global:ProbeGeneration = 0
-    $global:ProbeSample = 0
+    # Sample 0 acknowledges the first empty editor before we send any case.
+    $global:ProbeSample = -1
     $global:ProbeReads = 0
     $global:ProbeRequest = $null
     # Anchor both runs at the scroll boundary. Only the hooked run emits
@@ -824,7 +833,7 @@ try {
         Write-Probe "sample-${global:ProbeSample}" $state
         # The probe file and ConPTY drain are independent channels. Fence the
         # VT stream after reading the caret, without moving it or repainting.
-        if ($IsWindows) { [Console]::Title = "TirithProbe-${global:ProbeSample}" }
+        if ($IsWindows -and $global:ProbeSample -gt 0) { [Console]::Title = "TirithProbe-${global:ProbeSample}" }
     }
 } finally { Write-Probe ready $ready }
 """
@@ -1068,6 +1077,15 @@ def _confirm_conpty_frame(terminal, row, sample):
             row['case'] + ': terminal frame changed during cursor probe')
 
 
+def check_initial_editor(state, active, effects):
+    check_buffer('initial editor', state, '', 0, -1, 0)
+    require(type(state.get('generation')) is int and state['generation'] == 1
+            and type(state.get('clipboard_reads')) is int and state['clipboard_reads'] == 0
+            and 'paste_request' in state and state['paste_request'] is None
+            and 'status' in state and state['status'] == ('blocks' if active else None)
+            and not effects, 'unexpected initial editor state or effects')
+
+
 def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
     path = terminal.path
     screen = terminal.screen
@@ -1159,6 +1177,10 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
         return screen.view(1)['lines'] == [PROMPT.rstrip()] and screen.column == len(PROMPT)
 
     terminal.wait(initial_prompt, 'visible first prompt')
+    # Displaying a prompt precedes PSReadLine taking ownership of input.
+    # In particular, Ctrl+C can otherwise reach the terminal before CancelLine.
+    terminal.send('\x07')
+    check_initial_editor(observation('sample-0'), active, effects(path))
     enter = '\r' if active else '\x03'
     paste = '\x16' if active else '\x0f'
     sample('allowed-once', TYPED + enter)
@@ -1266,7 +1288,7 @@ class Terminal:
             try:
                 if predicate():
                     return
-            except (FileNotFoundError, json.JSONDecodeError):
+            except FileNotFoundError:
                 pass
             if self.disconnected:
                 raise AssertionError('PowerShell exited before ' + description)
@@ -1277,10 +1299,14 @@ class Terminal:
         self.wait(lambda: text in self.trace[start:], repr(text))
 
     def cancel(self):
-        generation = read_json(self.path / 'prompt.json')['generation']
+        # A refusal prints its diagnostic before redrawing. Queue a buffer
+        # read behind the handler so its redraw cannot count as cancellation.
+        generation = self.buffer()['generation']
         self.send(b'\x03')
         self.wait(lambda: read_json(self.path / 'prompt.json')['generation'] > generation, 'fresh prompt')
-        self.pump(.3)
+        after = self.buffer()
+        check_buffer('cancel', after, '', 0, -1, 0)
+        require(after['generation'] == generation + 1, 'unexpected prompt count after cancellation')
 
     def buffer(self):
         result = self.path / 'buffer.json'
@@ -1399,17 +1425,20 @@ def interactive_case(root, pwsh, binary, hook, results=None, *, faults=None):
     clip.write_text('')
     code = 'function global:Get-Clipboard { param([switch]$Raw) if ($Raw) { Get-Content -Raw ' + quote(clip) + ' } else { Get-Content ' + quote(clip) + ' } }; '
     code += state_script(hook, executable, path / 'ready.json')
-    code += "; function global:prompt { $global:ProbeGeneration++; [pscustomobject]@{generation=$global:ProbeGeneration;status=$global:TIRITH_STATUS;last_exit=$global:LASTEXITCODE} | ConvertTo-Json -Compress | Set-Content " + quote(path / 'prompt.json') + "; 'PROBE> ' }; "
     code += BUFFER_PROBE + r"""
-$global:ProbeBufferFile = [IO.Path]::Combine($PSScriptRoot, 'buffer.json')
+function global:prompt {
+    $global:ProbeGeneration++
+    Write-Probe prompt ([pscustomobject]@{generation=$global:ProbeGeneration;status=$global:TIRITH_STATUS;last_exit=$global:LASTEXITCODE}) -Replace
+    'PROBE> '
+}
 Set-PSReadLineOption -HistorySaveStyle SaveNothing -HistorySavePath (Join-Path $PSScriptRoot 'history')
 Set-PSReadLineKeyHandler -Key Ctrl+c -Function CancelLine
 Set-PSReadLineKeyHandler -Key Ctrl+g -ScriptBlock {
     $state = Get-ProbeBuffer
+    $state.generation = $global:ProbeGeneration
     $state.status = $global:TIRITH_STATUS
     $state.last_exit = $global:LASTEXITCODE
-    [IO.File]::WriteAllText("$global:ProbeBufferFile.tmp", (ConvertTo-Json -Compress -InputObject $state))
-    [IO.File]::Move("$global:ProbeBufferFile.tmp", $global:ProbeBufferFile)
+    Write-Probe buffer $state
 }
 """
     code += "; Set-PSReadLineKeyHandler -Key Ctrl+t -ScriptBlock { if (Test-Path " + quote(path / 'temp-failure.flag') + ") { $env:TMPDIR=" + quote(path / 'unavailable-temp') + " } else { $env:TMPDIR=" + quote(path) + " }; [System.IO.File]::WriteAllText(" + quote(path / 'temp-control.txt') + ", 'configured') }"
@@ -1421,6 +1450,9 @@ Set-PSReadLineKeyHandler -Key Ctrl+g -ScriptBlock {
         ready = read_json(path / 'ready.json')
         assert ready['after'] == ready['paste_after'] == 'CustomAction' and ready['loaded'] is True, ready
         assert ready['input_redirected'] is False and ready['output_redirected'] is False, ready
+        initial = tty.buffer()
+        check_buffer('initial hook', initial, '', 0, -1, 0)
+        require(initial.get('status') == 'blocks', 'hook not ready in the first editor')
         tty.send('/usr/bin/true; Add-Content allowed.txt ran\r')
         tty.wait((path / 'allowed.txt').exists, 'allowed command')
         tty.wait(lambda: read_json(path / 'prompt.json')['generation'] >= 2, 'allowed prompt')
