@@ -139,9 +139,13 @@ buffer, cursor and selection with the visible terminal rows and cursor for
 wrapped and multiline edits, wide and combining characters, paste, refusal,
 cancellation and subsequent edits. File effects distinguish a delivered line
 from an echo. The clipboard input is private fixture text, not the desktop
-clipboard. A Unix pass, a noninteractive script test or a profile setup
-test does **not** qualify Windows editing. A native result applies only to
-its measured host, versions and cases, not other hosts or PowerShell 5.1.
+clipboard. Before either Windows editor runs, measure ASCII, wide and
+combining text at the native cursor. Both hosts must agree. Use that one
+measurement for the entire session, including wrapped repaints. Never
+select a different width to make a particular edit pass. A Unix pass, a
+noninteractive script test or a profile setup test does **not** qualify
+Windows editing. A native result applies only to its measured host,
+versions and cases, not other hosts or PowerShell 5.1.
 
 ## How the harness checks the contract
 

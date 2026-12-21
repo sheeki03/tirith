@@ -50,7 +50,7 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 
 ## Current checkpoint
 
-**2026-12-21 UTC · release held.** Signed **v0.5.0** remains the shipping reference. The [third branch attempt](#third-hosted-attempt) passed 23 of 27 jobs. The Windows editor, macOS Bash overlap and dependency checks still need new evidence. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains the declared minimum.** Rust 1.89 is an isolated proposal.
+**2026-12-21 UTC · release held.** Signed **v0.5.0** remains the shipping reference. The [fourth branch attempt](#fourth-hosted-attempt) exercised every selected native caller but failed four of 27 jobs. Windows editing, macOS process cleanup and dependencies still block qualification. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains the declared minimum.** Rust 1.89 is an isolated proposal.
 
 Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
 
@@ -59,7 +59,7 @@ Independent technical reviewers examined all 26 outstanding v4 records, discusse
 | A · Active | [Apple Silicon comparison](#apple-silicon-diagnostic) measured 182.67 ms warm p95 against 209.26 ms with the stock backend. [Earlier measurements](#signed-050-comparison) cover startup and allocations. | All timing objectives missed. Require dedicated full cohorts and complete resource observations, including macOS. |
 | B · Active | [Native controls](#pre-freeze-observations) exercised process death, publication failures, registry pressure and a race for one receipt across two processes. | Repeat on the frozen source. Neither delivery nor power-loss safety follows from the model. |
 | C · Active | [Local review and replay](#immediate-evidence-crosswalk) covered the selected pending locators, including three macOS opt-ins. | Missing proof for 18 broader obligations, five bounded comparisons and three explicit host cases. Require an independently accepted prior-`main` floor and fresh evidence. |
-| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. [Private Windows profile and junction tests](#third-hosted-attempt) passed. | Checked publication and rollback, tag and review authority, Windows ConPTY, actual standard-account Scoop and release retention remain open. No further repository administration is authorized. |
+| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. [Private Windows profile and junction tests](#fourth-hosted-attempt) passed. | Checked publication and rollback, tag and review authority, Windows ConPTY, actual standard-account Scoop and release retention remain open. No further repository administration is authorized. |
 | E · Partial; adoption blocked | [Two sources](#4-threatdb-recovery) passed separately and together. The isolated 1.89 OpenSSF review retained all npm/PyPI keys and consumed them offline. | The independent five-trial bundle, supported OpenSSF compilation, range coverage and attribution authority are missing. No accepted pins or notices changed. |
 | F · Active; migration blocked | Both locked graphs compiled on their respective toolchains. Selected native tests also ran under 1.83. [Reader differences](#reader-comparisons-before-freeze) are recorded separately. | Fresh 1.83 consumers, public types, historical dates, state migration and rollback still require separate decisions. |
 
@@ -149,6 +149,21 @@ These observations belong to [a524f5c9ded0](https://github.com/sheeki03/tirith/c
 | [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50730268370), [parser runs](https://github.com/sheeki03/tirith/actions/runs/50730273204), [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50730218514) | Both ARM targets passed 16 cases each against the same source archive. All 14 parser jobs passed their lock and execution checks. Both read-only CodeQL jobs passed without uploads. |
 
 The independent local checker replayed 48 observations from 38 macOS invocations, all 46 pending locators and five bounded counter sets. The isolated Linux ARM64 run matched the six network cells separately. These results do not approve a prior inventory or qualify a release.
+
+### Fourth hosted attempt
+
+[d96bfcf5cfec](https://github.com/sheeki03/tirith/commit/d96bfcf5cfec66d795c06d53ed9a675871fc15dd), attempt 1 of each linked run. This branch includes the short-input and Apple Silicon changes. The [diagnostic measurements](#apple-silicon-diagnostic) are not a performance qualification of this commit.
+
+| Check | Result and limit |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50742222768) | **23 passed, four failed.** All 23 uploads matched their sizes and digests. Linux and Windows workspace jobs passed. macOS workspace, Windows native, Windows console and Cargo Deny failed. Android linked four images; no device was exercised. |
+| Native callers | Linux 243/243, macOS 242/242 and Windows 168/168, including the previously missed Bash overlap. Linux also exercised 316 decisions, four mutations and 42 network cases. All three caller indexes remain `incomplete` on bootstrap. |
+| macOS | The nested-shell cleanup and zsh session identity tests recorded `ESRCH` while observing exit. A reaped leader alone does not prove session closure. The independent local checker passed 242 names. A separate selected replay failed on Bash preexec teardown and the Rust verifier rejected the capture. Keep that rejection even though all 46 local locators and the separate Linux six-cell replay passed. |
+| Windows | Private profile, signed prior-image junction transition and six redirected checks passed. The unhooked PowerShell 7.6.11 / PSReadLine 2.4.5 control reported UTF-8 and the intended multiline buffer, but the observed screen repeated text at a wrap. No hooked result. Require both consoles to measure the same cell widths before editing. Never accept extra text, changed selections or a different cursor. |
+| [Native ARM](https://github.com/sheeki03/tirith/actions/runs/50742343014) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50742222634) | GNU and musl each passed 16 cases on the same source archive. Both read-only analysis jobs passed without an upload. Neither is protected-branch evidence. |
+| Local consumers | Both locked 1.83 workspace checks passed. Fresh 1.83 library checks stopped at `idna_adapter 1.2.2` (published) and `icu_provider 2.4.0` (packaged). Both CLI checks stopped at `clap_mangen 0.2.33`. These were edition-2024 manifest failures. The lock-seeded API tests passed; they do not resolve a fresh graph. Both pairs passed on 1.89. |
+
+**Correction boundaries.** The Darwin [test owner](../crates/tirith/tests/pty_support/owned.rs) must obtain a birth and a positive exclusion for every nonleader still listed, including protected processes. A disappeared PID supplies neither. The [real child test](../crates/tirith/tests/shell_session_identity.rs) covers disappearance after the header read and an empty later lookup. Local natural exit, live worker, fork and Bash preexec controls passed on the correction. Neither a local pass nor a plausible race proves what happened in an earlier hosted process. Require a new native run.
 
 ### Earlier control results
 
@@ -758,7 +773,7 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | ID | Needs | State · owner | Current scope and required outcome | Test or evidence locator | Rollback or hold |
 |---|---|---|---|---|---|
 | 01 | — | active · D | CI-01/02. Local fixtures do not establish hosted retention. Vary producer, report validity/absence and upload independently. Preserve first failure and run independent jobs. | [Workflow hygiene](../.github/scripts/test-workflow-hygiene.py), [retention](../.github/scripts/test-qualification-index.py) | Reject incomplete runs; revert retention changes as a unit. |
-| 02 | 01 | active · D | CI-03/04. The [third attempt](#third-hosted-attempt) passed macOS and Windows redirected controls. Recheck the complete Windows editor after the unhooked multiline redraw failed. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
+| 02 | 01 | active · D | CI-03/04. The [fourth attempt](#fourth-hosted-attempt) passed macOS and Windows redirected controls. Require identical, independently measured Windows cell widths and exact control and hook redraws. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
 | 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
 | 04 | — | blocked · E | DB-01/02. All registry keys retained on isolated 1.89. Three Go intervals remain unrepresentable in production. Require the missing independent trial proofs and a reader plan. | [Compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) `go_` fixtures, [DB-02 status](#4-threatdb-recovery) | Keep reviewed OpenSSF pin; allow independent source trials. |
 | 05 | — | active · E | DB-03, SEC-04. Two separate sources and exact recombination passed locally. Refetch and recompile before adoption. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
@@ -814,7 +829,7 @@ For performance or contract work touching the engine, include `cargo test --lock
 
 ## 11. Independent security review handoff
 
-**Handoff held · 2026-12-21 UTC.** The [third hosted attempt](#third-hosted-attempt) identifies an immutable branch revision, not an approved release. Its private historical index has no independently accepted exact-head crosswalk. Neither technical review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
+**Handoff held · 2026-12-21 UTC.** The [fourth hosted attempt](#fourth-hosted-attempt) identifies an immutable branch revision, not an approved release. Its private historical index has no independently accepted exact-head crosswalk. Neither technical review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
 
 ### Public review index
 
