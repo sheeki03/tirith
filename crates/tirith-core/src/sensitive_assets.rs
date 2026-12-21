@@ -1052,6 +1052,15 @@ pub(crate) const MAX_BIP39_MATCHES: usize = 1_024;
 const MAX_BIP39_WORDS_PER_PHRASE: usize = 24;
 const MAX_BIP39_NORMALIZED_WORD_BYTES: usize = 16;
 
+// The pinned English list has no word shorter than three letters. Two
+// WORD_RE matches need at least one intervening byte. Never apply the
+// ASCII width bound before compatibility normalization of non-ASCII text.
+fn can_fit_mnemonic(input: &str) -> bool {
+    input.len() >= 12 * 3 + 11 || !input.is_ascii()
+}
+
+const EVM_HEX_DIGITS: usize = 64;
+
 #[derive(Debug, Clone)]
 struct Bip39WordRecord {
     range: Range<usize>,
@@ -1127,6 +1136,9 @@ static TIER1_EVM_HEX_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 fn has_bip39_word_run_candidate(input: &str) -> bool {
+    if !can_fit_mnemonic(input) {
+        return false;
+    }
     // This predicate runs before Tier 3. Enforce the same byte budget before
     // constructing the regex iterator so an oversized Paste/FileScan is routed
     // to the fail-closed scanner without first tokenizing the entire value.
@@ -1219,7 +1231,7 @@ pub(crate) fn tier1_sensitive_asset_candidate(input: &str) -> bool {
         && (TIER1_ENV_ALIAS_RE.is_match(input)
             || (input.contains(['$', '%']) && SYMBOLIC_ENV_RE.is_match(input))))
         || has_registry_path_candidate(input)
-        || TIER1_EVM_HEX_RE.is_match(input)
+        || (input.len() >= EVM_HEX_DIGITS && TIER1_EVM_HEX_RE.is_match(input))
         || (input.contains('[') && SOLANA_ARRAY_RE.is_match(input))
 }
 
@@ -1982,6 +1994,10 @@ pub(crate) fn private_path_redaction_spans(input: &str) -> Vec<std::ops::Range<u
         .expect("private path redaction regex")
     });
 
+    if Lazy::get(&PRIVATE_PATH_RE).is_none() && !private_path_literal_candidate(input) {
+        return Vec::new();
+    }
+
     // Resume at the end of the PATH, not the end of the match. Both the
     // leading and trailing boundaries are consuming groups, so scanning from
     // the match end would eat the separator that the next path needs as its
@@ -2016,6 +2032,33 @@ pub(crate) fn private_path_redaction_spans(input: &str) -> Vec<std::ops::Range<u
         at = matched.end().max(at + 1);
     }
     spans
+}
+
+// Avoid compiling the catalog on short unrelated commands. Slash and space
+// spellings may vary; the last literal after either survives even an APPDATA
+// prefix replacement or a basename glob. Non-ASCII needs Unicode folding.
+fn private_path_literal_candidate(input: &str) -> bool {
+    if input.len() > 256 || !input.is_ascii() {
+        return true;
+    }
+    static LITERALS: Lazy<Vec<&'static [u8]>> = Lazy::new(|| {
+        let mut terms: Vec<_> = SENSITIVE_PATH_DEFINITIONS
+            .iter()
+            .flat_map(|d| std::iter::once(d.match_root).chain(d.bind_root))
+            .map(|root| root.rsplit(['/', ' ']).next().unwrap().as_bytes())
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
+        terms
+    });
+    LITERALS.iter().any(|term| {
+        term.is_empty()
+            || !term.is_ascii()
+            || input
+                .as_bytes()
+                .windows(term.len())
+                .any(|part| part.eq_ignore_ascii_case(term))
+    })
 }
 
 fn path_observation(
@@ -2190,7 +2233,7 @@ pub fn is_valid_evm_private_key(value: &str) -> bool {
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if value.len() != EVM_HEX_DIGITS || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let Ok(bytes) = hex::decode(value) else {
@@ -2273,7 +2316,7 @@ fn json_hex_string(value: Option<&serde_json::Value>, min_bytes: usize) -> bool 
 /// V3 fields and reviewed cipher/KDF algorithms qualifies; prose and unrelated
 /// JSON that merely mention field names remain clean.
 pub fn is_encrypted_keystore_json(input: &str) -> bool {
-    if input.is_empty() || input.len() > MAX_KEYSTORE_JSON_BYTES {
+    if input.len() > MAX_KEYSTORE_JSON_BYTES || !input.trim_start().starts_with('{') {
         return false;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
@@ -2384,8 +2427,12 @@ fn explicit_mnemonic_spans(input: &str, result: &mut Bip39ScanResult) {
         result.incomplete = true;
         return;
     }
+    let mut contexts = MNEMONIC_CONTEXT_START_RE.find_iter(input).peekable();
+    if contexts.peek().is_none() {
+        return;
+    }
     let mut words = Vec::with_capacity(MAX_BIP39_WORDS_PER_PHRASE);
-    for context in MNEMONIC_CONTEXT_START_RE.find_iter(input) {
+    for context in contexts {
         words.clear();
         let mut cursor = context.end();
         for matched in WORD_RE
@@ -2520,35 +2567,36 @@ fn global_mnemonic_spans(input: &str, result: &mut Bip39ScanResult) {
 fn structured_secret_spans(input: &str, context: DetectionContext) -> StructuredSecretScan {
     let mut spans = Vec::new();
 
-    for captures in EVM_CONTEXT_RE.captures_iter(input) {
-        if let Some(value) = captures.name("value") {
-            if is_valid_evm_private_key(value.as_str()) {
-                spans.push(SensitiveSpan {
-                    kind: SensitiveAssetKind::EvmPrivateKey,
-                    range: value.range(),
-                });
+    if input.len() >= EVM_HEX_DIGITS {
+        for captures in EVM_CONTEXT_RE.captures_iter(input) {
+            if let Some(value) = captures.name("value") {
+                if is_valid_evm_private_key(value.as_str()) {
+                    spans.push(SensitiveSpan {
+                        kind: SensitiveAssetKind::EvmPrivateKey,
+                        range: value.range(),
+                    });
+                }
             }
         }
     }
 
     let mut bip39 = Bip39ScanResult::default();
-    if matches!(
-        context,
-        DetectionContext::Paste
-            | DetectionContext::FileScan
-            | DetectionContext::Exfiltration
-            | DetectionContext::Redaction
-    ) {
-        // Deep contexts already recognize every checksum-valid phrase. Running
-        // the explicit assignment scanner as well would scan the input twice
-        // and charge the same confirmed span against the budgets twice.
-        global_mnemonic_spans(input, &mut bip39);
-    } else {
-        // Exec stays assignment/flag scoped: ordinary mnemonic-looking prose
-        // must not pay for or trigger global recovery-phrase recognition.
-        explicit_mnemonic_spans(input, &mut bip39);
+    if can_fit_mnemonic(input) {
+        if matches!(
+            context,
+            DetectionContext::Paste
+                | DetectionContext::FileScan
+                | DetectionContext::Exfiltration
+                | DetectionContext::Redaction
+        ) {
+            // The global pass already charges each confirmed span once.
+            global_mnemonic_spans(input, &mut bip39);
+        } else {
+            // Exec and capsule scans remain assignment/flag scoped.
+            explicit_mnemonic_spans(input, &mut bip39);
+        }
+        spans.append(&mut bip39.spans);
     }
-    spans.append(&mut bip39.spans);
 
     if input.contains('[') {
         for matched in SOLANA_ARRAY_RE.find_iter(input) {
@@ -3668,6 +3716,67 @@ mod tests {
         )
         .iter()
         .any(|observation| observation.kind == SensitiveAssetKind::EvmPrivateKey));
+    }
+
+    #[test]
+    fn private_path_prefilter_preserves_roots_bind_parents_and_shell_spellings() {
+        for entry in SENSITIVE_PATH_DEFINITIONS {
+            if entry.kind == SensitivePathKind::PrivilegedSystem
+                || matches!(
+                    entry.match_mode,
+                    SensitivePathMatchMode::BrowserStorageRoot
+                        | SensitivePathMatchMode::BrowserSourceRoot
+                )
+            {
+                continue;
+            }
+            let check = |sample: &str| {
+                let command = format!("cat {sample}");
+                assert!(private_path_literal_candidate(&command), "{command}");
+                assert_eq!(
+                    crate::redact::redact_command_text(&command, &[]),
+                    "cat [REDACTED:path]",
+                    "{command}"
+                );
+            };
+            for path in std::iter::once(entry.match_root).chain(entry.bind_root) {
+                check(path);
+                check(&path.replace('/', "\\").to_ascii_uppercase());
+                check(&path.replace(' ', "\\ "));
+            }
+            // Environment spellings expand the full catalog path only,
+            // not the separate parent used by mount checks.
+            if let Some(rest) = entry.match_root.strip_prefix("AppData/Roaming/") {
+                check(&format!("%APPDATA%\\{}", rest.replace('/', "\\")));
+            }
+            if let Some(rest) = entry.match_root.strip_prefix("AppData/Local/") {
+                check(&format!("$env:LOCALAPPDATA\\{}", rest.replace('/', "\\")));
+            }
+        }
+        assert!(private_path_literal_candidate("cat .ſsh"));
+        assert!(!private_path_literal_candidate("git status"));
+    }
+
+    #[test]
+    fn short_scan_bounds_admit_minimal_and_normalized_candidates() {
+        assert!(BIP39_ENGLISH.iter().all(|word| word.len() >= 3));
+        let words = ["act"; 12].join(" ");
+        assert!(has_bip39_word_run_candidate(&words));
+        assert!(!has_bip39_word_run_candidate(&words[1..]));
+        assert!(has_bip39_word_run_candidate(
+            &words.replace("act", "ａｃｔ")
+        ));
+
+        let digits = "1".repeat(64);
+        assert!(!tier1_sensitive_asset_candidate(&digits[1..]));
+        assert!(tier1_sensitive_asset_candidate(&digits));
+        let context = format!("PRIVATE_KEY={digits}");
+        let scan = observations_with_status(&context, DetectionContext::Exec);
+        assert!(!scan.incomplete);
+        assert!(scan
+            .observations
+            .iter()
+            .any(|o| o.kind == SensitiveAssetKind::EvmPrivateKey));
     }
 
     #[test]
