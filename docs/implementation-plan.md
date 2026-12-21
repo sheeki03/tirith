@@ -1,6 +1,6 @@
 # Tirith implementation plan and decision register
 
-**Pre-freeze · 2026-12-20 UTC.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [checkpoint](#current-checkpoint), [31-item queue](#10-execution-order-and-working-procedure) and [freeze protocol](#freeze-and-evidence-protocol). A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish.
+**Qualification open · 2026-12-20 UTC.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [checkpoint](#current-checkpoint), [31-item queue](#10-execution-order-and-working-procedure) and [freeze protocol](#freeze-and-evidence-protocol). A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
@@ -50,7 +50,7 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 
 ## Current checkpoint
 
-**2026-12-20 UTC · pre-freeze.** Signed **v0.5.0** remains the shipping reference and `main` at `6f406e88` the source reference. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains supported.** Rust 1.89 is an isolated proposal only. There is no frozen successor or release approval.
+**2026-12-20 UTC · qualification open.** Signed **v0.5.0** remains the shipping reference and `main` at `6f406e88` the source reference. The [five-file #295 correction](#1-release-strategy) is separate and unshipped. **Rust 1.83 remains supported.** Rust 1.89 is an isolated proposal. The [first branch candidate](#first-hosted-attempt) failed qualification. No successor release is approved.
 
 Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
 
@@ -94,7 +94,30 @@ For [#288](#7-issue-register), distinguish an installed host invoking a hook fro
 | Installed Hermes plugin v0.1.1 · Linux | On Hermes 0.21.5, 0.22.5 and 1.0.8, the three actual hooks produced allow/block/allow and delivered warnings exactly once with both the signed previous build and the staged build. Configuration was isolated without the older legacy gate. | The upstream current-version loader fixture remains incompatible. No installation rollout or evidence for overlapping gates. |
 | PowerShell · macOS | **39/39** controller cases and seven activation cases passed. Same-slot replacement used the signed release and distinct same-version bytes. | Not a version upgrade, native Windows Console/ConPTY, standard-account Scoop or installed Windows profile qualification. |
 
-The [native platform workflow](../.github/workflows/native-platform-qualification.yml) still needs an actual hosted run and independently checked retained results.
+The [native platform workflow](../.github/workflows/native-platform-qualification.yml) also ran on the qualification branch. Its partial results below do not establish installed-host coverage.
+
+### First hosted attempt
+
+These results bind only [a5c0babf8094](https://github.com/sheeki03/tirith/commit/a5c0babf8094ffac0f0d0485954bd3727e2dded0), attempt 1 of each named run. Keep the failures. Rerun the affected checks on any replacement commit rather than combining receipts.
+
+| Check | Result and scope |
+|---|---|
+| [Branch matrix](https://github.com/sheeki03/tirith/actions/runs/50672456760) | **Failed: 14 jobs passed, 13 failed.** Verified the digests of all 22 retained uploads, including partial reports. Linux and macOS passed the portable and native profile controls. Android linked four ARM64 images, not a device run. Windows passed six redirected cases but the reference console reported redirected input. No interactive credit. |
+| [Native ARM containment](https://github.com/sheeki03/tirith/actions/runs/50672493646) | GNU and musl each passed 16 cases. Both reports matched the exact source archive and harness. These were candidate artifacts, not published packages. |
+| [Parser contracts](https://github.com/sheeki03/tirith/actions/runs/50672497580) and [CodeQL](https://github.com/sheeki03/tirith/actions/runs/50672456776) | All 14 parser jobs passed. Both read-only CodeQL jobs passed without uploads. This is not a default-branch analysis receipt. |
+| Separate local evidence | 10,516 workspace tests passed; 83 ignored. The external checker reconstructed 242 caller tests in 94 groups, 316 decisions and four mutation outcomes. Local replay does not replace the failed hosted caller jobs or approve the 26 outstanding rows. |
+| Downstream builds | The locked 1.83 workspace and both archive-seeded API callers passed. Fresh 1.83 library and CLI resolution selected dependencies requiring edition 2024 for both published and packaged inputs. The same 1.89 consumer checks passed on the supported source. Neither result authorizes changing the minimum compiler. |
+
+The hosted run exposed a different Cargo 1.100 test-image layout, new lint failures, shell capture and request-order failures, Windows runtime path and terminal problems, and a failing dependency-policy gate. Retain the original refusal criteria. Do not add policy exceptions, skip a host or treat a successful upload as a passing result.
+
+### Corrections after the first attempt
+
+These observations precede the next branch freeze. Retain results from the exact replacement SHA outside this file; do not infer them from these local checks.
+
+- **Hosted tooling:** Cargo 1.100.1 placed test executables under a package and build unit instead of `debug/deps`. Check both supported layouts against the completed Cargo stream, including the package, target, unit, executable and separate runtime. The macOS service control ran with an actual new-layout image. Windows cross-compilation is not a ConPTY result.
+- **Shell and provider behavior:** the corrected Bash fixtures passed 58 cases on both macOS Bash 3.2 and 5.3. On Ubuntu ARM64, 58 passed serially and again with four test threads. The prior EXIT callback ran once after two checks of the same line. The 16 default helper tests also passed there. The case with reordered provider requests and its affected callers passed locally without extending provider deadlines.
+- **Remaining resolver regression:** one subsequent workspace run returned merged hosts-file answers where conflicting dotted and undotted aliases should have been refused. The [1.83 resolver](../crates/tirith-core/src/network/dns.rs) now separates the spellings as it reads aliases, before checking both families. Require the original conflict, equivalent and overflow cases and the real offline and online controls. The 1.89 proposal uses a different resolver.
+- **Published Linux control only:** the signed v0.5.0 GNU archives and Debian and RPM packages each contained two ELFs within GLIBC 2.28. Both package attestations matched the tag, source and workflow. Each installed executable matched the x86_64 tarball. [Runtime smoke](../.github/scripts/smoke-linux-release.sh) passed in Debian 12, AlmaLinux 8, Amazon Linux 2023 and Rocky Linux 9 under x86_64 emulation on Linux ARM64. Neither the platform nor these bytes qualify a successor.
 
 ### Earlier control results
 
@@ -154,6 +177,8 @@ Startup overhead p50 was **slightly worse than the prior build**. The single cus
 - **Startup and direct diagnostics:** natural teardown passed on all nine [startup component](../crates/tirith/tests/startup_components.rs) arms. Separate offline medians of three on the corrected build were 70.02 ms for allow preflight, 72.32 ms for consume including ACK and 41.96 ms for registration. A damaged single-hook repair went from 72.86 to 24.81 ms; an unchanged hook from 20.71 to 20.68 ms. These independent measurements cannot be added to the end-to-end profile.
 - **Process images per Enter:** Bash and zsh went from seven to six, modern fish from nine to seven. Minimum fish 3.5.1 needs eight. No protection was disabled, service added or synchronization removed.
 - **[Concurrent sessions and pressure](../crates/tirith/tests/shell_latency.rs):** two, four and eight zsh sessions produced 10, 20 and 40 ordered effects respectively. Empty, 128, 255, 256 and 257 slots passed exact pressure and recovery checks: 270 verdicts, eight effects, retained evidence protected on refusal. A refusal is not delivery. Do not transfer earlier pressure timings.
+
+**Separate post-attempt phase probe, before the loader change.** A disposable instrumented Rust 1.97.0 build ran three private offline sessions with the signed 11,977,927-byte database and three without it. The warm command still starts fresh processes. Median database work with the signed file was 30.35 ms during preflight and 29.69 ms during consumption. Preparing the contiguous verifier input took 1.82 and 1.70 ms within those intervals. On uniquely owned loads, [the cache](../crates/tirith-core/src/threatdb.rs) now rearranges the fixed header instead of copying all sections. Require the original authenticated bytes after loading, and independent rejection of changes to the header, signature and payload in both formats. Never reuse a previous verification or skip checking the database. The probe does not measure the new implementation or establish an end-to-end improvement.
 
 **Paired allocation evidence, not shell speed.** Before and after builds used separate outputs, identical workloads and locks, and Rust 1.97.0 release settings. Both passed the original resource ceilings. The paired medians of three warm, instrumented, single-thread runs counted allocation plus reallocation requests. Of 37 workloads, **36 decreased and one tied**; none had a higher sampled median.
 
@@ -515,6 +540,8 @@ The [watcher failure](https://github.com/sheeki03/tirith/actions/runs/5043278778
 
 The earlier supported OpenSSF attempt failed at snapshot collection. The isolated offline review does not supply a supported build. The repository LICENSE is Apache-2.0; its README and contribution guidance do not independently establish the dataset-specific CC-BY-4.0 attribution in NOTICE. Require explicit dataset attribution and redistribution authority; do not infer either from the data format. **No technical or legal approval.** Accepted pins and notices remain unchanged.
 
+The five missing proofs are not a download retry. The [trial producer](../.github/scripts/validate-threatdb-candidates.py) requires a complete v1 test database for the baseline, three independent source changes and their exact combination. The affected OpenSSF single and combined inputs cannot meet that contract. A registry snapshot or an interval-only test file is not a v1 trial. Keep the two independently viable source changes separate from any new reader proposal.
+
 **DB-05 · local freshness controls before freeze.** The selections passed: 48 publication, 21 operations, 25 health, 38 source-identity and 21 candidate-validation fixtures. They are not a production publication, an independent five-trial bundle or a substitute for fresh and hosted checks.
 
 **Two transactions, two reports.** The candidate [watcher](../.github/workflows/threatdb-source-pins.yml) is manual and read-only for repository contents. It retains review artifacts, not production database bytes. The [publisher](../.github/workflows/threatdb.yml) fetches again. Never accept the test build as proof of what clients received.
@@ -736,7 +763,7 @@ For performance or contract work touching the engine, include `cargo test --lock
 
 ## 11. Independent security review handoff
 
-**PRE-FREEZE · 2026-12-20 UTC.** No frozen candidate SHA or exact-candidate closure evidence yet. Independent technical review covered the outstanding inventory rows, not the final handoff. Neither that review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Prepare the handoff only after stabilization. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
+**Handoff held · 2026-12-20 UTC.** The [first hosted attempt](#first-hosted-attempt) identifies an immutable branch revision, not an approved release. Its private historical index has no independently accepted exact-head crosswalk. Neither technical review, the [settings read-back](#current-checkpoint) nor the [partial source trial](#4-threatdb-recovery) clears a release gate. Keep [failed attempts](#execution-record) alongside later observations without transferring results between builds, platforms or dependency trials. See the [work register](#10-execution-order-and-working-procedure) for ownership and holds.
 
 ### Public review index
 
