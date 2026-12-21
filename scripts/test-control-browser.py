@@ -27,7 +27,7 @@ from playwright.sync_api import sync_playwright
 
 
 NATIVE_PATH = Path(__file__).resolve().parents[1] / "tools/qualification/mixed_audit_native.py"
-NATIVE_SHA256 = "913a3499bd78b39c6870b9dc280fcaad8a49739db7f2781bbfe914ff4db12e75"
+NATIVE_SHA256 = "eafcfafdc0d08ac0c0b77f8486b4dbe483fa9b3da4f9fbfcacc0f4356f222496"
 
 
 def digest(path):

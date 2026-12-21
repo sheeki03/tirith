@@ -26,7 +26,7 @@ import zipfile
 
 MAX_BINARY_BYTES = 512 * 1024 * 1024
 MAX_PROCESS_OUTPUT_BYTES = 4 * 1024 * 1024
-OWNER_HELPER_SHA256 = "913a3499bd78b39c6870b9dc280fcaad8a49739db7f2781bbfe914ff4db12e75"
+OWNER_HELPER_SHA256 = "eafcfafdc0d08ac0c0b77f8486b4dbe483fa9b3da4f9fbfcacc0f4356f222496"
 OWNER_HELPER = Path(__file__).resolve().parents[1] / "tools/qualification/mixed_audit_native.py"
 _OWNER_RUNTIME = None
 HOOKS = ("bash-hook.bash", "zsh-hook.zsh", "fish-hook.fish",
