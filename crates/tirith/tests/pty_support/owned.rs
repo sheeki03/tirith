@@ -34,11 +34,21 @@ pub(super) struct Observation {
     original_group_exited: bool,
     original_session_exited: bool,
     members: Vec<Member>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) incomplete_reason: Option<&'static str>,
 }
 
 impl Observation {
-    fn complete(&self) -> bool {
+    pub(super) fn complete(&self) -> bool {
         self.original_group_exited && self.original_session_exited
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn incomplete(mut self, reason: &'static str) -> Self {
+        self.original_group_exited = false;
+        self.original_session_exited = false;
+        self.incomplete_reason = Some(reason);
+        self
     }
 }
 
@@ -242,6 +252,24 @@ fn members_exited(
     if let Some(after_snapshot) = after_snapshot {
         after_snapshot(&pids)?;
     }
+    let observed = observe_census(leader, &mut pids, list_processes)?;
+    #[cfg(target_os = "macos")]
+    if observed.complete() {
+        // Never remove a group PID based on a later, racy ESRCH.
+        darwin_pids(&mut pids, Some(leader))?;
+        if pids.iter().any(|&pid| pid != leader) {
+            return Ok(observed.incomplete("additional_group_pid"));
+        }
+    }
+    Ok(observed)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn observe_census(
+    leader: i32,
+    pids: &mut Vec<i32>,
+    mut refresh: impl FnMut(&mut Vec<i32>) -> io::Result<()>,
+) -> io::Result<Observation> {
     let mut observed = Observation {
         #[cfg(target_os = "linux")]
         method: "bounded_procfs_stat",
@@ -250,63 +278,69 @@ fn members_exited(
         original_group_exited: true,
         original_session_exited: true,
         members: Vec::new(),
+        incomplete_reason: None,
     };
     let mut births = std::collections::HashMap::with_capacity(pids.len());
-    for &pid in &pids {
-        let Some(process) = process_status(pid, leader)? else {
-            continue;
-        };
-        births.insert(pid, process.birth);
-        if let Some(member) = process.member {
-            if observed.members.len() == 4096 {
-                return Err(io::Error::other("native member bound exceeded"));
+    // A launch during a long first scan need not invalidate all unrelated
+    // observations. Classify newcomers once, then require a fresh closing
+    // list after that classification. Never replace a recorded birth.
+    for catch_up in [false, true] {
+        let mut need_fresh_list = !catch_up;
+        for &pid in pids.iter() {
+            if catch_up && pid == leader {
+                continue;
             }
-            if member.process_group == leader {
-                observed.original_group_exited &= member.exited;
+            let recorded = births.entry(pid).or_insert(None);
+            if recorded.is_some() {
+                continue;
             }
-            if member.session == leader {
-                observed.original_session_exited &= member.exited;
+            need_fresh_list = true;
+            let Some(process) = process_status(pid, leader)? else {
+                continue;
+            };
+            *recorded = Some(process.birth);
+            if let Some(member) = process.member {
+                if observed.members.len() == 4096 {
+                    return Err(io::Error::other("native member bound exceeded"));
+                }
+                if member.process_group == leader {
+                    observed.original_group_exited &= member.exited;
+                }
+                if member.session == leader {
+                    observed.original_session_exited &= member.exited;
+                }
+                observed.members.push(member);
             }
-            observed.members.push(member);
+        }
+        if !observed.complete() {
+            observed.incomplete_reason = Some("live_member");
+            return Ok(observed);
+        }
+        if need_fresh_list {
+            refresh(pids)?;
         }
     }
-    if !observed.complete() {
-        return Ok(observed);
-    }
 
-    // A worker may fork and disappear between enumeration and its status
-    // lookup. Every process on a *fresh* list must already have been accounted
-    // for as exited or outside the pinned session. A live process cannot join
-    // an existing session, but a new incarnation of the same PID can be born
-    // into it. Never treat a missing second lookup as evidence of absence.
-    list_processes(&mut pids)?;
-    for &pid in &pids {
-        // WNOWAIT on both sides is authoritative even on systems that
-        // list the pinned zombie but no longer serve its status by PID.
+    // A worker can fork and disappear between enumeration and its lookup.
+    // Every nonleader on the closing list needs a matching identity on
+    // both sides. Only the waitable leader is pinned by WNOWAIT instead.
+    for &pid in pids.iter() {
         if pid == leader {
             continue;
         }
-        let stable = match births.get(&pid) {
-            Some(birth) => process_status(pid, leader)?.is_some_and(|process| {
-                process.birth == *birth && process.member.is_none_or(|member| member.exited)
-            }),
-            None => false,
+        let birth = match births.get(&pid) {
+            Some(Some(birth)) => birth,
+            Some(None) => return Ok(observed.incomplete("initial_status_unavailable")),
+            None => return Ok(observed.incomplete("unclassified_pid")),
         };
-        if !stable {
-            observed.original_group_exited = false;
-            observed.original_session_exited = false;
-            return Ok(observed);
+        let Some(process) = process_status(pid, leader)? else {
+            return Ok(observed.incomplete("closing_status_unavailable"));
+        };
+        if process.birth != *birth {
+            return Ok(observed.incomplete("changed_birth"));
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Ask the kernel for the pinned group directly. Do not remove a
-        // returned PID based on a later, racy ESRCH. Only the waitable leader
-        // itself is exempt; let init reap any other remaining zombies.
-        darwin_pids(&mut pids, Some(leader))?;
-        if pids.iter().any(|&pid| pid != leader) {
-            observed.original_group_exited = false;
-            observed.original_session_exited = false;
+        if process.member.is_some_and(|member| !member.exited) {
+            return Ok(observed.incomplete("live_closing_member"));
         }
     }
     Ok(observed)

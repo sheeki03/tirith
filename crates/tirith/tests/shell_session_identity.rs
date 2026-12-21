@@ -397,7 +397,7 @@ mod startup_cleanup {
 
     // Only the nested shell reports readiness. It holds the socket until
     // stopped; a gate timeout reports a byte instead of imitating cleanup EOF.
-    fn blocked_nested_shell(early_exit: bool) -> (Startup, BufReader<UnixStream>) {
+    fn blocked_nested_shell(early_exit: bool) -> (Startup, BufReader<UnixStream>, i32) {
         let root = tempfile::tempdir().unwrap();
         let (mut watch, gate) = UnixStream::pair().unwrap();
         watch
@@ -438,7 +438,8 @@ IFS= read -r release <&3 || printf 'expired\n' >&3"#,
         let nested: i32 = line.trim().parse().unwrap();
         assert_ne!(nested, startup.child.pid);
         assert_eq!(unsafe { libc::getpgid(nested) }, startup.child.pid);
-        (startup, watch)
+        assert_eq!(unsafe { libc::getsid(nested) }, startup.child.pid);
+        (startup, watch, nested)
     }
 
     #[cfg(target_os = "macos")]
@@ -478,9 +479,77 @@ IFS= read -r release <&3 || printf 'expired\n' >&3"#,
     }
 
     #[test]
+    fn unrelated_arrival_needs_a_fresh_census_but_cannot_hide_a_worker() {
+        // Use actual native identities and control only which list first
+        // sees them. No assumptions about other launches on a shared host.
+        let (owner, mut witness, worker) = blocked_nested_shell(false);
+        let leader = owner.child.pid;
+        let outside = std::process::id() as i32;
+        let run = |closing: &[i32]| {
+            let mut pids = Vec::new();
+            let mut lists = [std::slice::from_ref(&outside), closing].into_iter();
+            let observation = owned::observe_census(leader, &mut pids, |pids| {
+                pids.clear();
+                pids.extend_from_slice(lists.next().expect("unbounded census"));
+                Ok(())
+            })
+            .unwrap();
+            assert!(lists.next().is_none());
+            observation
+        };
+        assert!(run(&[outside]).complete());
+        assert!(run(&[]).complete());
+
+        let mut pids = vec![outside];
+        let observed = owned::observe_census(leader, &mut pids, |pids| {
+            assert_eq!(
+                pids.as_slice(),
+                [outside],
+                "live worker must stop discovery"
+            );
+            pids.push(worker);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!observed.complete());
+        assert_eq!(observed.incomplete_reason, Some("live_member"));
+
+        let mut transient = Command::new("/bin/cat")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let extra = transient.id() as i32;
+        for newcomer in [extra, worker] {
+            let unclassified = run(&[outside, newcomer]);
+            assert!(!unclassified.complete());
+            assert_eq!(unclassified.incomplete_reason, Some("unclassified_pid"));
+        }
+
+        // Losing a closing lookup must not be confused with a PID
+        // positively absent from the closing list.
+        let mut pids = vec![extra];
+        let lost = owned::observe_census(leader, &mut pids, |_| {
+            assert!(transient.wait()?.success());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!lost.complete());
+        assert_eq!(lost.incomplete_reason, Some("closing_status_unavailable"));
+        let missing = owned::observe_census(leader, &mut pids, |_| Ok(())).unwrap();
+        assert!(!missing.complete());
+        assert_eq!(
+            missing.incomplete_reason,
+            Some("initial_status_unavailable")
+        );
+        drop(owner);
+        assert_eq!(witness.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
     fn deadline_stops_nested_shell_but_not_another_startup() {
-        let (mut stalled, mut witness) = blocked_nested_shell(false);
-        let (mut other, mut other_witness) = blocked_nested_shell(false);
+        let (mut stalled, mut witness, _) = blocked_nested_shell(false);
+        let (mut other, mut other_witness, _) = blocked_nested_shell(false);
         let root = stalled.root.path().to_owned();
         assert_eq!(
             stalled.wait_until(Instant::now()).unwrap_err().kind(),
@@ -505,7 +574,7 @@ IFS= read -r release <&3 || printf 'expired\n' >&3"#,
 
     #[test]
     fn failed_outer_shell_pins_group_until_nested_shell_is_stopped() {
-        let (mut startup, mut witness) = blocked_nested_shell(true);
+        let (mut startup, mut witness, _) = blocked_nested_shell(true);
         let deadline = Instant::now() + Duration::from_secs(3);
         assert_eq!(
             startup.wait_until(deadline).unwrap_err().kind(),
