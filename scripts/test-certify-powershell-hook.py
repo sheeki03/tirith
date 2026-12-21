@@ -334,6 +334,19 @@ class NativeProcessBounds(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
+    def test_report_preserves_native_spelling_only_for_the_written_file(self):
+        child = self.root / 'child'
+        child.mkdir()
+        requested = child / '..'
+        written = requested.resolve(strict=True) / 'report.json'
+        harness.write_json(written, {'passed': True})
+        self.assertEqual(harness.report_location(requested, written), str(requested / 'report.json'))
+
+        other = child / 'report.json'
+        other.write_bytes(written.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'report destination changed'):
+            harness.report_location(requested, other)
+
     def run_fixture(self, code, timeout=5):
         harness.run_bounded([sys.executable, '-I', '-c', code], self.root,
                             dict(os.environ), self.root / 'process.log', timeout)
