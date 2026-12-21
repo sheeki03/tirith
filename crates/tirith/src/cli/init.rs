@@ -48,20 +48,29 @@ fn fish_single_quote(path: &str) -> String {
     format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+fn receipt_hook(shell: &str) -> Option<(&'static str, &'static str)> {
+    match shell {
+        "bash" => Some(("bash-hook.bash", assets::BASH_HOOK)),
+        "zsh" => Some(("zsh-hook.zsh", assets::ZSH_HOOK)),
+        "fish" => Some(("fish-hook.fish", assets::FISH_HOOK)),
+        _ => None,
+    }
+}
+
 /// Offer a version handoff before sourcing. Only newly initialized hook code
 /// consumes it; a successful double-source return cannot relabel older functions.
 /// An external bundle must match the embedded bytes to receive a known version.
 pub(crate) fn integration_stamp(shell: &str, hook_dir: &Path) -> String {
     let (file, expected) = match shell {
-        "bash" => ("bash-hook.bash", assets::BASH_HOOK),
-        "zsh" => ("zsh-hook.zsh", assets::ZSH_HOOK),
-        "fish" => ("fish-hook.fish", assets::FISH_HOOK),
         "powershell" | "pwsh" => ("powershell-hook.ps1", assets::POWERSHELL_HOOK),
         "nushell" | "nu" => ("nushell-hook.nu", assets::NUSHELL_HOOK),
-        _ => return String::new(),
+        _ => match receipt_hook(shell) {
+            Some(hook) => hook,
+            None => return String::new(),
+        },
     };
     let matches = matches_embedded_hook(&hook_dir.join("lib").join(file), expected);
-    let version = if matches {
+    let version = if matches == Some(true) {
         env!("CARGO_PKG_VERSION")
     } else {
         "unknown"
@@ -69,18 +78,28 @@ pub(crate) fn integration_stamp(shell: &str, hook_dir: &Path) -> String {
     integration_handoff(shell, version)
 }
 
-fn matches_embedded_hook(path: &Path, expected: &str) -> bool {
+// A readable custom script can differ in length. An absent, unreadable or
+// non-regular file is not an alternate implementation to source.
+fn matches_embedded_hook(path: &Path, expected: &str) -> Option<bool> {
     use std::io::Read as _;
-    std::fs::File::open(path)
-        .ok()
-        .and_then(|file| {
-            let mut bytes = Vec::with_capacity(expected.len() + 1);
-            file.take(expected.len() as u64 + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            Some(bytes == expected.as_bytes())
-        })
-        .unwrap_or(false)
+    use tirith_core::util::{open_regular_capped, OpenRegularError};
+    let mut file = match open_regular_capped(path, expected.len() as u64) {
+        Ok(file) => file,
+        Err(OpenRegularError::TooLarge) => return Some(false),
+        Err(_) => return None,
+    };
+    let mut remaining = expected.as_bytes();
+    let mut chunk = [0; 8192];
+    loop {
+        let len = file.read(&mut chunk).ok()?;
+        if len == 0 {
+            return Some(remaining.is_empty());
+        }
+        let Some(rest) = remaining.strip_prefix(&chunk[..len]) else {
+            return Some(false);
+        };
+        remaining = rest;
+    }
 }
 
 pub(crate) fn integration_handoff(shell: &str, version: &str) -> String {
@@ -274,8 +293,8 @@ fn powershell_init(shell: &str, prompt_status: bool) -> Result<(), String> {
     // its own embedded hook. Startup never installs or repairs files, nor
     // does an unrelated older script get to rediscover a launcher on PATH.
     let hook = installed_hook_dir()
-        .and_then(|dir| dir.join("lib/powershell-hook.ps1").canonicalize().ok())
-        .filter(|path| path.is_file() && matches_embedded_hook(path, assets::POWERSHELL_HOOK))
+        .and_then(|(dir, _)| dir.join("lib/powershell-hook.ps1").canonicalize().ok())
+        .filter(|path| matches_embedded_hook(path, assets::POWERSHELL_HOOK) == Some(true))
         .map(|path| powershell_path_literal(&path))
         .transpose()?;
     executable.revalidate().map_err(|error| error.to_string())?;
@@ -324,113 +343,50 @@ pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
         None
     };
 
-    let hook_dir = find_hook_dir();
-    // npm and version-manager launchers add a process between the shell and
-    // Tirith. Receipt registration requires the native binary to be the shell's
-    // direct child. Bind each new initialization to this running installation,
-    // rather than resolving the launcher again from PATH inside the hook.
-    let native_executable = if matches!(shell, "bash" | "zsh" | "fish") {
-        match std::env::current_exe().and_then(std::fs::canonicalize) {
-            Ok(path) => Some(path),
+    if let Some((file, _)) = receipt_hook(shell) {
+        // A launcher between the shell and Tirith would break direct-parent
+        // registration. Keep the native executable and its own hook together.
+        let executable = match std::env::current_exe().and_then(std::fs::canonicalize) {
+            Ok(path) => path,
             Err(error) => {
                 eprintln!("tirith: cannot locate the native executable for shell hooks: {error}");
                 return 1;
             }
+        };
+        let (source, dir) = prepare_hook_dir(shell);
+        let Some(dir) = dir else {
+            if source == HookSource::ExplicitUnavailable {
+                eprintln!("tirith: TIRITH_SHELL_DIR has no readable {file}. Unset the override or install the requested hook.");
+            } else {
+                eprintln!("tirith: could not locate or materialize matching shell hooks.");
+            }
+            return 1;
+        };
+        let line = match native_hook_source_line(shell, &dir.join("lib").join(file), &executable) {
+            Ok(line) => line,
+            Err(error) => {
+                eprintln!("tirith: {error}");
+                return 1;
+            }
+        };
+        let version = if source == HookSource::ExplicitMismatch {
+            eprintln!("tirith: explicit shell hook differs from this CLI. Unset TIRITH_SHELL_DIR or install matching hooks, then start a new shell.");
+            "unknown"
+        } else {
+            env!("CARGO_PKG_VERSION")
+        };
+        println!("{}", integration_handoff(shell, version));
+        println!("{line}");
+        println!("{}", integration_handoff_cleanup(shell));
+        if let Some(executable) = prompt_executable {
+            println!("{}", prompt_status_snippet_for(shell, executable.path()));
         }
-    } else {
-        None
-    };
+        return 0;
+    }
 
     match shell {
-        "zsh" => {
-            if let Some(dir) = &hook_dir {
-                match native_hook_source_line(
-                    shell,
-                    &dir.join("lib/zsh-hook.zsh"),
-                    native_executable.as_ref().unwrap(),
-                ) {
-                    Ok(line) => {
-                        println!("{}", integration_stamp(shell, dir));
-                        println!("{line}");
-                        println!("{}", integration_handoff_cleanup(shell));
-                    }
-                    Err(error) => {
-                        eprintln!("tirith: {error}");
-                        return 1;
-                    }
-                }
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for("zsh", prompt_executable.as_ref().unwrap().path())
-                );
-            }
-            0
-        }
-        "bash" => {
-            if let Some(dir) = &hook_dir {
-                match native_hook_source_line(
-                    shell,
-                    &dir.join("lib/bash-hook.bash"),
-                    native_executable.as_ref().unwrap(),
-                ) {
-                    Ok(line) => {
-                        println!("{}", integration_stamp(shell, dir));
-                        println!("{line}");
-                        println!("{}", integration_handoff_cleanup(shell));
-                    }
-                    Err(error) => {
-                        eprintln!("tirith: {error}");
-                        return 1;
-                    }
-                }
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for("bash", prompt_executable.as_ref().unwrap().path())
-                );
-            }
-            0
-        }
-        "fish" => {
-            if let Some(dir) = &hook_dir {
-                match native_hook_source_line(
-                    shell,
-                    &dir.join("lib/fish-hook.fish"),
-                    native_executable.as_ref().unwrap(),
-                ) {
-                    Ok(line) => {
-                        println!("{}", integration_stamp(shell, dir));
-                        println!("{line}");
-                        println!("{}", integration_handoff_cleanup(shell));
-                    }
-                    Err(error) => {
-                        eprintln!("tirith: {error}");
-                        return 1;
-                    }
-                }
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for("fish", prompt_executable.as_ref().unwrap().path())
-                );
-            }
-            0
-        }
         "nushell" | "nu" => {
-            if let Some(dir) = &hook_dir {
+            if let (_, Some(dir)) = prepare_hook_dir(shell) {
                 let hook_path = dir.join("lib/nushell-hook.nu");
                 if !hook_path.is_file() {
                     eprintln!(
@@ -445,7 +401,7 @@ pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
                     );
                     return 1;
                 };
-                println!("{}", integration_stamp(shell, dir));
+                println!("{}", integration_stamp(shell, &dir));
                 println!("source {}", nushell_string_literal(hook_path));
                 println!("{}", integration_handoff_cleanup(shell));
             } else {
@@ -1010,29 +966,71 @@ fn detect_shell_from_parent() -> Option<ShellIdentity> {
     None
 }
 
-/// Find the shell hooks directory using the following search order:
-/// 1. TIRITH_SHELL_DIR env var (explicit override)
-/// 2. ../share/tirith/shell relative to binary (Homebrew layout)
-/// 3. /usr/share/tirith/shell (.deb layout)
-/// 4. ../shell relative to binary (cargo install / dev layout)
-/// 5. ../../shell relative to binary (workspace dev layout; a symlink to the
-///    embedded hook sources), then ../../crates/tirith/assets/shell for
-///    checkouts where that symlink is not materialized (e.g. Windows)
-/// 6. Fallback: materialize embedded hooks to data dir
-pub fn find_hook_dir() -> Option<PathBuf> {
-    installed_hook_dir().or_else(materialize_hooks)
+/// Disk selection only. A matching file does not establish what's loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HookSource {
+    Packaged,
+    Explicit,
+    ExplicitMismatch,
+    ExplicitUnavailable,
+    Materialized,
+    Stale,
+    Unavailable,
 }
 
-/// Steps 1-5 of [`find_hook_dir`]: an explicit, packaged or development hook
-/// directory. Never creates anything.
-fn installed_hook_dir() -> Option<PathBuf> {
+fn installed_hook_dir() -> Option<(PathBuf, HookSource)> {
     if let Ok(dir) = std::env::var("TIRITH_SHELL_DIR") {
-        let p = PathBuf::from(&dir);
-        if p.join("lib").exists() {
-            return Some(p);
+        let dir = PathBuf::from(dir);
+        if dir.join("lib").exists() {
+            return Some((dir, HookSource::Explicit));
         }
     }
+    packaged_hook_dir().map(|dir| (dir, HookSource::Packaged))
+}
 
+// A user-local package and the default data directory can both name
+// ~/.local/share/tirith/shell. Compare existing directories, not spellings.
+fn same_directory(candidate: &Path, package: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = match candidate.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let b = package.metadata()?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(candidate.try_exists()? && candidate.canonicalize()? == package.canonicalize()?)
+    }
+}
+
+fn private_hook_root(package: Option<&Path>) -> Option<PathBuf> {
+    let mut data = tirith_core::policy::data_dir()?;
+    if let Some(package) = package {
+        // A package can link just its lib directory into the data tree.
+        // Check both publication parents before preparing any destinations.
+        let overlaps = |root: &Path| -> std::io::Result<bool> {
+            let shell = root.join("shell");
+            Ok(same_directory(&shell, package)?
+                || same_directory(&shell.join("lib"), &package.join("lib"))?)
+        };
+        if overlaps(&data).ok()? {
+            data.push("bundled");
+            if overlaps(&data).ok()? {
+                return None;
+            }
+        }
+    }
+    Some(data)
+}
+
+/// Homebrew, system package, then development layouts. Never creates anything.
+fn packaged_hook_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let bin_dir = exe.parent()?;
     let brew_dir = bin_dir.join("../share/tirith/shell");
@@ -1061,29 +1059,56 @@ fn installed_hook_dir() -> Option<PathBuf> {
     None
 }
 
-/// Find the shell hooks directory without materializing (read-only variant for diagnostics).
-pub fn find_hook_dir_readonly() -> Option<PathBuf> {
-    if let Some(dir) = installed_hook_dir() {
-        return Some(dir);
-    }
+type HookDirectory = (HookSource, Option<PathBuf>);
 
-    // Check if hooks were previously materialized, but do not create or trust a
-    // presence-only bundle. Every byte and the exact version frame must match
-    // the currently embedded assets.
-    if let Some(data_dir) = tirith_core::policy::data_dir() {
-        let shell_dir = data_dir.join("shell");
-        if materialized_hooks_match_at(&data_dir).unwrap_or(false) {
-            return Some(shell_dir);
+// Only a deliberate override may select a script with different bytes.
+// Both callers must consult the same private location on package drift.
+fn select_hook_dir(shell: &str, private: fn(&Path) -> HookDirectory) -> HookDirectory {
+    let mut mismatched = None;
+    if let Some((file, expected)) = receipt_hook(shell) {
+        if let Some(dir) = std::env::var_os("TIRITH_SHELL_DIR") {
+            let dir = PathBuf::from(dir);
+            let matches = if dir.as_os_str().is_empty() {
+                None
+            } else {
+                matches_embedded_hook(&dir.join("lib").join(file), expected)
+            };
+            return match matches {
+                Some(true) => (HookSource::Explicit, Some(dir)),
+                Some(false) => (HookSource::ExplicitMismatch, Some(dir)),
+                None => (HookSource::ExplicitUnavailable, None),
+            };
         }
+        if let Some(dir) = packaged_hook_dir() {
+            if matches_embedded_hook(&dir.join("lib").join(file), expected) == Some(true) {
+                return (HookSource::Packaged, Some(dir));
+            }
+            mismatched = Some(dir);
+        }
+    } else if let Some((dir, source)) = installed_hook_dir() {
+        return (source, Some(dir));
     }
-
-    None
+    match private_hook_root(mismatched.as_deref()) {
+        Some(root) => private(&root),
+        None => (HookSource::Unavailable, None),
+    }
 }
 
-/// Write embedded hook files to the user data dir, returning the shell dir.
-fn materialize_hooks() -> Option<PathBuf> {
-    let data_dir = tirith_core::policy::data_dir()?;
-    match materialize_hooks_at(&data_dir) {
+pub(super) fn find_hook_dir_readonly(shell: &str) -> HookDirectory {
+    select_hook_dir(shell, |data| {
+        let dir = data.join("shell");
+        if materialized_hooks_match_at(data).unwrap_or(false) {
+            (HookSource::Materialized, Some(dir))
+        } else if dir.is_dir() {
+            (HookSource::Stale, None)
+        } else {
+            (HookSource::Unavailable, None)
+        }
+    })
+}
+
+pub(super) fn prepare_hook_dir(shell: &str) -> HookDirectory {
+    select_hook_dir(shell, |data| match materialize_hooks_at(data) {
         Ok((shell_dir, wrote)) => {
             if wrote {
                 eprintln!(
@@ -1091,13 +1116,13 @@ fn materialize_hooks() -> Option<PathBuf> {
                     shell_dir.display()
                 );
             }
-            Some(shell_dir)
+            (HookSource::Materialized, Some(shell_dir))
         }
         Err(error) => {
             eprintln!("tirith: failed to materialize shell hooks: {error}");
-            None
+            (HookSource::Unavailable, None)
         }
-    }
+    })
 }
 
 // Publication order: the exact version frame comes last, and is never a

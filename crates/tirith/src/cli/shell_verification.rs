@@ -103,7 +103,11 @@ pub(super) fn configuration_paths(
         .collect();
     // Include the actual integration source when an external bundle is selected.
     // Embedded integration bytes are already bound by the authenticated binary.
-    if let Some(dir) = super::init::find_hook_dir_readonly() {
+    let (source, dir) = super::init::find_hook_dir_readonly(family);
+    if source == super::init::HookSource::ExplicitUnavailable {
+        return Err("requested hook unavailable in TIRITH_SHELL_DIR".into());
+    }
+    if let Some(dir) = dir {
         let name = match family {
             "bash" => "bash-hook.bash",
             "zsh" => "zsh-hook.zsh",

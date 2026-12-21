@@ -87,16 +87,16 @@ fn run_fix(yes: bool) -> i32 {
         }
     }
 
-    if hooks_stale() {
+    let shell = crate::cli::init::detect_shell();
+    if crate::cli::init::find_hook_dir_readonly(shell).0 == super::init::HookSource::Stale {
         println!("Fix: Re-materialize stale hook assets");
         if confirm("  Re-materialize hooks?", yes) {
-            // find_hook_dir() materializes as a side effect when needed.
-            match crate::cli::init::find_hook_dir() {
-                Some(dir) => {
+            match crate::cli::init::prepare_hook_dir(shell) {
+                (super::init::HookSource::Materialized, Some(dir)) => {
                     println!("  Hooks materialized to {}.", dir.display());
                     fixed += 1;
                 }
-                None => {
+                _ => {
                     eprintln!("  Failed to materialize hooks.");
                     failed += 1;
                 }
@@ -266,30 +266,6 @@ fn hooks_installed() -> bool {
     let shell = crate::cli::init::detect_shell().to_string();
     let (_profile, configured) = check_shell_profile(&shell, "tirith: doctor:");
     configured
-}
-
-/// Check whether materialized hook assets exist but are stale (version mismatch).
-fn hooks_stale() -> bool {
-    let hook_dir = match crate::cli::init::find_hook_dir_readonly() {
-        Some(d) => d,
-        None => return false, // no hooks at all; hooks_installed() handles that
-    };
-
-    // Only materialized (data-dir) hooks can be stale.
-    let data_dir = match tirith_core::policy::data_dir() {
-        Some(d) => d,
-        None => return false,
-    };
-    if !hook_dir.starts_with(&data_dir) {
-        return false; // system/homebrew hooks, not our concern
-    }
-
-    let version_path = hook_dir.join(".hooks-version");
-    let current_version = env!("CARGO_PKG_VERSION");
-    match std::fs::read_to_string(&version_path) {
-        Ok(v) => v.trim() != current_version,
-        Err(_) => true, // no version file means stale
-    }
 }
 
 /// Whether NO policy file can be discovered via the engine's local discovery
@@ -1574,6 +1550,7 @@ struct DoctorInfo {
     detected_shell: String,
     interactive: bool,
     hook_dir: Option<String>,
+    hook_source: super::init::HookSource,
     hooks_materialized: bool,
     shell_profile: Option<String>,
     hook_configured: bool,
@@ -1775,18 +1752,7 @@ fn gather_info() -> DoctorInfo {
     let detected_shell = crate::cli::init::detect_shell().to_string();
     let interactive = is_terminal::is_terminal(std::io::stderr());
 
-    let hook_dir = crate::cli::init::find_hook_dir_readonly();
-    let hooks_materialized = hook_dir
-        .as_ref()
-        .map(|d| {
-            // Inside data_dir means materialized (vs system/homebrew).
-            if let Some(data) = tirith_core::policy::data_dir() {
-                d.starts_with(&data)
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
+    let (hook_source, hook_dir) = crate::cli::init::find_hook_dir_readonly(&detected_shell);
 
     let (shell_profile, hook_configured) = check_shell_profile(&detected_shell, "tirith: doctor:");
 
@@ -1896,7 +1862,8 @@ fn gather_info() -> DoctorInfo {
         detected_shell,
         interactive,
         hook_dir: hook_dir.map(|d| d.display().to_string()),
-        hooks_materialized,
+        hook_source,
+        hooks_materialized: hook_source == super::init::HookSource::Materialized,
         shell_profile: shell_profile.map(|p| p.display().to_string()),
         hook_configured,
         bash_safe_mode,
@@ -2131,8 +2098,9 @@ struct CompatReport {
     bash_enter_capability_fresh: Option<bool>,
     bash_safe_mode: bool,
     hook_dir: Option<String>,
+    hook_source: super::init::HookSource,
     hooks_materialized: bool,
-    /// Materialized hook assets exist but are a stale version.
+    /// A private bundle exists but failed verification.
     hooks_stale: bool,
     shell_profile: Option<String>,
     hook_configured: bool,
@@ -2195,8 +2163,9 @@ fn gather_compat() -> CompatReport {
         bash_enter_capability_fresh: info.bash_enter_capability_fresh,
         bash_safe_mode: info.bash_safe_mode,
         hook_dir: info.hook_dir,
+        hook_source: info.hook_source,
         hooks_materialized: info.hooks_materialized,
-        hooks_stale: hooks_stale(),
+        hooks_stale: info.hook_source == super::init::HookSource::Stale,
         shell_profile: info.shell_profile,
         hook_configured: info.hook_configured,
         shadow_binaries: info.shadow_binaries,
@@ -2591,6 +2560,10 @@ pub(crate) fn build_bundle_text(home: Option<&std::path::Path>) -> String {
         "hook dir:       {}",
         info.hook_dir.as_deref().unwrap_or("not found")
     ));
+    line(format!(
+        "hook source:    {}",
+        hook_source_label(info.hook_source)
+    ));
     line(format!("materialized:   {}", info.hooks_materialized));
     line(format!("hooks stale:    {}", compat.hooks_stale));
     line(format!(
@@ -2863,14 +2836,10 @@ fn format_compat_human(r: &CompatReport) -> String {
         "  hook dir:             {}",
         r.hook_dir.as_deref().unwrap_or("not found")
     ));
-    let hook_freshness = if !r.hooks_materialized {
-        "system/packaged hooks (not materialized)"
-    } else if r.hooks_stale {
-        "STALE — re-run tirith init (or tirith doctor --fix)"
-    } else {
-        "materialized, up to date"
-    };
-    line(&format!("  materialized hooks:   {hook_freshness}"));
+    line(&format!(
+        "  hook source:          {}",
+        hook_source_label(r.hook_source)
+    ));
     if r.policy_paths.is_empty() {
         line("  policy discovery:     no policy found (built-in defaults apply)");
     } else {
@@ -2997,6 +2966,21 @@ fn format_protection_status(status: Option<&str>) -> String {
     out
 }
 
+fn hook_source_label(source: super::init::HookSource) -> &'static str {
+    use super::init::HookSource;
+    match source {
+        HookSource::Packaged => "system/packaged hooks (not materialized)",
+        HookSource::Explicit => "explicit TIRITH_SHELL_DIR",
+        HookSource::ExplicitMismatch => {
+            "explicit TIRITH_SHELL_DIR differs from this CLI; version unknown"
+        }
+        HookSource::ExplicitUnavailable => "requested hook unavailable in TIRITH_SHELL_DIR",
+        HookSource::Materialized => "materialized, up to date",
+        HookSource::Stale => "STALE — re-run tirith init (or tirith doctor --fix)",
+        HookSource::Unavailable => "no matching hooks found",
+    }
+}
+
 fn print_human(info: &DoctorInfo) {
     println!("tirith {}", info.version);
     println!("  audit recording: {}", info.audit_recording.summary());
@@ -3022,7 +3006,7 @@ fn print_human(info: &DoctorInfo) {
         "  hook dir:     {}",
         info.hook_dir.as_deref().unwrap_or("not found")
     );
-    println!("  materialized: {}", info.hooks_materialized);
+    println!("  hook source:  {}", hook_source_label(info.hook_source));
     println!(
         "  profile:      {}",
         info.shell_profile.as_deref().unwrap_or("not found")
@@ -5050,6 +5034,7 @@ mod tests {
             bash_enter_capability_fresh: None,
             bash_safe_mode: false,
             hook_dir: None,
+            hook_source: super::super::init::HookSource::Unavailable,
             hooks_materialized: false,
             hooks_stale: false,
             shell_profile: None,

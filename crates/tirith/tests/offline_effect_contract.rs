@@ -1059,19 +1059,18 @@ custom_rules:
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket.exists() {
-        assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
-        assert!(Instant::now() < deadline, "daemon did not bind");
-        std::thread::sleep(Duration::from_millis(10));
-    }
     // Exercise the same-uid request gate and warm the engine before the
     // client's five-second deadline. Even a bypass request gets an analyzed
     // Allow here; the refusals below must come from the client.
     {
         use std::io::{BufRead as _, Write as _};
 
-        let mut peer = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let mut peer = tirith_test_support::connect_test_daemon(
+            &mut daemon.0,
+            &socket,
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let timeout = Some(Duration::from_secs(10));
         peer.set_read_timeout(timeout).unwrap();
         peer.set_write_timeout(timeout).unwrap();

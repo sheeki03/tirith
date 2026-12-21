@@ -417,6 +417,45 @@ impl Drop for GlobalStateGuard {
     }
 }
 
+/// Open the first request stream to a fixture's freshly spawned daemon.
+/// The socket path appears at bind, before listen. Only wait for startup:
+/// once connected, neither requests nor failed responses are retried.
+#[cfg(unix)]
+pub fn connect_test_daemon(
+    child: &mut std::process::Child,
+    socket: &Path,
+    timeout: std::time::Duration,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "daemon exited at startup: {status}"
+            )));
+        }
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                std::thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(ErrorKind::TimedOut, "daemon did not listen"))
+}
+
 /// Create a real NTFS directory junction between private fixture paths.
 /// `mklink /J` rejects some runner paths. A mount point, unlike a Windows
 /// symlink, needs no privilege. Remove the junction with `remove_dir`.

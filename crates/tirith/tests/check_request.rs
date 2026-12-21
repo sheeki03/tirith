@@ -104,6 +104,17 @@ fn startup_keeps_clap_errors_and_literal_command_operands_separate() {
         .unwrap()
         .contains("--not-a-check-flag"));
 
+    for args in [
+        &["check", "--json", "--format", "human", "--", "true"][..],
+        &["check", "--execution-receipt", "zsh", "--", "true"],
+        &["__execution-receipt", "consume", "--channel", "unknown"],
+        &["__execution-receipt", "not-an-operation"],
+    ] {
+        let out = tirith(&state).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{args:?}");
+    }
+
     let command = "--help __capsule-child -- --quiet 'two words' ''";
     fs::write(
         tirith_core::policy::config_dir()
@@ -112,29 +123,35 @@ fn startup_keeps_clap_errors_and_literal_command_operands_separate() {
         WARNING.replace("'^echo review$'", &format!("\"^{command}$\"")),
     )
     .unwrap();
-    let literal = tirith(&state)
-        .args([
-            "--quiet",
-            "check",
-            "--no-daemon",
-            "--json",
-            "--",
-            "--help",
-            "__capsule-child",
-            "--",
-            "--quiet",
-            "two words",
-            "",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(literal.status.code(), Some(2));
-    let verdict: Value = serde_json::from_slice(&literal.stdout).unwrap();
-    assert_eq!(verdict["findings"][0]["custom_rule_id"], "review");
+    for prefix in [["--quiet", "check"], ["check", "--quiet"]] {
+        let literal = tirith(&state)
+            .args(prefix)
+            .args([
+                "--no-daemon",
+                "--json",
+                "--",
+                "--help",
+                "__capsule-child",
+                "--",
+                "--quiet",
+                "two words",
+                "",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(literal.status.code(), Some(2));
+        let verdict: Value = serde_json::from_slice(&literal.stdout).unwrap();
+        assert_eq!(verdict["findings"][0]["custom_rule_id"], "review");
+    }
     let path = tirith_core::audit::audit_log_path().unwrap();
-    let entry: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(entry["command_redacted"], command);
-    assert_eq!(entry["action"], "Warn");
+    let log = fs::read_to_string(path).unwrap();
+    let mut entries = log.lines();
+    for _ in 0..2 {
+        let entry: Value = serde_json::from_str(entries.next().unwrap()).unwrap();
+        assert_eq!(entry["command_redacted"], command);
+        assert_eq!(entry["action"], "Warn");
+    }
+    assert!(entries.next().is_none());
 }
 
 #[cfg(unix)]
@@ -219,9 +236,248 @@ fn startup_prefers_an_explicit_hook_even_if_its_version_is_unknown() {
     assert!(result.status.success());
     let script = std::str::from_utf8(&result.stdout).unwrap();
     assert!(script.contains("_TIRITH_INIT_VERSION='unknown'"));
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .contains("Unset TIRITH_SHELL_DIR"));
     assert!(script.contains("external") && script.contains("zsh-hook.zsh"));
     assert_eq!(fs::read(hook).unwrap(), b"# external hook\n");
     assert!(!data.try_exists().unwrap());
+}
+
+#[test]
+fn explicit_hook_directory_must_supply_the_requested_script() {
+    let state = fixture();
+    let hooks = state.roots().cwd.join("external");
+    let lib = hooks.join("lib");
+    let script = lib.join("zsh-hook.zsh");
+    let data = tirith_core::policy::data_dir().unwrap().join("shell");
+    let init = || {
+        tirith(&state)
+            .env("TIRITH_SHELL_DIR", &hooks)
+            .args(["--quiet", "init", "--shell", "zsh"])
+            .output()
+            .unwrap()
+    };
+    let refused = || {
+        let out = init();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("TIRITH_SHELL_DIR"));
+        assert!(!data.try_exists().unwrap());
+    };
+    refused();
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("bash-hook.bash"), "# other shell\n").unwrap();
+    refused();
+    fs::create_dir(&script).unwrap();
+    refused();
+    fs::remove_dir(&script).unwrap();
+    // An explicit regular script can be larger than the embedded one.
+    let mut contents = include_bytes!("../assets/shell/lib/zsh-hook.zsh").to_vec();
+    contents.extend_from_slice(b"\n# local customization\n");
+    fs::write(&script, &contents).unwrap();
+    let out = init();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("_TIRITH_INIT_VERSION='unknown'"));
+    assert!(fs::read(&script).unwrap() == contents);
+    assert!(!data.try_exists().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_init_pairs_the_requested_script_with_the_running_image() {
+    let state = fixture();
+    let prefix = state.roots().cwd.join("package");
+    let installed = prefix.join("share/tirith/shell/lib");
+    let binary = prefix.join("bin/tirith");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::create_dir_all(&installed).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_tirith"), &binary).unwrap();
+    let data = tirith_core::policy::data_dir().unwrap().join("shell");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shell/lib");
+    let init = |shell: &str| {
+        let mut command = Command::new(&binary);
+        state
+            .apply_to_command(&mut command)
+            .env_remove("TIRITH_SHELL_DIR")
+            .args(["--quiet", "init", "--shell", shell]);
+        command
+    };
+    let check = |result: std::process::Output, path: &std::path::Path| {
+        assert!(result.status.success(), "{result:?}");
+        let script = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            script.contains(&format!(
+                "_TIRITH_INIT_VERSION='{}'",
+                env!("CARGO_PKG_VERSION")
+            )) || script.contains(&format!(
+                "set -g _TIRITH_INIT_VERSION '{}'",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+        assert!(script.contains(path.to_str().unwrap()), "{script}");
+        assert!(script.contains(&format!(
+            "--tirith-executable '{}'",
+            binary.canonicalize().unwrap().display()
+        )));
+    };
+    // A real Bash ancestor takes precedence over the invoking user's shell.
+    let doctor = |override_dir: Option<&std::path::Path>, home: Option<&std::path::Path>| {
+        let mut cmd = Command::new("bash");
+        state
+            .apply_to_command(&mut cmd)
+            .env_remove("TIRITH_SHELL_DIR")
+            .env("TIRITH_OFFLINE", "1")
+            .args([
+                "--norc",
+                "--noprofile",
+                "-c",
+                r#""$1" doctor --compat --json; exit $?"#,
+                "fixture",
+            ])
+            .arg(&binary);
+        cmd.env("SHELL", "/bin/bash");
+        if let Some(dir) = override_dir {
+            cmd.env("TIRITH_SHELL_DIR", dir);
+        }
+        if let Some(home) = home {
+            cmd.env("XDG_DATA_HOME", home);
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["detected_shell"], "bash");
+        report
+    };
+    let bash = installed.join("bash-hook.bash");
+    let stale = b"# older receipt implementation\n";
+    fs::write(&bash, stale).unwrap();
+    fs::copy(source.join("zsh-hook.zsh"), installed.join("zsh-hook.zsh")).unwrap();
+    check(
+        init("zsh").output().unwrap(),
+        &installed.canonicalize().unwrap().join("zsh-hook.zsh"),
+    );
+    let before = doctor(None, None);
+    assert_eq!(before["hook_source"], "unavailable");
+    assert!(before["hook_dir"].is_null());
+    assert!(!data.try_exists().unwrap());
+
+    let unavailable = prefix.join("not-a-directory");
+    fs::write(&unavailable, b"").unwrap();
+    let failed = init("bash")
+        .env("XDG_DATA_HOME", &unavailable)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    for (family, name) in [("bash", "bash-hook.bash"), ("fish", "fish-hook.fish")] {
+        let personal = data.join("lib").join(name);
+        check(init(family).output().unwrap(), &personal);
+        assert_eq!(
+            fs::read(&personal).unwrap(),
+            fs::read(source.join(name)).unwrap()
+        );
+    }
+    assert_eq!(fs::read(&bash).unwrap(), stale);
+    assert!(!installed.join("fish-hook.fish").try_exists().unwrap());
+    let current = doctor(None, None);
+    assert_eq!(current["hook_source"], "materialized");
+    assert_eq!(current["hooks_materialized"], true);
+    assert_eq!(current["hook_dir"], data.to_str().unwrap());
+    let private = data.join("lib/bash-hook.bash");
+    fs::write(&private, stale).unwrap();
+    let rejected = doctor(None, None);
+    assert_eq!(rejected["hook_source"], "stale");
+    assert_eq!(rejected["hooks_stale"], true);
+    assert!(rejected["hook_dir"].is_null());
+    let explicit = doctor(Some(&data), None);
+    assert_eq!(explicit["hook_source"], "explicit_mismatch");
+    assert_eq!(explicit["hooks_materialized"], false);
+    assert_eq!(explicit["hook_dir"], data.to_str().unwrap());
+    assert_eq!(fs::read(&private).unwrap(), stale);
+
+    let missing = doctor(Some(&unavailable), None);
+    assert_eq!(missing["hook_source"], "explicit_unavailable");
+    assert!(missing["hook_dir"].is_null());
+
+    // In a user-local install XDG_DATA_HOME can also be the package's share
+    // directory. Try both the direct layout and an alias on the package side.
+    let share = prefix.join("share");
+    for (home, alias) in [(&share, false), (&prefix.join("other"), true)] {
+        if alias {
+            fs::create_dir(home).unwrap();
+            fs::rename(share.join("tirith"), home.join("tirith")).unwrap();
+            std::os::unix::fs::symlink(home.join("tirith"), share.join("tirith")).unwrap();
+        }
+        let bundled = home.join("tirith/bundled/shell");
+        if alias {
+            fs::write(bundled.join("lib/bash-hook.bash"), stale).unwrap();
+        }
+        let before = doctor(None, Some(home));
+        assert_eq!(
+            before["hook_source"],
+            if alias { "stale" } else { "unavailable" }
+        );
+        let fallback = bundled.join("lib/bash-hook.bash");
+        check(
+            init("bash").env("XDG_DATA_HOME", home).output().unwrap(),
+            &fallback,
+        );
+        assert!(fs::read(&fallback).unwrap() == fs::read(source.join("bash-hook.bash")).unwrap());
+        let after = doctor(None, Some(home));
+        assert_eq!(after["hook_source"], "materialized");
+        assert_eq!(after["hook_dir"], bundled.to_str().unwrap());
+        assert_eq!(fs::read(&bash).unwrap(), stale);
+        assert!(!installed.join("fish-hook.fish").try_exists().unwrap());
+        assert!(!installed
+            .parent()
+            .unwrap()
+            .join(".hooks-version")
+            .try_exists()
+            .unwrap());
+    }
+
+    // The package can share its library without sharing the shell root.
+    let home = prefix.join("shared-library");
+    let shell = home.join("tirith/shell");
+    let shared = shell.join("lib");
+    fs::create_dir_all(&shell).unwrap();
+    fs::rename(&installed, &shared).unwrap();
+    std::os::unix::fs::symlink(&shared, &installed).unwrap();
+    let bundled = home.join("tirith/bundled/shell");
+    assert_eq!(doctor(None, Some(&home))["hook_source"], "unavailable");
+    assert!(!bundled.try_exists().unwrap());
+    check(
+        init("bash").env("XDG_DATA_HOME", &home).output().unwrap(),
+        &bundled.join("lib/bash-hook.bash"),
+    );
+    let after = doctor(None, Some(&home));
+    assert_eq!(after["hook_source"], "materialized");
+    assert_eq!(after["hook_dir"], bundled.to_str().unwrap());
+    assert_eq!(fs::read(&bash).unwrap(), stale);
+    assert!(!shell.join(".hooks-version").try_exists().unwrap());
+
+    // Neither location is private. Refuse before publishing even the
+    // top-level script or marker, rather than relying on a failed lib write.
+    let home = prefix.join("both-shared");
+    for path in ["tirith/shell", "tirith/bundled/shell"] {
+        let root = home.join(path);
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("lib")).unwrap();
+    }
+    let out = init("bash").env("XDG_DATA_HOME", &home).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(doctor(None, Some(&home))["hook_source"], "unavailable");
+    for path in ["tirith/shell", "tirith/bundled/shell"] {
+        assert!(!home.join(path).join("tirith.sh").try_exists().unwrap());
+        assert!(!home.join(path).join(".hooks-version").try_exists().unwrap());
+    }
+    assert_eq!(fs::read(&bash).unwrap(), stale);
+    assert!(!shared.join("fish-hook.fish").try_exists().unwrap());
 }
 
 #[test]
@@ -378,7 +634,7 @@ approval_rules:
 #[test]
 fn withheld_daemon_triggers_retire_stale_trust_and_keep_a_private_checkpoint() {
     use std::io::BufRead as _;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     struct Daemon(std::process::Child);
     impl Drop for Daemon {
@@ -424,14 +680,10 @@ custom_rules:
     let socket = tirith_core::policy::state_dir()
         .unwrap()
         .join("daemon.sock");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket.exists() {
-        assert!(server.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline, "daemon did not bind");
-        std::thread::sleep(Duration::from_millis(10));
-    }
     // Warm the real server outside the client's five-second request window.
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let mut stream =
+        tirith_test_support::connect_test_daemon(&mut server.0, &socket, Duration::from_secs(5))
+            .unwrap();
     let timeout = Some(Duration::from_secs(10));
     stream.set_read_timeout(timeout).unwrap();
     stream.set_write_timeout(timeout).unwrap();
