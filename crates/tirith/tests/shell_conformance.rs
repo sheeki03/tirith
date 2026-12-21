@@ -2955,6 +2955,29 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
         let Some(mut f) = Fixture::new(family) else {
             return;
         };
+        // Bash delivers the effect *inside* PROMPT_COMMAND. A file write or a
+        // queued prompt redraw doesn't prove Readline can take the next line.
+        if family == "bash" {
+            fs::write(
+                f.env.workdir.join("transport"),
+                r#"fixture_editor_ready() {
+    [[ -z $READLINE_LINE && $READLINE_POINT == 0 && $TIRITH_BASH_EFFECTIVE_MODE == enter &&
+       $TIRITH_STATUS == blocks && $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 19
+    builtin printf '\nEDITOR_READY\n'
+}
+builtin bind -x '"\C-xq": fixture_editor_ready'
+"#,
+            )
+            .unwrap();
+        }
+        let logout = |shell: &mut PtySession| {
+            if family == "bash" {
+                shell.clear_buffer();
+                shell.send_raw(b"\x18q");
+                ordered_output(shell, &["EDITOR_READY"]);
+            }
+            shell.close();
+        };
         let (mut first, a) = f.spawn("first", INHERITED);
         let (id, verified) = a.verify(&mut first);
         let (mut second, b) = f.spawn("second", INHERITED);
@@ -2972,7 +2995,7 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
         left.release();
         f.effects(&[&a]);
         assert!(a.history(4) == one && b.history(1) == two);
-        first.close();
+        logout(&mut first);
         let logged_out = a.last(5, "exit");
 
         // A new PTY receives the logged-out shell's actual ID while the
@@ -2993,8 +3016,8 @@ builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
         right.release();
         f.effects(&[&a, &c, &b]);
         assert!(b.history(1) == two);
-        second.close();
-        fresh.close();
+        logout(&mut second);
+        logout(&mut fresh);
         b.last(2, "exit");
         c.last(2, "exit");
         f.effects(&[&a, &c, &b]);
