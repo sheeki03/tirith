@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use ed25519_dalek::{Signature, VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -1572,7 +1572,10 @@ impl ThreatDb {
         self.verify_signature_with_key(VERIFY_KEY_BYTES)
     }
 
-    fn verify_signature_with_key(&self, key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<(), String> {
+    fn signature_parts(
+        &self,
+        key: &[u8; PUBLIC_KEY_LENGTH],
+    ) -> Result<(VerifyingKey, Signature), String> {
         let key_fingerprint = Sha256::digest(key);
         let stored_fp = &self.data[FINGERPRINT_OFFSET..FINGERPRINT_OFFSET + FINGERPRINT_LEN];
         if key_fingerprint.as_slice() != stored_fp {
@@ -1585,13 +1588,31 @@ impl ThreatDb {
         let sig_bytes = &self.data[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
         let signature = Signature::from_slice(sig_bytes)
             .map_err(|e| format!("invalid signature in header: {e}"))?;
+        Ok((verify_key, signature))
+    }
 
-        // Signed message = header before sig ++ all data after header.
+    // A newly read file is exclusively owned. Rotate just the fixed header
+    // from [prefix | signature] to [signature | prefix] so the verifier can
+    // borrow prefix + sections in one slice, without copying the database.
+    // Only the restored, authenticated file can reach the shared cache.
+    fn into_verified(mut self, key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<Self, String> {
+        const _: () = assert!(SIG_OFFSET + SIGNATURE_LENGTH == HEADER_SIZE);
+        let (verify_key, signature) = self.signature_parts(key)?;
+        self.data[..HEADER_SIZE].rotate_left(SIG_OFFSET);
+        verify_key
+            .verify(&self.data[SIGNATURE_LENGTH..], &signature)
+            .map_err(|_| "Ed25519 signature verification failed".to_string())?;
+        self.data[..HEADER_SIZE].rotate_right(SIG_OFFSET);
+        Ok(self)
+    }
+
+    fn verify_signature_with_key(&self, key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<(), String> {
+        let (verify_key, signature) = self.signature_parts(key)?;
+        // Shared readers cannot temporarily rearrange the header.
         let mut signed_data = Vec::with_capacity(SIG_OFFSET + (self.data.len() - HEADER_SIZE));
         signed_data.extend_from_slice(&self.data[..SIG_OFFSET]);
         signed_data.extend_from_slice(&self.data[HEADER_SIZE..]);
 
-        use ed25519_dalek::Verifier;
         verify_key
             .verify(&signed_data, &signature)
             .map_err(|_| "Ed25519 signature verification failed".to_string())
@@ -3142,8 +3163,9 @@ impl ThreatDbCache {
     #[cfg(any(test, feature = "test-network-seams"))]
     pub fn isolated_verified_prior(key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<Self, String> {
         let source = current_cache_source().ok_or("missing fixture primary")?;
-        let db = ThreatDb::load_from_path(&source.primary.path, 0).map_err(|e| e.to_string())?;
-        db.verify_signature_with_key(key)?;
+        let db = ThreatDb::load_from_path(&source.primary.path, 0)
+            .map_err(|e| e.to_string())?
+            .into_verified(key)?;
         Ok(Self {
             state: RwLock::new(Some(CachedThreatDb {
                 publication: Publication {
@@ -3270,8 +3292,8 @@ impl ThreatDbCache {
 
     fn load_verified(source: &CacheSource) -> Result<ThreatDb, String> {
         let primary = ThreatDb::load_from_path(&source.primary.path, 0)
-            .map_err(|e| format!("failed to reload threat DB: {e}"))?;
-        primary.verify_signature()?;
+            .map_err(|e| format!("failed to reload threat DB: {e}"))?
+            .into_verified(VERIFY_KEY_BYTES)?;
         // Supplemental authenticity is anchored to local policy, not CI.
         let supplemental = source.supplemental.as_ref().and_then(|file| {
             match ThreatDb::load_from_path(&file.path, 0) {
@@ -3389,7 +3411,7 @@ fn resolve_preferring_v2(
     if let Some(ref v2) = v2_path {
         if v2.exists() {
             if let Ok(db) = ThreatDb::load_from_path(v2, 0) {
-                if !require_signature || db.verify_signature().is_ok() {
+                if !require_signature || db.into_verified(VERIFY_KEY_BYTES).is_ok() {
                     return v2_path;
                 }
             }
@@ -5441,6 +5463,42 @@ pub(crate) mod tests {
             key.verifying_key().verify(&signed_data, &signature).is_ok(),
             "signature should verify against signing key"
         );
+    }
+
+    #[test]
+    fn owned_verification_preserves_the_wire_image_and_matches_shared_readers() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = key.verifying_key();
+        for format in [ThreatDbFormat::V1, ThreatDbFormat::V2] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 42);
+            let address = Ipv4Addr::new(192, 0, 2, 1);
+            writer.add_ip(address, ThreatSource::FeodoTracker);
+            let bytes = writer.build_format(format, &key).unwrap();
+            let db = ThreatDb::from_bytes(bytes.clone(), 0)
+                .unwrap()
+                .into_verified(public.as_bytes())
+                .unwrap();
+            assert_eq!(db.data, bytes);
+            assert_eq!(
+                db.check_ip(address).unwrap().source,
+                ThreatSource::FeodoTracker
+            );
+            db.verify_signature_with_key(public.as_bytes()).unwrap();
+
+            // Change one byte of each authenticated region and the signature
+            // itself. Keep the signer fingerprint valid for all three cases.
+            for offset in [12, SIG_OFFSET, HEADER_SIZE] {
+                let mut damaged = ThreatDb::from_bytes(bytes.clone(), 0).unwrap();
+                damaged.data[offset] ^= 1;
+                let expected = damaged
+                    .verify_signature_with_key(public.as_bytes())
+                    .unwrap_err();
+                assert_eq!(
+                    damaged.into_verified(public.as_bytes()).err(),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]
