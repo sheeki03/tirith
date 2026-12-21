@@ -1579,6 +1579,83 @@ fn rename_failure_before_and_after_ledger_commit_never_returns_permission() {
     });
 }
 
+#[test]
+fn preparation_rechecks_replaced_or_removed_anchor_after_slot_selection() {
+    const SESSION: &str = "prepare-anchor";
+    const OTHER: &str = "other-anchor";
+
+    fn lock(session: &str) -> PathBuf {
+        crate::session_warnings::session_lock_path(session).unwrap()
+    }
+
+    fn replace(name: &'static str) {
+        if name == "prepare-before-bind" {
+            fs::copy(strict_anchor_path(&lock(OTHER)), strict_anchor_path(&lock(SESSION))).unwrap();
+        }
+    }
+
+    fn remove(name: &'static str) {
+        if name == "prepare-before-bind" {
+            fs::remove_file(strict_anchor_path(&lock(SESSION))).unwrap();
+        }
+    }
+
+    fn restore(name: &'static str) {
+        if name == "prepare-before-bind" {
+            let path = strict_anchor_path(&lock(SESSION));
+            fs::rename(path.with_extension("pending"), path).unwrap();
+        }
+    }
+
+    isolated_unregistered_state(|_, _| {
+        let prepare = |session: &str| {
+            prepare_execution(
+                &allow_verdict(), &Policy::default(), COMMAND, session, CallerContext::Cli,
+                ShellType::Posix, Duration::from_secs(30), TIMEOUT,
+            )
+        };
+        let recheck = |hook: fn(&'static str)| {
+            test_io::scoped(&test_io::BOUNDARY, hook, || prepare(SESSION))
+        };
+        prepare(SESSION).unwrap();
+        prepare(OTHER).unwrap();
+        let path = strict_anchor_path(&lock(SESSION));
+        let original = fs::read(&path).unwrap();
+        let ledger = test_receipt_ledger(SESSION);
+        // Same schema, instance and generation, but a different ledger digest.
+        let mut changed = ledger.clone();
+        changed.next_sequence += 1;
+        let alternate = active_anchor_for_ledger(&changed).unwrap();
+        write_strict_anchor(&File::open(lock(OTHER)).unwrap(), &lock(OTHER), &alternate).unwrap();
+        let error = recheck(replace).unwrap_err();
+        assert!(error.contains("does not match the stable lock anchor"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), fs::read(strict_anchor_path(&lock(OTHER))).unwrap());
+
+        fs::write(&path, &original).unwrap();
+        fs::write(lock(SESSION), format!("{LEGACY_LOCK_ANCHOR_PREFIX}other-instance\n")).unwrap();
+        let error = recheck(remove).unwrap_err();
+        assert!(error.contains("does not match its legacy lock marker"), "{error}");
+        assert!(!path.exists());
+
+        // A matching anchor that appears on the independent read takes
+        // precedence over the legacy marker and must not be republished.
+        let pending = path.with_extension("pending");
+        fs::write(&pending, &original).unwrap();
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = path_identity(&pending, "pending anchor").unwrap();
+        recheck(restore).unwrap();
+        assert_eq!(path_identity(&path, "restored anchor").unwrap(), identity);
+
+        fs::remove_file(&path).unwrap();
+        fs::write(lock(SESSION), format!("{LEGACY_LOCK_ANCHOR_PREFIX}{}\n", ledger.instance_id)).unwrap();
+        prepare(SESSION).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        recheck(remove).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(test_receipt_ledger(SESSION), ledger);
+    });
+}
+
 fn measure_work<T>(run: impl FnOnce() -> T) -> (T, test_io::Work) {
     test_io::scoped(&test_io::WORK, test_io::Work::default(), || {
         (run(), test_io::WORK.get().unwrap())

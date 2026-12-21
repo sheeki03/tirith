@@ -1294,15 +1294,13 @@ pub fn prepare_execution(
         } else {
             (None, None, None)
         };
-        let (strict_file, ledger, _, strict_path, strict_identity) =
-            open_or_initialize_strict_state(
-                parent,
-                session_id,
-                legacy_session.as_ref(),
-                legacy_projection_sha256.as_deref(),
-            )?;
-        validate_execution_ledger(&ledger, session_id)?;
-        bind_strict_anchor(&lock_file, &lock_path, &ledger)?;
+        let (strict_file, ledger, _, strict_path, strict_identity) = open_strict_state(
+            parent,
+            session_id,
+            legacy_session.as_ref(),
+            legacy_projection_sha256.as_deref(),
+            AnchorCheck::Bind(&lock_file, &lock_path),
+        )?;
         let SessionEvaluation {
             effective,
             provisional_events,
@@ -2768,11 +2766,10 @@ fn write_strict_anchor(
 fn bind_strict_anchor(
     lock_file: &File,
     lock_path: &Path,
-    ledger: &ExecutionLedger,
+    expected: &StrictAnchor,
 ) -> Result<(), String> {
-    let expected = active_anchor_for_ledger(ledger)?;
     match read_strict_anchor(lock_path)? {
-        Some(existing) if existing == expected => return Ok(()),
+        Some(existing) if &existing == expected => return Ok(()),
         Some(StrictAnchor::PrivacyRetired { .. }) => {
             return Err(
                 "legacy execution state was retired for privacy; start a new Tirith session"
@@ -2786,7 +2783,7 @@ fn bind_strict_anchor(
             Some(LegacyLockMarker::PrivacyRetired) => {
                 return Err(legacy_strict_state_retired_error())
             }
-            Some(LegacyLockMarker::Active(instance_id)) if instance_id != ledger.instance_id => {
+            Some(LegacyLockMarker::Active(id)) if !matches!(expected, StrictAnchor::Active { instance_id, .. } if instance_id == &id) => {
                 return Err(
                     "strict execution state does not match its legacy lock marker".to_string(),
                 )
@@ -2794,7 +2791,7 @@ fn bind_strict_anchor(
             Some(LegacyLockMarker::Active(_)) | None => {}
         },
     }
-    write_strict_anchor(lock_file, lock_path, &expected)
+    write_strict_anchor(lock_file, lock_path, expected)
 }
 
 #[cfg(unix)]
@@ -2999,7 +2996,8 @@ pub(crate) fn gc_strict_session_locked(
     }
 
     clear_strict_anchor_for_gc(lock_file, lock_path)?;
-    let restore_anchor = || bind_strict_anchor(lock_file, lock_path, &ledger);
+    let restore_anchor =
+        || bind_strict_anchor(lock_file, lock_path, &active_anchor_for_ledger(&ledger)?);
     if legacy_identity.is_some() {
         if let Err(error) = fs::remove_file(legacy_json_path) {
             let restore = restore_anchor();
@@ -4608,6 +4606,13 @@ fn compose_strict_initialization_failure(
 }
 
 #[cfg(unix)]
+enum AnchorCheck<'a> {
+    Observe,
+    Bind(&'a File, &'a Path),
+    Require(&'a File, &'a Path),
+}
+
+#[cfg(unix)]
 fn open_or_initialize_strict_state(
     directory: &Path,
     session_id: &str,
@@ -4619,7 +4624,7 @@ fn open_or_initialize_strict_state(
         session_id,
         legacy_session,
         legacy_projection_sha256,
-        None,
+        AnchorCheck::Observe,
     )
 }
 
@@ -4630,7 +4635,13 @@ fn open_anchored_strict_state(
     lock: &File,
     lock_path: &Path,
 ) -> Result<(File, ExecutionLedger, usize, PathBuf, FileIdentity), String> {
-    open_strict_state(directory, session_id, None, None, Some((lock, lock_path)))
+    open_strict_state(
+        directory,
+        session_id,
+        None,
+        None,
+        AnchorCheck::Require(lock, lock_path),
+    )
 }
 
 #[cfg(unix)]
@@ -4639,7 +4650,7 @@ fn open_strict_state(
     session_id: &str,
     legacy_session: Option<&crate::session_warnings::SessionWarnings>,
     legacy_projection_sha256: Option<&str>,
-    required_lock: Option<(&File, &Path)>,
+    check: AnchorCheck<'_>,
 ) -> Result<(File, ExecutionLedger, usize, PathBuf, FileIdentity), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -4776,24 +4787,35 @@ fn open_strict_state(
     if path_identity(&path, "strict execution state")? != identity {
         return Err("strict execution state path was replaced while reading it".to_string());
     }
-    if let Some((lock, lock_path)) = required_lock {
-        // Both candidates were validated above and the selected ledger
-        // matched the complete canonical digest. Re-read the independent
-        // anchor under the same lock, not a second serialization of the same
-        // unmodified in-memory ledger. Never carry this proof across opens.
-        if path_identity(lock_path, "execution anchor lock")?
-            != secure_regular_identity(lock, "execution anchor lock")?
-        {
-            return Err("execution lock changed before anchor validation".to_string());
+    // Both slots were validated above. A present anchor matched the selected
+    // ledger's full canonical digest. Re-read the sidecar under the lock, but
+    // never hash the unchanged ledger again or carry that proof across opens.
+    match check {
+        AnchorCheck::Observe => {}
+        AnchorCheck::Bind(lock, lock_path) => {
+            let expected = match anchor {
+                Some(matched) => matched,
+                None => active_anchor_for_ledger(&ledger)?,
+            };
+            #[cfg(test)]
+            shell_receipt::test_io::boundary("prepare-before-bind");
+            bind_strict_anchor(lock, lock_path, &expected)?;
         }
-        if anchor.is_none() {
-            return Err("strict execution state lost its stable deletion anchor".to_string());
-        }
-        if read_strict_anchor(lock_path)? != anchor {
-            return Err(
-                "strict execution state changed its anchored schema, generation, or identity"
-                    .to_string(),
-            );
+        AnchorCheck::Require(lock, lock_path) => {
+            if path_identity(lock_path, "execution anchor lock")?
+                != secure_regular_identity(lock, "execution anchor lock")?
+            {
+                return Err("execution lock changed before anchor validation".to_string());
+            }
+            if anchor.is_none() {
+                return Err("strict execution state lost its stable deletion anchor".to_string());
+            }
+            if read_strict_anchor(lock_path)? != anchor {
+                return Err(
+                    "strict execution state changed its anchored schema, generation, or identity"
+                        .to_string(),
+                );
+            }
         }
     }
     Ok((file, ledger, active_slot, path, identity))
