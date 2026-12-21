@@ -5605,8 +5605,8 @@ task_gate:
 
         let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
         let user = config_dir().unwrap().join("policy.yaml");
-        let org = state.roots().policy.join(".tirith/policy.yaml");
-        let repo = state.roots().cwd.join(".tirith/policy.yaml");
+        let org = state.roots().policy.join(".tirith").join("policy.yaml");
+        let repo = state.roots().cwd.join(".tirith").join("policy.yaml");
         fs::create_dir(state.roots().cwd.join(".git")).unwrap();
         for (path, timeout, fallback) in [(&user, 9, "warn"), (&org, 60, "block")] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();

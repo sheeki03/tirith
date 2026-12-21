@@ -9,6 +9,76 @@ use tirith_test_support::GlobalStateGuard;
 
 const SESSION: &str = "diagnostic-contract";
 
+// ToolHelp prefers an observed ancestor to SHELL. A PowerShell ancestor would
+// select the installed account's Known Folder even with a private USERPROFILE.
+// As in cli_integration, give the test parent the Nushell image name instead.
+// Only the parent name is a fixture: the real CLI resolves and reads config.nu.
+#[cfg(windows)]
+fn run_under_private_parent(test: &str, witness: Option<&str>) -> bool {
+    let exe = std::env::current_exe().unwrap();
+    if exe.ends_with("nu.exe") {
+        return false;
+    }
+
+    let state = GlobalStateGuard::new().unwrap();
+    let parent = state.roots().root.join("nu.exe");
+    fs::copy(exe, &parent).unwrap();
+    let out = state
+        .apply_to_command(&mut Command::new(parent))
+        .env("PATH", &state.roots().cwd)
+        .args(["--exact", test, "--show-output", "--color=never"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "private Windows diagnostic {test} did not pass exactly once: {}",
+        out.status
+    );
+
+    // Keep the outer libtest result unambiguous. Forward only the original
+    // observation, not nested test summaries, paths or process identifiers.
+    let mut records = stdout.lines().filter(|line| line.starts_with("TIRITH_"));
+    if let Some(prefix) = witness {
+        let record = records.next().expect("missing diagnostic observation");
+        assert!(record.starts_with(prefix));
+        println!("{record}");
+    }
+    assert!(
+        records.next().is_none(),
+        "unexpected diagnostic observation"
+    );
+    true
+}
+
+fn diagnostic_state() -> GlobalStateGuard {
+    let state = GlobalStateGuard::new().unwrap();
+    let roots = state.roots();
+    fs::create_dir(roots.root.join("empty-bin")).unwrap();
+    fs::create_dir(roots.cwd.join(".git")).unwrap();
+    #[cfg(windows)]
+    {
+        let profile = roots.xdg_config.join("nushell/config.nu");
+        fs::create_dir(profile.parent().unwrap()).unwrap();
+        fs::write(profile, "# Private Nushell profile\n").unwrap();
+    }
+    state
+}
+
+#[cfg(windows)]
+fn assert_private_target(state: &GlobalStateGuard, report: &Value, refused: bool) {
+    assert_eq!(report["detected_shell"], "nushell");
+    if refused {
+        assert_eq!(report.get("shell_profile"), Some(&Value::Null));
+    } else {
+        let expected = state.roots().xdg_config.join("nushell/config.nu");
+        assert!(
+            report["shell_profile"].as_str().map(Path::new) == Some(expected.as_path()),
+            "doctor did not resolve the private Nushell profile"
+        );
+    }
+}
+
 fn command(state: &GlobalStateGuard) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tirith"));
     state
@@ -189,9 +259,16 @@ fn passive_inspections(state: &GlobalStateGuard, present: bool) -> InspectionCou
         let mut inspect = |args: &[&str], code: i32| -> Value {
             let mut cmd = command(state);
             cmd.env("TIRITH_LOG", "1");
+            // Refuse the selected Nushell root without redirecting the policy
+            // controls away from their isolated configuration directory.
+            let profile_root = if cfg!(windows) && args[0] == "doctor" {
+                "XDG_CONFIG_HOME"
+            } else {
+                "ZDOTDIR"
+            };
             if failed {
                 cmd.env("TIRITH_POLICY_ROOT", state.roots().root.join("oversized"))
-                    .env("ZDOTDIR", "relative");
+                    .env(profile_root, "relative");
             }
             let out = cmd.args(args).arg("--json").output().unwrap();
             assert_eq!(out.status.code(), Some(code));
@@ -203,6 +280,11 @@ fn passive_inspections(state: &GlobalStateGuard, present: bool) -> InspectionCou
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let unavailable = stderr.contains("shell target unavailable");
                 assert_eq!(unavailable, failed);
+                if failed {
+                    assert!(stderr.contains(&format!(
+                        "shell target unavailable: {profile_root} must be an absolute path"
+                    )));
+                }
                 counts.unavailable_target += usize::from(unavailable);
             }
             inspected[usize::from(failed)] += 1;
@@ -210,6 +292,8 @@ fn passive_inspections(state: &GlobalStateGuard, present: bool) -> InspectionCou
         };
         let quick = inspect(&["doctor", "--quick"], 0);
         let full = inspect(&["doctor"], 0);
+        #[cfg(windows)]
+        assert_private_target(state, &full, failed);
         assert_eq!(full["bash_safe_mode"], present);
         assert_eq!(full["hook_freshness"]["blocking_proof"], false);
         let paths = full["policy_paths"].as_array().unwrap();
@@ -390,10 +474,15 @@ fn grant_trust_and_set_safe_mode(state: &GlobalStateGuard) -> PathBuf {
 
 #[test]
 fn diagnostics_preserve_authority_on_success_refusal_and_explicit_probe() {
-    let state = GlobalStateGuard::new().unwrap();
+    #[cfg(windows)]
+    if run_under_private_parent(
+        "diagnostics_preserve_authority_on_success_refusal_and_explicit_probe",
+        Some("TIRITH_MATRIX passive_inspections "),
+    ) {
+        return;
+    }
+    let state = diagnostic_state();
     let roots = state.roots();
-    fs::create_dir(roots.root.join("empty-bin")).unwrap();
-    fs::create_dir(roots.cwd.join(".git")).unwrap();
     // A regular file one byte beyond the bounded policy reader fails even
     // for privileged users. It is selected only by the failed-inspection arm.
     let oversized = roots.root.join("oversized/.tirith");
@@ -561,15 +650,20 @@ fn deny_policy_reads(path: &Path) -> fs::File {
     ignore = "native permission denial requires an unprivileged filesystem owner"
 )]
 fn diagnostics_preserve_authority_across_native_read_denial() {
+    #[cfg(windows)]
+    if run_under_private_parent(
+        "diagnostics_preserve_authority_across_native_read_denial",
+        Some("TIRITH_OBS read_only_inspection native_policy "),
+    ) {
+        return;
+    }
     let mut total = 0;
     let mut successful = 0;
     let mut failed = 0;
     let mut unchanged = 0;
     for present in [false, true] {
-        let state = GlobalStateGuard::new().unwrap();
+        let state = diagnostic_state();
         let roots = state.roots();
-        fs::create_dir(roots.root.join("empty-bin")).unwrap();
-        fs::create_dir(roots.cwd.join(".git")).unwrap();
         if present {
             install_policies(&state);
             grant_trust_and_set_safe_mode(&state);
@@ -630,6 +724,8 @@ fn diagnostics_preserve_authority_across_native_read_denial() {
                 assert_eq!(full["baseline"]["enabled"], !restrict);
                 assert_eq!(full["hook_freshness"]["blocking_proof"], false);
                 for report in [&full, &compat] {
+                    #[cfg(windows)]
+                    assert_private_target(&state, report, false);
                     assert_eq!(report["policy_paths"][0], quick["policy_path_used"]);
                     assert_eq!(report["bash_safe_mode"], present);
                 }
@@ -684,14 +780,19 @@ fn diagnostics_preserve_authority_across_native_read_denial() {
 
 #[test]
 fn doctor_keeps_installed_threat_db_local_and_separates_human_bash_refresh() {
-    let mut state = GlobalStateGuard::new().unwrap();
+    #[cfg(windows)]
+    if run_under_private_parent(
+        "doctor_keeps_installed_threat_db_local_and_separates_human_bash_refresh",
+        None,
+    ) {
+        return;
+    }
+    let mut state = diagnostic_state();
     // An unpaired endpoint exposes runtime resolution without ever having
     // credentials or a request. The installed DB takes the stale-age path.
     state.set_env("TIRITH_SERVER_URL", "https://policy.example.invalid");
     state.set_env("SHELL", "bash");
     let roots = state.roots();
-    fs::create_dir(roots.root.join("empty-bin")).unwrap();
-    fs::create_dir(roots.cwd.join(".git")).unwrap();
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/test-threatdb.dat"),
         &roots.threatdb,
@@ -720,6 +821,8 @@ fn doctor_keeps_installed_threat_db_local_and_separates_human_bash_refresh() {
             serde_json::from_slice(&doctor(&["doctor", "--compat", "--json"])).unwrap();
         assert!(&snapshot(&state) == expected);
         for report in [&full, &compat] {
+            #[cfg(windows)]
+            assert_private_target(&state, report, false);
             assert_eq!(report["threat_db"]["installed"], true);
             assert!(report["threat_db"]["total_entries"].is_number());
             assert_eq!(report["threat_db"]["signature_valid"], true);
