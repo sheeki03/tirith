@@ -1196,6 +1196,18 @@ print(json.dumps({p.suffix[1:]:task(p.read_text(errors='replace')) for p in Path
         observed.effects
     }
 
+    const DRIVER_LINE: &str = "offline-matrix-line:";
+
+    // Only accept a source line, never a panic payload or arbitrary tracer text.
+    fn failure_line(bytes: &[u8]) -> Option<u32> {
+        bytes.split_inclusive(|&b| b == b'\n').find_map(|line| {
+            let number = line
+                .strip_prefix(DRIVER_LINE.as_bytes())?
+                .strip_suffix(b"\n")?;
+            std::str::from_utf8(number).ok()?.parse().ok()
+        })
+    }
+
     fn trace(case: Case) -> LocalEffects {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path();
@@ -1216,7 +1228,7 @@ print(json.dumps({p.suffix[1:]:task(p.read_text(errors='replace')) for p in Path
                 "offline-namespace", "strace"]);
             outer
         };
-        let errors = tempfile::tempfile_in(root).unwrap();
+        let mut errors = tempfile::tempfile_in(root).unwrap();
         let mut child = Owned(
             cmd.current_dir(root)
                 .env_clear()
@@ -1267,18 +1279,61 @@ print(json.dumps({p.suffix[1:]:task(p.read_text(errors='replace')) for p in Path
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(
-            status.success() && captured(errors).is_empty(),
-            "isolation, tracing or consumer failed: {case:?}"
-        );
+        if !status.success() || errors.metadata().unwrap().len() != 0 {
+            errors.rewind().unwrap();
+            let mut prefix = [0; 512];
+            let n = errors.read(&mut prefix).unwrap();
+            let site = failure_line(&prefix[..n]);
+            panic!(
+                "isolation, tracing or consumer failed: {case:?}; {status}; driver line {site:?}"
+            );
+        }
         qualify(root, case)
+    }
+
+    #[test]
+    fn nested_failure_reports_its_site_without_the_input() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let site = |bad: &OsStr| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env(DRIVER, bad)
+                .args(["--ignored", "--exact", TEST, "--test-threads=1"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let line = failure_line(&output.stderr).unwrap();
+            assert!(line > 0);
+            assert_eq!(output.stderr, format!("{DRIVER_LINE}{line}\n").as_bytes());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("private-fixture-label"));
+            line
+        };
+        // Two independent failure sites; a constant hook location cannot pass.
+        let bad = r#"{"route":"private-fixture-label","mode":"Flag","cache":"Hit"}"#;
+        assert_ne!(site(OsStr::new(bad)), site(OsStr::from_bytes(b"\xff")));
+        assert!(failure_line(b"offline-matrix-line:12").is_none());
+        assert!(failure_line(b"offline-matrix-line:12 private text\n").is_none());
+        assert_eq!(
+            failure_line(b"\xff\noffline-matrix-line:23\noffline-matrix-line:31\n"),
+            Some(23)
+        );
     }
 
     #[test]
     #[ignore = "requires Linux user/network namespaces, iproute2, setpriv, Python 3 and strace --kill-on-exit"]
     fn combined_offline_io() {
         if let Some(cell) = std::env::var_os(DRIVER) {
-            drive(serde_json::from_str(cell.to_str().unwrap()).unwrap());
+            // This single-test re-exec discards libtest stdout. Preserve the
+            // first failing assertion even if a worker panics before its join.
+            std::panic::set_hook(Box::new(|info| {
+                if let Some(site) = info.location().filter(|site| site.file() == file!()) {
+                    let _ = writeln!(io::stderr().lock(), "{DRIVER_LINE}{}", site.line());
+                }
+            }));
+            let text = cell.to_str().expect("expected a UTF-8 matrix cell");
+            drive(serde_json::from_str(text).expect("invalid matrix cell"));
             return;
         }
         let mut totals = [0; 5];
