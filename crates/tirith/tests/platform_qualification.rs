@@ -1767,9 +1767,23 @@ mod windows_host {
                         "ack_prompts":ack, "effects":effects})
                     );
                 }
+                let windows = report["approval_windows"].as_array().unwrap();
+                assert_eq!(windows.len(), 3);
+                let frequency = windows[0]["frequency"].as_u64().unwrap();
+                assert!(frequency > 0);
+                for (index, window) in windows.iter().enumerate() {
+                    assert!(
+                        window.as_object().unwrap().len() == 5
+                            && window["pid"] == host["pid"]
+                            && window["case"] == interactions[4 + index]["case"]
+                            && window["ordinal"] == index + 1
+                            && window["frequency"] == frequency
+                            && window["ticks"].as_u64().unwrap() >= frequency
+                    );
+                }
                 json!({"pwsh":version(&host["version"]), "psreadline":version(&host["psreadline"]),
                     "cursor":selected["cursor"], "selection_length":selected["selection_length"],
-                    "effects":report["final_effects"], "interactions":interactions, "cleanup":report["cleanup"]})
+                    "effects":report["final_effects"], "interactions":interactions, "approval_windows":windows, "cleanup":report["cleanup"]})
             } else {
                 assert!(
                     result["passed"] == true

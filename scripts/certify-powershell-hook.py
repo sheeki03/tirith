@@ -864,12 +864,65 @@ HOOK_SETUP = r"""
 """
 
 
-def editor_fixture(root, name, pwsh, binary=None, hook=None):
+# ConPTY can batch the prompt and the later redraw differently. In the
+# disposable editor only, stop between the real Write and StartNew until
+# the reader sees the complete prompt. Neither the hook nor its clock is
+# replaced. A missing breakpoint must leave the case unprovable.
+def approval_clock_probe(hook):
+    lines = hook.read_text(encoding='utf-8-sig').splitlines()
+
+    def site(statement):
+        positions = [i for i, line in enumerate(lines) if line.strip() == statement]
+        require(len(positions) == 1, 'ambiguous approval observation site')
+        return positions[0]
+
+    start = site('$clock = [Diagnostics.Stopwatch]::StartNew()')
+    expiry = site("return 'timeout'")
+    require(start == site('[Console]::Write($Prompt)') + 1 and expiry > start,
+            'unexpected approval clock boundary')
+    return r"""
+    $global:ProbeWindow = 0
+    $global:ProbeReleased = 0
+    $null = Set-PSBreakpoint -Script __HOOK__ -Line __START__ -Action {
+        if ($TimeoutSecs -eq 1) {
+            $global:ProbeWindow++
+            $n = $global:ProbeWindow
+            $gate = [IO.Path]::Combine($global:ProbeRoot, "window-$n.resume")
+            if (-not [IO.File]::Exists($gate)) {
+                Write-Probe "window-$n-ready" $PID
+                $waiting = [Diagnostics.Stopwatch]::StartNew()
+                while ($waiting.Elapsed.TotalSeconds -lt 5) {
+                    if ([IO.File]::Exists($gate)) {
+                        $global:ProbeReleased = $n
+                        break
+                    }
+                    [Threading.Thread]::Sleep(2)
+                }
+            }
+        }
+    }
+    $null = Set-PSBreakpoint -Script __HOOK__ -Line __EXPIRY__ -Action {
+        $ticks = $clock.ElapsedTicks
+        $n = $global:ProbeWindow
+        if ($TimeoutSecs -eq 1 -and $n -gt 0 -and $global:ProbeReleased -eq $n -and
+            $false -eq $started -and $false -eq $available) {
+            $global:ProbeReleased = 0
+            Write-Probe "window-$n-expiry" @{
+                pid = $PID; ordinal = $n; ticks = $ticks; frequency = [Diagnostics.Stopwatch]::Frequency
+            }
+        }
+    }
+""".replace('__START__', str(start + 1)).replace('__EXPIRY__', str(expiry + 1)).replace('__HOOK__', quote(hook))
+
+
+def editor_fixture(root, name, pwsh, binary=None, hook=None, *, synchronize=False):
     path, env, executable = fixture(root, name, binary)
     if os.name == 'nt':
         env['PSModulePath'] = str(pwsh.parent / 'Modules')
     env['TIRITH_POLICY_ROOT'] = str(path / 'operator')
     setup = CONTROL_SETUP if hook is None else HOOK_SETUP.replace('__SHIPPED_HOOK__', quote(hook))
+    if synchronize:
+        setup += approval_clock_probe(hook)
     (path / 'init.ps1').write_text(PROBE.replace('__SETUP__', setup), encoding='utf-8')
     return path, env, executable
 
@@ -904,12 +957,16 @@ class TerminalTrace(bytearray):
             return self.early.popleft() if self.early else (len(self), None)
 
     @contextmanager
-    def window(self, consumed, timeout, check_frame):
+    def window(self, consumed, timeout, check_frame, resume=None):
         # ConPTY drains on another thread. A racing read cannot be attributed
         # to either side of the pending-prompt observation.
         with self.lock:
             require(consumed == len(self) and self.last_read is not None, 'ambiguous approval frame')
-            self.deadline = self.last_read + timeout
+            # Start *after* publication. A read racing the file creation keeps
+            # its original timestamp and is checked when it acquires this lock.
+            if resume is not None:
+                resume.touch(exist_ok=False)
+            self.deadline = (time.monotonic() if resume is not None else self.last_read) + timeout
             self.early = deque()
             self.check_frame = check_frame
         try:
@@ -920,7 +977,7 @@ class TerminalTrace(bytearray):
                 self.early.clear()
 
 
-def _observe_timeout(terminal, name, timeout, fallback):
+def _observe_timeout(terminal, name, timeout, fallback, resume=None):
     screen, trace = terminal.screen, terminal.trace
     prompt = f'Approve? ({timeout} sec timeout) [y/N]'
     marker = f'approval timed out - fallback: {fallback}'.encode()
@@ -940,27 +997,45 @@ def _observe_timeout(terminal, name, timeout, fallback):
     def still_pending(remaining):
         # The hook starts its clock after writing the prompt. A late read
         # and an early decision can look identical. Neither proves the window.
+        origin = ('from prompt receipt (early decision or delayed prompt read)' if resume is None
+                  else 'from observer release')
         require(at_prompt() and not screen.display.writes.strip(b'\0 '),
-                f'{name}: inconclusive approval window: output changed {remaining:g}s before the full timeout '
-                'from prompt receipt (early decision or delayed prompt read)')
+                f'{name}: inconclusive approval window: output changed {remaining:g}s before the full timeout {origin}')
 
     def expired():
         screen.update(trace)
         return screen.display.contains(marker)
 
     terminal.wait(pending, name + ': pending approval')
-    with trace.window(screen.consumed, timeout, still_pending):
+    with trace.window(screen.consumed, timeout, still_pending, resume):
         screen.begin_phase()
         terminal.wait(expired, f'{name}: {marker!r}')
 
 
-def exercise_interactions(terminal, observation, controls):
+APPROVAL_WINDOWS = ('timeout-reject-ack', 'timeout-and-ack', 'timeout-block')
+
+
+def validate_approval_windows(windows, pid):
+    require(type(windows) is list and len(windows) == len(APPROVAL_WINDOWS), 'missing approval windows')
+    for ordinal, (row, name) in enumerate(zip(windows, APPROVAL_WINDOWS), 1):
+        fields = ('pid', 'ordinal', 'ticks', 'frequency')
+        require(type(row) is dict and row.keys() == {'case', *fields}
+                and all(type(row[k]) is int and row[k] > 0 for k in fields)
+                and row['case'] == name and row['pid'] == pid and row['ordinal'] == ordinal
+                and row['frequency'] == windows[0]['frequency'] and row['ticks'] >= row['frequency'],
+                name + ': invalid approval clock witness')
+
+
+def exercise_interactions(terminal, observation, controls, report):
     """Cross real operator policy, typed answers and effects in the live editor."""
     path = terminal.path
     policy = path / 'operator/.tirith/policy.yaml'
     policy.parent.mkdir(parents=True)
     decisions = path / 'decisions.txt'
     expected = []
+    windows = report.get('approval_windows')
+    if windows is not None:
+        require(not any(path.glob('window-*')), 'stale approval observation')
     generation = CASES['paste-enter-once'][0]
 
     def recorded():
@@ -1005,7 +1080,15 @@ def exercise_interactions(terminal, observation, controls):
             expect(b'Approve?')
             require(recorded() == expected, name + ': executed before approval')
             if answer is None:
-                _observe_timeout(terminal, name, timeout, fallback)
+                resume = None
+                if windows is not None:
+                    key = f'window-{len(windows) + 1}'
+                    require(timeout == 1 and observation(key + '-ready') == report['pid'],
+                            name + ': missing approval clock observation')
+                    resume = path / (key + '.resume')
+                _observe_timeout(terminal, name, timeout, fallback, resume)
+                if windows is not None:
+                    windows.append({'case': name, **observation(key + '-expiry')})
             else:
                 terminal.send(answer + '\r')
                 if answer == 'n':
@@ -1203,7 +1286,7 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
     sample('paste-enter-once', enter)
     if active:
         report['interactions'] = []
-        exercise_interactions(terminal, observation, report['interactions'])
+        exercise_interactions(terminal, observation, report['interactions'], report)
     _finish_editor(terminal)
 
 

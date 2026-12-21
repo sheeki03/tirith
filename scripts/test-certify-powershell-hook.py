@@ -230,7 +230,7 @@ class ApprovalTimeout(unittest.TestCase):
     prompt = b'Approve? (1 sec timeout) [y/N] '
     fallback = b'\r\ntirith: approval timed out - fallback: allow\r\n'
 
-    def replay(self, *frames, eager=False):
+    def replay(self, *frames, eager=False, resume=None):
         # Each poll can see multiple reads. Timestamps are when the driver
         # received bytes, not when a later poll noticed the finished text.
         trace = harness.TerminalTrace()
@@ -248,7 +248,7 @@ class ApprovalTimeout(unittest.TestCase):
                         screen.update(trace)
 
         terminal = SimpleNamespace(trace=trace, screen=screen, wait=wait)
-        harness._observe_timeout(terminal, 'timeout-reject-ack', 1, 'allow')
+        harness._observe_timeout(terminal, 'timeout-reject-ack', 1, 'allow', resume)
         return screen.display.tokens()
 
     def test_immediate_or_early_fallback_has_no_full_operator_window(self):
@@ -264,6 +264,40 @@ class ApprovalTimeout(unittest.TestCase):
     def test_short_receipt_window_cannot_distinguish_a_delayed_prompt_read(self):
         with self.assertRaisesRegex(ValueError, 'inconclusive approval window.*delayed prompt read'):
             self.replay([(20.25, self.prompt)], [(21, self.fallback)])
+
+    def test_conpty_delay_never_counts_towards_the_operator_window(self):
+        for eager in (False, True):
+            with self.subTest(eager=eager), tempfile.TemporaryDirectory() as root:
+                gate = Path(root) / 'window.resume'
+                frames = ([(20, self.prompt)], [(20.016, b'\x1b[?25h')])
+                with mock.patch.object(harness.time, 'monotonic', return_value=20.25):
+                    with self.assertRaisesRegex(ValueError, 'observer release'):
+                        self.replay(*frames, [(21.249, self.fallback)], eager=eager, resume=gate)
+                    self.assertTrue(gate.is_file())
+                    with self.assertRaises(FileExistsError):
+                        self.replay(*frames, [(21.25, self.fallback)], eager=eager, resume=gate)
+                    gate.unlink()
+                    with self.assertRaisesRegex(ValueError, 'observer release'):
+                        self.replay(*frames, [(21.249, self.fallback[:9]), (21.3, self.fallback[9:])],
+                                    eager=eager, resume=gate)
+                    gate.unlink()
+                    self.replay(*frames, [(21.25, self.fallback)], eager=eager, resume=gate)
+
+    def test_slow_gate_publication_does_not_shorten_the_window(self):
+        for eager in (False, True):
+            with self.subTest(eager=eager), tempfile.TemporaryDirectory() as root:
+                gate = Path(root) / 'window.resume'
+                with mock.patch.object(harness.time, 'monotonic',
+                                       side_effect=lambda: 20.25 if gate.exists() else 20):
+                    with self.assertRaisesRegex(ValueError, 'observer release'):
+                        self.replay([(20, self.prompt)], [(21.1, self.fallback)], eager=eager, resume=gate)
+
+    def test_coalesced_approval_does_not_release_clock(self):
+        with tempfile.TemporaryDirectory() as root:
+            gate = Path(root) / 'window.resume'
+            with self.assertRaisesRegex(ValueError, 'pending'):
+                self.replay([(20, self.prompt + self.fallback)], resume=gate)
+            self.assertFalse(gate.exists())
 
     def test_cursor_updates_in_the_same_poll_do_not_date_the_fallback(self):
         for eager in (False, True):

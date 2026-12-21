@@ -98,6 +98,10 @@ def observations(*, conpty=False):
             sample('paste-enter-once', 8, display=('PROBE>',)),
         ],
         'final_effects': ['typed', 'pasted'],
+        'approval_windows': [
+            {'case': name, 'pid': 42, 'ordinal': i, 'ticks': 1000, 'frequency': 1000}
+            for i, name in enumerate(('timeout-reject-ack', 'timeout-and-ack', 'timeout-block'), 1)
+        ],
         'interactions': [
             dict(case='hard-block', approval_prompts=0, ack_prompts=0, effects=0),
             dict(case='reject', approval_prompts=1, ack_prompts=0, effects=0),
@@ -170,6 +174,16 @@ class LaunchControls(unittest.TestCase):
 
 
 class EvidenceControls(unittest.TestCase):
+    def test_timeout_requires_three_distinct_complete_host_clock_witnesses(self):
+        for change in (lambda w: w.clear(), lambda w: w.append(w[-1]), lambda w: w.reverse(),
+                       lambda w: w[1].update(ordinal=1), lambda w: w[0].update(ordinal=True),
+                       lambda w: w[2].update(ticks=999), lambda w: w[2].update(frequency=0),
+                       lambda w: w[1].update(ticks=999, frequency=999), lambda w: w[2].update(pid=41)):
+            report = observations()
+            change(report['approval_windows'])
+            with self.assertRaisesRegex(ValueError, 'approval'):
+                console.validate_evidence(report)
+
     def test_redirected_unavailable_and_inactive_are_distinct(self):
         for field, value, reason in (('input_redirected', True, 'redirected_console'),
                                      ('output_redirected', True, 'redirected_console'),

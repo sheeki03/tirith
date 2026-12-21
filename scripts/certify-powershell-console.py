@@ -43,6 +43,7 @@ def validate_evidence(report):
     validate_cleanup(report)
     hook.validate_editor(report.get('results'), report.get('final_effects'), conpty_mark=mark)
     hook.validate_interactions(report.get('interactions'))
+    hook.validate_approval_windows(report.get('approval_windows'), report['pid'])
 
 
 if os.name == 'nt':
@@ -289,7 +290,8 @@ def certify(args, report):
     path, env, _ = hook.editor_fixture(root, 'editor-reference', pwsh)
     run(path, env, reference)
     validate_cleanup(reference)
-    path, env, executable = hook.editor_fixture(root, 'interactive', pwsh, binary, source)
+    path, env, executable = hook.editor_fixture(root, 'interactive', pwsh, binary, source, synchronize=True)
+    report['approval_windows'] = []
     hook.require(digest(executable) == report['binary_sha256'], 'staged binary differs from candidate')
     run(path, env, report, reference)
     finish_evidence(report, inputs, executable)
