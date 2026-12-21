@@ -26,7 +26,7 @@ CAPABILITY = "controlled-trace-capability-4537106a-do-not-use"
 LOADED_STATE = "controlled-loaded-state-23616330-do-not-use"
 NATIVE_ROWS = []
 RETAINED_ROOTS = []
-OWNER_SHA256 = "913a3499bd78b39c6870b9dc280fcaad8a49739db7f2781bbfe914ff4db12e75"
+OWNER_SHA256 = "eafcfafdc0d08ac0c0b77f8486b4dbe483fa9b3da4f9fbfcacc0f4356f222496"
 FILES = {"bash": "bash-hook.bash", "zsh": "zsh-hook.zsh", "fish": "fish-hook.fish"}
 
 

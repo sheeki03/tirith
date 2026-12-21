@@ -122,7 +122,7 @@ pub(super) fn configuration_paths(
 }
 
 pub fn run(action: &str, id: Option<&str>, channel: ShellReceiptChannel) -> i32 {
-    let result = (|| -> Result<i32, String> {
+    let verify = || -> Result<i32, String> {
         let loaded = read_fingerprint()?;
         if action == "start" && id.is_none() {
             let paths = configuration_paths(channel)?;
@@ -172,8 +172,10 @@ pub fn run(action: &str, id: Option<&str>, channel: ShellReceiptChannel) -> i32 
                 1
             },
         )
-    })();
-    match result {
+    };
+    // Match the hook's `check` scope from challenge creation through the
+    // final status projection, which revalidates policy again.
+    match tirith_core::policy::with_check_offline(super::offline_env_active(), verify) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("tirith: shell verification unavailable: {error}");

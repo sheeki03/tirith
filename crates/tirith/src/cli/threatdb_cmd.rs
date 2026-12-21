@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 use tirith_core::policy;
 use tirith_core::selfupdate::SemVer;
 use tirith_core::threatdb::operations::send_with_retry;
-use tirith_core::threatdb::{ThreatDb, ThreatDbWriter, ThreatSource, MAX_FORMAT_VERSION};
+use tirith_core::threatdb::{
+    AcceptedGeneration, ThreatDb, ThreatDbCache, ThreatDbWriter, ThreatSource, MAX_FORMAT_VERSION,
+};
 use tirith_core::threatdb_feeds::{
     parse_domain_blocklist_reader, parse_phishtank_csv, parse_threatfox_zip,
     parse_tor_exit_list_reader, parse_urlhaus_csv, MAX_FEED_ENTRIES, MAX_FEED_INPUT_BYTES,
@@ -33,8 +35,9 @@ const MANIFEST_URL_FALLBACK: &str =
     "https://github.com/sheeki03/tirith/releases/download/threatdb-current/threatdb-manifest.json";
 
 /// Signed multi-asset v2 index. A new (v2-capable) client fetches this first,
-/// verifies its signature, and selects the highest compatible asset; on any
-/// failure it falls back to the legacy single-asset manifest above. Old clients
+/// verifies its signature, and selects the highest compatible asset. An
+/// unavailable index can fall back to the legacy single-asset manifest above;
+/// conflicting authenticated generations cannot. Old clients
 /// never fetch this URL and so only ever install v1.
 const INDEX_V2_URL_PRIMARY: &str =
     "https://raw.githubusercontent.com/sheeki03/tirith/main/threatdb-index-v2.json";
@@ -101,13 +104,6 @@ impl Manifest {
         map.insert("url", serde_json::Value::String(self.url.clone()));
         map.insert("version", serde_json::json!(self.version));
         serde_json::to_string(&map).expect("canonical payload serialization")
-    }
-
-    /// Verify the manifest signature against the pinned public key.
-    fn verify_signature(&self) -> Result<(), String> {
-        let verify_key = VerifyingKey::from_bytes(VERIFY_KEY_BYTES)
-            .map_err(|e| format!("invalid embedded public key: {e}"))?;
-        self.verify_signature_with_key(&verify_key)
     }
 
     fn verify_signature_with_key(&self, verify_key: &VerifyingKey) -> Result<(), String> {
@@ -381,6 +377,28 @@ enum UpdateOutcome {
     AlreadyCurrent,
 }
 
+/// Only discovery or asset availability errors permit an independent legacy
+/// lookup. Never retry a conflicting generation or a refused publication.
+#[derive(Debug)]
+enum PrimaryError {
+    Unavailable(String),
+    Refused(String),
+}
+
+impl PrimaryError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::Refused(message) => message,
+        }
+    }
+}
+
+impl From<String> for PrimaryError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
 /// Foreground update. A v2-capable client tries the signed v2 index FIRST
 /// (preferring the highest compatible format and writing v2 to a distinct path),
 /// then falls back to the legacy single-asset manifest (always v1) on a missing
@@ -408,20 +426,19 @@ fn do_update_inner(
     force: bool,
     before_publish: &dyn Fn(bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    let candidate = lifecycle::resolve_candidate()?;
-    let outcome = match lifecycle::apply_primary(&candidate, force, before_publish) {
-        Ok(outcome) => outcome,
-        Err(error) if matches!(candidate, lifecycle::Candidate::Index { .. }) => {
-            eprintln!("tirith: selected index asset unavailable ({error}); trying independently signed legacy manifest");
-            lifecycle::apply_primary(&lifecycle::resolve_legacy()?, force, before_publish)?
-        }
-        Err(error) => return Err(error),
-    };
+    let key = VerifyingKey::from_bytes(VERIFY_KEY_BYTES)
+        .map_err(|error| format!("invalid embedded public key: {error}"))?;
+    let outcome = lifecycle::PrimaryUpdate {
+        cache: ThreatDbCache::shared(),
+        key: &key,
+        force,
+        before_publish,
+    }
+    .run(fetch_index_v2_from, fetch_manifest_from, download_url)?;
 
     // Primary currentness and supplemental currentness are independent. Enabling,
     // retrying, or disabling an opt-in feed must reconcile the overlay even when
     // the signed primary DB was already current.
-    ThreatDb::refresh_cache();
     if let Err(e) = reconcile_supplemental_after_primary(outcome, || {
         update_supplemental_db_checked(&policy::Policy::discover(None), &|| before_publish(true))
     }) {
@@ -483,27 +500,56 @@ fn install_primary_db_checked(
     format: u32,
     version: u64,
     force: bool,
+    accepted: Option<&AcceptedGeneration>,
     before_publish: &impl Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    let min_seq = if force { 0 } else { current_sequence() };
-    let db =
-        ThreatDb::from_bytes(data.clone(), min_seq).map_err(|e| format!("invalid DB file: {e}"))?;
-    db.verify_signature()
-        .map_err(|e| format!("DB file internal signature verification failed: {e}"))?;
+) -> Result<ThreatDb, PrimaryError> {
+    // A same-generation format switch or repair of a displaced primary is
+    // not rollback authority. It only admits the exact declared sequence below.
+    let min_seq = match accepted {
+        Some(observed) if !force => {
+            let db = observed.primary();
+            if version == db.build_sequence()
+                && (!observed.is_installed() || db.stats().format_version != format)
+            {
+                0
+            } else {
+                db.build_sequence()
+            }
+        }
+        _ => 0,
+    };
+    let db = ThreatDb::from_bytes(data.clone(), min_seq)
+        .map_err(|e| PrimaryError::Unavailable(format!("invalid DB file: {e}")))?;
+    db.verify_signature().map_err(|e| {
+        PrimaryError::Unavailable(format!(
+            "DB file internal signature verification failed: {e}"
+        ))
+    })?;
 
-    // The blob's stamped format must match what the index/manifest claimed, so a
-    // v1 asset can never be written to the v2 path (or vice versa).
+    // The blob's stamp must agree with the signed pointer even under --force.
     let stamped = db.stats().format_version;
     if stamped != format {
-        return Err(format!(
+        return Err(PrimaryError::Unavailable(format!(
             "DB format mismatch: index/manifest declared format {format} but the downloaded file is format {stamped}"
-        ));
+        )));
     }
     if db.build_sequence() != version {
-        return Err(format!(
+        return Err(PrimaryError::Unavailable(format!(
             "DB sequence mismatch: index/manifest declared {version} but the downloaded file is sequence {}",
             db.build_sequence()
-        ));
+        )));
+    }
+    if let Some(observed) = accepted {
+        let current = observed.primary();
+        if current.build_sequence() == version
+            && current.stats().format_version == format
+            && !current.matches_primary(data.len() as u64, &tirith_core::util::sha256_hex(&data))
+        {
+            return Err(PrimaryError::Refused(
+                "threat DB equivocation: different bytes for the accepted sequence and format"
+                    .into(),
+            ));
+        }
     }
 
     let dest = primary_db_dest(format)?;
@@ -518,7 +564,7 @@ fn install_primary_db_checked(
     eprintln!(
         "tirith: threat DB updated to v{version} (format v{format}, {total_entries} entries)"
     );
-    Ok(())
+    Ok(db)
 }
 
 /// Remove the v2 primary only after a verified v1 replacement is durable. The
@@ -1285,16 +1331,6 @@ pub fn maybe_background_update(offline_flag: bool) {
     }
 }
 
-/// Fetch and authenticate both independently published legacy manifests, then
-/// select the newest verified candidate. Selection cannot run on merely parsed
-/// JSON: an invalid primary must not suppress a valid fallback, and an older
-/// replayed primary must not beat a newer signed release candidate.
-fn fetch_manifest() -> Result<Manifest, String> {
-    let verify_key = VerifyingKey::from_bytes(VERIFY_KEY_BYTES)
-        .map_err(|error| format!("invalid embedded public key: {error}"))?;
-    fetch_manifest_with(fetch_manifest_from, &verify_key)
-}
-
 fn fetch_verified_manifest_candidate<F>(
     fetch: &mut F,
     url: &str,
@@ -1308,6 +1344,10 @@ where
     Ok(manifest)
 }
 
+/// Fetch and authenticate both independently published legacy manifests, then
+/// select the newest verified candidate. Selection cannot run on merely parsed
+/// JSON: an invalid primary must not suppress a valid fallback, and an older
+/// replayed primary must not beat a newer signed release candidate.
 fn fetch_manifest_with<F>(mut fetch: F, verify_key: &VerifyingKey) -> Result<Manifest, String>
 where
     F: FnMut(&str) -> Result<Manifest, String>,
@@ -1584,17 +1624,6 @@ fn download_url(url: &str, declared_size: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Fetch and authenticate the signed v2 index, trying the primary raw URL and
-/// then the independently published release-asset fallback. A candidate is not
-/// selected merely because its JSON parsed: signature, signed schema version,
-/// and generation shape all have to validate first.
-/// `Ok(None)` means both discovery surfaces returned HTTP 404.
-fn fetch_index_v2() -> Result<Option<IndexV2>, String> {
-    let verify_key = VerifyingKey::from_bytes(VERIFY_KEY_BYTES)
-        .map_err(|error| format!("invalid embedded public key: {error}"))?;
-    fetch_index_v2_with(fetch_index_v2_from, &verify_key)
-}
-
 fn fetch_verified_index_candidate<F>(
     fetch: &mut F,
     url: &str,
@@ -1610,12 +1639,12 @@ where
     Ok(Some(index))
 }
 
-/// Candidate-selection core, split from HTTP so the primary-invalid/fallback-
-/// valid security boundary is directly regression-testable with signed fixtures.
+/// Authenticate both index surfaces before selection. `Ok(None)` means two
+/// HTTP 404s; a conflict between signed peers is terminal, not unavailability.
 fn fetch_index_v2_with<F>(
     mut fetch: F,
     verify_key: &VerifyingKey,
-) -> Result<Option<IndexV2>, String>
+) -> Result<Option<IndexV2>, PrimaryError>
 where
     F: FnMut(&str) -> Result<Option<IndexV2>, String>,
 {
@@ -1627,10 +1656,10 @@ where
             std::cmp::Ordering::Less => Ok(Some(fallback)),
             std::cmp::Ordering::Equal => {
                 if primary.canonical_payload() != fallback.canonical_payload() {
-                    return Err(format!(
+                    return Err(PrimaryError::Refused(format!(
                         "v2 index equivocation: primary and fallback both claim sequence {} with different signed generations",
                         primary.sequence
-                    ));
+                    )));
                 }
                 Ok(Some(primary))
             }
@@ -1649,15 +1678,15 @@ where
         }
         (Ok(primary), Ok(None)) => Ok(primary),
         (Ok(None), Ok(fallback)) => Ok(fallback),
-        (Err(error), Ok(None)) => Err(format!(
+        (Err(error), Ok(None)) => Err(PrimaryError::Unavailable(format!(
             "v2 index fetch/verification failed: primary: {error}; fallback: HTTP 404 Not Found"
-        )),
-        (Ok(None), Err(error)) => Err(format!(
+        ))),
+        (Ok(None), Err(error)) => Err(PrimaryError::Unavailable(format!(
             "v2 index fetch/verification failed: primary: HTTP 404 Not Found; fallback: {error}"
-        )),
-        (Err(primary_err), Err(fallback_err)) => Err(format!(
+        ))),
+        (Err(primary_err), Err(fallback_err)) => Err(PrimaryError::Unavailable(format!(
             "v2 index fetch/verification failed: primary: {primary_err}; fallback: {fallback_err}"
-        )),
+        ))),
     }
 }
 
@@ -1755,12 +1784,6 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn current_sequence() -> u64 {
-    ThreatDb::cached()
-        .map(|db| db.build_sequence())
-        .unwrap_or(0)
 }
 
 /// Hex encoding helper (avoids a hex crate dependency).
@@ -3008,9 +3031,19 @@ mod tests {
     }
 
     fn signed_manifest(version: u64, url: &str, sha256: &str, key: &SigningKey) -> Manifest {
+        signed_manifest_with_size(version, url, sha256, 1024, key)
+    }
+
+    fn signed_manifest_with_size(
+        version: u64,
+        url: &str,
+        sha256: &str,
+        size: u64,
+        key: &SigningKey,
+    ) -> Manifest {
         let mut manifest = Manifest {
             sha256: sha256.to_string(),
-            size: 1024,
+            size,
             url: url.to_string(),
             version,
             signature: String::new(),
@@ -3490,7 +3523,9 @@ mod tests {
             &key.verifying_key(),
         )
         .expect_err("one sequence cannot identify two signed generations");
-        assert!(error.contains("equivocation"), "{error}");
+        assert!(
+            matches!(error, PrimaryError::Refused(message) if message.contains("equivocation"))
+        );
     }
 
     #[test]
@@ -3529,6 +3564,9 @@ mod tests {
                     &key.verifying_key(),
                 )
                 .unwrap_err();
+                let PrimaryError::Unavailable(error) = error else {
+                    panic!("one missing peer is not signed equivocation");
+                };
                 assert!(error.contains("404"), "{error}");
                 assert!(
                     error.contains(if invalid_signature {
@@ -3701,6 +3739,840 @@ mod tests {
         assert_eq!(v1_dest, v1_path);
         assert_eq!(v2_dest, tmp.path().join("tirith-threatdb-v2.dat"));
         assert_ne!(v1_dest, v2_dest, "v2 must never resolve to the v1 path");
+    }
+
+    #[test]
+    fn index_install_generation_matrix() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Decision {
+            Install,
+            Current,
+            Refuse,
+        }
+        use Decision::*;
+
+        // Each cell gives the normal decision for (same, switched) format.
+        // Rows are candidate sequences, columns installed sequences. A real
+        // installed zero differs from the absence of an installation.
+        let installed = [0, 1, u64::MAX - 1, u64::MAX];
+        let older = [Refuse, Refuse];
+        let equal = [Current, Install];
+        let newer = [Install, Install];
+        let mut counts = [0; 3];
+        let mut check = |sequence, format, current, normal| {
+            for (force, expected) in [(false, normal), (true, Install)] {
+                let actual = match index_install_needed(sequence, format, current, force) {
+                    Ok(true) => Install,
+                    Ok(false) => Current,
+                    Err(error) if error.contains("rollback protection") => Refuse,
+                    Err(error) => panic!("unexpected refusal: {error}"),
+                };
+                assert_eq!(
+                    actual, expected,
+                    "current={current:?}, sequence={sequence}, format={format}, force={force}"
+                );
+                counts[actual as usize] += 1;
+            }
+        };
+        for (sequence, row) in [
+            (0, [equal, older, older, older]),
+            (1, [newer, equal, older, older]),
+            (u64::MAX - 1, [newer, newer, equal, older]),
+            (u64::MAX, [newer, newer, newer, equal]),
+        ] {
+            for (selected, other) in [(1, 2), (2, 1)] {
+                check(sequence, selected, None, Install);
+                for (current, [same, switch]) in installed.into_iter().zip(row) {
+                    check(sequence, selected, Some((current, selected)), same);
+                    check(sequence, selected, Some((current, other)), switch);
+                }
+            }
+        }
+        assert_eq!(counts, [112, 8, 24], "install, current and refused");
+    }
+
+    mod persisted_generation {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        use std::fs;
+        use std::sync::Arc;
+
+        // Only this checked-in generation can pass the pinned DB verifier.
+        // Sign discovery separately and verify every prior in an isolated
+        // cache. No test-key database can enter the process singleton.
+        const CANDIDATE: &[u8] = include_bytes!("../../../../tests/fixtures/test-threatdb.dat");
+        const VERSION: u64 = 42;
+
+        fn snapshot(sequence: u64, key: &SigningKey) -> Vec<u8> {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, sequence);
+            writer.add_ip(Ipv4Addr::new(192, 0, 2, 1), ThreatSource::FeodoTracker);
+            writer.build(key).unwrap()
+        }
+
+        fn claim(sequence: u64, bytes: &[u8], key: &SigningKey) -> Manifest {
+            signed_manifest_with_size(
+                sequence,
+                "https://example.invalid/fixture.dat",
+                &tirith_core::util::sha256_hex(bytes),
+                bytes.len() as u64,
+                key,
+            )
+        }
+
+        fn index_claim(legacy: &Manifest, modern: &[u8], key: &SigningKey) -> IndexV2 {
+            let v1 = IndexAsset {
+                filename: "fixture.dat".into(),
+                url: legacy.url.clone(),
+                size: legacy.size,
+                sha256: legacy.sha256.clone(),
+                format: 1,
+                min_tirith_version: None,
+            };
+            let v2 = IndexAsset {
+                filename: "fixture-v2.dat".into(),
+                url: "https://example.invalid/fixture-v2.dat".into(),
+                size: modern.len() as u64,
+                sha256: tirith_core::util::sha256_hex(modern),
+                format: 2,
+                min_tirith_version: None,
+            };
+            signed_index_v2(legacy.version, vec![v1, v2], key)
+        }
+
+        fn with_source(
+            original: &Path,
+            changed: bool,
+            bytes: &[u8],
+            prior_key: &[u8; PUBLIC_KEY_LENGTH],
+            run: impl FnOnce(&ThreatDbCache, &Path),
+        ) {
+            fs::write(original, bytes).unwrap();
+            let cache = ThreatDbCache::isolated_verified_prior(prior_key).unwrap();
+            let _redirect = changed.then(|| {
+                let moved = original.with_file_name("relocated.dat");
+                fs::copy(original, &moved).unwrap();
+                EnvGuard::set("TIRITH_THREATDB_PATH", &moved)
+            });
+            let active = ThreatDb::resolve_primary_path().unwrap();
+            assert_eq!(active != original, changed);
+            assert_eq!(fs::read(&active).unwrap(), bytes);
+            run(&cache, &active);
+            assert!(!ThreatDb::default_path_v2().unwrap().exists());
+            if changed {
+                assert!(fs::read(original).unwrap() == bytes);
+            }
+        }
+
+        #[test]
+        fn signed_installation_preserves_the_accepted_floor_across_sources() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let prior_key = key.verifying_key();
+            let zero = snapshot(0, &key);
+            let older = snapshot(41, &key);
+            let newer = snapshot(43, &key);
+            let mut counts = [0; 3];
+
+            // Normal, forced. Even when preflight reports "current", the
+            // installer independently rejects equality at a nonzero floor.
+            use UpdateOutcome::{AlreadyCurrent, Installed};
+            for (floor, prior, expected) in [
+                (0, zero.as_slice(), [Some(Installed), Some(Installed)]),
+                (41, older.as_slice(), [Some(Installed), Some(Installed)]),
+                (42, CANDIDATE, [Some(AlreadyCurrent), Some(Installed)]),
+                (43, newer.as_slice(), [None, Some(Installed)]),
+            ] {
+                let accepted = claim(floor, prior, &key);
+                accepted
+                    .verify_signature_with_key(&key.verifying_key())
+                    .unwrap();
+                for changed in [false, true] {
+                    for (force, expected) in [false, true].into_iter().zip(expected) {
+                        let signer = if floor == VERSION {
+                            VERIFY_KEY_BYTES
+                        } else {
+                            prior_key.as_bytes()
+                        };
+                        with_source(original, changed, prior, signer, |cache, path| {
+                            let observed = cache.accepted_for_update().unwrap().unwrap();
+                            let current = observed.primary();
+                            assert!(cache.observed_primary().is_some());
+                            // The fixture is the only prior which also passes
+                            // the production pin on a fresh installation check.
+                            assert_eq!(observed.is_installed(), floor == VERSION);
+                            assert!(current.matches_primary(accepted.size, &accepted.sha256));
+                            assert_eq!(current.build_sequence(), accepted.version);
+                            let state = (current.build_sequence(), current.stats().format_version);
+                            let decision = index_install_needed(VERSION, 1, Some(state), force);
+                            let outcome = match decision {
+                                Ok(true) => Some(Installed),
+                                Ok(false) => Some(AlreadyCurrent),
+                                Err(e) if e.starts_with("rollback protection:") => None,
+                                Err(_) => panic!("unexpected preflight refusal"),
+                            };
+                            assert_eq!(outcome, expected);
+                            let publishes = Cell::new(0);
+                            let result = install_primary_db_checked(
+                                CANDIDATE.to_vec(),
+                                1,
+                                VERSION,
+                                force,
+                                Some(&observed),
+                                &|| {
+                                    assert!(fs::read(path).unwrap() == prior);
+                                    publishes.set(publishes.get() + 1);
+                                    Ok(())
+                                },
+                            );
+                            let published = expected == Some(Installed);
+                            assert_eq!(publishes.get(), usize::from(published));
+                            let saved = fs::read(path).unwrap();
+                            if published {
+                                result.unwrap();
+                                assert!(saved == CANDIDATE);
+                                let installed = ThreatDb::from_bytes(saved, 0).unwrap();
+                                installed.verify_signature().unwrap();
+                                assert_eq!(installed.build_sequence(), VERSION);
+                                counts[0] += 1;
+                            } else {
+                                let error = result.unwrap_err().into_message();
+                                assert!(error.contains(&format!("sequence 42 <= current {floor}")));
+                                assert!(saved == prior);
+                                counts[if expected.is_some() { 1 } else { 2 }] += 1;
+                            }
+                        });
+                    }
+                }
+            }
+            assert_eq!(counts, [12, 2, 2], "published, current, rollback refused");
+        }
+
+        #[test]
+        fn signed_generation_lifecycle_effects() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let verifier = key.verifying_key();
+            let pointer = claim(VERSION, CANDIDATE, &key);
+            let mut counts = [0usize; 5];
+            let mut total = 0;
+            for floor in [0, 41, 43, 42] {
+                // In the equal row, both primaries have valid signatures but
+                // commit to different bytes at the same sequence and format.
+                let prior = snapshot(floor, &key);
+                let prior_sha = tirith_core::util::sha256_hex(&prior);
+                assert_ne!(prior_sha, pointer.sha256);
+                for changed in [false, true] {
+                    for force in [false, true] {
+                        with_source(
+                            original,
+                            changed,
+                            &prior,
+                            verifier.as_bytes(),
+                            |cache, path| {
+                                let before = cache.observed_primary().unwrap();
+                                assert_eq!(before.build_sequence(), floor);
+                                assert!(before.matches_primary(prior.len() as u64, &prior_sha));
+                                let effects = RefCell::new(Vec::new());
+                                let result = lifecycle::PrimaryUpdate {
+                                    cache,
+                                    key: &verifier,
+                                    force,
+                                    before_publish: &|writing| {
+                                        assert!(writing);
+                                        assert_eq!(fs::read(path).unwrap(), prior);
+                                        assert!(Arc::ptr_eq(
+                                            &before,
+                                            &cache.observed_primary().unwrap()
+                                        ));
+                                        effects.borrow_mut().push("publish");
+                                        Ok(())
+                                    },
+                                }
+                                .run(
+                                    |url| {
+                                        effects.borrow_mut().push(match url {
+                                            INDEX_V2_URL_PRIMARY => "index",
+                                            INDEX_V2_URL_FALLBACK => "index_peer",
+                                            _ => panic!("unexpected index source"),
+                                        });
+                                        Ok(None)
+                                    },
+                                    |url| {
+                                        effects.borrow_mut().push(match url {
+                                            MANIFEST_URL_PRIMARY => "legacy",
+                                            MANIFEST_URL_FALLBACK => "legacy_peer",
+                                            _ => panic!("unexpected legacy source"),
+                                        });
+                                        Ok(pointer.clone())
+                                    },
+                                    |url, size| {
+                                        assert_eq!(
+                                            (url, size),
+                                            (pointer.url.as_str(), pointer.size)
+                                        );
+                                        effects.borrow_mut().push("download");
+                                        Ok(CANDIDATE.to_vec())
+                                    },
+                                );
+                                let after = cache.observed_primary().unwrap();
+                                let saved = fs::read(path).unwrap();
+                                let trace = effects.into_inner();
+                                let installed =
+                                    match result {
+                                        Ok(UpdateOutcome::Installed) => {
+                                            assert_eq!(
+                                                trace,
+                                                [
+                                                    "index",
+                                                    "index_peer",
+                                                    "legacy",
+                                                    "legacy_peer",
+                                                    "download",
+                                                    "publish"
+                                                ]
+                                            );
+                                            assert_eq!(saved, CANDIDATE);
+                                            after.verify_signature().unwrap();
+                                            assert!(after
+                                                .matches_primary(pointer.size, &pointer.sha256));
+                                            assert_eq!(after.build_sequence(), VERSION);
+                                            assert!(!Arc::ptr_eq(&before, &after));
+                                            let disk = ThreatDb::load_from_path(path, 0).unwrap();
+                                            disk.verify_signature().unwrap();
+                                            assert_eq!(disk.build_sequence(), VERSION);
+                                            match before.build_sequence() {
+                                                0 => counts[0] += 1,
+                                                41 => counts[1] += 1,
+                                                43 if force => counts[3] += 1,
+                                                _ => panic!("unauthorized generation replacement"),
+                                            }
+                                            true
+                                        }
+                                        Err(error) => {
+                                            assert_eq!(
+                                                trace,
+                                                ["index", "index_peer", "legacy", "legacy_peer"]
+                                            );
+                                            assert_eq!(saved, prior);
+                                            assert!(Arc::ptr_eq(&before, &after));
+                                            assert!(after
+                                                .matches_primary(prior.len() as u64, &prior_sha));
+                                            if error.contains("rollback protection") {
+                                                assert_eq!(
+                                                    (before.build_sequence(), force),
+                                                    (43, false)
+                                                );
+                                                counts[2] += 1;
+                                            } else {
+                                                assert!(error.contains("equivocation"), "{error}");
+                                                assert_eq!(before.build_sequence(), VERSION);
+                                                counts[4] += 1;
+                                            }
+                                            false
+                                        }
+                                        Ok(UpdateOutcome::AlreadyCurrent) => {
+                                            panic!("different signed bytes cannot be current")
+                                        }
+                                    };
+                                assert_eq!(
+                                    installed,
+                                    floor < VERSION || (floor > VERSION && force)
+                                );
+                                assert!(before.matches_primary(prior.len() as u64, &prior_sha));
+                            },
+                        );
+                        total += 1;
+                    }
+                }
+            }
+            assert_eq!(total, 16);
+            assert_eq!(counts, [4, 4, 2, 2, 4]);
+            let [initialized, newer, refused, rollback, conflict] = counts;
+            println!("TIRITH_OBS generation_order signed_lifecycle {total} {initialized} {newer} {refused} {rollback} {conflict}");
+        }
+
+        #[test]
+        fn already_current_pointer_cannot_lower_a_warm_cache() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let verifier = key.verifying_key();
+            let prior = snapshot(43, &key);
+            let pointer = claim(43, &prior, &key);
+            for changed in [false, true] {
+                with_source(
+                    original,
+                    changed,
+                    &prior,
+                    verifier.as_bytes(),
+                    |cache, path| {
+                        let before = cache.observed_primary().unwrap();
+                        fs::write(path, CANDIDATE).unwrap();
+                        let downloads = Cell::new(0);
+                        let result = lifecycle::PrimaryUpdate {
+                            cache,
+                            key: &verifier,
+                            force: false,
+                            before_publish: &|_| panic!("untrusted repair reached publication"),
+                        }
+                        .run(
+                            |_| Ok(None),
+                            |_| Ok(pointer.clone()),
+                            |url, size| {
+                                assert_eq!((url, size), (pointer.url.as_str(), pointer.size));
+                                downloads.set(downloads.get() + 1);
+                                Ok(prior.clone())
+                            },
+                        );
+                        // The cache floor is 43, but the signed file is 42.
+                        // The test-key 43 cannot pass the production install pin.
+                        assert_eq!(downloads.get(), 1);
+                        assert!(result
+                            .unwrap_err()
+                            .contains("internal signature verification failed"));
+                        let retained = cache.observed_primary().unwrap();
+                        assert!(Arc::ptr_eq(&before, &retained));
+                        assert_eq!(retained.build_sequence(), 43);
+                        assert!(retained.matches_primary(pointer.size, &pointer.sha256));
+                        assert_eq!(fs::read(path).unwrap(), CANDIDATE);
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn same_metadata_damage_reinstalls_the_exact_signed_primary() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let pointer = claim(VERSION, CANDIDATE, &key);
+            with_source(
+                original,
+                false,
+                CANDIDATE,
+                VERIFY_KEY_BYTES,
+                |cache, path| {
+                    let modified = fs::metadata(path).unwrap().modified().unwrap();
+                    let mut damaged = CANDIDATE.to_vec();
+                    *damaged.last_mut().unwrap() ^= 1;
+                    fs::write(path, &damaged).unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+                    let downloads = Cell::new(0);
+                    let publishes = Cell::new(0);
+                    let result = lifecycle::PrimaryUpdate {
+                        cache,
+                        key: &key.verifying_key(),
+                        force: false,
+                        before_publish: &|writing| {
+                            assert!(writing);
+                            assert_eq!(fs::read(path).unwrap(), damaged);
+                            publishes.set(publishes.get() + 1);
+                            Ok(())
+                        },
+                    }
+                    .run(
+                        |_| Ok(None),
+                        |_| Ok(pointer.clone()),
+                        |url, size| {
+                            assert_eq!((url, size), (pointer.url.as_str(), pointer.size));
+                            downloads.set(downloads.get() + 1);
+                            Ok(CANDIDATE.to_vec())
+                        },
+                    );
+                    assert_eq!(result.unwrap(), UpdateOutcome::Installed);
+                    assert_eq!((downloads.get(), publishes.get()), (1, 1));
+                    assert_eq!(fs::read(path).unwrap(), CANDIDATE);
+                    let current = cache.observed_primary().unwrap();
+                    current.verify_signature().unwrap();
+                    assert!(current.matches_primary(pointer.size, &pointer.sha256));
+                },
+            );
+        }
+
+        #[test]
+        fn already_current_rechecks_the_primary_after_authorization() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let pointer = claim(VERSION, CANDIDATE, &key);
+            with_source(
+                original,
+                false,
+                CANDIDATE,
+                VERIFY_KEY_BYTES,
+                |cache, path| {
+                    let result = lifecycle::PrimaryUpdate {
+                        cache,
+                        key: &key.verifying_key(),
+                        force: false,
+                        before_publish: &|writing| {
+                            assert!(!writing);
+                            fs::remove_file(path).unwrap();
+                            Ok(())
+                        },
+                    }
+                    .run(
+                        |_| Ok(None),
+                        |_| Ok(pointer.clone()),
+                        |_, _| panic!("unchanged primary reached download"),
+                    );
+                    assert!(result
+                        .unwrap_err()
+                        .contains("does not match the selected signed primary"));
+                    assert!(!path.exists());
+                    assert!(cache.observed_primary().is_none());
+                    let retained = cache.accepted_for_update().unwrap().unwrap();
+                    assert!(!retained.is_installed());
+                    assert!(retained
+                        .primary()
+                        .matches_primary(pointer.size, &pointer.sha256));
+                },
+            );
+        }
+
+        #[test]
+        fn cold_install_and_current_refresh_keep_identical_bytes_and_new_overlay() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let overlay = &guard.roots().threatdb_supplemental;
+            let cache = ThreatDbCache::isolated();
+            assert!(cache.observed_primary().is_none());
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let pointer = claim(VERSION, CANDIDATE, &key);
+            let name = "refresh-overlay.example.invalid";
+            for (force, expected) in [
+                (false, UpdateOutcome::Installed),
+                (false, UpdateOutcome::AlreadyCurrent),
+                (true, UpdateOutcome::Installed),
+            ] {
+                let downloads = Cell::new(0);
+                let checks = Cell::new(0);
+                let result = lifecycle::PrimaryUpdate {
+                    cache: &cache,
+                    key: &key.verifying_key(),
+                    force,
+                    before_publish: &|writing| {
+                        checks.set(checks.get() + 1);
+                        assert_eq!(writing, expected == UpdateOutcome::Installed);
+                        if !writing {
+                            assert!(cache
+                                .observed_primary()
+                                .unwrap()
+                                .check_hostname(name)
+                                .is_none());
+                            let mut writer = ThreatDbWriter::new(1_700_000_000, 0);
+                            writer.add_hostname(name, ThreatSource::Urlhaus);
+                            writer.write_to(overlay, &key).unwrap();
+                        }
+                        Ok(())
+                    },
+                }
+                .run(
+                    |_| Ok(None),
+                    |_| Ok(pointer.clone()),
+                    |_, _| {
+                        downloads.set(downloads.get() + 1);
+                        Ok(CANDIDATE.to_vec())
+                    },
+                );
+                assert_eq!(result.unwrap(), expected);
+                assert_eq!(checks.get(), 1);
+                assert_eq!(
+                    downloads.get(),
+                    usize::from(expected == UpdateOutcome::Installed)
+                );
+                let db = cache.observed_primary().unwrap();
+                db.verify_signature().unwrap();
+                assert!(db.matches_primary(pointer.size, &pointer.sha256));
+                assert_eq!(db.check_hostname(name).is_some(), overlay.exists());
+                assert_eq!(fs::read(original).unwrap(), CANDIDATE);
+            }
+            assert!(cache
+                .observed_primary()
+                .unwrap()
+                .check_hostname(name)
+                .is_some());
+        }
+
+        #[test]
+        fn signed_index_cannot_redefine_an_equal_sized_accepted_primary() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let verifier = key.verifying_key();
+            let prior = snapshot(VERSION, &key);
+            let mut writer = ThreatDbWriter::new(1_700_000_000, VERSION);
+            writer.add_ip(Ipv4Addr::new(192, 0, 2, 2), ThreatSource::FeodoTracker);
+            let different = writer.build(&key).unwrap();
+            assert_eq!(different.len(), prior.len());
+            let alternate = claim(VERSION, &different, &key);
+            assert_ne!(alternate.sha256, tirith_core::util::sha256_hex(&prior));
+            let modern = writer.build_format(ThreatDbFormat::V2, &key).unwrap();
+            let index = index_claim(&alternate, &modern, &key);
+            let legacy = claim(VERSION, &prior, &key);
+            for force in [false, true] {
+                with_source(
+                    original,
+                    true,
+                    &prior,
+                    verifier.as_bytes(),
+                    |cache, path| {
+                        let before = cache.observed_primary().unwrap();
+                        let mut legacy_calls = 0;
+                        let error = lifecycle::PrimaryUpdate {
+                            cache,
+                            key: &verifier,
+                            force,
+                            before_publish: &|_| panic!("conflicting index reached publication"),
+                        }
+                        .run(
+                            |_| Ok(Some(index.clone())),
+                            |_| {
+                                legacy_calls += 1;
+                                Ok(legacy.clone())
+                            },
+                            |_, _| panic!("conflicting index reached a download"),
+                        )
+                        .unwrap_err();
+                        assert!(error.contains("equivocation"));
+                        assert_eq!(legacy_calls, 0);
+                        assert!(Arc::ptr_eq(&before, &cache.observed_primary().unwrap()));
+                        assert_eq!(fs::read(path).unwrap(), prior);
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn unavailable_index_asset_only_allows_consistent_signed_fallback() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let path = &guard.roots().threatdb;
+            let cache = ThreatDbCache::isolated();
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let consistent = claim(VERSION, CANDIDATE, &key);
+            let conflicting = claim(VERSION, &snapshot(VERSION, &key), &key);
+            let modern = ThreatDbWriter::new(1_700_000_000, VERSION)
+                .build_format(ThreatDbFormat::V2, &key)
+                .unwrap();
+            let index = index_claim(&consistent, &modern, &key);
+            for (manifest, allowed) in [(&conflicting, false), (&consistent, true)] {
+                let mut downloads = Vec::new();
+                let publishes = Cell::new(0);
+                let result = lifecycle::PrimaryUpdate {
+                    cache: &cache,
+                    key: &key.verifying_key(),
+                    force: false,
+                    before_publish: &|writing| {
+                        assert!(writing);
+                        assert!(!path.exists());
+                        publishes.set(publishes.get() + 1);
+                        Ok(())
+                    },
+                }
+                .run(
+                    |_| Ok(Some(index.clone())),
+                    |_| Ok(manifest.clone()),
+                    |url, _| {
+                        if url == index.assets[1].url {
+                            // The index checksum is valid, but this test-key
+                            // binary cannot pass the installer's production pin.
+                            downloads.push(2);
+                            Ok(modern.clone())
+                        } else {
+                            assert_eq!(url, consistent.url);
+                            downloads.push(1);
+                            Ok(CANDIDATE.to_vec())
+                        }
+                    },
+                );
+                assert!(!ThreatDb::default_path_v2().unwrap().exists());
+                if allowed {
+                    assert_eq!(result.unwrap(), UpdateOutcome::Installed);
+                    assert_eq!(downloads, [2, 1]);
+                    assert_eq!(publishes.get(), 1);
+                    assert_eq!(fs::read(path).unwrap(), CANDIDATE);
+                    let db = cache.observed_primary().unwrap();
+                    assert!(db.matches_primary(consistent.size, &consistent.sha256));
+                } else {
+                    assert!(result.unwrap_err().contains("equivocation"));
+                    assert_eq!(downloads, [2]);
+                    assert_eq!(publishes.get(), 0);
+                    assert!(!path.exists());
+                    assert!(cache.observed_primary().is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn conflicting_indexes_never_reach_legacy_or_retire_v2() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let v1_path = &guard.roots().threatdb;
+            let v2_path = ThreatDb::default_path_v2().unwrap();
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let verifier = key.verifying_key();
+            let v1 = snapshot(41, &key);
+            let v2 = ThreatDbWriter::new(1_700_000_000, VERSION)
+                .build_format(ThreatDbFormat::V2, &key)
+                .unwrap();
+            let other = ThreatDbWriter::new(1_700_000_001, VERSION)
+                .build_format(ThreatDbFormat::V2, &key)
+                .unwrap();
+            fs::write(v1_path, &v1).unwrap();
+            fs::write(&v2_path, &v2).unwrap();
+            let cache = {
+                let _source = EnvGuard::set("TIRITH_THREATDB_PATH", &v2_path);
+                ThreatDbCache::isolated_verified_prior(verifier.as_bytes()).unwrap()
+            };
+            let before = cache.observed_primary().unwrap();
+            assert_eq!(
+                (before.build_sequence(), before.stats().format_version),
+                (VERSION, 2)
+            );
+            let manifest = claim(VERSION, CANDIDATE, &key);
+            let primary = index_claim(&manifest, &v2, &key);
+            let alternate = index_claim(&manifest, &other, &key);
+            for force in [false, true] {
+                let mut surfaces = [primary.clone(), alternate.clone()].into_iter();
+                let mut legacy = 0;
+                let result = lifecycle::PrimaryUpdate {
+                    cache: &cache,
+                    key: &verifier,
+                    force,
+                    before_publish: &|_| panic!("signed peer conflict reached publication"),
+                }
+                .run(
+                    |_| Ok(Some(surfaces.next().unwrap())),
+                    |_| {
+                        legacy += 1;
+                        Ok(manifest.clone())
+                    },
+                    |_, _| panic!("signed peer conflict reached a download"),
+                );
+                assert!(result.unwrap_err().contains("index equivocation"));
+                assert_eq!((surfaces.len(), legacy), (0, 0));
+                assert_eq!(fs::read(v1_path).unwrap(), v1);
+                assert_eq!(fs::read(&v2_path).unwrap(), v2);
+                assert!(Arc::ptr_eq(&before, &cache.observed_primary().unwrap()));
+            }
+
+            // A missing index, unlike equivocation, must still allow the same
+            // independently signed v1 pointer to replace and retire v2.
+            let outcome = lifecycle::PrimaryUpdate {
+                cache: &cache,
+                key: &verifier,
+                force: false,
+                before_publish: &|writing| {
+                    assert!(writing);
+                    assert_eq!(fs::read(v1_path).unwrap(), v1);
+                    assert_eq!(fs::read(&v2_path).unwrap(), v2);
+                    Ok(())
+                },
+            }
+            .run(
+                |_| Ok(None),
+                |_| Ok(manifest.clone()),
+                |_, _| Ok(CANDIDATE.to_vec()),
+            );
+            assert_eq!(outcome.unwrap(), UpdateOutcome::Installed);
+            assert_eq!(fs::read(v1_path).unwrap(), CANDIDATE);
+            assert!(!v2_path.exists());
+            let after = cache.observed_primary().unwrap();
+            after.verify_signature().unwrap();
+            assert!(after.matches_primary(manifest.size, &manifest.sha256));
+            assert_eq!(
+                (after.build_sequence(), after.stats().format_version),
+                (VERSION, 1)
+            );
+        }
+
+        #[test]
+        fn signed_conflict_cannot_publish_even_after_relocation_or_force() {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = &guard.roots().threatdb;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let primary = claim(VERSION, CANDIDATE, &key);
+            let alternate = claim(VERSION, &snapshot(VERSION, &key), &key);
+            assert!(primary.sha256 != alternate.sha256);
+            let mut refused = 0;
+            for changed in [false, true] {
+                for force in [false, true] {
+                    with_source(
+                        original,
+                        changed,
+                        CANDIDATE,
+                        VERIFY_KEY_BYTES,
+                        |cache, path| {
+                            let current = cache.observed_primary().unwrap();
+                            current.verify_signature().unwrap();
+                            let mut attempts = 0;
+                            let mut responses = [primary.clone(), alternate.clone()].into_iter();
+                            let error = lifecycle::PrimaryUpdate {
+                                cache,
+                                key: &key.verifying_key(),
+                                force,
+                                before_publish: &|_| {
+                                    panic!("conflicting generation reached publication")
+                                },
+                            }
+                            .run(
+                                |_| Ok(None),
+                                |_| Ok(responses.next().unwrap()),
+                                |_, _| {
+                                    attempts += 1;
+                                    Ok(CANDIDATE.to_vec())
+                                },
+                            )
+                            .unwrap_err();
+                            assert!(error.contains("equivocation"));
+                            assert_eq!((responses.len(), attempts), (0, 0));
+                            assert!(Arc::ptr_eq(&current, &cache.observed_primary().unwrap()));
+                            assert!(fs::read(path).unwrap() == CANDIDATE);
+                            refused += 1;
+                        },
+                    );
+                }
+            }
+            assert_eq!(refused, 4);
+        }
+    }
+
+    #[test]
+    fn force_does_not_bypass_signed_install_guards() {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let destination = &guard.roots().threatdb;
+        let fixture = include_bytes!("../../../../tests/fixtures/test-threatdb.dat");
+        let sequence = ThreatDb::from_bytes(fixture.to_vec(), 0)
+            .unwrap()
+            .build_sequence();
+        assert_ne!(sequence, 0);
+        install_primary_db_checked(fixture.to_vec(), 1, sequence, true, None, &|| Ok(())).unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), fixture.as_slice());
+
+        let mut writer = ThreatDbWriter::new(1_700_000_000, 0);
+        writer.add_ip(Ipv4Addr::new(192, 0, 2, 1), ThreatSource::FeodoTracker);
+        let untrusted = writer.build(&SigningKey::from_bytes(&[7; 32])).unwrap();
+        for (bytes, format, declared, reason) in [
+            (untrusted, 1, 0, "signature"),
+            (fixture.to_vec(), 2, sequence, "format mismatch"),
+            (fixture.to_vec(), 1, 0, "sequence mismatch"),
+        ] {
+            let error = install_primary_db_checked(bytes, format, declared, true, None, &|| {
+                panic!("invalid candidate reached publication: {reason}")
+            })
+            .unwrap_err()
+            .into_message();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(std::fs::read(destination).unwrap(), fixture.as_slice());
+            assert!(!primary_db_dest(2).unwrap().exists());
+        }
     }
 
     #[test]
@@ -4217,7 +5089,7 @@ mod tests {
                 .expect("checked-in legacy manifest must be valid JSON");
 
         manifest
-            .verify_signature()
+            .verify_signature_with_key(&VerifyingKey::from_bytes(VERIFY_KEY_BYTES).unwrap())
             .expect("checked-in legacy manifest must verify with the pinned public key");
     }
 

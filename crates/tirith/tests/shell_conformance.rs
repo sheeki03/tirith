@@ -74,6 +74,22 @@ const VERDICT_IDLE: Duration = Duration::from_secs(60);
 /// reset against.
 const MARKER_MAX: Duration = Duration::from_secs(90);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn record(path: &Path) -> serde_json::Value {
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file() && metadata.len() <= 96 * 1024);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).expect("private record")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn receipt_records(directory: &Path) -> impl Iterator<Item = serde_json::Value> {
+    std::fs::read_dir(directory)
+        .expect("receipt directory")
+        .map(|entry| entry.expect("receipt directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| record(&path))
+}
+
 /// `status` of every shell execution receipt left in the isolated store.
 /// Hooks no longer send a separate `acknowledge` call: a successful consume
 /// retires its receipt in the same Tirith process, so no receipt may be left
@@ -81,22 +97,14 @@ const MARKER_MAX: Duration = Duration::from_secs(90);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn receipt_statuses(env: &IsolatedEnv) -> Vec<String> {
     let directory = env.state_home.join("tirith/sessions/execution-receipts");
-    let mut statuses = Vec::new();
-    for entry in std::fs::read_dir(directory).expect("receipt directory") {
-        let path = entry.expect("receipt directory entry").path();
-        if path.extension().and_then(|part| part.to_str()) != Some("json") {
-            continue;
-        }
-        let bytes = std::fs::read(&path).expect("read receipt");
-        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("receipt JSON");
-        statuses.push(
+    receipt_records(&directory)
+        .map(|value| {
             value["state"]["status"]
                 .as_str()
                 .expect("receipt state status")
-                .to_owned(),
-        );
-    }
-    statuses
+                .to_owned()
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -117,47 +125,7 @@ fn assert_consumed_receipts_are_retired(env: &IsolatedEnv, shell: &str) {
 /// boundary instead of merely exercising the hook's legacy fallback.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn strict_ledger_counts(env: &IsolatedEnv) -> (usize, usize) {
-    const MAGIC: &[u8; 8] = b"TIRXST02";
-    const HEADER_LEN: usize = 8 + 8 + 32;
-    const SLOT_SIZE: usize = 4 * 1024 * 1024;
-
-    let bytes = std::fs::read(env.strict_execution_ledger_path())
-        .expect("protocol-v3 hook must create its strict execution ledger");
-    let mut ledgers = Vec::new();
-    for offset in [0, SLOT_SIZE] {
-        let Some(header) = bytes.get(offset..offset + HEADER_LEN) else {
-            continue;
-        };
-        if &header[..8] != MAGIC {
-            continue;
-        }
-        let length = u64::from_le_bytes(header[8..16].try_into().expect("slot length")) as usize;
-        if length == 0 || length > SLOT_SIZE - HEADER_LEN {
-            continue;
-        }
-        let Some(payload) = bytes.get(offset + HEADER_LEN..offset + HEADER_LEN + length) else {
-            continue;
-        };
-        // The writer's own reader rejects a slot whose payload digest differs
-        // from the header's, so this independent check has to apply the same
-        // rule — otherwise a newer slot with valid JSON and a bad digest could
-        // be selected here and never by the product.
-        {
-            use sha2::{Digest as _, Sha256};
-
-            let digest = Sha256::digest(payload);
-            if digest.as_slice() != &header[16..HEADER_LEN] {
-                continue;
-            }
-        }
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) {
-            ledgers.push(value);
-        }
-    }
-    let ledger = ledgers
-        .into_iter()
-        .max_by_key(|value| value["generation"].as_u64().unwrap_or(0))
-        .expect("at least one strict execution slot must contain valid JSON");
+    let ledger = strict_ledger(&env.strict_execution_ledger_path());
     let confirmed = ledger["confirmed"]
         .as_array()
         .expect("strict ledger confirmed records")
@@ -167,6 +135,86 @@ fn strict_ledger_counts(env: &IsolatedEnv) -> (usize, usize) {
         .expect("strict ledger unresolved records")
         .len();
     (confirmed, unresolved)
+}
+
+// A second PTY changes the environment's current shell. Keep the path for
+// each owner and read just the two frames, not the 8 MiB of reserved space.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn strict_ledger(path: &Path) -> serde_json::Value {
+    pty_support::ledger_frames(path, |_, _, payload| {
+        serde_json::from_slice::<serde_json::Value>(payload).ok()
+    })
+    .into_iter()
+    .flatten()
+    .flatten()
+    .max_by_key(|value| value["generation"].as_u64().unwrap_or(0))
+    .expect("at least one strict execution slot must contain valid JSON")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn conformance_ignores_damaged_inactive_ledger_slot() {
+    let fixture = pty_support::damaged_inactive_ledger();
+    assert_eq!(strict_ledger(fixture.path())["generation"], 1);
+}
+
+// Inspect before another publication can legitimately reclaim the ACK.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn acknowledged_receipt(directory: &Path, row: &serde_json::Value) -> serde_json::Value {
+    let mut receipts =
+        receipt_records(directory).filter(|receipt| receipt["execution_id"] == row["execution_id"]);
+    let receipt = receipts.next().expect("delivered command receipt");
+    assert!(receipts.next().is_none());
+    assert!(receipt["command_sha256"] == row["command_sha256"]);
+    assert!(receipt["state"]["status"] == "acknowledged");
+    let outcome = &receipt["state"]["outcome"];
+    assert!(outcome["status"] == "committed");
+    assert!(outcome["generation"] == row["generation"]);
+    assert!(outcome["evidence_id"] == row["evidence_id"]);
+    receipt
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_shell_observation(
+    env: &IsolatedEnv,
+    line: &str,
+    action: &str,
+    observations: usize,
+) -> serde_json::Value {
+    use sha2::{Digest as _, Sha256};
+
+    let ledger = strict_ledger(&env.strict_execution_ledger_path());
+    assert!(ledger["confirmed"].as_array().unwrap().is_empty());
+    let rows = ledger["unresolved"].as_array().unwrap();
+    assert_eq!(rows.len(), observations);
+    let row = rows.last().expect("delivered line observation");
+    assert!(row["evidence_grade"] == "shell_boundary_unresolved");
+    assert!(row["command_sha256"] == format!("{:x}", Sha256::digest(line.as_bytes())));
+    let directory = env.state_home.join("tirith/sessions/execution-receipts");
+    let receipt = acknowledged_receipt(&directory, row);
+    assert!(receipt["session_id"] == env.session_id() && receipt["action"] == action);
+    ledger
+}
+
+// A verdict is printed *before* the editor discards the line. Consume
+// responses in order, including when verdict and redraw share a PTY read.
+// A queued prompt from the previous line cannot satisfy the second step.
+fn ordered_output(shell: &mut PtySession, markers: &[&str]) {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + VERDICT_IDLE;
+    let mut cursor = 0;
+    for &marker in markers {
+        loop {
+            if let Some(index) = shell.output()[cursor..].find(marker) {
+                cursor += index + marker.len();
+                break;
+            }
+            shell
+                .read_event(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| panic!("timeout or closed PTY awaiting {marker}"));
+        }
+    }
 }
 
 /// Number of typed events persisted in the session record.
@@ -448,6 +496,163 @@ fn bash_preexec_enforce_blocked_command_does_not_execute() {
     );
 }
 
+// Drive the installed Readline/DEBUG bindings and the native CLI. Interpose
+// only at the handoff to create two real refusals: an already spent receipt
+// (reconcile succeeds), and an unspent receipt for different bytes (it fails).
+// Neither transport action evaluates the checked text. Record only outcomes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bash_consume_session(bash: &Path, mode: &str, enforce: bool) -> (IsolatedEnv, PtySession) {
+    let mut env = pty_support::fixture_helpers::shell_env("bash-hook.bash");
+    env.set("TIRITH_BASH_MODE", mode)
+        .set(
+            "TIRITH_BASH_PREEXEC_ENFORCE",
+            if enforce { "1" } else { "0" },
+        )
+        .set("HISTFILE", "");
+    if !enforce {
+        env.unset("TIRITH_LOG");
+    }
+    std::fs::write(
+        env.workdir.join("gate.bash"),
+        r#"
+turn=0
+events=
+if [[ $TIRITH_BASH_PREEXEC_ENFORCE == 1 ]]; then
+    expected=blocks
+    spent_turn=2
+else
+    expected=warn-only
+    spent_turn=1
+fi
+gate_prompt() {
+    [[ $TIRITH_BASH_EFFECTIVE_MODE == "$TIRITH_BASH_MODE" &&
+       $TIRITH_BASH_EFFECTIVE_PROTECTION == "$expected" && $TIRITH_STATUS == "$expected" &&
+       $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 10
+    if [[ $TIRITH_BASH_MODE == enter ]]; then
+        _tirith_startup_health_check || exit 11
+        [[ -z ${_TIRITH_PENDING_EVAL+x}${_TIRITH_PENDING_RECEIPT+x}${_TIRITH_PENDING_COMMAND+x} ]] || exit 12
+    else
+        [[ $_TIRITH_PREEXEC_ENFORCE == "$TIRITH_BASH_PREEXEC_ENFORCE" ]] && ! shopt -q extdebug || exit 13
+    fi
+    builtin printf '\nTURN=%s%s:READY\n' "$turn" "$events"
+    events=
+    turn=$((turn + 1))
+}
+PROMPT_COMMAND=gate_prompt
+source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
+_tirith_receipt_call() {
+    if [[ $1 == consume && $turn == "$spent_turn" ]]; then
+        _tirith_receipt_call_untraced "$@" || exit 14
+    elif [[ $1 == consume && $turn == 3 ]]; then
+        set -- "$1" "$2" "$3" "echo changed"
+    fi
+    _tirith_receipt_call_untraced "$@"
+    local result=$?
+    events="$events $1:$result"
+    return "$result"
+}
+"#,
+    )
+    .unwrap();
+    let mut shell = PtySession::spawn(&env, bash, &["--noprofile", "--norc", "-i"]);
+    shell.send_line("source ./gate.bash");
+    let ready = shell.expect_any(&[":READY"], VERDICT_IDLE);
+    assert!(ready.contains("TURN=0:READY"), "{mode}: gate not active");
+    shell.clear_buffer();
+    (env, shell)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_bash_consume_gate(bash: &Path, mode: &str) {
+    let (env, mut shell) = bash_consume_session(bash, mode, true);
+    let retry = "echo retry >> effects; echo tail >> effects";
+    for (turn, line, calls, effects, observations) in [
+        (1, "echo first >> effects", "consume:0", "first\n", 1),
+        (2, retry, "consume:1 reconcile:0", "first\n", 2),
+        (3, retry, "consume:1 reconcile:1 discard:0", "first\n", 2),
+        (4, retry, "consume:0", "first\nretry\ntail\n", 3),
+    ] {
+        shell.clear_buffer();
+        shell.send_line(line);
+        let output = shell.expect_any(&[":READY"], VERDICT_IDLE);
+        assert!(
+            output.contains(&format!("TURN={turn} {calls}:READY")),
+            "{mode} turn {turn}: unexpected receipt result or gate lost"
+        );
+        assert!(!output
+            .as_bytes()
+            .windows(64)
+            .any(|word| word.iter().all(u8::is_ascii_hexdigit)));
+        if turn == 2 || turn == 3 {
+            assert!(output.contains("re-enter the command for a fresh check"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(env.workdir.join("effects")).unwrap(),
+            effects,
+            "{mode} turn {turn}: delivery differed"
+        );
+        assert_eq!(strict_ledger_counts(&env), (0, observations));
+        assert_consumed_receipts_are_retired(&env, mode);
+        assert!(!env.bash_safe_mode_flag().exists());
+    }
+    shell.close();
+}
+
+// A lost reply after a real consume is not a missing preflight. The visible
+// warning, audit verdict, committed receipt and actual delivery must agree.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn bash_preexec_warn_only_recovers_spent_receipt_without_duplicate_check() {
+    let Some(bash) = modern_bash() else {
+        eprintln!("skipping: no modern bash (>= 5) found");
+        return;
+    };
+    let (env, mut shell) = bash_consume_session(&bash, "preexec", false);
+    let line = "echo https://bit.ly/warnprobe >> effects";
+    shell.send_line(line);
+    ordered_output(
+        &mut shell,
+        &["WARNING", "TURN=1 consume:1 reconcile:0:READY"],
+    );
+    let output = shell.output();
+    assert_eq!(output.matches("WARNING").count(), 1);
+    assert_eq!(output.matches("recovered execution evidence").count(), 1);
+    assert!(!output.contains("re-enter the command"));
+    assert!(!output.contains("repeated warning(s) suppressed"));
+    assert!(!output.contains("execution evidence is degraded"));
+    assert!(!output
+        .as_bytes()
+        .windows(64)
+        .any(|word| word.iter().all(u8::is_ascii_hexdigit)));
+    assert_shell_observation(&env, line, "warn", 1);
+    assert_consumed_receipts_are_retired(&env, "warn-only");
+    assert!(!env.bash_safe_mode_flag().exists());
+
+    // Check before close submits its own `exit`. A second plain check can
+    // suppress its display but still appends a second verdict.
+    let log = std::fs::read_to_string(env.data_home.join("tirith/log.jsonl")).unwrap();
+    assert!(log.ends_with('\n'));
+    let mut verdicts = log
+        .lines()
+        .map(|entry| serde_json::from_str::<serde_json::Value>(entry).unwrap())
+        .filter(|entry| entry["entry_type"] == "verdict");
+    let verdict = verdicts.next().expect("audited preflight");
+    assert!(verdicts.next().is_none(), "duplicate preflight");
+    assert!(verdict["session_id"] == env.session_id() && verdict["action"] == "Warn");
+    assert!(verdict["command_redacted"] == tirith_core::redact::redact_command_text(line, &[]));
+    assert!(verdict["bypass_honored"] == false && verdict["interactive"] == true);
+    assert!(verdict["rule_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "shortened_url"));
+    shell.close();
+    assert_eq!(
+        std::fs::read_to_string(env.workdir.join("effects")).unwrap(),
+        "https://bit.ly/warnprobe\n"
+    );
+}
+
 /// Issue #176: modern Bash must bracket array-valued PROMPT_COMMAND entries,
 /// decide each typed line once, and keep lazy extdebug out of allowed function
 /// bodies and prompt functions. A blocked function/pipeline line must still be
@@ -638,6 +843,7 @@ fn bash_preexec_enforce_functions_prompt_array_and_receipt_cardinality() {
         "post-degrade prompt state must remain clean and silent:\n{post_degrade_output}"
     );
     sess.close();
+    assert_bash_consume_gate(&bash, "preexec");
 }
 
 /// Contract (g): sourcing the bash hook NON-interactively is a complete no-op
@@ -1026,6 +1232,8 @@ fn bash_enter_mode_delivers_and_blocks() {
         !blocked.exists(),
         "enter mode must block a pipe-to-interpreter command"
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_bash_consume_gate(&bash, "enter");
 }
 
 /// Switching Readline from emacs to vi after hook installation must not expose
@@ -1303,19 +1511,17 @@ fn fish_allowed_command_executes_exactly_once() {
         }
     };
 
-    // No terminal output from `printf >> marker`; poll the marker file.
-    sess.send_line(&format!("printf 'RAN\\n' >> '{}'", marker.display()));
-    let body = wait_for_marker(&marker, "RAN", MARKER_MAX);
+    // On Fish 3 a literal `bind enter` intercepts the middle of "centered".
+    // Require the whole argument and the only effect, including through exit.
+    sess.send_line("printf 'RAN:%s\\n' centered >> fish_once.txt");
+    let body = wait_for_marker(&marker, "\n", MARKER_MAX);
     // Read the receipt store before close(): `exit` arms its own receipt,
     // and that locked operation may already clean up the retired one.
     assert_consumed_receipts_are_retired(&env, "fish");
     sess.close();
 
-    assert_eq!(
-        count_occurrences(&body, "RAN"),
-        1,
-        "fish: allowed command must execute exactly once, marker held: {body:?}"
-    );
+    assert_eq!(body, "RAN:centered\n");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), body);
 }
 
 #[test]
@@ -1699,8 +1905,7 @@ fn zsh_session(env: &mut IsolatedEnv) -> Option<PtySession> {
     sess.clear_buffer();
 
     sess.send_line("print -r -- \"TIRITH_PROTOCOL=$_TIRITH_RECEIPT_PROTOCOL\"");
-    sess.expect("TIRITH_PROTOCOL=3");
-    sess.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(&mut sess, &["TIRITH_PROTOCOL=3", "TIRITH_PTY> "]);
     sess.clear_buffer();
     let (confirmed, unresolved) = strict_ledger_counts(env);
     assert_eq!(
@@ -1797,7 +2002,7 @@ fn zsh_noclobber_keeps_protocol_v3_registration() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn zsh_err_exit_survives_registration_rejection() {
-    let env = IsolatedEnv::new();
+    let mut env = IsolatedEnv::new();
     let zsh = match zsh_bin() {
         Some(zsh) => zsh,
         None => {
@@ -1806,28 +2011,25 @@ fn zsh_err_exit_survives_registration_rejection() {
         }
     };
     let hook = embedded_hook("zsh-hook.zsh");
+    env.set("FIXTURE_HOOK", hook.to_str().unwrap());
     let mut sess = PtySession::spawn(&env, &zsh, &["-f", "-i"]);
-    sess.send_line("PROMPT='TIRITH_PTY> '; RPROMPT=''");
-    sess.expect("TIRITH_PTY> ");
-    sess.clear_buffer();
-    sess.send_line(&format!("source '{}'", hook.display()));
-    sess.expect("TIRITH_PTY> ");
+    sess.send_line(
+        r#"source "$FIXTURE_HOOK"; printf 'INITIAL_PROTOCOL<%s>\n' "$_TIRITH_RECEIPT_PROTOCOL""#,
+    );
+    sess.expect("INITIAL_PROTOCOL<3>");
     sess.clear_buffer();
 
-    // Re-source with the same session identity so protocol registration is
-    // rejected as a duplicate. The hook guard is intentionally cleared to
-    // exercise registration itself.
-    sess.send_line(&format!(
-        "unset _TIRITH_ZSH_LOADED; setopt ERR_EXIT; source '{}'; print -r -- TIRITH_ERR_EXIT_SURVIVED",
-        hook.display()
-    ));
-    let output = sess.expect_within("TIRITH_ERR_EXIT_SURVIVED", Duration::from_secs(15));
+    // Clearing the guard requests another registration for the same process,
+    // even though the hook now generates a different session ID. Require the
+    // expanded report: a literal marker would also match the PTY input echo.
+    sess.send_line(
+        r#"unset _TIRITH_ZSH_LOADED; setopt ERR_EXIT; source "$FIXTURE_HOOK"; printf 'AFTER_REFUSAL<%s:%s:%s>\n' "$TIRITH_STATUS" "$_TIRITH_RECEIPT_PROTOCOL" "${#_TIRITH_RECEIPT_INSTANCE}""#,
+    );
+    let output = sess.expect("AFTER_REFUSAL<degraded:0:0>");
     sess.close();
 
-    assert!(
-        output.contains("TIRITH_ERR_EXIT_SURVIVED"),
-        "zsh ERR_EXIT must not terminate the shell on registration rejection, got:\n{output}"
-    );
+    assert!(output.contains("execution receipts unavailable"));
+    assert!(output.contains("already has a protocol-v3 registration"));
 }
 
 /// ZLE must deliver allow/warn commands exactly once, block dangerous input,
@@ -1847,55 +2049,44 @@ fn zsh_protocol_v3_delivery_and_ledger_conformance() {
             return;
         }
     };
-    let (baseline_confirmed, baseline_unresolved) = strict_ledger_counts(&env);
+    let (_, baseline) = strict_ledger_counts(&env);
+    let allow = "print -r -- RAN >> zsh_allowed.txt";
+    let warn = "print -r -- https://bit.ly/zshwarn >> zsh_warned.txt";
+    sess.send_line(allow);
+    ordered_output(&mut sess, &["TIRITH_PTY> "]);
+    assert!(!sess.output().contains("WARNING"));
+    assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "RAN\n");
+    assert_shell_observation(&env, allow, "allow", baseline + 1);
 
-    sess.send_line(&format!("print -r -- RAN >> '{}'", allowed.display()));
-    let allowed_body = wait_for_marker(&allowed, "RAN", MARKER_MAX);
+    sess.clear_buffer();
+    sess.send_line(warn);
+    ordered_output(&mut sess, &["WARNING", "TIRITH_PTY> "]);
+    assert_eq!(sess.output().matches("WARNING").count(), 1);
     assert_eq!(
-        count_occurrences(&allowed_body, "RAN"),
-        1,
-        "zsh allowed command must execute exactly once"
+        std::fs::read_to_string(&warned).unwrap(),
+        "https://bit.ly/zshwarn\n"
     );
-
-    sess.send_line(&format!(
-        "print -r -- https://bit.ly/zshwarn >> '{}'",
-        warned.display()
-    ));
-    let warned_body = wait_for_marker(&warned, "bit.ly/zshwarn", MARKER_MAX);
-    assert_eq!(
-        count_occurrences(&warned_body, "bit.ly/zshwarn"),
-        1,
-        "zsh warned command must execute exactly once"
-    );
+    let admitted = assert_shell_observation(&env, warn, "warn", baseline + 2);
     assert_consumed_receipts_are_retired(&env, "zsh");
 
-    sess.send_line(&format!(
-        "printf 'true' | sh; touch '{}'",
-        blocked.display()
-    ));
-    let output = sess.expect_any(
-        &["BLOCKED", "tirith check --suggest", "tirith run"],
-        Duration::from_secs(15),
-    );
+    sess.clear_buffer();
+    sess.send_line("printf 'true' | sh; print -r -- RAN >> zsh_blocked.txt");
+    ordered_output(&mut sess, &["BLOCKED", "TIRITH_PTY> "]);
+    assert!(!blocked.try_exists().unwrap(), "blocked command ran");
     assert!(
-        output.contains("BLOCKED")
-            || output.contains("tirith check --suggest")
-            || output.contains("tirith run"),
-        "zsh blocked command must surface a Tirith verdict, got:\n{output}"
+        strict_ledger(&env.strict_execution_ledger_path()) == admitted,
+        "refusal changed the admitted execution history"
     );
-    assert!(!blocked.exists(), "zsh blocked command must not execute");
 
-    let (confirmed, unresolved) = strict_ledger_counts(&env);
-    assert_eq!(
-        confirmed, baseline_confirmed,
-        "zsh lines must not enter kernel-confirmed execution history"
-    );
-    assert_eq!(
-        unresolved,
-        baseline_unresolved + 2,
-        "only the allowed and warned zsh lines may enter shell-boundary history"
-    );
+    // Teardown sends another input line. Detect any delayed or duplicate
+    // delivery, even if the first sample at a prompt was correct.
     sess.close();
+    assert_eq!(std::fs::read_to_string(allowed).unwrap(), "RAN\n");
+    assert_eq!(
+        std::fs::read_to_string(warned).unwrap(),
+        "https://bit.ly/zshwarn\n"
+    );
+    assert!(!blocked.try_exists().unwrap(), "late blocked effect");
 }
 
 /// zsh runs the text after a word-start `#` unless `interactivecomments` is
@@ -1953,17 +2144,169 @@ fn zsh_hook_reads_hash_text_by_the_live_interactivecomments_option() {
     sess.close();
 }
 
-// === PowerShell / nushell follow-up stubs ===
+// These hosts do not have a strict shell receipt channel. Require an explicit
+// executable for each native run. A missing editor is not a passing test.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preflight_host(key: &str) -> (IsolatedEnv, std::path::PathBuf) {
+    let host = std::path::PathBuf::from(std::env::var_os(key).expect("select a native host"));
+    assert!(host.is_absolute() && host.is_file());
+    let mut env = IsolatedEnv::new();
+    let policy = env.workdir.join(".tirith");
+    std::fs::create_dir(&policy).unwrap();
+    std::fs::write(policy.join("policy.yaml"), "blocklist: [deny.example]\n").unwrap();
+    env.set("TIRITH_SESSION_ID", "inherited-preflight")
+        .set(
+            "TIRITH_POLICY_ROOT",
+            policy.parent().unwrap().to_str().unwrap(),
+        )
+        .set("PATH", pty_support::tirith_bin_dir().to_str().unwrap());
+    (env, host)
+}
 
-/// Follow-up stub: PowerShell PTY conformance is not yet implemented.
-#[test]
-#[ignore = "M0.1 follow-up: PowerShell PTY conformance not yet implemented"]
-fn powershell_conformance_followup() {}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn no_execution_authority(env: &IsolatedEnv) {
+    let sessions = env.state_home.join("tirith/sessions");
+    if !sessions.try_exists().unwrap() {
+        return;
+    }
+    for entry in walkdir::WalkDir::new(sessions) {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        assert!(!path
+            .extension()
+            .is_some_and(|ext| ext == "execution" || ext == "capability"));
+        if path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "execution-receipts")
+        {
+            assert!(!path.extension().is_some_and(|ext| ext == "json"));
+        }
+    }
+}
 
-/// Follow-up stub: nushell PTY conformance is not yet implemented.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-#[ignore = "M0.1 follow-up: nushell PTY conformance not yet implemented"]
-fn nushell_conformance_followup() {}
+#[ignore = "native PTY: select pwsh with TIRITH_NATIVE_PROFILE_EXECUTABLE"]
+fn powershell_conformance_followup() {
+    let (mut env, host) = preflight_host("TIRITH_NATIVE_PROFILE_EXECUTABLE");
+    let home = env.home.clone();
+    env.set("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .set("POWERSHELL_UPDATECHECK", "Off")
+        .set("TMPDIR", home.to_str().unwrap())
+        .set(
+            "FIXTURE_HOOK",
+            embedded_hook("powershell-hook.ps1").to_str().unwrap(),
+        )
+        .set("FIXTURE_BIN", pty_support::tirith_bin().to_str().unwrap());
+    // -NoExit enters a real editor. First observe a supporting terminal
+    // without PSReadLine, then install the shipped handler, not a test binding.
+    std::fs::write(env.workdir.join("start.ps1"), r#"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+if (Get-Module PSReadLine) { Remove-Module PSReadLine }
+. $env:FIXTURE_HOOK -TirithExecutable $env:FIXTURE_BIN
+if ($global:_TIRITH_PS_LOADED -or $global:TIRITH_STATUS -cne 'off') { exit 11 }
+Import-Module PSReadLine
+Set-PSReadLineOption -HistorySaveStyle SaveNothing
+. $env:FIXTURE_HOOK -TirithExecutable $env:FIXTURE_BIN
+$global:owner = $env:TIRITH_SESSION_ID
+if (-not $owner.StartsWith(('{0:x}-' -f $PID))) { exit 12 }
+. $env:FIXTURE_HOOK -TirithExecutable $env:FIXTURE_BIN
+if (-not $global:_TIRITH_PS_LOADED -or $owner -cne $env:TIRITH_SESSION_ID) { exit 13 }
+Get-Job | Wait-Job -Timeout 20 | Remove-Job
+if (Get-Job) { exit 14 }
+& $env:FIXTURE_BIN check --offline --no-daemon --shell powershell -- "Add-Content effects allowed"
+if ($LASTEXITCODE -ne 0) { exit 15 }
+$global:turn = 0
+function global:prompt {
+    if ($global:TIRITH_STATUS -cne 'blocks' -or $env:TIRITH_SESSION_ID -cne $global:owner) { exit 16 }
+    $report = & $env:FIXTURE_BIN status --json --require-verified-blocking | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 1 -or $report.protected -ne $false -or
+        $report.protection_evidence.verified_blocking -ne $false -or
+        $report.requirement.verified_blocking_required -ne $true -or
+        $report.requirement.satisfied -ne $false) { exit 17 }
+    $global:turn++
+    return "NATIVE-$global:turn>"
+}
+"#).unwrap();
+    let mut shell = PtySession::spawn(
+        &env,
+        &host,
+        &["-NoProfile", "-NoLogo", "-NoExit", "-File", "./start.ps1"],
+    );
+    ordered_output(&mut shell, &["PSReadLine not found", "NATIVE-1>"]);
+    let effects = env.workdir.join("effects");
+    assert!(!effects.try_exists().unwrap());
+    no_execution_authority(&env);
+    for (line, markers, expected) in [
+        (
+            "Add-Content effects allowed",
+            &["NATIVE-2>"][..],
+            "allowed\n",
+        ),
+        (
+            "Add-Content effects 'https://deny.example/test'",
+            &["BLOCKED", "NATIVE-3>"][..],
+            "allowed\n",
+        ),
+        (
+            "Add-Content effects after",
+            &["NATIVE-4>"][..],
+            "allowed\nafter\n",
+        ),
+    ] {
+        shell.clear_buffer();
+        shell.send_line(line);
+        ordered_output(&mut shell, markers);
+        assert_eq!(std::fs::read_to_string(&effects).unwrap(), expected);
+        no_execution_authority(&env);
+    }
+    shell.close();
+    assert_eq!(
+        std::fs::read_to_string(effects).unwrap(),
+        "allowed\nafter\n"
+    );
+    no_execution_authority(&env);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "native PTY: select nu with TIRITH_CERTIFY_NUSHELL"]
+fn nushell_conformance_followup() {
+    let (env, host) = preflight_host("TIRITH_CERTIFY_NUSHELL");
+    std::fs::copy(
+        embedded_hook("nushell-hook.nu"),
+        env.workdir.join("hook.nu"),
+    )
+    .unwrap();
+    std::fs::write(
+        env.workdir.join("config.nu"),
+        r#"
+source hook.nu
+$env.PROMPT_COMMAND = {|| 'NU-READY>' }
+$env.PROMPT_INDICATOR = {|| '' }
+"#,
+    )
+    .unwrap();
+    let mut shell = PtySession::spawn(
+        &env,
+        &host,
+        &["--interactive", "--no-history", "--config", "config.nu"],
+    );
+    ordered_output(&mut shell, &["NU-READY>"]);
+    shell.clear_buffer();
+    let effects = env.workdir.join("effects");
+    assert!(!effects.try_exists().unwrap());
+    shell.send_line("'https://deny.example/test' | save --append effects");
+    ordered_output(&mut shell, &["Nushell cannot block execution", "NU-READY>"]);
+    shell.close();
+    assert!(std::fs::read_to_string(effects)
+        .unwrap()
+        .lines()
+        .eq(["https://deny.example/test"]));
+    no_execution_authority(&env);
+}
 
 // === Harness self-checks — cheap, always run, no shell required. ===
 
@@ -2003,11 +2346,13 @@ fn harness_reports_bash_availability_consistently() {
 // Caller-shell verification tests drive the exact three commands through the
 // real native editor/DEBUG interception. A disposable child's success only
 // describes that child's process, hook and current configuration.
-fn verification_challenge(session: &mut PtySession) -> String {
+const EDITOR_PROMPT: &str = "TIRITH_PTY> ";
+
+fn verification_challenge(session: &mut PtySession, prompt: &str) -> String {
     session.clear_buffer();
     session.send_line("_tirith_verification_probe start");
-    let output = session.expect("Evidence expires after five minutes.");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["Evidence expires after five minutes.", prompt]);
+    let output = session.output();
     let id = output
         .lines()
         .find_map(|line| {
@@ -2021,27 +2366,27 @@ fn verification_challenge(session: &mut PtySession) -> String {
     id
 }
 
-fn verification_allowed(session: &mut PtySession, id: &str) {
+fn verification_allowed(session: &mut PtySession, id: &str, prompt: &str) {
     session.send_line(&format!("_tirith_verification_probe {id} allowed"));
-    let output = session.expect("\"verified_blocking\": false");
-    assert!(output.contains("\"status\": \"pending\""));
-    session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["\"verified_blocking\": false", prompt]);
+    assert!(session.output().contains("\"status\": \"pending\""));
     session.clear_buffer();
 }
 
-fn verification_complete(session: &mut PtySession, id: &str) {
-    verification_allowed(session, id);
+fn verification_blocked(session: &mut PtySession, id: &str) {
     session.send_line(&format!("_tirith_verification_probe {id} blocked"));
-    session.expect("diagnostic command blocked");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["diagnostic command blocked", EDITOR_PROMPT]);
     assert!(
-        !output.contains("\"observation\""),
-        "blocked body executed: {output}"
+        !session.output().contains("\"observation\""),
+        "blocked body executed"
     );
     session.clear_buffer();
+}
+
+fn verification_status(session: &mut PtySession, id: &str, prompt: &str) {
     session.send_line(&format!("_tirith_verification_probe {id} status"));
-    session.expect("\"status_exit_code\": 0");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["\"status_exit_code\": 0", prompt]);
+    let output = session.output();
     let start = output
         .find('{')
         .expect("helper must emit its JSON envelope");
@@ -2063,12 +2408,18 @@ fn verification_complete(session: &mut PtySession, id: &str) {
     assert_eq!(value["status"]["requirement"]["satisfied"], true);
     assert_eq!(value["status_exit_code"], 0);
     session.clear_buffer();
+}
+
+fn verification_complete(session: &mut PtySession, id: &str) {
+    verification_allowed(session, id, EDITOR_PROMPT);
+    verification_blocked(session, id);
+    verification_status(session, id, EDITOR_PROMPT);
 
     // An ordinary child must not inherit the helper's proof or read a saved
     // success into canonical status, even in the same still-protected PTY.
     session.send_line("tirith status --json --require-verified-blocking");
-    session.expect("\"verified_blocking\": false");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(session, &["\"verified_blocking\": false", EDITOR_PROMPT]);
+    let output = session.output();
     let start = output.find('{').expect("status must emit JSON");
     let value: serde_json::Value = serde_json::Deserializer::from_str(&output[start..])
         .into_iter()
@@ -2080,6 +2431,1362 @@ fn verification_complete(session: &mut PtySession, id: &str) {
     session.clear_buffer();
 }
 
+// The PTY is the input channel; private effects, authenticated probe state
+// and the per-owner ledger are three separate observations. None attests
+// arbitrary command completion. The original combined probe schedules are
+// independent of the bounded receipt and evidence schedules below.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod live_sessions {
+    use super::*;
+    use serde_json::Value;
+    use sha2::{Digest as _, Sha256};
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+    use std::path::PathBuf;
+
+    const INHERITED: &str = "shared-terminal-parent";
+    const SOURCE: &str = r#"source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN""#;
+    const EFFECT: &str = r#"builtin printf '%s\n' "$TIRITH_SESSION_ID" >> effects"#;
+
+    struct Fixture {
+        env: IsolatedEnv,
+        binary: PathBuf,
+        args: &'static [&'static str],
+        family: &'static str,
+        evidence_prefix: &'static str,
+    }
+
+    struct Owner {
+        id: String,
+        pid: i32,
+        capability: PathBuf,
+        issued: Value,
+        proof: PathBuf,
+        ledger: PathBuf,
+        evidence_prefix: &'static str,
+    }
+
+    fn refused(shell: &mut PtySession, line: &str, reason: &str) {
+        shell.clear_buffer();
+        shell.send_line(line);
+        ordered_output(shell, &[reason, ":fixture>"]);
+        let output = shell.output();
+        assert!(!output.contains("\"observation\""), "blocked body executed");
+        assert!(!output.contains("\"verified_blocking\": true"));
+        shell.clear_buffer();
+    }
+
+    impl Fixture {
+        fn new(mode: &'static str) -> Option<Self> {
+            let preexec = matches!(mode, "bash_preexec_enforced" | "bash_preexec_warn_only");
+            let family = if preexec { "bash" } else { mode };
+            let (program, args, hook, evidence_prefix): (_, &[&str], _, _) = match family {
+                "bash" => (
+                    modern_bash(),
+                    &["--noprofile", "--norc", "-i"],
+                    "bash-hook.bash",
+                    if preexec {
+                        "shell-bash_line_start-"
+                    } else {
+                        "shell-bash_enter_preexec-"
+                    },
+                ),
+                "fish" => (
+                    fish_bin(),
+                    &["--no-config", "-i"],
+                    "fish-hook.fish",
+                    "shell-fish_accept_line-",
+                ),
+                "zsh" => (
+                    zsh_bin(),
+                    &["-f", "-i"],
+                    "zsh-hook.zsh",
+                    "shell-zsh_accept_line-",
+                ),
+                _ => unreachable!(),
+            };
+            let Some(binary) = program else {
+                eprintln!("skipping live session: {family} unavailable");
+                return None;
+            };
+            assert!(binary.is_absolute());
+            let mut env = pty_support::fixture_helpers::shell_env(hook);
+            env.set("FIXTURE_LINE", EFFECT)
+                .set("TIRITH_SESSION_ID", INHERITED);
+            let channel = if family == "bash" {
+                env.set(
+                    "TIRITH_BASH_MODE",
+                    if preexec { "preexec" } else { "enter" },
+                );
+                if preexec {
+                    let enforce = mode == "bash_preexec_enforced";
+                    env.set(
+                        "TIRITH_BASH_PREEXEC_ENFORCE",
+                        if enforce { "1" } else { "0" },
+                    )
+                    .set(
+                        "FIXTURE_PROTECTION",
+                        if enforce { "blocks" } else { "warn-only" },
+                    )
+                    .set("HISTFILE", "");
+                    "bash-preexec"
+                } else {
+                    "bash-enter"
+                }
+            } else {
+                family
+            };
+            let (report, pid, dialect, prompt) = if family == "fish" {
+                fs::create_dir_all(env.config_home.join("fish/conf.d")).unwrap();
+                (
+                    "$argv[1]",
+                    "$fish_pid",
+                    "fish",
+                    r#"set -g fixture_role "$argv[1]"
+function fish_prompt; builtin printf '%s:fixture>' "$fixture_role"; end"#,
+                )
+            } else if preexec {
+                // DEBUG ownership is only established at the first prompt.
+                (
+                    "$1",
+                    "$$",
+                    "posix",
+                    r#"fixture_role="$1"
+PS1="${1}:fixture>"
+fixture_prompt() {
+    [[ $TIRITH_BASH_EFFECTIVE_MODE == preexec && $TIRITH_STATUS == "$FIXTURE_PROTECTION" &&
+       $TIRITH_BASH_EFFECTIVE_PROTECTION == "$FIXTURE_PROTECTION" &&
+       $_TIRITH_PREEXEC_ENFORCE == "$TIRITH_BASH_PREEXEC_ENFORCE" &&
+       $_TIRITH_PREEXEC_RECEIPTS_TRUSTED == 1 ]] || exit 20
+}
+PROMPT_COMMAND=fixture_prompt"#,
+                )
+            } else {
+                (
+                    "$1",
+                    "$$",
+                    "posix",
+                    r#"fixture_role="$1"
+PS1="${1}:fixture>""#,
+                )
+            };
+            env.set("FIXTURE_CHANNEL", channel)
+                .set("FIXTURE_DIALECT", dialect);
+            // This initially unhooked script installs the real hook,
+            // then asks the CLI to check (not execute) the later effect.
+            // Only a zero preflight exit can publish the ready record.
+            fs::write(
+                env.workdir.join("activate"),
+                format!(
+                    r#"{prompt}
+test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 10
+builtin printf '%s\n' "$TIRITH_SESSION_ID" > "{report}"
+{SOURCE}
+test "$_TIRITH_RECEIPT_PROTOCOL" = 3 || exit 11
+test "$FIXTURE_CHANNEL" = bash-preexec || test "$TIRITH_STATUS" = blocks || exit 15
+test "$FIXTURE_CHANNEL" != bash-enter || test "$TIRITH_BASH_EFFECTIVE_MODE" = enter || exit 16
+test "$_TIRITH_RECEIPT_SHELL_PID" = "{pid}" || exit 12
+test ! -e "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.execution" || exit 13
+test ! -f ./transport || source ./transport || exit 17
+command "$FIXTURE_BIN" check --offline --no-daemon --non-interactive --shell {dialect} -- "$FIXTURE_LINE" || exit 14
+test ! -e "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.execution" || exit 18
+builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
+"#
+                ),
+            )
+            .unwrap();
+            Some(Self {
+                env,
+                binary,
+                args,
+                family,
+                evidence_prefix,
+            })
+        }
+
+        fn nested_line(&self) -> String {
+            // `command "$VAR"` is an unresolved executable and correctly
+            // fails closed. Give the selected binary a literal, PATH-free
+            // name without interpolating host path bytes into the editor.
+            symlink(&self.binary, self.env.workdir.join(self.family)).unwrap();
+            // Install at child startup, before its first prompt. `enter` is
+            // a parent effect, not evidence that the child can read input.
+            // Prepare private rc files before the parent captures its proof.
+            let args = match self.family {
+                "bash" => {
+                    fs::write(self.env.home.join(".bashrc"), "source ./activate nested\n").unwrap();
+                    "--noprofile -i"
+                }
+                "zsh" => {
+                    fs::write(self.env.home.join(".zshrc"), "source ./activate nested\n").unwrap();
+                    "-d -i"
+                }
+                "fish" => "--no-config -i -C 'source ./activate nested'",
+                _ => unreachable!(),
+            };
+            format!(
+                "builtin printf enter >> depth; command ./{} {args}; builtin printf returned >> depth",
+                self.family
+            )
+        }
+
+        fn spawn(&self, role: &str, inherited: &str) -> (PtySession, Owner) {
+            let mut shell = PtySession::spawn(&self.env, &self.binary, self.args);
+            shell.send_line(&format!("source ./activate {role}"));
+            let owner = self.activate(&mut shell, role, inherited, None);
+            (shell, owner)
+        }
+
+        fn activate(
+            &self,
+            shell: &mut PtySession,
+            role: &str,
+            inherited: &str,
+            parent: Option<&Owner>,
+        ) -> Owner {
+            ordered_output(shell, &[&format!("{role}:fixture>")]);
+            let report = wait_for_marker(&self.env.workdir.join(role), "ready\n", MARKER_MAX);
+            let mut fields = report.lines();
+            assert!(fields.next() == Some(inherited), "wrong inherited session");
+            let id = fields.next().expect("live session").to_owned();
+            let pid = fields.next().expect("live process").parse::<i32>().unwrap();
+            assert!(fields.eq(["ready"]) && pid > 0 && id != inherited);
+            let suffix = id.strip_prefix(&format!("{pid:x}-")).expect("session PID");
+            assert!(uuid::Uuid::parse_str(suffix).is_ok());
+            // SAFETY: query only; no signals or changes to a process identity.
+            let sid = unsafe { libc::getsid(pid) };
+            if let Some(parent) = parent {
+                assert!(pid != parent.pid && sid == parent.pid);
+            } else {
+                assert!(sid == pid && id == self.env.session_id());
+            }
+            let directory = self.env.state_home.join("tirith/sessions");
+            let registry = directory.join("execution-receipts");
+            let mut owners = fs::read_dir(&registry)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "capability"))
+                .map(|path| {
+                    let value = record(&path);
+                    (path, value)
+                })
+                .filter(|(_, value)| value["shell_pid"] == pid);
+            let (capability, issued) = owners.next().expect("live registration");
+            assert!(owners.next().is_none());
+            // SAFETY: geteuid has no preconditions. Both native shells run
+            // under this same UID; the nested one shares the OS session too.
+            let uid = unsafe { libc::geteuid() };
+            assert!(issued["effective_uid"] == uid && capability.metadata().unwrap().uid() == uid);
+            assert!(issued["session_id"] == id && issued["family"] == self.family);
+            let binding = issued["secret_sha256"].as_str().unwrap();
+            let proof = registry.join(format!("caller-verification/verify-{binding}.json"));
+            let ledger = directory.join(format!("{id}.execution"));
+            assert!(!proof.try_exists().unwrap() && !ledger.try_exists().unwrap());
+            shell.clear_buffer();
+            Owner {
+                id,
+                pid,
+                capability,
+                issued,
+                proof,
+                ledger,
+                evidence_prefix: self.evidence_prefix,
+            }
+        }
+
+        fn effects(&self, expected: &[&Owner]) {
+            let path = self.env.workdir.join("effects");
+            if expected.is_empty() {
+                assert!(!path.try_exists().unwrap());
+                return;
+            }
+            let text = wait_for_marker_count(&path, "\n", expected.len(), MARKER_MAX);
+            let ids = expected.iter().map(|owner| owner.id.as_str());
+            assert!(
+                text.ends_with('\n') && text.lines().eq(ids),
+                "wrong delivery order, owner or multiplicity"
+            );
+        }
+    }
+
+    impl Owner {
+        fn boundary_ledger(&self, count: usize) -> Value {
+            let ledger = strict_ledger(&self.ledger);
+            assert!(ledger["session_id"] == self.id);
+            let rows = ledger["unresolved"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            for row in rows {
+                assert!(row["evidence_grade"] == "shell_boundary_unresolved");
+                let evidence = row["evidence_id"].as_str().unwrap();
+                assert!(evidence.starts_with(self.evidence_prefix));
+                let transitions = row["evidence_history"].as_array().unwrap();
+                assert_eq!(transitions.len(), 1);
+                assert!(transitions[0]["grade"] == row["evidence_grade"]);
+                assert!(transitions[0]["evidence_id"] == row["evidence_id"]);
+            }
+            ledger
+        }
+
+        fn history(&self, count: usize) -> Value {
+            let ledger = self.boundary_ledger(count);
+            assert!(ledger["confirmed"].as_array().unwrap().is_empty());
+            ledger
+        }
+
+        // A graceful close submits exactly one `exit`. Neither the exit
+        // handler nor a repeated DEBUG fire is a second editor submission.
+        fn logged_out(&self, before: &Value) -> Value {
+            let previous = before["unresolved"].as_array().unwrap();
+            let ledger = self.boundary_ledger(previous.len() + 1);
+            assert!(ledger["instance_id"] == before["instance_id"]);
+            assert!(ledger["confirmed"] == before["confirmed"]);
+            let rows = ledger["unresolved"].as_array().unwrap();
+            assert!(rows[..previous.len()] == previous[..]);
+            assert!(
+                rows[previous.len()]["command_sha256"] == format!("{:x}", Sha256::digest("exit"))
+            );
+            ledger
+        }
+
+        fn last(&self, count: usize, line: &str) -> Value {
+            let ledger = self.history(count);
+            let digest = format!("{:x}", Sha256::digest(line.as_bytes()));
+            assert!(ledger["unresolved"][count - 1]["command_sha256"] == digest);
+            ledger
+        }
+
+        fn acknowledged(&self, row: &Value) {
+            let receipt = acknowledged_receipt(self.capability.parent().unwrap(), row);
+            assert!(receipt["session_id"] == self.id);
+            assert!(receipt["hook_instance_sha256"] == self.issued["secret_sha256"]);
+        }
+
+        fn observation(&self, id: &str, phase: &str, allowed: u32) -> Value {
+            let proof = record(&self.proof);
+            assert!(proof["id"] == id && proof["phase"] == phase);
+            assert!(proof["hook_binding"] == self.issued["secret_sha256"]);
+            assert!(proof["allowed_executions"] == allowed && proof["blocked_executions"] == 0);
+            let observed = proof.get("observed_unix_ms").expect("observation time");
+            if phase == "verified" {
+                assert!(observed.is_u64());
+            } else {
+                assert!(observed.is_null());
+            }
+            proof
+        }
+
+        fn verify(&self, shell: &mut PtySession) -> (String, Value) {
+            let id = verification_challenge(shell, ":fixture>");
+            self.observation(&id, "challenged", 0);
+            self.history(1);
+            verification_allowed(shell, &id, ":fixture>");
+            self.observation(&id, "allowed_executed", 1);
+            let delivered = self.history(2);
+            self.acknowledged(&delivered["unresolved"][1]);
+            refused(
+                shell,
+                &format!("_tirith_verification_probe {id} blocked"),
+                "diagnostic command blocked",
+            );
+            self.observation(&id, "block_checked", 1);
+            assert!(self.history(2) == delivered);
+            verification_status(shell, &id, ":fixture>");
+            self.history(3);
+            let verified = self.observation(&id, "verified", 1);
+            (id, verified)
+        }
+
+        fn reject_foreign(&self, shell: &mut PtySession, id: &str) {
+            rejected_status(
+                shell,
+                id,
+                "caller-shell verification challenge is unavailable",
+            );
+            assert!(!self.proof.try_exists().unwrap() && !self.ledger.try_exists().unwrap());
+        }
+    }
+
+    fn rejected_status(shell: &mut PtySession, id: &str, reason: &str) {
+        refused(
+            shell,
+            &format!("_tirith_verification_probe {id} status"),
+            &format!("shell verification check failed; command blocked: {reason}"),
+        );
+    }
+
+    fn nested_and_drift(family: &'static str) {
+        let Some(f) = Fixture::new(family) else {
+            return;
+        };
+        let nested = f.nested_line();
+        let (mut shell, parent) = f.spawn("parent", INHERITED);
+        f.effects(&[]);
+        let (id, verified) = parent.verify(&mut shell);
+
+        // Genuine second source, not a forced replacement of the load guard.
+        shell.send_line(&format!("{SOURCE}; {EFFECT}"));
+        f.effects(&[&parent]);
+        assert!(record(&parent.capability) == parent.issued && record(&parent.proof) == verified);
+        parent.history(4);
+        shell.clear_buffer();
+        verification_status(&mut shell, &id, ":fixture>");
+        assert!(parent.observation(&id, "verified", 1) == verified);
+
+        // The first statement would leave a mark even if the inert pipeline
+        // failed. The following nested command proves the editor recovered.
+        let reloaded = parent.history(5);
+        refused(
+            &mut shell,
+            "builtin printf denied >> effects; printf 'true' | /bin/sh",
+            "BLOCKED",
+        );
+        assert!(parent.history(5) == reloaded);
+        f.effects(&[&parent]);
+        let depth = f.env.workdir.join("depth");
+        shell.send_line(&nested);
+        assert_eq!(wait_for_marker(&depth, "enter", MARKER_MAX), "enter");
+        let before = parent.last(6, &nested);
+        let child = f.activate(&mut shell, "nested", &parent.id, Some(&parent));
+        child.reject_foreign(&mut shell, &id);
+        shell.send_line(EFFECT);
+        f.effects(&[&parent, &child]);
+        let own = child.last(1, EFFECT);
+        child.acknowledged(&own["unresolved"][0]);
+        assert!(own["instance_id"] != before["instance_id"]);
+        assert!(parent.history(6) == before && record(&parent.proof) == verified);
+        shell.clear_buffer();
+        shell.send_line("exit");
+        ordered_output(&mut shell, &["parent:fixture>"]);
+        assert_eq!(
+            wait_for_marker(&depth, "returned", MARKER_MAX),
+            "enterreturned"
+        );
+        let logged_out = child.last(2, "exit");
+
+        // Change the live cwd, not a real profile. Reject the old proof before
+        // admission, then require an actual parent effect after the refusal.
+        fs::create_dir(f.env.workdir.join("drift")).unwrap();
+        shell.send_line("cd drift && builtin printf moved > position");
+        let position = f.env.workdir.join("drift/position");
+        assert_eq!(wait_for_marker(&position, "moved", MARKER_MAX), "moved");
+        let moved = parent.history(7);
+        rejected_status(&mut shell, &id, "caller-shell verification context changed");
+        assert!(parent.history(7) == moved && record(&parent.proof) == verified);
+        shell.send_line(&format!("cd .. && {EFFECT}"));
+        f.effects(&[&parent, &child, &parent]);
+        assert!(record(&parent.capability) == parent.issued);
+        shell.close();
+        parent.last(9, "exit");
+        assert!(child.history(2) == logged_out);
+        f.effects(&[&parent, &child, &parent]);
+    }
+
+    // Keep both endpoints open. A failed test must not strand a shell in a
+    // blocking open, and no secret or timing estimate is needed on the PTY.
+    struct Signal {
+        _reader: File,
+        writer: File,
+    }
+
+    impl Signal {
+        fn new(f: &Fixture, name: &str) -> Self {
+            let path = f.env.workdir.join(name);
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: NUL-terminated name beneath this test's private workdir.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let open = |reading| {
+                OpenOptions::new()
+                    .read(reading)
+                    .write(!reading)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                    .unwrap()
+            };
+            Self {
+                _reader: open(true),
+                writer: open(false),
+            }
+        }
+
+        fn release(&mut self) {
+            self.writer.write_all(b"go\n").unwrap();
+        }
+    }
+
+    // The original overlap control stops *inside* the body. The authenticated
+    // handoff below has two earlier barriers, both before the first statement.
+    struct Gate {
+        signal: Signal,
+        ready: PathBuf,
+        line: String,
+    }
+
+    impl Gate {
+        fn enter(f: &Fixture, shell: &mut PtySession, name: &str) -> Self {
+            let signal = Signal::new(f, name);
+            let line = format!(
+                r#"builtin printf waiting >> {name}.ready; builtin read answer < {name} && test "$answer" = go && {EFFECT}"#
+            );
+            shell.send_line(&line);
+            Self {
+                signal,
+                ready: f.env.workdir.join(format!("{name}.ready")),
+                line,
+            }
+        }
+
+        fn waiting(&self, owner: &Owner, count: usize) -> Value {
+            assert_eq!(
+                wait_for_marker(&self.ready, "waiting", MARKER_MAX),
+                "waiting"
+            );
+            owner.last(count, &self.line)
+        }
+
+        fn release(&mut self) {
+            self.signal.release();
+        }
+    }
+
+    fn overlapping_and_restart(family: &'static str) {
+        let Some(mut f) = Fixture::new(family) else {
+            return;
+        };
+        // Bash delivers the effect *inside* PROMPT_COMMAND. A file write or a
+        // queued prompt redraw doesn't prove Readline can take the next line.
+        if family == "bash" {
+            fs::write(
+                f.env.workdir.join("transport"),
+                r#"fixture_editor_ready() {
+    [[ -z $READLINE_LINE && $READLINE_POINT == 0 && $TIRITH_BASH_EFFECTIVE_MODE == enter &&
+       $TIRITH_STATUS == blocks && $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 19
+    builtin printf '\nEDITOR_READY\n'
+}
+builtin bind -x '"\C-xq": fixture_editor_ready'
+"#,
+            )
+            .unwrap();
+        }
+        let logout = |shell: &mut PtySession| {
+            if family == "bash" {
+                shell.clear_buffer();
+                shell.send_raw(b"\x18q");
+                ordered_output(shell, &["EDITOR_READY"]);
+            }
+            shell.close();
+        };
+        let (mut first, a) = f.spawn("first", INHERITED);
+        let (id, verified) = a.verify(&mut first);
+        let (mut second, b) = f.spawn("second", INHERITED);
+        assert!(a.id != b.id && a.pid != b.pid && a.proof != b.proof);
+        b.reject_foreign(&mut second, &id);
+        let mut left = Gate::enter(&f, &mut first, "left");
+        let mut right = Gate::enter(&f, &mut second, "right");
+        let one = left.waiting(&a, 4);
+        let two = right.waiting(&b, 1);
+        assert!(one["instance_id"] != two["instance_id"]);
+        for key in ["execution_id", "evidence_id"] {
+            assert!(one["unresolved"][3][key] != two["unresolved"][0][key]);
+        }
+        f.effects(&[]);
+        left.release();
+        f.effects(&[&a]);
+        assert!(a.history(4) == one && b.history(1) == two);
+        logout(&mut first);
+        let logged_out = a.last(5, "exit");
+
+        // A new PTY receives the logged-out shell's actual ID while the
+        // independent peer is still in its admitted, unfinished command.
+        f.env.set("TIRITH_SESSION_ID", &a.id);
+        let (mut fresh, c) = f.spawn("restart", &a.id);
+        assert!(c.proof != a.proof && c.id != b.id);
+        assert!(!a.capability.try_exists().unwrap());
+        assert!(record(&b.capability) == b.issued);
+        c.reject_foreign(&mut fresh, &id);
+        fresh.send_line(EFFECT);
+        f.effects(&[&a, &c]);
+        let new = c.last(1, EFFECT);
+        c.acknowledged(&new["unresolved"][0]);
+        assert!(new["instance_id"] != logged_out["instance_id"]);
+        assert!(record(&a.proof) == verified && a.history(5) == logged_out);
+        assert!(b.history(1) == two);
+        right.release();
+        f.effects(&[&a, &c, &b]);
+        assert!(b.history(1) == two);
+        logout(&mut second);
+        logout(&mut fresh);
+        b.last(2, "exit");
+        c.last(2, "exit");
+        f.effects(&[&a, &c, &b]);
+    }
+
+    // The editor still checks the typed line, parses the real receipt, and
+    // decides whether to deliver. Stop its transport first with a live armed
+    // token, then *after* the real consume returns but *before* the editor can
+    // accept the line. Only constant stage names cross the terminal. In the two
+    // transfer schedules, a private FIFO moves the actual authority directly
+    // from one registered shell to another; no credential file or argv.
+    const LINE: &str = "fixture_effect";
+    const POSIX_TRANSPORT: &str = r#"
+if [[ $_TIRITH_RECEIPT_FAMILY == zsh ]]; then
+    functions[fixture_native]=$functions[_tirith_receipt_call]
+else
+    fixture_native() { _tirith_receipt_call_untraced "$@"; }
+fi
+fixture_hold() {
+    local answer
+    builtin printf '\nSYNC_%s\n' "$1" >/dev/tty || exit 30
+    IFS= builtin read -r answer < "$fixture_role.go" && [[ $answer == go ]] || exit 31
+}
+if [[ $FIXTURE_CASE == grades ]]; then
+    builtin printf '\nSYNC_REGISTERED\n' >/dev/tty
+    IFS= builtin read -r fixture_start < preflight && [[ $fixture_start == go ]] || exit 40
+fi
+fixture_refuse_check() {
+    TIRITH_SESSION_ID="$1" _TIRITH_RECEIPT_INSTANCE="$2" _TIRITH_HOOK=1 \
+        _TIRITH_RECEIPT_SHELL_PID="$$" _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
+        command "$FIXTURE_BIN" check --offline --no-daemon --approval-check --non-interactive \
+        --interactive --shell "$FIXTURE_DIALECT" --execution-receipt "$FIXTURE_CHANNEL" \
+        -- "$FIXTURE_LINE" >/dev/null 2>/dev/tty
+    [[ $? == 1 ]] || exit 32
+}
+_tirith_receipt_call() {
+    if [[ $1 != consume || $4 != "$FIXTURE_LINE" ]]; then
+        fixture_native "$@"
+        return $?
+    fi
+    local own_token="$2" other_instance other_token other_id
+    [[ $_TIRITH_RECEIPT_FAMILY != bash ]] || own_token="$3"
+    if [[ $fixture_role == first && ( $FIXTURE_CASE == foreign || $FIXTURE_CASE == restart ) ]]; then
+        builtin printf '%s %s %s\n' "$_TIRITH_RECEIPT_INSTANCE" "$own_token" "$TIRITH_SESSION_ID" > authority || exit 33
+    fi
+    fixture_hold ARMED
+    if [[ $fixture_role == second && ( $FIXTURE_CASE == foreign || $FIXTURE_CASE == restart ) ]]; then
+        builtin read -r other_instance other_token other_id < authority || exit 34
+        [[ $other_id != "$TIRITH_SESSION_ID" && $other_instance != "$_TIRITH_RECEIPT_INSTANCE" && $other_token != "$own_token" ]] || exit 35
+        fixture_refuse_check "$TIRITH_SESSION_ID" "$other_instance"
+        fixture_hold BEARER
+        if [[ $FIXTURE_CASE == foreign ]]; then
+            fixture_refuse_check "$other_id" "$_TIRITH_RECEIPT_INSTANCE"
+            fixture_hold SESSION
+            if [[ $_TIRITH_RECEIPT_FAMILY == bash ]]; then
+                fixture_native consume "$2" "$other_token" "$4" 2>/dev/tty
+            else
+                fixture_native consume "$other_token" "$3" "$4" 2>/dev/tty
+            fi
+            [[ $? == 1 ]] || exit 36
+            fixture_hold TOKEN
+        fi
+    fi
+    fixture_native "$@" || return $?
+    if [[ $FIXTURE_CASE == foreign && $fixture_role == first ]]; then
+        fixture_native "$@" 2>/dev/tty
+        [[ $? == 1 ]] || exit 37
+    fi
+    fixture_hold COMMITTED
+}
+fixture_effect() {
+    builtin printf '%s\n' "$TIRITH_SESSION_ID" >> effects || exit 38
+    if [[ $FIXTURE_CASE == grades ]]; then
+        command "$FIXTURE_BIN" gateway run --config gateway.yaml --upstream-bin "$FIXTURE_BIN" \
+            --upstream-arg mcp-server < requests > responses || exit 39
+        builtin printf '\nGATEWAY_DONE\n'
+    fi
+}
+"#;
+
+    const FISH_TRANSPORT: &str = r#"
+functions -c _tirith_receipt_call fixture_native; or exit 29
+function fixture_hold
+    builtin printf '\nSYNC_%s\n' "$argv[1]" >/dev/tty; or exit 30
+    builtin read -l answer < "$fixture_role.go"; and test "$answer" = go; or exit 31
+end
+if test "$FIXTURE_CASE" = grades
+    builtin printf '\nSYNC_REGISTERED\n' >/dev/tty
+    builtin read -l fixture_start < preflight; and test "$fixture_start" = go; or exit 40
+end
+function fixture_refuse_check
+    TIRITH_SESSION_ID="$argv[1]" _TIRITH_RECEIPT_INSTANCE="$argv[2]" _TIRITH_HOOK=1 \
+        _TIRITH_RECEIPT_SHELL_PID="$fish_pid" _TIRITH_RECEIPT_FAMILY=fish \
+        command "$FIXTURE_BIN" check --offline --no-daemon --approval-check --non-interactive \
+        --interactive --shell fish --execution-receipt fish -- "$FIXTURE_LINE" >/dev/null 2>/dev/tty
+    test $status -eq 1; or exit 32
+end
+function _tirith_receipt_call
+    if test "$argv[1]" != consume; or test "$argv[4]" != "$FIXTURE_LINE"
+        fixture_native $argv
+        return $status
+    end
+    if test "$fixture_role" = first; and contains -- "$FIXTURE_CASE" foreign restart
+        builtin printf '%s %s %s\n' "$_TIRITH_RECEIPT_INSTANCE" "$argv[2]" "$TIRITH_SESSION_ID" > authority; or exit 33
+    end
+    fixture_hold ARMED
+    if test "$fixture_role" = second; and contains -- "$FIXTURE_CASE" foreign restart
+        builtin read -l other_instance other_token other_id < authority; or exit 34
+        test "$other_id" != "$TIRITH_SESSION_ID"; and test "$other_instance" != "$_TIRITH_RECEIPT_INSTANCE"; and test "$other_token" != "$argv[2]"; or exit 35
+        fixture_refuse_check "$TIRITH_SESSION_ID" "$other_instance"
+        fixture_hold BEARER
+        if test "$FIXTURE_CASE" = foreign
+            fixture_refuse_check "$other_id" "$_TIRITH_RECEIPT_INSTANCE"
+            fixture_hold SESSION
+            fixture_native consume "$other_token" "$argv[3]" "$argv[4]" 2>/dev/tty
+            test $status -eq 1; or exit 36
+            fixture_hold TOKEN
+        end
+    end
+    fixture_native $argv; or return $status
+    if test "$FIXTURE_CASE" = foreign; and test "$fixture_role" = first
+        fixture_native $argv 2>/dev/tty
+        test $status -eq 1; or exit 37
+    end
+    fixture_hold COMMITTED
+end
+function fixture_effect
+    builtin printf '%s\n' "$TIRITH_SESSION_ID" >> effects; or exit 38
+    if test "$FIXTURE_CASE" = grades
+        command "$FIXTURE_BIN" gateway run --config gateway.yaml --upstream-bin "$FIXTURE_BIN" \
+            --upstream-arg mcp-server < requests > responses; or exit 39
+        builtin printf '\nGATEWAY_DONE\n'
+    end
+end
+"#;
+
+    fn controlled(mode: &'static str, case: &str) -> Fixture {
+        let mut f = Fixture::new(mode).expect("select an available native editor");
+        f.env.set("FIXTURE_LINE", LINE).set("FIXTURE_CASE", case);
+        fs::write(
+            f.env.workdir.join("transport"),
+            if f.family == "fish" {
+                FISH_TRANSPORT
+            } else {
+                POSIX_TRANSPORT
+            },
+        )
+        .unwrap();
+        f
+    }
+
+    fn stage(shell: &mut PtySession, markers: &[&str]) {
+        ordered_output(shell, markers);
+        assert!(
+            !shell
+                .output()
+                .as_bytes()
+                .windows(64)
+                .any(|s| s.iter().all(u8::is_ascii_hexdigit)),
+            "private material appeared on the terminal"
+        );
+        shell.clear_buffer();
+    }
+
+    // The authority and its deletion guards must survive in place, not just
+    // reappear with the right state tag. Never debug-print the private bytes.
+    #[derive(PartialEq)]
+    struct PrivateFile {
+        inode: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl PrivateFile {
+        fn read(path: &Path) -> Self {
+            let meta = fs::symlink_metadata(path).unwrap();
+            assert!(meta.is_file() && meta.len() <= 64 * 1024);
+            Self {
+                inode: meta.ino(),
+                bytes: fs::read(path).unwrap(),
+            }
+        }
+    }
+
+    // Refusal must not even tear the older slot or replace the deletion
+    // guard. Merely reselecting the same newest valid frame misses both.
+    #[derive(PartialEq)]
+    struct LedgerImage {
+        inode: u64,
+        anchor: PrivateFile,
+        digests: [[u8; 32]; 2],
+    }
+
+    impl LedgerImage {
+        fn read(path: &Path) -> Self {
+            let meta = fs::symlink_metadata(path).unwrap();
+            assert!(meta.is_file() && meta.len() == 2 * pty_support::LEDGER_SLOT_SIZE);
+            let frames = pty_support::ledger_frames(path, |_, digest, _| {
+                <[u8; 32]>::try_from(digest).unwrap()
+            });
+            Self {
+                inode: meta.ino(),
+                anchor: PrivateFile::read(&path.with_extension("execution.anchor")),
+                digests: frames.map(|frame| frame.expect("two intact history frames")),
+            }
+        }
+    }
+
+    struct Handoff<'a> {
+        owner: &'a Owner,
+        role: &'static str,
+        signal: Signal,
+        history: Value,
+        image: LedgerImage,
+        receipt: PathBuf,
+        authority: [PrivateFile; 4],
+    }
+
+    impl<'a> Handoff<'a> {
+        fn snapshot(owner: &Owner, receipt: &Path) -> [PrivateFile; 4] {
+            [
+                PrivateFile::read(&owner.capability),
+                PrivateFile::read(&owner.capability.with_extension("capability.lock")),
+                PrivateFile::read(receipt),
+                PrivateFile::read(&receipt.with_extension("lock")),
+            ]
+        }
+
+        fn arm(
+            f: &Fixture,
+            shell: &mut PtySession,
+            owner: &'a Owner,
+            role: &'static str,
+            prior: usize,
+        ) -> Self {
+            let signal = Signal::new(f, &format!("{role}.go"));
+            shell.clear_buffer();
+            shell.send_line(LINE);
+            stage(shell, &["SYNC_ARMED"]);
+            let history = owner.history(prior);
+            if prior == 0 {
+                assert_eq!(history["generation"], 0);
+            }
+            let registry = owner.capability.parent().unwrap();
+            let mut pending = receipt_records(registry).filter(|r| r["session_id"] == owner.id);
+            let armed = pending.next().expect("armed owner receipt");
+            assert!(pending.next().is_none());
+            assert!(armed["state"]["status"] == "armed" && armed["action"] == "allow");
+            assert!(armed["command_sha256"] == format!("{:x}", Sha256::digest(LINE)));
+            assert!(armed["hook_instance_sha256"] == owner.issued["secret_sha256"]);
+            assert!(record(&owner.capability) == owner.issued);
+            let digest = armed["token_sha256"].as_str().unwrap();
+            assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            let receipt = registry.join(format!("{digest}.json"));
+            let authority = Self::snapshot(owner, &receipt);
+            let image = LedgerImage::read(&owner.ledger);
+            Self {
+                owner,
+                role,
+                signal,
+                history,
+                image,
+                receipt,
+                authority,
+            }
+        }
+
+        fn unchanged(&self) {
+            assert!(
+                Self::snapshot(self.owner, &self.receipt) == self.authority,
+                "foreign operation replaced live authority"
+            );
+            assert!(
+                LedgerImage::read(&self.owner.ledger) == self.image,
+                "held history or deletion guard changed"
+            );
+        }
+
+        fn refuse(&mut self, shell: &mut PtySession, reason: &str, sync: &str) {
+            self.signal.release();
+            stage(shell, &[reason, sync]);
+            self.unchanged();
+        }
+
+        fn commit(&mut self, shell: &mut PtySession, replay: bool) {
+            self.unchanged();
+            self.signal.release();
+            if replay {
+                stage(
+                    shell,
+                    &[
+                        "was acknowledged and cannot authorize execution",
+                        "SYNC_COMMITTED",
+                    ],
+                );
+            } else {
+                stage(shell, &["SYNC_COMMITTED"]);
+            }
+            let previous = self.history["unresolved"].as_array().unwrap();
+            let next = self.owner.last(previous.len() + 1, LINE);
+            let rows = next["unresolved"].as_array().unwrap();
+            assert!(rows[..previous.len()] == previous[..]);
+            let row = rows.last().unwrap();
+            let armed: Value = serde_json::from_slice(&self.authority[2].bytes).unwrap();
+            assert!(row["execution_id"] == armed["execution_id"]);
+            self.owner.acknowledged(row);
+            let current = Self::snapshot(self.owner, &self.receipt);
+            assert!(self.authority[..2] == current[..2] && self.authority[3] == current[3]);
+            let ack: Value = serde_json::from_slice(&current[2].bytes).unwrap();
+            assert!(ack["token_sha256"] == armed["token_sha256"]);
+            assert!(
+                ack["execution_id"] == armed["execution_id"]
+                    && ack["state"]["status"] == "acknowledged"
+            );
+            self.authority = current;
+            self.history = next;
+            self.image = LedgerImage::read(&self.owner.ledger);
+        }
+
+        fn deliver(&mut self, shell: &mut PtySession) {
+            self.unchanged();
+            self.signal.release();
+            stage(shell, &[&format!("{}:fixture>", self.role)]);
+            self.unchanged();
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Trace {
+        Independent,
+        Overlap,
+        Nested,
+        Inherited,
+        Foreign,
+        Cleanup,
+        Restart,
+        Resource,
+    }
+
+    fn distinct(a: &Owner, b: &Owner) {
+        assert!(a.id != b.id && a.proof != b.proof && a.capability != b.capability);
+        assert!(a.issued["secret_sha256"] != b.issued["secret_sha256"]);
+    }
+
+    // An actual child, not two sibling terminals relabelled as nested.
+    fn nested_trace(f: &Fixture) {
+        let line = f.nested_line();
+        let (mut shell, parent) = f.spawn("first", INHERITED);
+        shell.send_line(&line);
+        let child = f.activate(&mut shell, "nested", &parent.id, Some(&parent));
+        distinct(&parent, &child);
+        let before = parent.last(1, &line);
+        let mut inner = Handoff::arm(f, &mut shell, &child, "nested", 0);
+        f.effects(&[]);
+        inner.commit(&mut shell, false);
+        f.effects(&[]);
+        inner.deliver(&mut shell);
+        f.effects(&[&child]);
+        assert!(parent.history(1) == before);
+        shell.send_line("exit");
+        stage(&mut shell, &["first:fixture>"]);
+        assert_eq!(
+            fs::read(f.env.workdir.join("depth")).unwrap(),
+            b"enterreturned"
+        );
+        let out = child.logged_out(&inner.history);
+        let mut outer = Handoff::arm(f, &mut shell, &parent, "first", 1);
+        outer.commit(&mut shell, false);
+        f.effects(&[&child]);
+        outer.deliver(&mut shell);
+        shell.close();
+        parent.logged_out(&outer.history);
+        assert!(child.history(2) == out);
+        f.effects(&[&child, &parent]);
+    }
+
+    fn trace(mode: &'static str, scenario: Trace) {
+        let mut f = controlled(
+            mode,
+            match scenario {
+                Trace::Foreign => "foreign",
+                Trace::Restart => "restart",
+                _ => "owned",
+            },
+        );
+        if scenario == Trace::Nested {
+            return nested_trace(&f);
+        }
+        let _transfer = matches!(scenario, Trace::Foreign | Trace::Restart)
+            .then(|| Signal::new(&f, "authority"));
+        let (mut first, a) = f.spawn("first", INHERITED);
+        let mut prior = 0;
+        if scenario == Trace::Resource {
+            let original = PrivateFile::read(&a.capability);
+            let anchor = PrivateFile::read(&a.capability.with_extension("capability.lock"));
+            let line =
+                format!(r#"{SOURCE}; builtin printf '%s\n' "$TIRITH_SESSION_ID" >> sourced"#);
+            first.send_line(&line);
+            let sourced = wait_for_marker(&f.env.workdir.join("sourced"), "\n", MARKER_MAX);
+            assert!(sourced.lines().eq([a.id.as_str()]));
+            stage(&mut first, &["first:fixture>"]);
+            assert!(PrivateFile::read(&a.capability) == original);
+            assert!(PrivateFile::read(&a.capability.with_extension("capability.lock")) == anchor);
+            a.last(1, &line);
+            prior = 1;
+        }
+        let mut left = Handoff::arm(&f, &mut first, &a, "first", prior);
+        f.effects(&[]);
+        // Sequential schedules complete A before B starts. The other schedules
+        // force registration cleanup to run with A's receipt still armed.
+        let sequential = matches!(
+            scenario,
+            Trace::Independent | Trace::Inherited | Trace::Restart
+        );
+        if sequential {
+            left.commit(&mut first, false);
+            f.effects(&[]);
+            left.deliver(&mut first);
+            f.effects(&[&a]);
+        }
+        let logged_out = (scenario == Trace::Restart).then(|| {
+            first.close();
+            a.logged_out(&left.history)
+        });
+        let inherited = if matches!(scenario, Trace::Inherited | Trace::Restart) {
+            f.env.set("TIRITH_SESSION_ID", &a.id);
+            &a.id
+        } else {
+            INHERITED
+        };
+        let (mut second, b) = f.spawn("second", inherited);
+        distinct(&a, &b);
+        if logged_out.is_some() {
+            assert!(!a.capability.try_exists().unwrap());
+            assert!(!a
+                .capability
+                .with_extension("capability.lock")
+                .try_exists()
+                .unwrap());
+        } else {
+            assert_ne!(a.pid, b.pid);
+            left.unchanged();
+        }
+        let mut right = Handoff::arm(&f, &mut second, &b, "second", 0);
+        assert!(left.history["instance_id"] != right.history["instance_id"]);
+        assert!(left.receipt != right.receipt);
+        if scenario == Trace::Foreign {
+            for (reason, marker) in [
+                ("capability secret is invalid", "SYNC_BEARER"),
+                ("capability belongs to a different session", "SYNC_SESSION"),
+                ("receipt belongs to a different shell session", "SYNC_TOKEN"),
+            ] {
+                right.refuse(&mut second, reason, marker);
+                left.unchanged();
+                assert_eq!(receipt_records(a.capability.parent().unwrap()).count(), 2);
+                f.effects(&[]);
+            }
+        } else if let Some(old) = &logged_out {
+            right.refuse(&mut second, "capability secret is invalid", "SYNC_BEARER");
+            assert!(a.history(2) == *old);
+        }
+        if logged_out.is_none() {
+            left.unchanged();
+        }
+        right.commit(&mut second, false);
+        if sequential {
+            f.effects(&[&a]);
+            right.deliver(&mut second);
+            f.effects(&[&a, &b]);
+            if logged_out.is_none() {
+                left.unchanged();
+            }
+        } else {
+            left.unchanged();
+            left.commit(&mut first, scenario == Trace::Foreign);
+            right.unchanged();
+            f.effects(&[]);
+            right.deliver(&mut second);
+            f.effects(&[&b]);
+            if scenario == Trace::Cleanup {
+                // B's next publication must actually reclaim B's ACK, while
+                // A's live ACK is still between consume and editor delivery.
+                second.close();
+                b.logged_out(&right.history);
+                assert!(!right.receipt.try_exists().unwrap());
+                assert!(!right.receipt.with_extension("lock").try_exists().unwrap());
+                left.unchanged();
+                f.effects(&[&b]);
+            }
+            left.deliver(&mut first);
+            f.effects(&[&b, &a]);
+        }
+        if scenario != Trace::Cleanup {
+            second.close();
+            b.logged_out(&right.history);
+        }
+        if let Some(old) = logged_out {
+            assert!(a.history(2) == old);
+        } else {
+            left.unchanged();
+            first.close();
+            a.logged_out(&left.history);
+        }
+        if sequential {
+            f.effects(&[&a, &b]);
+        } else {
+            f.effects(&[&b, &a]);
+        }
+    }
+
+    fn isolated_sessions(mode: &'static str, variant: &str) {
+        // One primary witness per complete trace. All eight additionally
+        // require exactly one delivery by each owner and no confirmation.
+        let mut counts = [0usize; 4];
+        for scenario in [
+            Trace::Independent,
+            Trace::Overlap,
+            Trace::Nested,
+            Trace::Inherited,
+            Trace::Foreign,
+            Trace::Cleanup,
+            Trace::Restart,
+            Trace::Resource,
+        ] {
+            trace(mode, scenario);
+            counts[match scenario {
+                Trace::Foreign => 1,
+                Trace::Restart => 2,
+                Trace::Resource => 3,
+                _ => 0,
+            }] += 1;
+        }
+        let [delivered, foreign, restarted, stable] = counts;
+        println!(
+            "TIRITH_OBS isolated_sessions {variant} {} {delivered} {foreign} {restarted} {stable}",
+            counts.iter().sum::<usize>()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native zsh PTY"]
+    fn zsh_isolated_sessions() {
+        isolated_sessions("zsh", "zsh");
+    }
+
+    #[test]
+    #[ignore = "requires a native fish PTY"]
+    fn fish_isolated_sessions() {
+        isolated_sessions("fish", "fish");
+    }
+
+    #[test]
+    #[ignore = "requires a native Bash 5+ Readline PTY"]
+    fn bash_enter_isolated_sessions() {
+        isolated_sessions("bash", "bash_enter");
+    }
+
+    #[test]
+    #[ignore = "requires a native Bash 5+ enforcing DEBUG trap"]
+    fn bash_preexec_enforced_isolated_sessions() {
+        isolated_sessions("bash_preexec_enforced", "bash_preexec_enforced");
+    }
+
+    // One native editor submission. The command body also runs a guarded,
+    // session-local request against the real MCP server over private stdio.
+    // The completed tool checked this same text; only *its* distinct execution
+    // can be confirmed, never the editor's earlier delivery of that text.
+    fn evidence_grades(mode: &'static str, variant: &str) {
+        let f = controlled(mode, "grades");
+        fs::write(
+            f.env.workdir.join("gateway.yaml"),
+            r#"guarded_tools:
+  - pattern: '^tirith_check_command$'
+    command_paths: ['/arguments/command']
+    shell: posix
+policy:
+  fail_mode: closed
+  timeout_ms: 10000
+"#,
+        )
+        .unwrap();
+        let mut requests = Signal::new(&f, "requests");
+        let responses = f.env.workdir.join("responses");
+        let mut counts = [0usize; 4];
+        let mut preflight = Signal::new(&f, "preflight");
+        let mut shell = PtySession::spawn(&f.env, &f.binary, f.args);
+        shell.send_line("source ./activate first");
+        stage(&mut shell, &["SYNC_REGISTERED"]);
+        let path = f.env.strict_execution_ledger_path();
+        let store = path.parent().unwrap().join("execution-receipts");
+        assert!(!path.try_exists().unwrap() && receipt_records(&store).next().is_none());
+        f.effects(&[]);
+        counts[0] += 1;
+
+        // Activation cannot publish ready until the plain checker exits zero.
+        preflight.release();
+        let owner = f.activate(&mut shell, "first", INHERITED, None);
+        assert!(owner.ledger == path && !owner.ledger.try_exists().unwrap());
+        assert!(!owner.proof.try_exists().unwrap() && receipt_records(&store).next().is_none());
+        f.effects(&[]);
+        let mut handoff = Handoff::arm(&f, &mut shell, &owner, "first", 0);
+        f.effects(&[]);
+        counts[1] += 1;
+        handoff.commit(&mut shell, false);
+        f.effects(&[]);
+        assert!(!responses.try_exists().unwrap());
+        counts[2] += 1;
+
+        handoff.signal.release();
+        f.effects(&[&owner]);
+        handoff.unchanged();
+        // Do not close stdin or infer completion from terminal quiet. Wait
+        // for the initialization response before sending the only tools/call.
+        writeln!(requests.writer, "{}", serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}
+        })).unwrap();
+        let init: Value =
+            serde_json::from_str(&wait_for_marker(&responses, "\n", MARKER_MAX)).unwrap();
+        assert!(init["id"] == 1 && init["result"]["serverInfo"]["name"] == "tirith");
+        handoff.unchanged();
+        writeln!(
+            requests.writer,
+            "{}",
+            serde_json::json!({
+                "jsonrpc":"2.0", "method":"notifications/initialized"
+            })
+        )
+        .unwrap();
+        writeln!(
+            requests.writer,
+            "{}",
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":2, "method":"tools/call",
+                "params":{"name":"tirith_check_command","arguments":{"command":LINE}}
+            })
+        )
+        .unwrap();
+        let output = wait_for_marker_count(&responses, "\n", 2, MARKER_MAX);
+        drop(requests);
+        stage(&mut shell, &["GATEWAY_DONE", "first:fixture>"]);
+        assert!(fs::read_to_string(&responses).unwrap() == output);
+        let mut answers = output.lines();
+        assert!(answers.next().is_some());
+        let response: Value = serde_json::from_str(answers.next().unwrap()).unwrap();
+        assert!(answers.next().is_none());
+        assert!(response["id"] == 2 && response.get("error").is_none());
+        assert!(response["result"]["structuredContent"]["action"] == "allow");
+        let completed = strict_ledger(&owner.ledger);
+        assert!(completed["session_id"] == owner.id);
+        assert!(completed["unresolved"] == handoff.history["unresolved"]);
+        let boundary = &completed["unresolved"][0];
+        let confirmed = completed["confirmed"].as_array().unwrap();
+        assert_eq!(confirmed.len(), 1);
+        let done = &confirmed[0];
+        assert!(done["command_sha256"] == boundary["command_sha256"]);
+        assert!(done["execution_id"] != boundary["execution_id"]);
+        assert!(done["evidence_grade"] == "gateway_completed");
+        let history = done["evidence_history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0]["grade"] == "gateway_forwarded_unresolved");
+        assert!(
+            history[1]["grade"] == done["evidence_grade"]
+                && history[1]["evidence_id"] == done["evidence_id"]
+        );
+        owner.acknowledged(boundary);
+        counts[3] += 1;
+        shell.close();
+        f.effects(&[&owner]);
+        owner.logged_out(&completed);
+        let [missing, preflight, unresolved, confirmed] = counts;
+        println!("TIRITH_OBS evidence_grades {variant} {} {missing} {preflight} {unresolved} {confirmed}", counts.iter().sum::<usize>());
+    }
+
+    #[test]
+    #[ignore = "requires a native zsh PTY"]
+    fn zsh_evidence_grades() {
+        evidence_grades("zsh", "zsh");
+    }
+
+    #[test]
+    #[ignore = "requires a native fish PTY"]
+    fn fish_evidence_grades() {
+        evidence_grades("fish", "fish");
+    }
+
+    #[test]
+    #[ignore = "requires a native Bash 5+ Readline PTY"]
+    fn bash_enter_evidence_grades() {
+        evidence_grades("bash", "bash_enter");
+    }
+
+    #[test]
+    #[ignore = "requires a native Bash 5+ enforcing DEBUG trap"]
+    fn bash_preexec_enforced_evidence_grades() {
+        evidence_grades("bash_preexec_enforced", "bash_preexec_enforced");
+    }
+
+    #[test]
+    #[ignore = "requires a native Bash 5+ warn-only DEBUG trap with trustworthy history"]
+    fn bash_preexec_warn_only_evidence_grades() {
+        // A trustworthy whole line can still produce an observation in
+        // warn-only mode. It is not a claim of enforcement or session safety.
+        evidence_grades("bash_preexec_warn_only", "bash_preexec_warn_only");
+    }
+
+    #[test]
+    #[ignore = "requires a native Bash 5+ DEBUG trap"]
+    fn preexec_delivery_distinguishes_enforced_from_warn_only() {
+        for (mode, delivered) in [
+            ("bash_preexec_enforced", false),
+            ("bash_preexec_warn_only", true),
+        ] {
+            let f = Fixture::new(mode).expect("select a native Bash 5+");
+            let (mut shell, owner) = f.spawn("first", INHERITED);
+            shell.send_line("builtin printf denied >> denied; printf 'true' | /bin/sh");
+            stage(
+                &mut shell,
+                &[
+                    if delivered { "DETECTED" } else { "BLOCKED" },
+                    "first:fixture>",
+                ],
+            );
+            let path = f.env.workdir.join("denied");
+            if delivered {
+                assert_eq!(fs::read(&path).unwrap(), b"denied");
+            } else {
+                assert!(!path.try_exists().unwrap());
+            }
+            shell.send_line(EFFECT);
+            f.effects(&[&owner]);
+            let allowed = owner.last(1, EFFECT);
+            shell.close();
+            owner.logged_out(&allowed);
+            f.effects(&[&owner]);
+            assert_eq!(path.try_exists().unwrap(), delivered);
+        }
+    }
+
+    #[test]
+    fn bash_enter_nested_resourcing_and_drift() {
+        nested_and_drift("bash");
+    }
+
+    #[test]
+    fn fish_nested_resourcing_and_drift() {
+        nested_and_drift("fish");
+    }
+
+    #[test]
+    fn zsh_nested_resourcing_and_drift() {
+        nested_and_drift("zsh");
+    }
+
+    #[test]
+    fn bash_enter_overlap_logout_and_restart() {
+        overlapping_and_restart("bash");
+    }
+
+    #[test]
+    fn fish_overlap_logout_and_restart() {
+        overlapping_and_restart("fish");
+    }
+
+    #[test]
+    fn zsh_overlap_logout_and_restart() {
+        overlapping_and_restart("zsh");
+    }
+}
+
 #[test]
 fn bash_caller_shell_verification_observes_actual_blocking() {
     let mut env = IsolatedEnv::new();
@@ -2087,7 +3794,7 @@ fn bash_caller_shell_verification_observes_actual_blocking() {
     let Some(mut session) = bash_preexec_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     // A changed startup input invalidates an earlier successful observation.
     std::fs::write(env.home.join(".bashrc"), "# changed after verification\n").unwrap();
@@ -2095,6 +3802,7 @@ fn bash_caller_shell_verification_observes_actual_blocking() {
     session.expect("shell verification check failed");
     let output = session.wait_idle(QUIET, SETTLE_MAX);
     assert!(!output.contains("\"verified_blocking\": true"));
+    session.close();
 }
 
 #[test]
@@ -2104,8 +3812,9 @@ fn fish_caller_shell_verification_observes_actual_blocking() {
     let Some(mut session) = fish_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
+    session.close();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2115,34 +3824,32 @@ fn zsh_caller_shell_verification_observes_actual_blocking_and_helper_drift() {
     let Some(mut session) = zsh_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     // Ordinary analysis correctly refuses this dynamic function assignment.
     // Deliberately turn interception off inside this disposable fixture, prove
     // the redefinition executed, then restore protection before testing drift.
-    session.send_line("zle -A .accept-line accept-line");
-    session.expect("TIRITH_PTY> ");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    session.send_line("zle -A .accept-line accept-line && builtin printf 'ZLE=%s\\n' original");
+    ordered_output(&mut session, &["ZLE=original", EDITOR_PROMPT]);
     session.clear_buffer();
     let changed = env.workdir.join("helper-definition-changed");
-    session.send_line(&format!(
-        "functions[_tirith_verification_probe]=\"${{functions[_tirith_verification_probe]}}; :\" && builtin print -r -- changed > '{}'",
-        changed.display()
-    ));
-    assert_eq!(
-        wait_for_marker(&changed, "changed", MARKER_MAX),
-        "changed\n"
+    session.send_line(
+        r#"functions[_tirith_verification_probe]="${functions[_tirith_verification_probe]}; :" && builtin print -r -- changed > helper-definition-changed && builtin printf 'ZLE=%s\n' changed"#,
     );
-    session.wait_idle(QUIET, SETTLE_MAX);
+    ordered_output(&mut session, &["ZLE=changed", EDITOR_PROMPT]);
+    assert_eq!(std::fs::read_to_string(changed).unwrap(), "changed\n");
     session.clear_buffer();
-    session.send_line("zle -N accept-line _tirith_accept_line");
-    session.expect("TIRITH_PTY> ");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    session
+        .send_line("zle -N accept-line _tirith_accept_line && builtin printf 'ZLE=%s\\n' restored");
+    ordered_output(&mut session, &["ZLE=restored", EDITOR_PROMPT]);
     session.clear_buffer();
     session.send_line(&format!("_tirith_verification_probe {id} status"));
-    session.expect("shell verification check failed");
-    let output = session.wait_idle(QUIET, SETTLE_MAX);
-    assert!(!output.contains("\"verified_blocking\": true"));
+    ordered_output(
+        &mut session,
+        &["shell verification check failed", EDITOR_PROMPT],
+    );
+    assert!(!session.output().contains("\"verified_blocking\": true"));
+    session.close();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2152,11 +3859,10 @@ fn zsh_caller_shell_verification_rejects_disabled_interception() {
     let Some(mut session) = zsh_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
-    verification_allowed(&mut session, &id);
-    session.send_line("zle -A .accept-line accept-line");
-    session.expect("TIRITH_PTY> ");
-    session.wait_idle(QUIET, SETTLE_MAX);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
+    verification_allowed(&mut session, &id, EDITOR_PROMPT);
+    session.send_line("zle -A .accept-line accept-line && builtin printf 'ZLE=%s\\n' original");
+    ordered_output(&mut session, &["ZLE=original", EDITOR_PROMPT]);
     session.clear_buffer();
     session.send_line(&format!("_tirith_verification_probe {id} blocked"));
     session.expect("\"verified_blocking\": false");
@@ -2166,6 +3872,7 @@ fn zsh_caller_shell_verification_rejects_disabled_interception() {
     session.expect("\"verified_blocking\": false");
     let output = session.wait_idle(QUIET, SETTLE_MAX);
     assert!(!output.contains("\"verified_blocking\": true"));
+    session.close();
 }
 
 #[test]
@@ -2175,7 +3882,7 @@ fn bash_caller_shell_verification_rejects_debug_trap_removal() {
     let Some(mut session) = bash_preexec_session(&mut env) else {
         return;
     };
-    let id = verification_challenge(&mut session);
+    let id = verification_challenge(&mut session, EDITOR_PROMPT);
     verification_complete(&mut session, &id);
     // Deliberately remove the native interception inside one accepted command,
     // before another prompt can update the captured ownership facts.
@@ -2195,4 +3902,5 @@ fn bash_caller_shell_verification_rejects_debug_trap_removal() {
         !output.contains("\"verified_blocking\": true"),
         "removed DEBUG trap retained verification: {output}"
     );
+    session.close();
 }

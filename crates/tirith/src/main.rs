@@ -1351,6 +1351,9 @@ command. `tirith agent policy init` scaffolds an opt-in
 `.tirith/agent-policy.yaml.example` from observed origins. `tirith agent
 allow` validates and emits a matcher snippet for the policy.
 
+`tirith agent codex-pre-tool-use` is a separate, opt-in native Codex
+hook. It reads one Bash PreToolUse event from stdin; it installs nothing.
+
 **Enforcement is live.** Chunk 2 shipped the surface and the policy
 schema; chunk 3 wired `agent_rules` into verdict gating via
 `escalation::apply_agent_rules`. A non-bypass verdict whose
@@ -7885,6 +7888,28 @@ Examples:
 
 #[derive(Subcommand)]
 enum AgentAction {
+    /// Check a Codex Bash PreToolUse event on stdin without running the command
+    #[command(after_help = "\
+Opt-in hook for POSIX shell commands. Use a trusted absolute Tirith path
+in the host's Bash matcher. Installs nothing. Exits 0 with a JSON denial
+or no decision (Codex's own permissions still apply). Never asks or grants
+permission. A host that skips or times out the hook can still run the tool.
+
+Warnings defer by default; TIRITH_HOOK_WARN_ACTION=deny or ask refuses.
+TIRITH_FAIL_OPEN=1 defers on errors without a verdict, never on a block
+or a required approval or acknowledgement.
+
+Example hook command:
+  /opt/tirith/bin/tirith agent codex-pre-tool-use")]
+    CodexPreToolUse {
+        /// Internal check JSON schema; this does not change the Codex response format
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(3..=4))]
+        json_schema: u8,
+        /// Deadline for reading and checking one event; set below the host timeout
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..=5000))]
+        timeout_ms: u64,
+    },
+
     /// List recent audit-log sessions grouped by agent origin
     #[command(after_help = "\
 Reads the local JSONL audit log (default: $XDG_DATA_HOME/tirith/log.jsonl)
@@ -8263,7 +8288,7 @@ fn main() {
     let handle = std::thread::Builder::new()
         .name("tirith-main".to_string())
         .stack_size(16 * 1024 * 1024)
-        .spawn(run)
+        .spawn(move || run(raw_args))
         .expect("failed to spawn tirith main thread");
     if handle.join().is_err() {
         // `run` panicked (hook already reported it); exit 101 without re-panicking.
@@ -8271,14 +8296,15 @@ fn main() {
     }
 }
 
-fn run() {
+fn run(raw_args: Vec<std::ffi::OsString>) {
     // Reset SIGPIPE to default so piping to head/grep exits cleanly instead of panicking.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    let cli = Cli::parse();
+    // Consume exactly the OS arguments inspected above, including argv[0].
+    let cli = Cli::parse_from(raw_args);
     cli::init_quiet(cli.quiet);
     cli::audit_health::install_sink();
 
@@ -8375,16 +8401,20 @@ fn run() {
                 }
             };
             match cli::reconstruct_shell_command(&cmd, shell_type) {
-                Ok(command) => cli::check::run(
-                    &command,
+                Ok(command) => cli::check::Request {
+                    cmd: command,
                     shell_type,
-                    json,
-                    json_schema.unwrap_or(3),
-                    non_interactive,
-                    interactive,
-                    cli::interactive_comments_reading(no_interactive_comments),
+                    json_schema: json.then_some(json_schema.unwrap_or(3)),
+                    interactive: if interactive {
+                        Some(true)
+                    } else {
+                        non_interactive.then_some(false)
+                    },
+                    interactive_comments: cli::interactive_comments_reading(
+                        no_interactive_comments,
+                    ),
                     approval_check,
-                    execution_receipt.map(tirith_core::execution_state::ShellReceiptChannel::from),
+                    execution_receipt: execution_receipt.map(Into::into),
                     strict_warn,
                     no_daemon,
                     warn_only,
@@ -8392,7 +8422,8 @@ fn run() {
                     offline,
                     suggest_safe_command,
                     card,
-                ),
+                }
+                .run(),
                 Err(reason) => {
                     if json {
                         let error = serde_json::json!({ "error": reason });
@@ -8916,6 +8947,10 @@ fn run() {
         },
 
         Commands::Agent { action } => match action {
+            AgentAction::CodexPreToolUse {
+                json_schema,
+                timeout_ms,
+            } => cli::agent::codex::run(json_schema, std::time::Duration::from_millis(timeout_ms)),
             AgentAction::Sessions { log, format, json } => {
                 let (_, json) = HumanJsonFormat::resolve(format, json);
                 cli::agent::sessions(log.as_deref(), json)

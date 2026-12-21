@@ -194,7 +194,8 @@ fn run_group(prefixes: &[&str], count: usize) {
             .env("TIRITH_LOG", "0")
             .env("TIRITH_OFFLINE", "1")
             .args(&args);
-        if let Some(mode) = case.case.strip_prefix("reported-shell-") {
+        let reported_mode = case.case.strip_prefix("reported-shell-");
+        if let Some(mode) = reported_mode {
             command.env("TIRITH_STATUS", mode);
         }
         let output = command.output().unwrap();
@@ -235,6 +236,14 @@ fn run_group(prefixes: &[&str], count: usize) {
             "legacy exit contract"
         );
         assert_contract(baseline[0], &value);
+        if let Some(mode) = reported_mode {
+            // The captures describe quick doctor. Status shares its reported
+            // fields, but has its own exit and verified-blocking contract.
+            for strict in [false, true] {
+                let status = inv13::unverified_status(&state, mode, strict);
+                assert_contract(case, &status);
+            }
+        }
         for (path, bytes) in originals {
             assert_eq!(
                 std::fs::read(&path).unwrap(),
@@ -267,6 +276,346 @@ fn legacy_trust_expiry_preserves_captured_042_decisions() {
 #[test]
 fn inherited_shell_modes_preserve_reporting_without_current_proof() {
     run_group(&["reported-shell-"], 4);
+}
+
+// INV-13: registered CLI callers and a real, finite MCP exchange. Checking
+// the proposed command is not executing it. Native editors are tested separately.
+mod inv13 {
+    use super::*;
+    use std::process::Stdio;
+
+    const SESSION: &str = "reader-evidence";
+    const INPUT: &str = "echo compatibility";
+
+    fn command(state: &GlobalStateGuard) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tirith"));
+        state
+            .apply_to_command(&mut cmd)
+            .current_dir(&state.roots().cwd)
+            .env("PATH", state.roots().root.join("empty-bin"))
+            .env("TIRITH_SESSION_ID", SESSION)
+            .env("TIRITH_OFFLINE", "1")
+            .env("TIRITH_LOG", "0")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    pub(super) fn unverified_status(state: &GlobalStateGuard, mode: &str, strict: bool) -> Value {
+        let out = command(state)
+            .env("TIRITH_STATUS", mode)
+            .arg("status")
+            .args(strict.then_some("--require-verified-blocking"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        // No hook is configured, so even "blocks" fails ordinary status.
+        let (health, source) = match mode {
+            "blocks" => ("hook-missing", "inherited-environment-unverified"),
+            "warn-only" | "degraded" => (mode, "inherited-environment-unverified"),
+            "off" => ("hook-missing", "startup-configuration"),
+            _ => panic!("unknown inherited mode {mode}"),
+        };
+        assert_eq!(out.status.code(), Some(1), "{mode}, strict={strict}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["health"], health, "{mode}");
+        assert_eq!(report["protected"], false);
+        assert_eq!(report["requirement"]["verified_blocking_required"], strict);
+        assert_eq!(report["requirement"]["satisfied"], !strict);
+        let evidence = &report["protection_evidence"];
+        assert_eq!(evidence["source"], source);
+        assert_eq!(evidence["verified_blocking"], false);
+        assert_eq!(evidence["fresh"], false);
+        assert_eq!(evidence.get("observed_at"), Some(&Value::Null));
+        assert_eq!(evidence.get("expires_at"), Some(&Value::Null));
+        report
+    }
+
+    #[test]
+    fn powershell_preflight_is_not_a_verified_shell_observation() {
+        let state = GlobalStateGuard::new().unwrap();
+        let sessions = state.roots().xdg_state.join("tirith/sessions");
+        let path = sessions.join(format!("{SESSION}.execution"));
+        let empty = || {
+            assert!(!path.try_exists().unwrap());
+            assert!(!sessions.join("execution-receipts").try_exists().unwrap());
+        };
+        empty();
+        unverified_status(&state, "blocks", true);
+        empty();
+        let check = command(&state)
+            .args([
+                "check",
+                "--no-daemon",
+                "--json",
+                "--shell",
+                "powershell",
+                "--",
+                INPUT,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(check.status.code(), Some(0));
+        let verdict: Value = serde_json::from_slice(&check.stdout).unwrap();
+        assert_eq!(verdict["action"], "allow");
+        assert_eq!(verdict["requires_approval"], false);
+        empty();
+        unverified_status(&state, "blocks", true);
+        empty();
+
+        // An explicit attempt to request the unsupported channel is not
+        // another successful preflight. Unix preparation may open an empty
+        // ledger before it refuses the channel; neither path may deliver.
+        let refused = command(&state)
+            .args([
+                "check",
+                "--no-daemon",
+                "--shell",
+                "powershell",
+                "--interactive",
+                "--approval-check",
+                "--execution-receipt",
+                "powershell",
+                "--",
+                INPUT,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(String::from_utf8_lossy(&refused.stderr)
+                .contains("strict PowerShell execution receipts are unsupported"));
+            if path.try_exists().unwrap() {
+                let state = ledger(&path);
+                assert_eq!(state.generation, 0);
+                assert!(state.confirmed.is_empty() && state.unresolved.is_empty());
+            }
+        }
+        #[cfg(windows)]
+        assert!(!path.try_exists().unwrap());
+        unverified_status(&state, "blocks", true);
+    }
+
+    // Inspect both durable slots independently, not a CLI status or receipt
+    // exit code. Read only the checksummed frames, never print their contents.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ledger(path: &Path) -> tirith_core::execution_state::ExecutionLedger {
+        use std::io::{Read, Seek, SeekFrom};
+        use tirith_core::execution_state::ExecutionLedger;
+
+        const SLOT: u64 = 4 * 1024 * 1024;
+        let mut file = std::fs::File::open(path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 2 * SLOT);
+        [0, SLOT]
+            .map(|offset| {
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                let mut header = [0; 48];
+                file.read_exact(&mut header).unwrap();
+                assert!(&header[..8] == b"TIRXST02");
+                let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+                assert!((1..=SLOT - header.len() as u64).contains(&len));
+                let mut body = vec![0; len as usize];
+                file.read_exact(&mut body).unwrap();
+                assert!(Sha256::digest(&body)[..] == header[16..]);
+                let ledger: ExecutionLedger = serde_json::from_slice(&body).unwrap();
+                assert!(ledger.session_id == SESSION);
+                ledger
+            })
+            .into_iter()
+            .max_by_key(|l| l.generation)
+            .unwrap()
+    }
+
+    // Obtain the exact success frame from another process. No hand-written
+    // success object or locally assumed completion can satisfy this control.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn checked_exchange(state: &GlobalStateGuard, proxy: &str) -> Vec<u8> {
+        use std::io::{Seek, Write};
+        let mut request = tempfile::tempfile_in(&state.roots().temp).unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+                "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0", "id":proxy, "method":"tools/call",
+                "params":{"name":"tirith_check_command","arguments":{"command":INPUT}}}),
+        ] {
+            writeln!(request, "{message}").unwrap();
+        }
+        request.rewind().unwrap();
+        let result = command(state)
+            .arg("mcp-server")
+            .stdin(request)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        result.stdout
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn shell_receipt_stays_unresolved_when_a_separate_request_completes() {
+        use std::io::Write;
+        use tirith_core::escalation::CallerContext;
+        use tirith_core::execution_state::{
+            prepare_execution, GatewayExecutionPermit, PromotionOutcome, DEFAULT_DRAFT_TTL,
+            DEFAULT_GATE_LOCK_TIMEOUT,
+        };
+        use tirith_core::policy::Policy;
+        use tirith_core::tokenize::ShellType;
+        use tirith_core::verdict::Verdict;
+
+        for (family, channel, shell, observation) in [
+            ("zsh", "zsh", "posix", "shell-zsh_accept_line-"),
+            ("fish", "fish", "fish", "shell-fish_accept_line-"),
+            ("bash", "bash-enter", "posix", "shell-bash_enter_preexec-"),
+            ("bash", "bash-preexec", "posix", "shell-bash_line_start-"),
+        ] {
+            let state = GlobalStateGuard::new().unwrap();
+            let path = tirith_core::policy::state_dir()
+                .unwrap()
+                .join("sessions")
+                .join(format!("{SESSION}.execution"));
+            assert!(!path.try_exists().unwrap());
+            let pid = std::process::id().to_string();
+            let registration = command(&state)
+                .args([
+                    "__execution-receipt",
+                    "register",
+                    "--family",
+                    family,
+                    "--shell-pid",
+                    &pid,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(registration.status.code(), Some(0));
+            assert!(!path.try_exists().unwrap());
+            let bearer = std::str::from_utf8(&registration.stdout)
+                .unwrap()
+                .trim_end();
+            let hook = || {
+                let mut cmd = command(&state);
+                cmd.env("_TIRITH_RECEIPT_INSTANCE", bearer)
+                    .env("_TIRITH_RECEIPT_SHELL_PID", &pid)
+                    .env("_TIRITH_RECEIPT_FAMILY", family);
+                cmd
+            };
+            let checked = hook()
+                .env("_TIRITH_HOOK", "1")
+                .args([
+                    "check",
+                    "--no-daemon",
+                    "--interactive",
+                    "--approval-check",
+                    "--shell",
+                    shell,
+                ])
+                .args(["--execution-receipt", channel, "--", INPUT])
+                .output()
+                .unwrap();
+            assert_eq!(checked.status.code(), Some(0));
+            let token = checked
+                .stdout
+                .strip_prefix(b"TIRITH_EXECUTION_RECEIPT=")
+                .unwrap();
+            let armed = ledger(&path);
+            assert_eq!(armed.generation, 0);
+            assert!(armed.confirmed.is_empty() && armed.unresolved.is_empty());
+
+            let mut child = hook()
+                .args(["__execution-receipt", "consume", "--channel", channel])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(token).unwrap(); // includes the framing newline
+            input.write_all(INPUT.as_bytes()).unwrap();
+            drop(input);
+            let consumed = child.wait_with_output().unwrap();
+            assert_eq!(consumed.status.code(), Some(0));
+            assert!(consumed.stdout.is_empty());
+            let observed = ledger(&path);
+            assert_eq!(observed.generation, 2); // commit, then clean ACK
+            assert!(observed.confirmed.is_empty());
+            assert_eq!(observed.unresolved.len(), 1);
+            let record = &observed.unresolved[0];
+            assert!(!record.is_confirmed());
+            let boundary = serde_json::to_value(record).unwrap();
+            assert_eq!(boundary["evidence_grade"], "shell_boundary_unresolved");
+            assert!(boundary["evidence_id"]
+                .as_str()
+                .unwrap()
+                .starts_with(observation));
+            let history = boundary["evidence_history"].as_array().unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0]["grade"], "shell_boundary_unresolved");
+            assert!(history[0]["evidence_id"] == boundary["evidence_id"]);
+
+            // Same text and session, distinct authority. Only a matched
+            // completion for the independent tool request can be confirmed.
+            let prepared = prepare_execution(
+                &Verdict::allow_fast(3, Default::default()),
+                &Policy::default(),
+                INPUT,
+                SESSION,
+                CallerContext::Gateway,
+                ShellType::Posix,
+                DEFAULT_DRAFT_TTL,
+                DEFAULT_GATE_LOCK_TIMEOUT,
+            )
+            .unwrap();
+            let id = prepared.execution_id().to_owned();
+            let proxy = format!("tirith-{}", uuid::Uuid::new_v4().simple());
+            let mut permit = GatewayExecutionPermit::record_forwarded(
+                prepared,
+                &proxy,
+                DEFAULT_DRAFT_TTL,
+                DEFAULT_GATE_LOCK_TIMEOUT,
+            )
+            .unwrap();
+            let forwarded = ledger(&path);
+            assert_eq!(forwarded.generation, 3);
+            assert!(forwarded.confirmed.is_empty());
+            assert_eq!(forwarded.unresolved.len(), 2);
+            assert!(forwarded.unresolved[0] == *record);
+            assert!(forwarded.unresolved[1].execution_id() == id);
+            let exchange = checked_exchange(&state, &proxy);
+            let mut lines = std::str::from_utf8(&exchange).unwrap().lines();
+            let init: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert!(init["id"] == 1 && init["result"]["serverInfo"]["name"] == "tirith");
+            let response = lines.next().unwrap();
+            assert!(lines.next().is_none());
+            let reply: Value = serde_json::from_str(response).unwrap();
+            assert!(reply["id"] == proxy && reply.get("error").is_none());
+            assert!(reply["result"]["structuredContent"]["action"] == "allow");
+            assert!(
+                ledger(&path) == forwarded,
+                "the tool check itself promoted history"
+            );
+            assert_eq!(
+                permit
+                    .promote_completed_response(response.as_bytes(), DEFAULT_GATE_LOCK_TIMEOUT)
+                    .unwrap(),
+                PromotionOutcome::Upgraded { generation: 4 }
+            );
+            let completed = ledger(&path);
+            assert_eq!(completed.generation, 4);
+            assert!(completed.unresolved == observed.unresolved);
+            assert_eq!(completed.confirmed.len(), 1);
+            assert!(completed.confirmed[0].execution_id() == id);
+            assert!(completed.confirmed[0].is_confirmed());
+            assert!(completed.confirmed[0].command_sha256() == record.command_sha256());
+            let confirmation = serde_json::to_value(&completed.confirmed[0]).unwrap();
+            assert_eq!(confirmation["evidence_grade"], "gateway_completed");
+            let history = confirmation["evidence_history"].as_array().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["grade"], "gateway_forwarded_unresolved");
+            assert_eq!(history[1]["grade"], "gateway_completed");
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(all(test, unix))]
+use test_io::unix_time_ms;
+
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::{self, OpenOptions};
@@ -26,12 +29,18 @@ pub use shell_verification::{
     ShellVerificationStatus,
 };
 
+// Keep the original online wire format and seals. Readers of schemas 3/4
+// reject the offline field, including on records eligible for cleanup.
 const RECEIPT_SCHEMA_VERSION: u32 = 3;
-// Schema 4 is only a caller-acknowledged, non-authorizing terminal record.
-// Active and recoverable unacknowledged records continue to use schema 3.
 const ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION: u32 = 4;
-pub const SHELL_RECEIPT_READ_VERSIONS: &[u32] =
-    &[RECEIPT_SCHEMA_VERSION, ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION];
+const OFFLINE_RECEIPT_SCHEMA_VERSION: u32 = 5;
+const OFFLINE_ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION: u32 = 6;
+pub const SHELL_RECEIPT_READ_VERSIONS: &[u32] = &[
+    RECEIPT_SCHEMA_VERSION,
+    ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION,
+    OFFLINE_RECEIPT_SCHEMA_VERSION,
+    OFFLINE_ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION,
+];
 const LEGACY_RAW_COMMAND_RECEIPT_SCHEMA_VERSION: u32 = 1;
 const LEGACY_RAW_CWD_RECEIPT_SCHEMA_VERSION: u32 = 2;
 const HOOK_CAPABILITY_SCHEMA_VERSION: u32 = 3;
@@ -131,6 +140,7 @@ pub struct ShellReceiptContext {
     channel: ShellReceiptChannel,
     interactive: bool,
     interactive_comments: bool,
+    offline: bool,
     strict_warn_override: bool,
 }
 
@@ -156,6 +166,12 @@ impl ShellReceiptContext {
     /// Consumption re-analyzes with the same reading.
     pub fn interactive_comments(&self) -> bool {
         self.interactive_comments
+    }
+
+    /// Whether the issuing check required offline operation. Consumption
+    /// may impose this restriction independently, but must never drop it.
+    pub fn offline(&self) -> bool {
+        self.offline
     }
 
     pub fn strict_warn_override(&self) -> bool {
@@ -234,6 +250,15 @@ enum ReceiptState {
     },
 }
 
+fn receipt_schema_version(offline: bool, state: &ReceiptState) -> u32 {
+    match (offline, state) {
+        (false, ReceiptState::Acknowledged { .. }) => ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION,
+        (true, ReceiptState::Acknowledged { .. }) => OFFLINE_ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION,
+        (false, _) => RECEIPT_SCHEMA_VERSION,
+        (true, _) => OFFLINE_RECEIPT_SCHEMA_VERSION,
+    }
+}
+
 /// Retain the exact terminal answer until garbage collection. Acknowledging an
 /// answer never authorizes execution, reconciliation of a conflict, or replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,22 +287,22 @@ struct ShellReceipt {
     shell: ShellType,
     channel: ShellReceiptChannel,
     /// Schema-v1/v2 raw working-directory digest. Parsed only so an
-    /// authenticated legacy receipt can be retired; schema-v3 forbids it.
+    /// authenticated legacy receipt can be retired; current schemas forbid it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cwd_sha256: Option<String>,
     /// Token-keyed exact working-directory binding. The bearer token is never
     /// persisted, so this verifies context without leaving a stable raw-path
-    /// oracle. Required by schema-v3 and absent from legacy receipts.
+    /// oracle. Required by current schemas and absent from legacy receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cwd_binding_sha256: Option<String>,
     hook_instance_sha256: String,
-    /// Compatibility field name: schema-v2/v3 receipts store the mandatory
+    /// Compatibility field name: schema-v2 and later store the mandatory
     /// privacy-projected command digest.
     command_sha256: String,
     /// Token-keyed binding of the exact raw command. The token is never
     /// persisted, so this closes same-projection substitution without creating a
     /// durable offline oracle. Optional only so schema-v1 receipts can be parsed
-    /// and retired; schema-v2/v3 validation requires it.
+    /// and retired; schema-v2 and later require it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command_binding_sha256: Option<String>,
     command_redacted_preview: String,
@@ -300,6 +325,13 @@ struct ShellReceipt {
         skip_serializing_if = "receipt_interactive_comments_is_default"
     )]
     interactive_comments: bool,
+    /// Required and true in schemas 5/6, absent in every earlier schema.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_receipt_offline",
+        skip_serializing_if = "receipt_offline_is_default"
+    )]
+    offline: bool,
     strict_warn_override: bool,
     created_unix_ms: u64,
     expires_unix_ms: u64,
@@ -312,6 +344,22 @@ fn receipt_interactive_comments_default() -> bool {
 
 fn receipt_interactive_comments_is_default(interactive_comments: &bool) -> bool {
     *interactive_comments
+}
+
+fn receipt_offline_is_default(offline: &bool) -> bool {
+    !offline
+}
+
+// An explicit false is not the absence older readers require and would
+// otherwise disappear when reconstructing the immutable seal.
+fn deserialize_receipt_offline<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    if bool::deserialize(de)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "shell receipt offline must be true",
+        ))
+    }
 }
 
 #[cfg(unix)]
@@ -397,7 +445,8 @@ impl Drop for ReceiptLock {
 }
 
 struct LockedReceipt {
-    _lock_file: ReceiptLock,
+    lock_file: ReceiptLock,
+    retry_closed: bool,
     token: String,
     receipt_path: PathBuf,
     receipt_identity: FileIdentity,
@@ -410,7 +459,10 @@ fn path_identity(_path: &Path, _label: &str) -> Result<FileIdentity, String> {
 }
 
 #[cfg(not(unix))]
-fn secure_regular_identity(_file: &File, _label: &str) -> Result<FileIdentity, String> {
+fn secure_regular_identity_and_length(
+    _file: &File,
+    _label: &str,
+) -> Result<(FileIdentity, u64), String> {
     Err("strict shell execution receipts are unsupported on this platform".to_string())
 }
 
@@ -426,13 +478,126 @@ impl LockedReceipt {
         self.receipt_identity = path_identity(&self.receipt_path, "shell receipt")?;
         Ok(())
     }
+
+    // Never destroy an uncertain Consuming journal to record a timeout.
+    // A nonempty token lock is a one-way veto, not evidence of an outcome.
+    // It is created empty, survives receipt renames, and is removed last.
+    fn close_retry(&mut self) -> Result<(), String> {
+        if !self.retry_closed {
+            self.lock_file
+                .set_len(1)
+                .and_then(|()| self.lock_file.sync_all())
+                .map_err(|error| format!("persist shell receipt retry closure: {error}"))?;
+            let (identity, length) =
+                secure_regular_identity_and_length(&self.lock_file, "shell receipt lock")?;
+            if length == 0
+                || path_identity(
+                    &self.receipt_path.with_extension("lock"),
+                    "shell receipt lock",
+                )? != identity
+            {
+                return Err("shell receipt lock changed while closing retry".to_string());
+            }
+            self.retry_closed = true;
+        }
+        Ok(())
+    }
+
+    fn sync_terminal(&self) -> Result<(), String> {
+        // The previous process could have died between rename and the
+        // directory sync. A repeated terminal reply must also be durable.
+        crate::util::fsync_parent_dir(&self.receipt_path)
+            .map_err(|error| format!("sync recovered shell receipt: {error}"))
+    }
+
+    // A known commit or conflict already forbids replay. A second failure
+    // while recording that answer must not hide why the operation was refused.
+    fn publish_refusal(
+        &mut self,
+        reason: String,
+        since: u64,
+        terminal: impl FnOnce(u64) -> ReceiptState,
+    ) -> String {
+        let publication = terminal_time(&self.receipt).and_then(|now| {
+            self.receipt.state = terminal(now.max(since));
+            self.publish()
+        });
+        with_secondary_failure(reason, publication)
+    }
+
+    fn discard_absent(&mut self, now: u64) -> Result<(), String> {
+        self.receipt.state = ReceiptState::Discarded {
+            finished_unix_ms: now,
+        };
+        if let Err(error) = self.publish() {
+            return Err(with_secondary_failure(error, self.close_retry()));
+        }
+        Ok(())
+    }
+
+    fn ensure_live(&mut self, expected_channel: ShellReceiptChannel) -> Result<u64, String> {
+        ensure_receipt_context(&self.receipt, &self.token, expected_channel)?;
+        let now = time_not_before(active_since(&self.receipt))?;
+        if now >= self.receipt.expires_unix_ms {
+            let reason = receipt_deadline_error(&self.receipt, now);
+            let cleanup = match self.receipt.state {
+                ReceiptState::Prepared | ReceiptState::Armed { .. } => self.discard_absent(now),
+                ReceiptState::Consuming { .. } => self.close_retry(),
+                _ => Ok(()),
+            };
+            return Err(with_secondary_failure(reason, cleanup));
+        }
+        if self.retry_closed
+            && matches!(
+                self.receipt.state,
+                ReceiptState::Prepared
+                    | ReceiptState::Armed { .. }
+                    | ReceiptState::Consuming { .. }
+            )
+        {
+            return Err("shell receipt retry closed after observed expiry".to_string());
+        }
+        Ok(now)
+    }
+
+    // A later clock correction must not make an expired, known-absent
+    // transition eligible for retry. Only discard on exact Missing recovery
+    // or a still-held gate that proves there is no prior observation.
+    fn promotion_time(
+        &mut self,
+        since: u64,
+        deadline: u64,
+        gate: Option<&ExecutionGate>,
+    ) -> Result<u64, String> {
+        let now = if since >= deadline {
+            since
+        } else {
+            time_not_before(since)?
+        };
+        if now < deadline {
+            return Ok(now);
+        }
+        let reason = receipt_deadline_error(&self.receipt, now);
+        let cleanup = if gate.is_some_and(|gate| {
+            gate.ledger
+                .confirmed
+                .iter()
+                .chain(&gate.ledger.unresolved)
+                .any(|record| record.execution_id == self.receipt.execution_id)
+        }) {
+            self.close_retry()
+        } else {
+            self.discard_absent(now)
+        };
+        Err(with_secondary_failure(reason, cleanup))
+    }
 }
 
-fn digest_is_valid(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+fn with_secondary_failure(primary: String, secondary: Result<(), String>) -> String {
+    match secondary {
+        Ok(()) => primary,
+        Err(error) => format!("{primary}; {error}"),
+    }
 }
 
 fn validate_token(token: &str) -> Result<(), String> {
@@ -528,6 +693,9 @@ fn immutable_receipt_identity(receipt: &ShellReceipt) -> serde_json::Value {
             "interactive_comments".to_string(),
             serde_json::Value::Bool(false),
         );
+    }
+    if receipt.offline {
+        identity_object.insert("offline".to_string(), serde_json::Value::Bool(true));
     }
     if let Some(digest) = &receipt.cwd_sha256 {
         identity_object.insert(
@@ -656,7 +824,14 @@ fn shell_process_identity(shell_pid: u32) -> Result<ShellProcessIdentity, ShellP
             )
         })?;
 
-    let boot_id = read_linux_process_file(Path::new("/proc/sys/kernel/random/boot_id"), 256)?;
+    // Missing boot metadata says nothing about whether this PID exited.
+    let boot_id = read_linux_process_file(Path::new("/proc/sys/kernel/random/boot_id"), 256)
+        .map_err(|error| match error {
+            ShellProcessLookupError::Missing => {
+                ShellProcessLookupError::Rejected("Linux boot identity is unavailable".to_string())
+            }
+            other => other,
+        })?;
     let boot_id = boot_id.trim();
     if boot_id.is_empty()
         || boot_id.len() > 64
@@ -936,6 +1111,14 @@ fn capability_key(effective_uid: u32, shell_pid: u32, shell_start_fingerprint: &
 }
 
 #[cfg(unix)]
+fn capability_paths_for_key(directory: &Path, key: &str) -> (PathBuf, PathBuf) {
+    (
+        directory.join(format!(".hook-{key}.capability")),
+        directory.join(format!(".hook-{key}.capability.lock")),
+    )
+}
+
+#[cfg(unix)]
 fn capability_paths(
     effective_uid: u32,
     shell_pid: u32,
@@ -946,16 +1129,12 @@ fn capability_paths(
     // New hooks give nested interactive shells fresh session IDs. Even an
     // older hook sharing an inherited ID has a different PID/start identity and
     // receives an independent one-time bearer. Family, session, and executable
-    // remain sealed inside the
-    // single record for this process so changing any of them cannot mint a
-    // second bearer for the same live shell. An in-place `exec` deliberately
-    // remains the same one-time identity: because the bearer is non-exported,
+    // remain sealed inside the single record for this process. Changing any
+    // of them cannot mint a second bearer for the same live shell. An in-place
+    // `exec` retains that identity. Because the bearer is non-exported,
     // replacing a shell must use a new process rather than `exec $SHELL`.
     let key = capability_key(effective_uid, shell_pid, shell_start_fingerprint);
-    Ok((
-        directory.join(format!(".hook-{key}.capability")),
-        directory.join(format!(".hook-{key}.capability.lock")),
-    ))
+    Ok(capability_paths_for_key(&directory, &key))
 }
 
 /// Capability use only inspects existing private directories. Provisioning and
@@ -969,10 +1148,7 @@ fn existing_capability_paths(
     let receipts = existing_receipt_directory(effective_uid)?
         .ok_or_else(|| "existing shell capability directory is unavailable".to_string())?;
     let key = capability_key(effective_uid, shell_pid, shell_start_fingerprint);
-    Ok((
-        receipts.join(format!(".hook-{key}.capability")),
-        receipts.join(format!(".hook-{key}.capability.lock")),
-    ))
+    Ok(capability_paths_for_key(&receipts, &key))
 }
 
 /// The private receipt directory, or `None` when it (or its parent) was never
@@ -1050,7 +1226,7 @@ fn read_capability_anchor(file: &File) -> Result<ShellHookCapabilityAnchor, Stri
         return Err("shell hook capability anchor grew beyond its size limit".to_string());
     }
     serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse shell hook capability anchor: {error}"))
+        .map_err(|error| private_json_error("shell hook capability anchor", error))
 }
 
 #[cfg(unix)]
@@ -1229,11 +1405,7 @@ fn read_capability(path: &Path) -> Result<(ShellHookCapability, FileIdentity), S
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .map_err(|error| format!("open shell hook capability: {error}"))?;
-    let identity = secure_regular_identity(&file, "shell hook capability")?;
-    let length = file
-        .metadata()
-        .map_err(|error| format!("inspect shell hook capability: {error}"))?
-        .len();
+    let (identity, length) = secure_regular_identity_and_length(&file, "shell hook capability")?;
     if length == 0 || length > HOOK_CAPABILITY_FILE_CAP {
         return Err("shell hook capability is empty or oversized".to_string());
     }
@@ -1245,7 +1417,9 @@ fn read_capability(path: &Path) -> Result<(ShellHookCapability, FileIdentity), S
         return Err("shell hook capability grew beyond its size limit".to_string());
     }
     let capability = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse shell hook capability: {error}"))?;
+        .map_err(|error| private_json_error("shell hook capability", error))?;
+    #[cfg(test)]
+    test_io::reader(test_io::Reader::Capability);
     Ok((capability, identity))
 }
 
@@ -1359,11 +1533,7 @@ fn validate_capability_record(
 #[cfg(unix)]
 fn hook_capability_key(name: &str) -> Option<&str> {
     let key = name.strip_prefix(".hook-")?.strip_suffix(".capability")?;
-    (key.len() == 64
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
-    .then_some(key)
+    digest_is_valid(key).then_some(key)
 }
 
 #[cfg(unix)]
@@ -1371,11 +1541,7 @@ fn hook_capability_lock_key(name: &str) -> Option<&str> {
     let key = name
         .strip_prefix(".hook-")?
         .strip_suffix(".capability.lock")?;
-    (key.len() == 64
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
-    .then_some(key)
+    digest_is_valid(key).then_some(key)
 }
 
 #[cfg(unix)]
@@ -1474,6 +1640,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
     // anchor. This fixed registry -> process-anchor order is also used by
     // registration, so cleanup cannot deadlock a concurrent publisher.
     // Unreadable or malformed state is retained fail-closed.
+    let mut outstanding_acks = None;
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("scan shell hook capabilities: {error}"))?;
     for entry in entries {
@@ -1547,9 +1714,19 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
                 .is_ok()
             }
             ShellHookCapabilityAnchorState::Issued { .. } => {
-                validate_issued_capability_anchor(&anchor_record, &current, current_identity)
-                    .is_ok()
-                    && capability_process_is_stale(&current)
+                if validate_issued_capability_anchor(&anchor_record, &current, current_identity)
+                    .is_err()
+                    || !capability_process_is_stale(&current)
+                {
+                    continue;
+                }
+                // The preceding receipt sweep may have found a locked ACK.
+                // Preserve its sole stale-owner proof for the next sweep.
+                let owners = match &outstanding_acks {
+                    Some(owners) => owners,
+                    None => outstanding_acks.insert(outstanding_ack_owners(directory)?),
+                };
+                !owners.contains(&current.secret_sha256)
             }
         };
         if remove {
@@ -1615,12 +1792,8 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
         let temporary_key = name
             .strip_prefix(".hook-capability-")
             .and_then(|value| value.strip_suffix(".tmp"));
-        if temporary_key.is_some_and(|key| {
-            key.len() == 32
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        }) && stale_private_regular_file(&path, now, retention_ms)
+        if temporary_key.is_some_and(|key| crate::util::is_lower_hex(key, 32))
+            && stale_private_regular_file(&path, now, retention_ms)
         {
             fs::remove_file(&path).map_err(|error| {
                 format!("remove stale shell hook capability temp file: {error}")
@@ -1728,7 +1901,7 @@ where
         // direct access. Never nest the independent registries.
         {
             let receipt_registry = open_receipt_registry_lock(&directory)?;
-            cleanup_receipts_locked(&directory)?;
+            cleanup_receipts_locked(&directory, None)?;
             drop(receipt_registry);
         }
         // Lock order is global registry -> process anchor. Holding the registry
@@ -1972,8 +2145,7 @@ fn registered_hook(
 ) -> RegisteredHook {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let capability_path = directory.join(format!(".hook-{key}.capability"));
-    let anchor_path = directory.join(format!(".hook-{key}.capability.lock"));
+    let (capability_path, anchor_path) = capability_paths_for_key(directory, key);
     let capability = match fs::symlink_metadata(&capability_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return RegisteredHook::Absent
@@ -2359,6 +2531,9 @@ fn open_receipt_lock(path: &Path, timeout: Duration, create: bool) -> Result<Rec
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(ReceiptLock(file)),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if timeout.is_zero() {
+                    return Err("shell receipt lock is busy; retry later".to_string());
+                }
                 if Instant::now() >= deadline {
                     return Err("timed out acquiring shell receipt lock".to_string());
                 }
@@ -2378,6 +2553,8 @@ fn receipt_registry_lock_path(directory: &Path) -> PathBuf {
 fn open_receipt_registry_lock(directory: &Path) -> Result<ReceiptLock, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    #[cfg(test)]
+    let _timer = test_io::timer(test_io::Lock);
     let path = receipt_registry_lock_path(directory);
     let file = match OpenOptions::new()
         .read(true)
@@ -2437,6 +2614,21 @@ fn open_receipt_lock(
 
 #[cfg(unix)]
 fn read_receipt(path: &Path) -> Result<(ShellReceipt, FileIdentity), String> {
+    read_receipt_fields(path, &mut Vec::new())
+}
+
+// Serde errors can echo arbitrary input, including a token or a private path.
+#[cfg(unix)]
+fn private_json_error(label: &str, error: serde_json::Error) -> String {
+    format!(
+        "parse {label}: invalid data at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}
+
+#[cfg(unix)]
+fn read_receipt_bytes(path: &Path, bytes: &mut Vec<u8>) -> Result<FileIdentity, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let file = OpenOptions::new()
@@ -2444,24 +2636,37 @@ fn read_receipt(path: &Path) -> Result<(ShellReceipt, FileIdentity), String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .map_err(|error| format!("open shell receipt: {error}"))?;
-    let identity = secure_regular_identity(&file, "shell receipt")?;
-    let length = file
-        .metadata()
-        .map_err(|error| format!("inspect shell receipt: {error}"))?
-        .len();
+    let (identity, length) = secure_regular_identity_and_length(&file, "shell receipt")?;
     if length == 0 || length > RECEIPT_FILE_CAP {
         return Err("shell receipt is empty or oversized".to_string());
     }
-    let mut bytes = Vec::with_capacity(length as usize);
+    bytes.clear();
+    bytes.reserve(length as usize + 1);
     file.take(RECEIPT_FILE_CAP + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .map_err(|error| format!("read shell receipt: {error}"))?;
     if bytes.len() as u64 > RECEIPT_FILE_CAP {
         return Err("shell receipt grew beyond its size limit".to_string());
     }
-    let receipt: ShellReceipt =
-        serde_json::from_slice(&bytes).map_err(|error| format!("parse shell receipt: {error}"))?;
-    Ok((receipt, identity))
+    Ok(identity)
+}
+
+#[cfg(unix)]
+fn parse_receipt_fields<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, String> {
+    let receipt = serde_json::from_slice(bytes)
+        .map_err(|error| private_json_error("shell receipt", error))?;
+    #[cfg(test)]
+    test_io::reader(test_io::Reader::Receipt);
+    Ok(receipt)
+}
+
+#[cfg(unix)]
+fn read_receipt_fields<'de, T: Deserialize<'de>>(
+    path: &Path,
+    bytes: &'de mut Vec<u8>,
+) -> Result<(T, FileIdentity), String> {
+    let identity = read_receipt_bytes(path, bytes)?;
+    Ok((parse_receipt_fields(bytes)?, identity))
 }
 
 #[cfg(not(unix))]
@@ -2470,11 +2675,7 @@ fn read_receipt(_path: &Path) -> Result<(ShellReceipt, FileIdentity), String> {
 }
 
 fn validate_receipt(receipt: &ShellReceipt, token: &str) -> Result<(), String> {
-    let acknowledged = matches!(receipt.state, ReceiptState::Acknowledged { .. });
-    if !matches!(
-        (receipt.schema_version, acknowledged),
-        (RECEIPT_SCHEMA_VERSION, false) | (ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION, true)
-    ) {
+    if receipt.schema_version != receipt_schema_version(receipt.offline, &receipt.state) {
         return Err("shell receipt schema/state combination is unsupported".to_string());
     }
     validate_receipt_common(receipt, token)
@@ -2491,7 +2692,9 @@ fn validate_legacy_receipt_for_retirement(
     if !matches!(
         receipt.schema_version,
         LEGACY_RAW_COMMAND_RECEIPT_SCHEMA_VERSION | LEGACY_RAW_CWD_RECEIPT_SCHEMA_VERSION
-    ) {
+    ) || receipt.offline
+        || matches!(receipt.state, ReceiptState::Acknowledged { .. })
+    {
         return Err("shell receipt schema is not a supported legacy schema".to_string());
     }
     validate_receipt_common(receipt, token)
@@ -2511,7 +2714,7 @@ fn validate_receipt_common(receipt: &ShellReceipt, token: &str) -> Result<(), St
         }
     }
     match receipt.schema_version {
-        RECEIPT_SCHEMA_VERSION | ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION => {
+        schema if SHELL_RECEIPT_READ_VERSIONS.contains(&schema) => {
             if receipt.cwd_sha256.is_some() {
                 return Err("current shell receipt retains a legacy raw-cwd digest".to_string());
             }
@@ -2536,24 +2739,18 @@ fn validate_receipt_common(receipt: &ShellReceipt, token: &str) -> Result<(), St
         }
         _ => return Err("shell receipt schema is unsupported".to_string()),
     }
-    match receipt.schema_version {
-        LEGACY_RAW_COMMAND_RECEIPT_SCHEMA_VERSION => {
-            if receipt.command_binding_sha256.is_some() {
-                return Err("schema-v1 shell receipt contains a future command binding".to_string());
-            }
+    if receipt.schema_version == LEGACY_RAW_COMMAND_RECEIPT_SCHEMA_VERSION {
+        if receipt.command_binding_sha256.is_some() {
+            return Err("schema-v1 shell receipt contains a future command binding".to_string());
         }
-        LEGACY_RAW_CWD_RECEIPT_SCHEMA_VERSION
-        | RECEIPT_SCHEMA_VERSION
-        | ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION => {
-            let command_binding = receipt
-                .command_binding_sha256
-                .as_deref()
-                .ok_or_else(|| "shell receipt lacks its exact command binding".to_string())?;
-            if !digest_is_valid(command_binding) {
-                return Err("shell receipt command binding digest is invalid".to_string());
-            }
+    } else {
+        let command_binding = receipt
+            .command_binding_sha256
+            .as_deref()
+            .ok_or_else(|| "shell receipt lacks its exact command binding".to_string())?;
+        if !digest_is_valid(command_binding) {
+            return Err("shell receipt command binding digest is invalid".to_string());
         }
-        _ => return Err("shell receipt schema is unsupported".to_string()),
     }
     // This is the authentication boundary for legacy retirement. Keep it
     // before all semantic acceptance and, critically, before every unlink.
@@ -2793,13 +2990,17 @@ fn lock_receipt(token: &str) -> Result<LockedReceipt, String> {
         return Err(retirement_error);
     }
     validate_receipt(&receipt, token)?;
-    if path_identity(&lock_path, "shell receipt lock")?
-        != secure_regular_identity(&lock_file, "shell receipt lock")?
-    {
+    let (lock_identity, length) =
+        secure_regular_identity_and_length(&lock_file, "shell receipt lock")?;
+    if path_identity(&lock_path, "shell receipt lock")? != lock_identity {
         return Err("shell receipt lock path changed while locked".to_string());
     }
+    if path_identity(&receipt_path, "shell receipt")? != receipt_identity {
+        return Err("shell receipt path changed while locked".to_string());
+    }
     Ok(LockedReceipt {
-        _lock_file: lock_file,
+        lock_file,
+        retry_closed: length != 0,
         token: token.to_string(),
         receipt_path,
         receipt_identity,
@@ -2807,6 +3008,9 @@ fn lock_receipt(token: &str) -> Result<LockedReceipt, String> {
     })
 }
 
+// Caller owns the token lock (also the registry lock for first publication).
+// Requires same-directory atomic rename and working file and directory sync.
+// Failure after rename is not evidence of rollback: reopen under the lock.
 #[cfg(unix)]
 fn publish_receipt(
     path: &Path,
@@ -2815,6 +3019,8 @@ fn publish_receipt(
 ) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    #[cfg(test)]
+    let _timer = test_io::timer(test_io::Publication);
     let bytes =
         serde_json::to_vec(receipt).map_err(|error| format!("serialize shell receipt: {error}"))?;
     if bytes.is_empty() || bytes.len() as u64 > RECEIPT_FILE_CAP {
@@ -2855,12 +3061,23 @@ fn publish_receipt(
                 return Err("shell receipt path changed during publication".to_string());
             }
         }
+        #[cfg(test)]
+        test_io::publication(&receipt.state, Some(&temporary));
         fs::rename(&temporary, path).map_err(|error| format!("publish shell receipt: {error}"))?;
+        #[cfg(test)]
+        match receipt.state {
+            ReceiptState::Consuming { .. } => test_io::boundary("consuming-renamed"),
+            ReceiptState::Committed { .. } => test_io::boundary("committed-renamed"),
+            ReceiptState::Acknowledged { .. } => test_io::boundary("ack-renamed"),
+            _ => {}
+        }
         if path_identity(path, "shell receipt")? != temporary_identity {
             return Err("published shell receipt path does not identify its temp file".to_string());
         }
         crate::util::fsync_parent_dir(path)
             .map_err(|error| format!("sync shell receipt directory: {error}"))?;
+        #[cfg(test)]
+        test_io::publication(&receipt.state, None);
         Ok(())
     })();
     if result.is_err() {
@@ -2883,6 +3100,7 @@ fn receipt_binding_sha256(
     command_sha256: &str,
     channel: ShellReceiptChannel,
     strict_warn_override: bool,
+    offline: bool,
     cwd_binding_sha256: &str,
     hook_instance_sha256: &str,
 ) -> Result<String, String> {
@@ -2894,8 +3112,8 @@ fn receipt_binding_sha256(
     };
     let raw_verdict_sha256 = semantic_verdict_sha256(&draft.raw_verdict)?;
     let effective_verdict_sha256 = semantic_verdict_sha256(&draft.effective_verdict)?;
-    let identity = serde_json::json!({
-        "schema": RECEIPT_SCHEMA_VERSION,
+    let mut identity = serde_json::json!({
+        "schema": receipt_schema_version(offline, &ReceiptState::Prepared),
         "session_id": draft.session_id,
         "command_sha256": command_sha256,
         "command_redacted_preview": draft.command_redacted_preview,
@@ -2924,6 +3142,9 @@ fn receipt_binding_sha256(
         "warning_prototypes": draft.warning_prototypes,
         "escalation_hits": draft.escalation_hits,
     });
+    if offline {
+        identity["offline"] = serde_json::Value::Bool(true);
+    }
     Ok(sha256_hex(
         crate::audit::canonical_json_for_hash(&identity).as_bytes(),
     ))
@@ -2971,16 +3192,54 @@ fn current_session_matches(receipt: &ShellReceipt) -> bool {
     crate::session::resolve_session_id() == receipt.session_id
 }
 
-fn ensure_live(
-    receipt: &ShellReceipt,
-    token: &str,
-    expected_channel: ShellReceiptChannel,
-) -> Result<(), String> {
-    ensure_receipt_context(receipt, token, expected_channel)?;
-    if unix_time_ms()? >= receipt.expires_unix_ms {
-        return Err("shell execution receipt expired".to_string());
+// These timestamps cross processes and use the host's Unix clock, not the
+// monotonic deadlines used to bound lock waits.
+fn active_since(receipt: &ShellReceipt) -> u64 {
+    let started = match receipt.state {
+        ReceiptState::Armed { armed_unix_ms, .. } => armed_unix_ms,
+        ReceiptState::Consuming {
+            consuming_unix_ms, ..
+        } => consuming_unix_ms,
+        _ => receipt.created_unix_ms,
+    };
+    receipt.created_unix_ms.max(started)
+}
+
+fn time_not_before(since: u64) -> Result<u64, String> {
+    let now = unix_time_ms()?;
+    if now < since {
+        return Err("shell execution receipt clock moved backwards".to_string());
     }
-    Ok(())
+    Ok(now)
+}
+
+fn retry_deadline(receipt: &ShellReceipt, consuming_unix_ms: u64) -> u64 {
+    let window = u64::try_from(CONSUMING_RETRY_WINDOW.as_millis()).unwrap_or(u64::MAX);
+    receipt
+        .expires_unix_ms
+        .min(consuming_unix_ms.saturating_add(window))
+}
+
+fn receipt_deadline_error(receipt: &ShellReceipt, now: u64) -> String {
+    if now >= receipt.expires_unix_ms {
+        "shell execution receipt expired".to_string()
+    } else {
+        "shell receipt consumption outcome is too old to retry safely".to_string()
+    }
+}
+
+fn live_time(receipt: &ShellReceipt, since: u64, deadline: u64) -> Result<u64, String> {
+    let now = time_not_before(since)?;
+    if now >= deadline {
+        return Err(receipt_deadline_error(receipt, now));
+    }
+    Ok(now)
+}
+
+// Cleanup and reconciliation grant no permission. A rollback must neither
+// strand a known answer nor backdate its retention before the last transition.
+fn terminal_time(receipt: &ShellReceipt) -> Result<u64, String> {
+    Ok(unix_time_ms()?.max(active_since(receipt)))
 }
 
 fn ensure_receipt_context(
@@ -3009,37 +3268,57 @@ fn ensure_receipt_context(
     Ok(())
 }
 
+// Only a hint to take the token lock. The locked read still requires the
+// complete, strict wire shape before either artifact can be removed.
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct ReceiptCleanupHint<'a> {
+    schema_version: u32,
+    #[serde(borrow)]
+    hook_instance_sha256: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    session_id: std::borrow::Cow<'a, str>,
+    channel: ShellReceiptChannel,
+    #[serde(default, deserialize_with = "deserialize_receipt_offline")]
+    offline: bool,
+    expires_unix_ms: u64,
+    state: ReceiptState,
+}
+
+// The time and schema gate only. The locked sweep must also protect pending
+// journals and ACKs without positive evidence of release by their owner.
 fn receipt_is_cleanup_eligible(
     receipt: &ShellReceipt,
     now: u64,
     terminal_retention_ms: u64,
 ) -> bool {
-    // Legacy seals are token-keyed, while background cleanup has only the
-    // token hash encoded in the filename. Never delete an unauthenticated
-    // legacy payload merely because its mutable schema field says "old";
-    // direct bearer-token access performs authenticated retirement instead.
-    if matches!(
+    cleanup_due(
         receipt.schema_version,
-        LEGACY_RAW_COMMAND_RECEIPT_SCHEMA_VERSION | LEGACY_RAW_CWD_RECEIPT_SCHEMA_VERSION
-    ) {
+        receipt.offline,
+        receipt.expires_unix_ms,
+        &receipt.state,
+        now,
+        terminal_retention_ms,
+    )
+}
+
+fn cleanup_due(
+    schema_version: u32,
+    offline: bool,
+    expires_unix_ms: u64,
+    state: &ReceiptState,
+    now: u64,
+    terminal_retention_ms: u64,
+) -> bool {
+    // Background cleanup has only the token hash. Require a current wire
+    // shape; legacy retirement requires authenticated bearer-token access.
+    if schema_version != receipt_schema_version(offline, state) {
         return false;
     }
-    if receipt.schema_version == ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION {
-        // Only the bearer-authenticated, context-bound acknowledgement writer
-        // creates this format. Deletion grants no execution authority. As with
-        // age-based GC, this private-store scan cannot verify token-keyed seals.
-        return matches!(receipt.state, ReceiptState::Acknowledged { .. });
-    }
-    if receipt.schema_version != RECEIPT_SCHEMA_VERSION {
-        return false;
-    }
-    match receipt.state {
-        ReceiptState::Prepared | ReceiptState::Armed { .. } => receipt.expires_unix_ms <= now,
+    match *state {
+        ReceiptState::Prepared | ReceiptState::Armed { .. } => expires_unix_ms <= now,
         ReceiptState::Consuming { .. } => {
-            receipt
-                .expires_unix_ms
-                .saturating_add(terminal_retention_ms)
-                <= now
+            expires_unix_ms.saturating_add(terminal_retention_ms) <= now
         }
         ReceiptState::Committed {
             finished_unix_ms, ..
@@ -3050,7 +3329,7 @@ fn receipt_is_cleanup_eligible(
         | ReceiptState::Discarded { finished_unix_ms } => {
             finished_unix_ms.saturating_add(terminal_retention_ms) <= now
         }
-        ReceiptState::Acknowledged { .. } => false,
+        ReceiptState::Acknowledged { .. } => true,
     }
 }
 
@@ -3095,7 +3374,7 @@ where
     let mut remaining = 0usize;
     for name in entries {
         let name = name.map_err(|error| format!("read shell receipt capacity entry: {error}"))?;
-        if !name.to_str().is_some_and(|name| name.ends_with(".json")) {
+        if !name.as_encoded_bytes().ends_with(b".json") {
             continue;
         }
         remaining += 1;
@@ -3106,8 +3385,189 @@ where
     Ok(())
 }
 
+// Read only to retain capability pairs, never to remove a receipt. Do not
+// acquire the receipt registry or a token lock under the capability registry.
 #[cfg(unix)]
-fn cleanup_receipts_locked(directory: &Path) -> Result<(), String> {
+fn outstanding_ack_owners(directory: &Path) -> Result<std::collections::HashSet<String>, String> {
+    let mut owners = std::collections::HashSet::new();
+    let mut bytes = Vec::new();
+    let mut examined = 0;
+    for entry in fs::read_dir(directory)
+        .map_err(|error| format!("scan outstanding shell acknowledgements: {error}"))?
+    {
+        let entry = entry.map_err(|error| format!("read shell acknowledgement entry: {error}"))?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".json"))
+            .is_some_and(digest_is_valid)
+        {
+            continue;
+        }
+        examined += 1;
+        if examined > MAX_RECEIPTS {
+            return Err("shell acknowledgement inventory exceeds its cap".to_string());
+        }
+        if let Ok((hint, _)) = read_receipt_fields::<ReceiptCleanupHint>(&entry.path(), &mut bytes)
+        {
+            if matches!(hint.state, ReceiptState::Acknowledged { .. })
+                && digest_is_valid(&hint.hook_instance_sha256)
+            {
+                owners.insert(hint.hook_instance_sha256.into_owned());
+            }
+        }
+    }
+    Ok(owners)
+}
+
+#[cfg(unix)]
+enum AckOwner {
+    Protected,
+    Stale {
+        session_id: String,
+        family: ShellHookFamily,
+    },
+}
+
+// An absent owner, even in an otherwise readable directory, is not evidence
+// of process exit. Only a matching issued pair can establish a stale owner.
+// A damaged or busy pair must not erase what we know about unrelated hooks.
+#[cfg(unix)]
+fn receipt_hook_owners(directory: &Path) -> std::collections::HashMap<String, AckOwner> {
+    let mut owners = std::collections::HashMap::new();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return owners;
+    };
+    let mut examined = 0;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(key) = name.to_str().and_then(hook_capability_key) else {
+            continue;
+        };
+        examined += 1;
+        if examined > MAX_HOOK_CAPABILITIES {
+            break;
+        }
+        let path = entry.path();
+        let Ok((capability, identity)) = read_capability(&path) else {
+            continue;
+        };
+        if !capability_key_matches_record(key, &capability)
+            || capability.effective_uid != unsafe { libc::geteuid() }
+            || !digest_is_valid(&capability.secret_sha256)
+            || !digest_is_valid(&capability.capability_seal_sha256)
+            || path_identity(&path, "shell hook capability cleanup").ok() != Some(identity)
+        {
+            continue;
+        }
+        let owner = if capability_process_is_stale(&capability) {
+            let anchor_path = directory.join(format!(".hook-{key}.capability.lock"));
+            let Ok(anchor) = open_capability_anchor_for(&anchor_path, Duration::ZERO) else {
+                continue;
+            };
+            let Ok(marker) = read_capability_anchor(&anchor) else {
+                continue;
+            };
+            if validate_issued_capability_anchor(&marker, &capability, identity).is_err()
+                || path_identity(&path, "shell hook capability cleanup").ok() != Some(identity)
+            {
+                continue;
+            }
+            AckOwner::Stale {
+                session_id: capability.session_id,
+                family: capability.family,
+            }
+        } else {
+            AckOwner::Protected
+        };
+        owners
+            .entry(capability.secret_sha256)
+            .and_modify(|prior| *prior = AckOwner::Protected)
+            .or_insert(owner);
+    }
+    owners
+}
+
+// Called only under the stable session lock, before reclaiming expired
+// observations. The registry lock freezes membership. Never wait for it in
+// reverse lock order, or take a token lock here: a concurrent consumer can
+// already hold one. It cannot begin promotion without this session lock.
+// These unkeyed reads may only *retain* evidence, never authenticate a reply.
+#[cfg(unix)]
+pub(super) fn pending_execution_ids() -> Result<std::collections::HashSet<String>, String> {
+    let mut pending = std::collections::HashSet::new();
+    let directory = existing_receipt_directory(unsafe { libc::geteuid() })?
+        .ok_or_else(|| "shell receipt directory is missing".to_string())?;
+    let registry = receipt_registry_lock_path(&directory);
+    let lock = open_receipt_lock(&registry, Duration::ZERO, false)
+        .map_err(|error| format!("check pending shell receipt registry: {error}"))?;
+    let identity = secure_regular_identity(&lock, "shell receipt registry lock")?;
+    let entries = fs::read_dir(&directory)
+        .map_err(|error| format!("scan pending shell observations: {error}"))?;
+    let mut examined = 0;
+    let mut bytes = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read pending shell observation: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.strip_suffix(".lock").is_some_and(digest_is_valid) {
+            // A temporarily missing journal may be restored. Only the normal
+            // locked orphan sweep can retire abandoned publication debris.
+            fs::symlink_metadata(entry.path().with_extension("json")).map_err(|error| {
+                format!("pending shell receipt is missing or unavailable: {error}")
+            })?;
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json").filter(|s| digest_is_valid(s)) else {
+            continue;
+        };
+        examined += 1;
+        if examined > MAX_RECEIPTS {
+            return Err("pending shell observation inventory exceeds its cap".to_string());
+        }
+        let path = entry.path();
+        let opened = read_receipt_bytes(&path, &mut bytes)
+            .map_err(|error| format!("pending shell receipt is unavailable: {error}"))?;
+        if path_identity(&path, "pending shell receipt")? != opened {
+            return Err("pending shell receipt changed during retention check; retry".to_string());
+        }
+        let receipt = match parse_receipt_fields::<ShellReceipt>(&bytes) {
+            Ok(receipt) => receipt,
+            // A stable private file rejected by the strict reader *and*
+            // lacking a token lock is not a journal. Leave it on disk and
+            // counted at admission. Never infer absence from an I/O failure.
+            Err(_)
+                if matches!(
+                    fs::symlink_metadata(path.with_extension("lock")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ) =>
+            {
+                continue
+            }
+            Err(error) => return Err(format!("malformed pending shell receipt: {error}")),
+        };
+        if receipt.token_sha256 != stem {
+            return Err("pending shell receipt has a mismatched identity".to_string());
+        }
+        if matches!(receipt.state, ReceiptState::Consuming { .. }) {
+            pending.insert(receipt.execution_id);
+        }
+    }
+    if path_identity(&registry, "shell receipt registry lock")? != identity {
+        return Err("shell receipt registry changed during retention check".to_string());
+    }
+    // A terminal rename can be visible before its publisher syncs the
+    // directory. Stabilize it before dropping the last matching ledger proof.
+    crate::util::fsync_parent_dir(&registry)
+        .map_err(|error| format!("sync shell receipt retention inventory: {error}"))?;
+    Ok(pending)
+}
+
+#[cfg(unix)]
+fn cleanup_receipts_locked(directory: &Path, issuing_hook: Option<&str>) -> Result<(), String> {
+    #[cfg(test)]
+    let maintenance = test_io::timer(test_io::Maintenance);
     // Callers hold the registry lock before this function takes any per-receipt
     // lock. Creation uses the same registry -> receipt order and holds both
     // through publication, so distinct tokens cannot race the capacity count.
@@ -3115,34 +3575,113 @@ fn cleanup_receipts_locked(directory: &Path) -> Result<(), String> {
     let terminal_retention_ms = u64::try_from(TERMINAL_RETENTION.as_millis()).unwrap_or(u64::MAX);
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("scan shell receipt directory: {error}"))?;
+    // A lock with a JSON entry is not an orphan, regardless of enumeration
+    // order or whether the receipt is readable. Bound the inventory; overflow
+    // or any possible temporary file means running the ordinary orphan sweep.
+    let mut has_json = std::collections::HashMap::<[u8; 64], bool>::new();
+    let mut scan_orphans = false;
+    let mut bytes = Vec::new();
+    // The CLI can publish an ACK and then lose its reply. Only the same
+    // registered instance issuing again, or proof of its exit, releases it.
+    // One lazy scan for all foreign ACKs; none for the ordinary single hook.
+    let owners = std::cell::LazyCell::new(|| receipt_hook_owners(directory));
+    let mut unknown_owner = false;
+    let mut pending_journal = false;
+    let mut unavailable = false;
+    let mut protected =
+        |state: &ReceiptState, owner: &str, session: &str, channel: ShellReceiptChannel| {
+            match state {
+                // Age alone cannot resolve which side of the anchor write won.
+                ReceiptState::Consuming { .. } => {
+                    pending_journal = true;
+                    true
+                }
+                ReceiptState::Acknowledged { .. } if issuing_hook != Some(owner) => match owners
+                    .get(owner)
+                {
+                    Some(AckOwner::Protected) => true,
+                    Some(AckOwner::Stale { session_id, family })
+                        if session_id == session && channel.hook_family().ok() == Some(*family) =>
+                    {
+                        false
+                    }
+                    _ => {
+                        unknown_owner = true;
+                        true
+                    }
+                },
+                _ => false,
+            }
+        };
     for entry in entries {
         let entry = entry.map_err(|error| format!("read shell receipt entry: {error}"))?;
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !name.ends_with(".json") {
-            continue;
+        let receipt_stem = name.strip_suffix(".json");
+        if !scan_orphans {
+            if let Some(stem) = receipt_stem.or_else(|| name.strip_suffix(".lock")) {
+                if let Ok(key) = stem.as_bytes().try_into() {
+                    *has_json.entry(key).or_default() |= receipt_stem.is_some();
+                    scan_orphans = has_json.len() > MAX_RECEIPTS;
+                }
+            } else if name.starts_with(".receipt-") && name.ends_with(".tmp") {
+                scan_orphans = true;
+            }
         }
-        let Ok((receipt, _)) = read_receipt(&path) else {
+        let Some(stem) = receipt_stem else {
             continue;
         };
-        if !receipt_is_cleanup_eligible(&receipt, now, terminal_retention_ms) {
+        if !digest_is_valid(stem) {
+            unavailable = true;
             continue;
         }
-        let stem = name.trim_end_matches(".json");
+        let Ok((hint, _)) = read_receipt_fields::<ReceiptCleanupHint>(&path, &mut bytes) else {
+            unavailable = true;
+            continue;
+        };
+        if protected(
+            &hint.state,
+            &hint.hook_instance_sha256,
+            &hint.session_id,
+            hint.channel,
+        ) || !cleanup_due(
+            hint.schema_version,
+            hint.offline,
+            hint.expires_unix_ms,
+            &hint.state,
+            now,
+            terminal_retention_ms,
+        ) {
+            continue;
+        }
         let lock_path = directory.join(format!("{stem}.lock"));
         let Ok(lock) = open_receipt_lock(&lock_path, Duration::from_millis(1), false) else {
+            unavailable = true;
             continue;
         };
         // Publication uses rename while holding this lock. Re-read and recheck
         // the exact current inode under the lock so a receipt that was refreshed
         // between the directory scan and lock acquisition is never deleted.
-        let Ok((current, current_identity)) = read_receipt(&path) else {
+        let Ok((current, current_identity)) =
+            read_receipt_fields::<ShellReceipt>(&path, &mut bytes)
+        else {
+            unavailable = true;
             continue;
         };
-        if !receipt_is_cleanup_eligible(&current, now, terminal_retention_ms)
+        if current.token_sha256 != stem
             || path_identity(&path, "shell receipt cleanup")? != current_identity
+        {
+            unavailable = true;
+            continue;
+        }
+        if protected(
+            &current.state,
+            &current.hook_instance_sha256,
+            &current.session_id,
+            current.channel,
+        ) || !receipt_is_cleanup_eligible(&current, now, terminal_retention_ms)
         {
             continue;
         }
@@ -3150,6 +3689,41 @@ fn cleanup_receipts_locked(directory: &Path) -> Result<(), String> {
         drop(lock);
     }
 
+    if scan_orphans || has_json.values().any(|&paired| !paired) {
+        cleanup_receipt_orphans_locked(directory, now, terminal_retention_ms)?;
+    }
+    // Maintenance can mutate the directory during enumeration. Count every
+    // remaining JSON name independently, including unreadable and locked ones.
+    #[cfg(test)]
+    drop(maintenance);
+    #[cfg(test)]
+    let _timer = test_io::timer(test_io::Capacity);
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("rescan shell receipt directory: {error}"))?;
+    enforce_receipt_capacity(entries.map(|entry| entry.map(|entry| entry.file_name()))).map_err(
+        |mut error| {
+            if unknown_owner {
+                error.push_str(
+                    "; retained acknowledgements whose hook ownership could not be verified",
+                );
+            }
+            if pending_journal {
+                error.push_str("; pending shell consumptions require reconciliation");
+            }
+            if unavailable {
+                error.push_str("; locked, unreadable or invalid receipt entries still count");
+            }
+            error
+        },
+    )
+}
+
+#[cfg(unix)]
+fn cleanup_receipt_orphans_locked(
+    directory: &Path,
+    now: u64,
+    terminal_retention_ms: u64,
+) -> Result<(), String> {
     // A crash can leave an unpublished random temp file or a token-hash lock
     // whose JSON was never created. Delete only private regular files older
     // than the full terminal-retention window; live publications are younger
@@ -3165,12 +3739,8 @@ fn cleanup_receipts_locked(directory: &Path) -> Result<(), String> {
         let temporary_stem = name
             .strip_prefix(".receipt-")
             .and_then(|value| value.strip_suffix(".tmp"));
-        if temporary_stem.is_some_and(|stem| {
-            stem.len() == 32
-                && stem
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        }) && stale_private_regular_file(&path, now, terminal_retention_ms)
+        if temporary_stem.is_some_and(|stem| crate::util::is_lower_hex(stem, 32))
+            && stale_private_regular_file(&path, now, terminal_retention_ms)
         {
             fs::remove_file(&path)
                 .map_err(|error| format!("remove stale shell receipt temp file: {error}"))?;
@@ -3182,19 +3752,24 @@ fn cleanup_receipts_locked(directory: &Path) -> Result<(), String> {
         let Some(lock_stem) = name.strip_suffix(".lock") else {
             continue;
         };
-        if lock_stem.len() != 64
-            || !lock_stem
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            || directory.join(format!("{lock_stem}.json")).exists()
-            || !stale_private_regular_file(&path, now, terminal_retention_ms)
-        {
+        if !digest_is_valid(lock_stem) {
+            continue;
+        }
+        // A dangling symlink or failed inspection is not proof of absence.
+        let receipt_path = path.with_extension("json");
+        let missing = || {
+            matches!(
+                fs::symlink_metadata(&receipt_path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        };
+        if !missing() || !stale_private_regular_file(&path, now, terminal_retention_ms) {
             continue;
         }
         let Ok(lock) = open_receipt_lock(&path, Duration::from_millis(1), false) else {
             continue;
         };
-        if directory.join(format!("{lock_stem}.json")).exists() {
+        if !missing() {
             continue;
         }
         let lock_identity = secure_regular_identity(&lock, "orphan shell receipt lock")?;
@@ -3207,9 +3782,143 @@ fn cleanup_receipts_locked(directory: &Path) -> Result<(), String> {
             .map_err(|error| format!("sync orphan shell receipt lock removal: {error}"))?;
         drop(lock);
     }
-    let entries = fs::read_dir(directory)
-        .map_err(|error| format!("rescan shell receipt directory: {error}"))?;
-    enforce_receipt_capacity(entries.map(|entry| entry.map(|entry| entry.file_name())))
+    Ok(())
+}
+
+// Thread-local seams for receipt tests only. The strict ledger always uses its
+// native clock and publication protocol. No test hook crosses a process boundary.
+#[cfg(all(test, unix))]
+pub(super) mod test_io {
+    use super::{Duration, Instant, Path, ReceiptState};
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Stage {
+        Lock,
+        Maintenance,
+        Capacity,
+        Publication,
+    }
+    pub(super) use Stage::*;
+
+    type PublicationHook = fn(&ReceiptState, Option<&Path>);
+    type BoundaryHook = fn(&'static str);
+    type ClockSteps = (u64, &'static [u64]);
+    type Samples = [Option<Duration>; 4];
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Reader {
+        Receipt,
+        Capability,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct Work {
+        pub(super) stats: [usize; 2],
+        pub(super) reads: [usize; 2],
+        pub(super) digests: usize,
+        pub(super) retirements: usize,
+        pub(super) first_clock: Option<u64>,
+    }
+
+    thread_local! {
+        pub(super) static WORK: Cell<Option<Work>> = const { Cell::new(None) };
+        pub(super) static BOUNDARY: Cell<Option<BoundaryHook>> = const { Cell::new(None) };
+        pub(super) static ACK_WAIT_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+        pub(super) static CLOCK: Cell<Option<Result<u64, ()>>> = const { Cell::new(None) };
+        pub(super) static CLOCK_STEPS: Cell<Option<ClockSteps>> = const { Cell::new(None) };
+        pub(super) static HOOK: Cell<Option<PublicationHook>> = const { Cell::new(None) };
+        pub(super) static PROFILE: Cell<Option<Samples>> = const { Cell::new(None) };
+    }
+
+    fn count(update: impl FnOnce(&mut Work)) {
+        if let Some(mut work) = WORK.get() {
+            update(&mut work);
+            WORK.set(Some(work));
+        }
+    }
+
+    pub(in crate::execution_state) fn descriptor_stat(label: &str) {
+        let reader = match label {
+            "shell receipt" => Reader::Receipt,
+            "shell hook capability" => Reader::Capability,
+            _ => return,
+        };
+        count(|work| work.stats[reader as usize] += 1);
+    }
+
+    pub(super) fn reader(reader: Reader) {
+        count(|work| work.reads[reader as usize] += 1);
+    }
+
+    pub(in crate::execution_state) fn anchor_digest() {
+        count(|work| work.digests += 1);
+    }
+
+    pub(super) fn retirement() {
+        count(|work| work.retirements += 1);
+    }
+
+    pub(in crate::execution_state) fn boundary(name: &'static str) {
+        if let Some(hook) = BOUNDARY.get() {
+            hook(name);
+        }
+    }
+
+    pub(super) fn scoped<T: Copy, R>(
+        key: &'static LocalKey<Cell<Option<T>>>,
+        value: T,
+        run: impl FnOnce() -> R,
+    ) -> R {
+        struct Restore<T: Copy + 'static>(&'static LocalKey<Cell<Option<T>>>, Option<T>);
+        impl<T: Copy> Drop for Restore<T> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(key, key.replace(Some(value)));
+        run()
+    }
+
+    pub(super) fn unix_time_ms() -> Result<u64, String> {
+        if let Some((base, offsets)) = CLOCK_STEPS.get() {
+            let (&offset, rest) = offsets.split_first().expect("extra receipt clock sample");
+            CLOCK_STEPS.set(Some((base, rest)));
+            return Ok(base + offset);
+        }
+        match CLOCK.get() {
+            None => crate::execution_state::unix_time_ms(),
+            Some(Ok(now)) => {
+                count(|work| {
+                    work.first_clock.get_or_insert(now);
+                });
+                Ok(now)
+            }
+            Some(Err(())) => Err("unavailable receipt clock".to_string()),
+        }
+    }
+
+    pub(super) fn publication(state: &ReceiptState, temporary: Option<&Path>) {
+        if let Some(hook) = HOOK.get() {
+            hook(state, temporary);
+        }
+    }
+
+    pub(super) struct Timer(Stage, Instant);
+
+    pub(super) fn timer(stage: Stage) -> Option<Timer> {
+        PROFILE.get().map(|_| Timer(stage, Instant::now()))
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            let elapsed = self.1.elapsed();
+            let mut sample = PROFILE.get().unwrap();
+            assert!(sample[self.0 as usize].replace(elapsed).is_none());
+            PROFILE.set(Some(sample));
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -3323,10 +4032,15 @@ pub fn create_shell_execution_receipt_with_comment_reading(
         let directory = receipt_directory()?;
         let registry_path = receipt_registry_lock_path(&directory);
         let registry_lock = open_receipt_registry_lock(&directory)?;
-        cleanup_receipts_locked(&directory)?;
+        let hook_instance = current_hook_instance(channel, &prepared.draft.session_id)?;
+        let hook_instance_sha256 = sha256_hex(hook_instance.as_bytes());
+        cleanup_receipts_locked(&directory, Some(&hook_instance_sha256))?;
         #[cfg(test)]
         wait_at_receipt_creation_test_checkpoint();
-        let now = unix_time_ms()?;
+        let now = time_not_before(prepared.draft.created_unix_ms)?;
+        if now >= prepared.draft.expires_unix_ms {
+            return Err("execution decision expired before shell receipt creation".to_string());
+        }
         let ttl_ms = u64::try_from(ttl.as_millis())
             .map_err(|_| "shell receipt TTL is outside the supported range".to_string())?;
         let expires_unix_ms = now
@@ -3336,26 +4050,26 @@ pub fn create_shell_execution_receipt_with_comment_reading(
         getrandom::fill(&mut random)
             .map_err(|error| format!("generate shell receipt token: {error}"))?;
         let token = hex_lower(&random);
-        let hook_instance = current_hook_instance(channel, &prepared.draft.session_id)?;
-        let hook_instance_sha256 = sha256_hex(hook_instance.as_bytes());
         let cwd_binding_sha256 = current_cwd_binding_sha256(&token)?;
         let command_binding_sha256 = secret_seal(
             &token,
             "tirith-shell-command-binding-v1",
             &serde_json::Value::String(prepared.draft.command.clone()),
         );
+        let offline = crate::policy::check_offline() || prepared.draft.offline;
         let binding = receipt_binding_sha256(
             &prepared.draft,
             &prepared.draft.command_sha256,
             channel,
             strict_warn_override,
+            offline,
             &cwd_binding_sha256,
             &hook_instance_sha256,
         )?;
         let (_, receipt_path, lock_path) = receipt_paths(&token)?;
         let lock_file = open_receipt_lock(&lock_path, RECEIPT_LOCK_TIMEOUT, true)?;
         let mut receipt = ShellReceipt {
-            schema_version: RECEIPT_SCHEMA_VERSION,
+            schema_version: receipt_schema_version(offline, &ReceiptState::Prepared),
             token_sha256: token_sha256(&token),
             immutable_seal_sha256: String::new(),
             state_seal_sha256: String::new(),
@@ -3378,13 +4092,13 @@ pub fn create_shell_execution_receipt_with_comment_reading(
             bypass_honored: prepared.draft.bypass.honored,
             requires_approval: prepared.draft.decision.requires_approval,
             requires_warn_ack: prepared.draft.decision.requires_warn_ack,
-            approval_fallback: if prepared.draft.decision.requires_approval {
-                prepared.draft.effective_verdict.approval_fallback.clone()
-            } else {
-                None
-            },
+            approval_fallback: prepared
+                .draft
+                .approval_timeout_fallback()
+                .map(str::to_owned),
             interactive,
             interactive_comments,
+            offline,
             strict_warn_override,
             created_unix_ms: now,
             expires_unix_ms,
@@ -3413,8 +4127,17 @@ pub fn shell_execution_receipt_context(
     token: &str,
     expected_channel: ShellReceiptChannel,
 ) -> Result<ShellReceiptContext, String> {
-    let locked = lock_receipt(token)?;
-    ensure_live(&locked.receipt, token, expected_channel)?;
+    let mut locked = lock_receipt(token)?;
+    let now = locked.ensure_live(expected_channel)?;
+    if let ReceiptState::Consuming {
+        consuming_unix_ms, ..
+    } = locked.receipt.state
+    {
+        if now >= retry_deadline(&locked.receipt, consuming_unix_ms) {
+            let reason = receipt_deadline_error(&locked.receipt, now);
+            return Err(with_secondary_failure(reason, locked.close_retry()));
+        }
+    }
     match locked.receipt.state {
         ReceiptState::Armed { .. } | ReceiptState::Consuming { .. } => Ok(ShellReceiptContext {
             session_id: locked.receipt.session_id.clone(),
@@ -3422,6 +4145,7 @@ pub fn shell_execution_receipt_context(
             channel: locked.receipt.channel,
             interactive: locked.receipt.interactive,
             interactive_comments: locked.receipt.interactive_comments,
+            offline: locked.receipt.offline,
             strict_warn_override: locked.receipt.strict_warn_override,
         }),
         ReceiptState::Prepared => Err("shell execution receipt is not armed".to_string()),
@@ -3445,7 +4169,7 @@ pub fn arm_shell_execution_receipt(
     warn_acknowledged: bool,
 ) -> Result<(), String> {
     let mut locked = lock_receipt(token)?;
-    ensure_live(&locked.receipt, token, expected_channel)?;
+    let armed_unix_ms = locked.ensure_live(expected_channel)?;
     if locked.receipt.action == Action::Block && !locked.receipt.bypass_honored {
         return Err("blocked shell decision cannot be armed for execution".to_string());
     }
@@ -3460,7 +4184,10 @@ pub fn arm_shell_execution_receipt(
         (true, Some(ShellApprovalOutcome::Granted)) => Some(StoredApprovalResolution::Granted {
             proof_sha256: interaction_proof_sha256(token, &locked.receipt, "approval_granted"),
         }),
-        (true, Some(ShellApprovalOutcome::Rejected | ShellApprovalOutcome::TimedOut)) => {
+        (true, Some(ShellApprovalOutcome::Rejected)) => {
+            return Err("shell receipt approval was rejected".to_string())
+        }
+        (true, Some(ShellApprovalOutcome::TimedOut)) => {
             match locked.receipt.approval_fallback.as_deref() {
                 Some("allow") => Some(StoredApprovalResolution::FallbackAllow {
                     proof_sha256: interaction_proof_sha256(
@@ -3496,7 +4223,7 @@ pub fn arm_shell_execution_receipt(
     let next = ReceiptState::Armed {
         approval,
         warn_ack_proof_sha256,
-        armed_unix_ms: unix_time_ms()?,
+        armed_unix_ms,
     };
     match &locked.receipt.state {
         ReceiptState::Prepared => {
@@ -3548,10 +4275,8 @@ pub fn discard_shell_execution_receipt(
     ensure_receipt_context(&locked.receipt, token, expected_channel)?;
     match locked.receipt.state {
         ReceiptState::Prepared | ReceiptState::Armed { .. } => {
-            locked.receipt.state = ReceiptState::Discarded {
-                finished_unix_ms: unix_time_ms()?,
-            };
-            locked.publish()
+            let now = terminal_time(&locked.receipt)?;
+            locked.discard_absent(now)
         }
         ReceiptState::Discarded { .. }
         | ReceiptState::Acknowledged {
@@ -3574,12 +4299,17 @@ pub fn discard_shell_execution_receipt(
 fn acknowledged_clean_retention_end(
     previous: u64,
     committed: u64,
+    finished: u64,
     acknowledged: u64,
 ) -> Result<u64, String> {
     if acknowledged < committed {
         return Err("shell acknowledgement clock precedes its durable commit".to_string());
     }
-    Ok(previous.min(acknowledged))
+    // Only an explicit ACK can retire this clean observation. Use the
+    // immutable terminal sample it acknowledges, not a new wall-clock
+    // cutoff on every attempt. A failed terminal clock sample can precede
+    // the ledger commit, which remains an absolute lower bound.
+    Ok(previous.min(finished.max(committed)))
 }
 
 #[cfg(unix)]
@@ -3617,6 +4347,7 @@ fn expire_acknowledged_clean_shell_transition(
     let AcknowledgedReceiptOutcome::Committed {
         evidence_id,
         generation,
+        finished_unix_ms,
         ..
     } = outcome
     else {
@@ -3624,7 +4355,7 @@ fn expire_acknowledged_clean_shell_transition(
     };
     #[cfg(not(unix))]
     {
-        let _ = (receipt, evidence_id, generation);
+        let _ = (receipt, evidence_id, generation, finished_unix_ms);
         Err("strict shell-receipt retirement is unsupported on this platform".to_string())
     }
     #[cfg(unix)]
@@ -3647,9 +4378,7 @@ fn expire_acknowledged_clean_shell_transition(
         );
         let lock_identity = secure_regular_identity(&lock, "shell receipt retirement lock")?;
         let (mut file, mut ledger, active_slot, path, identity) =
-            open_or_initialize_strict_state(parent, &receipt.session_id, None, None)?;
-        validate_execution_ledger(&ledger, &receipt.session_id)?;
-        require_strict_anchor(&lock, &lock_path, &ledger)?;
+            open_anchored_strict_state(parent, &receipt.session_id, &lock, &lock_path)?;
         let existing = ledger
             .confirmed
             .iter()
@@ -3681,11 +4410,18 @@ fn expire_acknowledged_clean_shell_transition(
         {
             return Err("acknowledged shell execution has different durable evidence".to_string());
         }
+        let acknowledged = unix_time_ms()?;
         let retained_until = acknowledged_clean_retention_end(
             record.retention_until_unix_ms,
             record.committed_unix_ms,
-            unix_time_ms()?,
+            *finished_unix_ms,
+            acknowledged,
         )?;
+        // Keep the actual acknowledgement boundary too. A stable stored
+        // cutoff is not permission to skip the same-millisecond clock wait.
+        let wait_until = record
+            .retention_until_unix_ms
+            .min(acknowledged.max(retained_until));
         if retained_until != record.retention_until_unix_ms {
             let record = ledger
                 .unresolved
@@ -3711,18 +4447,28 @@ fn expire_acknowledged_clean_shell_transition(
                 PublishFailureInjection::default(),
             )
             .map_err(|error| error.to_string())?;
+            #[cfg(test)]
+            test_io::retirement();
+        } else {
+            // A previous attempt may have died just after anchor replacement.
+            crate::util::fsync_parent_dir(&path)
+                .map_err(|error| format!("sync recovered shell retirement: {error}"))?;
         }
         drop(file);
         drop(lock); // No session lock is held during the bounded clock wait.
-        wait_for_acknowledged_retention_end(retained_until, deadline, unix_time_ms)
+        #[cfg(test)]
+        let deadline = test_io::ACK_WAIT_DEADLINE.get().unwrap_or(deadline);
+        wait_for_acknowledged_retention_end(wait_until, deadline, unix_time_ms)
     }
 }
 
 /// A caller may acknowledge only a terminal answer it has already observed.
 /// This is best-effort cleanup, never a prerequisite for executing a command.
 /// Keep unacknowledged outcomes recoverable after a lost consume/discard reply.
-/// Once acknowledged, the next normal GC pass may reclaim the record; a missing
-/// old token then fails closed rather than becoming a fresh authorization.
+/// The CLI may still lose its reply after this write. Cleanup for a different
+/// hook instance retains the answer unless the owner's exit is established.
+/// The owner's next issuance also permits reclamation. Missing tokens fail
+/// closed and never authorize execution.
 pub fn acknowledge_shell_execution_receipt(
     token: &str,
     expected_channel: ShellReceiptChannel,
@@ -3744,7 +4490,7 @@ pub fn acknowledge_shell_execution_receipt(
         ReceiptState::Discarded { finished_unix_ms } => AcknowledgedReceiptOutcome::Discarded {
             finished_unix_ms: *finished_unix_ms,
         },
-        ReceiptState::Acknowledged { .. } => return Ok(()),
+        ReceiptState::Acknowledged { .. } => return locked.sync_terminal(),
         ReceiptState::Prepared
         | ReceiptState::Armed { .. }
         | ReceiptState::Consuming { .. }
@@ -3760,7 +4506,8 @@ pub fn acknowledge_shell_execution_receipt(
     // not extend the shortened window or duplicate the ledger mutation.
     expire_acknowledged_clean_shell_transition(&locked.receipt, &outcome)?;
     locked.receipt.state = ReceiptState::Acknowledged { outcome };
-    locked.receipt.schema_version = ACKNOWLEDGED_RECEIPT_SCHEMA_VERSION;
+    locked.receipt.schema_version =
+        receipt_schema_version(locked.receipt.offline, &locked.receipt.state);
     // publish refreshes both seals, including the immutable schema identity.
     locked.publish()
 }
@@ -3792,19 +4539,24 @@ pub fn reconcile_shell_execution_receipt(
         ReceiptState::Committed { .. }
         | ReceiptState::Acknowledged {
             outcome: AcknowledgedReceiptOutcome::Committed { .. },
-        } => return Ok(true),
+        } => {
+            locked.sync_terminal()?;
+            return Ok(true);
+        }
         ReceiptState::Conflict { .. } => {
             return Err(
                 "shell receipt ended in a durable identity conflict; refusing reconciliation"
                     .to_string(),
             )
         }
-        ReceiptState::Prepared
-        | ReceiptState::Armed { .. }
-        | ReceiptState::Discarded { .. }
+        ReceiptState::Prepared | ReceiptState::Armed { .. } => return Ok(false),
+        ReceiptState::Discarded { .. }
         | ReceiptState::Acknowledged {
             outcome: AcknowledgedReceiptOutcome::Discarded { .. },
-        } => return Ok(false),
+        } => {
+            locked.sync_terminal()?;
+            return Ok(false);
+        }
         ReceiptState::Consuming {
             observation,
             evidence_id,
@@ -3835,7 +4587,7 @@ pub fn reconcile_shell_execution_receipt(
                 observation,
                 evidence_id,
                 generation,
-                finished_unix_ms: unix_time_ms()?,
+                finished_unix_ms: terminal_time(&locked.receipt)?,
             };
             locked.publish()?;
             Ok(true)
@@ -3847,15 +4599,16 @@ pub fn reconcile_shell_execution_receipt(
             // check and its terminal publication. Abandon it now; leaving an
             // old pre-promotion failure Consuming would block every new line
             // until the unrelated consume-retry window elapsed.
-            locked.receipt.state = ReceiptState::Discarded {
-                finished_unix_ms: unix_time_ms()?,
-            };
-            locked.publish()?;
+            let now = terminal_time(&locked.receipt)?;
+            locked.discard_absent(now)?;
             Ok(false)
         }
     }
 }
 
+// A successful return requires durable Consuming, an anchored ledger commit,
+// then durable Committed, in that order. An error can follow any of those
+// writes. The ledger records a shell boundary, never proof the command ran.
 pub fn consume_shell_execution_receipt(
     token: &str,
     expected_channel: ShellReceiptChannel,
@@ -3864,7 +4617,8 @@ pub fn consume_shell_execution_receipt(
     lock_timeout: Duration,
 ) -> Result<PromotionOutcome, String> {
     let mut locked = lock_receipt(token)?;
-    ensure_live(&locked.receipt, token, expected_channel)?;
+    let started = locked.ensure_live(expected_channel)?;
+    let mut deadline = locked.receipt.expires_unix_ms;
     let (approval, warn_ack_proof_sha256, prior_consuming) = match &locked.receipt.state {
         ReceiptState::Armed {
             approval,
@@ -3910,8 +4664,8 @@ pub fn consume_shell_execution_receipt(
         }
     };
 
-    let mut consuming_started_unix_ms = None;
-    if let Some((
+    let mut consuming_unix_ms = started;
+    let recovered_at = if let Some((
         observation,
         prior_evidence_id,
         prior_identity,
@@ -3920,11 +4674,12 @@ pub fn consume_shell_execution_receipt(
         prior_consuming_unix_ms,
     )) = prior_consuming
     {
-        consuming_started_unix_ms = Some(prior_consuming_unix_ms);
+        consuming_unix_ms = prior_consuming_unix_ms;
         if observation != locked.receipt.channel.observation_tag() {
             return Err("shell receipt retry changed its observation boundary".to_string());
         }
-        match recover_shell_receipt_transition(
+        deadline = retry_deadline(&locked.receipt, consuming_unix_ms);
+        let recovery = recover_shell_receipt_transition(
             &locked.receipt.session_id,
             &locked.receipt.execution_id,
             &prior_identity,
@@ -3933,36 +4688,51 @@ pub fn consume_shell_execution_receipt(
             &prior_verdict_basis,
             &prior_evidence_id,
             lock_timeout,
-        )? {
+        );
+        let recovery = recovery.map_err(|error| {
+            let observed = if started >= deadline {
+                Ok(started)
+            } else {
+                unix_time_ms()
+            };
+            match observed {
+                Ok(now) if now >= deadline => {
+                    let reason = receipt_deadline_error(&locked.receipt, now);
+                    with_secondary_failure(format!("{error}; {reason}"), locked.close_retry())
+                }
+                Ok(_) => error,
+                Err(clock) => format!("{error}; check shell receipt retry deadline: {clock}"),
+            }
+        })?;
+        match recovery {
             ShellReceiptRecovery::Committed { generation } => {
-                locked.receipt.state = ReceiptState::Committed {
-                    observation,
-                    evidence_id: prior_evidence_id,
-                    generation,
-                    finished_unix_ms: unix_time_ms()?,
-                };
-                locked.publish()?;
-                return Err(
+                return Err(locked.publish_refusal(
                     "shell receipt recovery found a prior durable consumption; refusing replay"
                         .to_string(),
-                );
+                    started,
+                    |finished_unix_ms| ReceiptState::Committed {
+                        observation,
+                        evidence_id: prior_evidence_id,
+                        generation,
+                        finished_unix_ms,
+                    },
+                ));
             }
             ShellReceiptRecovery::Missing => {}
         }
-        let retry_window_ms = u64::try_from(CONSUMING_RETRY_WINDOW.as_millis()).unwrap_or(u64::MAX);
-        if unix_time_ms()? >= prior_consuming_unix_ms.saturating_add(retry_window_ms) {
-            locked.receipt.state = ReceiptState::Discarded {
-                finished_unix_ms: unix_time_ms()?,
-            };
-            locked.publish()?;
-            return Err("shell receipt consumption outcome is too old to retry safely".to_string());
-        }
-    }
+        Some(locked.promotion_time(started, deadline, None)?)
+    } else {
+        None
+    };
 
     // Once a receipt reached Consuming, first reconcile its exact immutable
     // transition against the durable ledger. A policy change after a crash must
     // not prevent an already-committed receipt from becoming terminal.
+    if started < prepared.draft.created_unix_ms {
+        return Err("shell receipt clock precedes the fresh decision".to_string());
+    }
     if prepared.draft.caller() != CallerContext::Cli
+        || (locked.receipt.offline && !prepared.draft.offline)
         || prepared.draft.session_id() != locked.receipt.session_id
         || prepared.draft.shell() != locked.receipt.shell
         || prepared.draft.shell() != locked.receipt.channel.expected_shell()
@@ -3997,6 +4767,7 @@ pub fn consume_shell_execution_receipt(
         &locked.receipt.command_sha256,
         locked.receipt.channel,
         locked.receipt.strict_warn_override,
+        locked.receipt.offline,
         locked
             .receipt
             .cwd_binding_sha256
@@ -4034,10 +4805,7 @@ pub fn consume_shell_execution_receipt(
         draft_identity_sha256: prepared.draft.draft_identity_sha256.clone(),
         committed_policy_basis_sha256: prepared.draft.decision.policy_basis_sha256.clone(),
         committed_verdict_basis_sha256: prepared.draft.decision.verdict_basis_sha256.clone(),
-        consuming_unix_ms: match consuming_started_unix_ms {
-            Some(started) => started,
-            None => unix_time_ms()?,
-        },
+        consuming_unix_ms,
     };
     // Acquisition checks the prepared generation and policy under the stable
     // ledger lock but never promotes this execution. A stale/contended first
@@ -4048,6 +4816,10 @@ pub fn consume_shell_execution_receipt(
     // Retain the gate across publication. Consuming must be durable BEFORE any
     // ledger effect; if publication fails, dropping the gate cannot promote.
     locked.publish()?;
+    // Lock waits and durable publication must not carry an authorization
+    // across a rollback or the original retry deadline.
+    let promoting =
+        locked.promotion_time(recovered_at.unwrap_or(started), deadline, Some(&gate))?;
     let outcome = match gate.promote_shell_unresolved(evidence_id.clone()) {
         Ok(outcome) => outcome,
         Err(error) if is_terminal_execution_replay_conflict(&error) => {
@@ -4055,15 +4827,16 @@ pub fn consume_shell_execution_receipt(
             // so committed history remains unchanged. Make the receipt itself
             // terminal: otherwise a freshly armed replay could remain in
             // Consuming and repeatedly probe the same conflicting identity.
-            locked.receipt.state = ReceiptState::Conflict {
-                observation: locked.receipt.channel.observation_tag().to_string(),
-                evidence_id,
-                generation: None,
-                finished_unix_ms: unix_time_ms()?,
-            };
-            locked.publish()?;
-            return Err(format!(
-                "shell receipt durable identity conflict; refusing replay: {error}"
+            let observation = locked.receipt.channel.observation_tag();
+            return Err(locked.publish_refusal(
+                format!("shell receipt durable identity conflict; refusing replay: {error}"),
+                promoting,
+                |finished_unix_ms| ReceiptState::Conflict {
+                    observation: observation.to_string(),
+                    evidence_id,
+                    generation: None,
+                    finished_unix_ms,
+                },
             ));
         }
         Err(error) => return Err(error),
@@ -4071,26 +4844,78 @@ pub fn consume_shell_execution_receipt(
     let generation = match outcome {
         PromotionOutcome::Committed { generation } => generation,
         PromotionOutcome::Upgraded { generation } | PromotionOutcome::Idempotent { generation } => {
-            locked.receipt.state = ReceiptState::Conflict {
-                observation: locked.receipt.channel.observation_tag().to_string(),
-                evidence_id,
-                generation: Some(generation),
-                finished_unix_ms: unix_time_ms()?,
-            };
-            locked.publish()?;
-            return Err(
+            let observation = locked.receipt.channel.observation_tag();
+            return Err(locked.publish_refusal(
                 "newly armed shell receipt matched a prior transition; refusing replay".to_string(),
-            );
+                promoting,
+                |finished_unix_ms| ReceiptState::Conflict {
+                    observation: observation.to_string(),
+                    evidence_id,
+                    generation: Some(generation),
+                    finished_unix_ms,
+                },
+            ));
         }
     };
+    #[cfg(all(test, unix))]
+    test_io::boundary("promoted");
+    // Persist the known commit even if the clock failed or regressed, using the last
+    // valid sample as a lower bound. Neither failure permits delivery.
+    let finished = time_not_before(promoting);
     locked.receipt.state = ReceiptState::Committed {
         observation: locked.receipt.channel.observation_tag().to_string(),
         evidence_id,
         generation,
-        finished_unix_ms: unix_time_ms()?,
+        finished_unix_ms: *finished.as_ref().unwrap_or(&promoting),
     };
-    locked.publish()?;
+    let publication = locked.publish();
+    let finished_unix_ms = match finished {
+        Err(error) => return Err(with_secondary_failure(error, publication)),
+        Ok(at) if at >= deadline => {
+            return Err(with_secondary_failure(
+                receipt_deadline_error(&locked.receipt, at),
+                publication,
+            ));
+        }
+        Ok(at) => at,
+    };
+    publication?;
+    live_time(&locked.receipt, finished_unix_ms, deadline)?;
     Ok(outcome)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_strict_receipt_store_is_unsupported() {
+    let token = "a".repeat(64);
+    let channel = ShellReceiptChannel::BashEnter;
+    let error = prepare_execution(
+        &Verdict::allow_fast(3, crate::verdict::Timings::default()),
+        &Policy::default(),
+        "printf unsupported",
+        "unsupported-session",
+        CallerContext::Cli,
+        channel.expected_shell(),
+        DEFAULT_DRAFT_TTL,
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "strict execution-state preparation is not supported on this platform"
+    );
+    for error in [
+        shell_execution_receipt_context(&token, channel).unwrap_err(),
+        arm_shell_execution_receipt(&token, channel, None, false).unwrap_err(),
+        reconcile_shell_execution_receipt(&token, channel, Duration::ZERO).unwrap_err(),
+        discard_shell_execution_receipt(&token, channel).unwrap_err(),
+        acknowledge_shell_execution_receipt(&token, channel).unwrap_err(),
+    ] {
+        assert_eq!(
+            error,
+            "strict shell execution receipts are unsupported on this platform"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -4416,7 +5241,7 @@ mod tests {
         locked.receipt.state = ReceiptState::Consuming {
             approval,
             warn_ack_proof_sha256,
-            observation: ShellReceiptChannel::Zsh.observation_tag().to_string(),
+            observation: locked.receipt.channel.observation_tag().to_string(),
             evidence_id: evidence_id.clone(),
             draft_identity_sha256: prepared.draft.draft_identity_sha256.clone(),
             committed_policy_basis_sha256: prepared.draft.decision.policy_basis_sha256.clone(),
@@ -4785,6 +5610,685 @@ mod tests {
         ledger
     }
 
+    mod receipt_contracts {
+        use super::*;
+
+        const COMMAND: &str = "printf receipt-contract";
+        const CHANNEL: ShellReceiptChannel = ShellReceiptChannel::Zsh;
+        const TIMEOUT: Duration = Duration::from_secs(1);
+
+        include!("shell_receipt_storage_tests.rs");
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Phase {
+            Missing,
+            Prepared,
+            Armed,
+            Pending,
+            Durable,
+            Conflict,
+            Committed,
+            Discarded,
+            AckCommit,
+            AckDiscard,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Event {
+            Prepare,
+            Arm,
+            Consume,
+            Discard,
+            Reconcile,
+            Ack,
+            // Fault prefixes only, not additional public operations.
+            Interrupt,
+            LoseReply,
+            ReplayArmed,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Reply {
+            Accepted,
+            Refused,
+            Permit,
+            Found,
+            Absent,
+        }
+
+        use Event::*;
+        use Phase::*;
+        use Reply::*;
+
+        // Specification for one clean, live Zsh receipt. Prepare always mints a
+        // distinct token; track the original through sibling creation and GC.
+        // Pending and Durable have the same journal but different ledger facts.
+        fn expected(from: Phase, event: Event) -> (Reply, Phase) {
+            match (from, event) {
+                (Missing, Prepare) => (Accepted, Prepared),
+                (AckCommit | AckDiscard, Prepare) => (Accepted, Missing),
+                (_, Prepare) => (Accepted, from),
+                (Prepared | Armed, Arm) => (Accepted, Armed),
+                (Armed | Pending, Consume) => (Permit, Committed),
+                (Durable, Consume) => (Refused, Committed),
+                (Prepared | Armed | Discarded, Discard) => (Accepted, Discarded),
+                (AckDiscard, Discard) => (Accepted, AckDiscard),
+                (Prepared | Armed | Discarded | AckDiscard, Reconcile) => (Absent, from),
+                (Pending, Reconcile) => (Absent, Discarded),
+                (Durable, Reconcile) => (Found, Committed),
+                (Committed | AckCommit, Reconcile) => (Found, from),
+                (Committed | AckCommit, Ack) => (Accepted, AckCommit),
+                (Discarded | AckDiscard, Ack) => (Accepted, AckDiscard),
+                (Armed, Interrupt) => (Accepted, Pending),
+                (Armed, LoseReply) => (Accepted, Durable),
+                (Armed, ReplayArmed) => (Refused, Conflict),
+                _ => (Refused, from),
+            }
+        }
+
+        fn fresh(session: &str) -> PreparedExecution {
+            prepare(&allow_verdict(), &Policy::default(), COMMAND, session)
+        }
+
+        // Stop at a real publication boundary, without returning permission
+        // from consume. Process death itself is not simulated by the model.
+        fn interrupt(token: &str, session: &str, durable: bool) {
+            let mut draft = fresh(session);
+            let proof = force_consuming(token, &mut draft);
+            if durable {
+                let gate =
+                    ExecutionGate::acquire(draft.into_authorizable_draft().unwrap(), TIMEOUT)
+                        .unwrap();
+                assert_eq!(
+                    gate.promote_shell_unresolved(proof).unwrap(),
+                    PromotionOutcome::Committed { generation: 1 }
+                );
+            }
+        }
+
+        fn check_state(
+            phase: Phase,
+            token: &str,
+            original: Option<&ShellReceipt>,
+            ledger: &ExecutionLedger,
+        ) -> Phase {
+            let generation = match phase {
+                Durable | Conflict | Committed => 1,
+                AckCommit => 2, // clean retention changed, not the observation
+                _ => 0,
+            };
+            check_state_at_generation(phase, token, original, ledger, generation)
+        }
+
+        fn check_state_at_generation(
+            phase: Phase,
+            token: &str,
+            original: Option<&ShellReceipt>,
+            ledger: &ExecutionLedger,
+            generation: u64,
+        ) -> Phase {
+            assert!(
+                ledger.confirmed.is_empty(),
+                "shell observations are not proof"
+            );
+            if phase == Missing {
+                assert!(!receipt_path(token).exists());
+                assert!(!receipt_lock_path(token).exists());
+                return Missing;
+            }
+
+            let original = original.unwrap();
+            let receipt = lock_receipt(token).unwrap().receipt;
+            assert_eq!(receipt.execution_id, original.execution_id);
+            assert_eq!(receipt.session_id, ledger.session_id);
+            assert_eq!(receipt.offline, original.offline);
+            assert_eq!(receipt.interactive_comments, original.interactive_comments);
+            assert_eq!(
+                receipt.decision_binding_sha256,
+                original.decision_binding_sha256
+            );
+            let proof = evidence_id(original);
+            let actual = match receipt.state {
+                ReceiptState::Prepared => Prepared,
+                ReceiptState::Armed { .. } => Armed,
+                ReceiptState::Consuming { evidence_id, .. } => {
+                    assert_eq!(evidence_id, proof);
+                    if ledger.unresolved.is_empty() {
+                        Pending
+                    } else {
+                        Durable
+                    }
+                }
+                ReceiptState::Conflict { evidence_id, .. } => {
+                    assert_eq!(evidence_id, proof);
+                    Conflict
+                }
+                ReceiptState::Committed {
+                    evidence_id,
+                    generation,
+                    ..
+                } => {
+                    assert_eq!(evidence_id, proof);
+                    assert_eq!(generation, 1);
+                    Committed
+                }
+                ReceiptState::Discarded { .. } => Discarded,
+                ReceiptState::Acknowledged { outcome } => match outcome {
+                    AcknowledgedReceiptOutcome::Committed {
+                        evidence_id,
+                        generation,
+                        ..
+                    } => {
+                        assert_eq!(evidence_id, proof);
+                        assert_eq!(generation, 1);
+                        AckCommit
+                    }
+                    AcknowledgedReceiptOutcome::Discarded { .. } => AckDiscard,
+                },
+            };
+            assert_eq!(actual, phase);
+            assert_eq!(ledger.generation, generation);
+            assert_eq!(ledger.unresolved.len(), usize::from(generation != 0));
+            if let Some(record) = ledger.unresolved.front() {
+                assert_eq!(record.execution_id, original.execution_id);
+                assert_eq!(record.evidence_id, proof);
+                assert_eq!(record.command_sha256, original.command_sha256);
+                assert_eq!(record.policy_basis_sha256, original.policy_basis_sha256);
+                assert_eq!(record.generation, 1);
+                assert_eq!(
+                    record.evidence_grade,
+                    ExecutionEvidenceGrade::ShellBoundaryUnresolved
+                );
+                assert_eq!(record.evidence_history.len(), 1);
+                assert_eq!(record.evidence_history[0].evidence_id, proof);
+                assert_eq!(record.evidence_history[0].grade, record.evidence_grade);
+            }
+            actual
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct NativeStep {
+            reply: Reply,
+            after: Phase,
+            generation_delta: u64,
+            observations_added: usize,
+        }
+
+        // Compose measured public transitions, not 9,330 filesystem runs.
+        // This quotient assumes a live clock, one selected token, no faults
+        // and no concurrent writers. Each Prepare issues a distinct identity;
+        // siblings do not replace the selected token, even when sweeping it.
+        fn check_live_receipt_words(steps: &[[Option<NativeStep>; 6]; 10]) {
+            const EVENTS: [Event; 6] = [Prepare, Arm, Consume, Discard, Reconcile, Ack];
+            let mut lengths = [0usize; 5];
+            let mut replies = [0; 5];
+            let mut replays = [0; 3];
+            for (depth, count) in lengths.iter_mut().enumerate() {
+                let mut buffer = [Prepare; 5];
+                let word = &mut buffer[..=depth];
+                for mut code in 0..EVENTS.len().pow(word.len() as u32) {
+                    for event in word.iter_mut() {
+                        *event = EVENTS[code % EVENTS.len()];
+                        code /= EVENTS.len();
+                    }
+                    let mut phase = Missing;
+                    let mut generation = 0;
+                    let mut subject = None;
+                    let mut granted_at = [None; 5];
+                    for (at, &event) in word.iter().enumerate() {
+                        let step = steps[phase as usize][event as usize].unwrap();
+                        assert_eq!((step.reply, step.after), expected(phase, event), "{word:?}");
+
+                        // Independent history oracle: an arm since issuance,
+                        // no discard and no earlier grant for that issuance.
+                        if event == Prepare && phase == Missing {
+                            subject = Some(at);
+                        }
+                        let eligible = subject.is_some_and(|issued| {
+                            let prior = &word[issued..at];
+                            event == Consume
+                                && prior.contains(&Arm)
+                                && !prior.contains(&Discard)
+                                && granted_at[issued].is_none()
+                        });
+                        assert_eq!(step.reply == Permit, eligible, "{word:?}");
+                        assert_eq!(step.observations_added, usize::from(eligible), "{word:?}");
+                        if eligible {
+                            granted_at[subject.unwrap()] = Some(at);
+                        }
+                        // A first ACK can retire a clean observation once;
+                        // neither later ACKs nor registry GC add evidence.
+                        generation += step.generation_delta;
+                        let expected_generation = granted_at
+                            .iter()
+                            .flatten()
+                            .map(|&grant| 1 + u64::from(word[grant..=at].contains(&Ack)))
+                            .sum::<u64>();
+                        assert_eq!(generation, expected_generation, "{word:?}");
+                        if at == depth {
+                            replies[step.reply as usize] += 1;
+                            if event == Consume && step.reply == Refused {
+                                match phase {
+                                    Committed => replays[0] += 1,
+                                    AckCommit => replays[1] += 1,
+                                    Discarded | AckDiscard => replays[2] += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        phase = step.after;
+                    }
+                    *count += 1;
+                }
+            }
+            assert_eq!(lengths, [6, 36, 216, 1_296, 7_776]);
+            let words = lengths.iter().sum::<usize>();
+            assert_eq!(words, 9_330);
+            // Last event of each nonempty word, in Reply order.
+            assert_eq!(replies, [3_081, 5_349, 127, 20, 753]);
+            assert_eq!(replays, [19, 1, 186]);
+            let [accepted, refused, permits, found, absent] = replies;
+            let [committed, acknowledged, discarded] = replays;
+            println!(
+                "TIRITH_MATRIX live_receipt_words {words} {accepted} {refused} {permits} \
+                 {found} {absent} {committed} {acknowledged} {discarded}"
+            );
+        }
+
+        #[test]
+        fn bounded_receipt_transition_cover() {
+            // Exhaustive over 10 phases x 6 public events, NOT all words of
+            // length 12. Eleven short replays share prefixes; five injected
+            // checkpoints are excluded from the 60 public pair witnesses.
+            // Interaction, expiry, contention and foreign contexts are separate.
+            let traces: &[&[Event]] = &[
+                &[Arm, Consume, Discard, Reconcile, Ack, Prepare],
+                &[
+                    Prepare, Prepare, Consume, Reconcile, Ack, Discard, Prepare, Arm, Consume,
+                    Discard, Reconcile, Ack,
+                ],
+                &[
+                    Prepare, Arm, Prepare, Arm, Reconcile, Ack, Discard, Ack, Consume,
+                ],
+                &[
+                    Prepare, Discard, Ack, Arm, Consume, Discard, Reconcile, Ack, Prepare, Consume,
+                ],
+                &[
+                    Prepare, Arm, Consume, Prepare, Arm, Consume, Discard, Reconcile, Ack, Consume,
+                ],
+                &[
+                    Prepare, Arm, Consume, Ack, Arm, Consume, Discard, Reconcile, Ack, Prepare,
+                    Consume,
+                ],
+                &[
+                    Prepare, Arm, Interrupt, Prepare, Arm, Discard, Ack, Consume, Ack, Consume,
+                ],
+                &[Prepare, Arm, Interrupt, Reconcile, Ack, Consume],
+                &[
+                    Prepare, Arm, LoseReply, Prepare, Arm, Discard, Ack, Reconcile, Reconcile,
+                    Consume, Ack, Consume,
+                ],
+                &[Prepare, Arm, LoseReply, Consume, Reconcile, Ack, Consume],
+                &[
+                    Prepare,
+                    Arm,
+                    ReplayArmed,
+                    Prepare,
+                    Arm,
+                    Consume,
+                    Discard,
+                    Reconcile,
+                    Ack,
+                ],
+            ];
+            let mut seen = [[None; 6]; 10];
+            let mut witnesses = [0; 5];
+            let mut steps = 0;
+            for trace in traces {
+                assert!(trace.len() <= 12);
+                isolated_state(|_, session| {
+                    let preflight = fresh(session);
+                    let mut ledger = test_receipt_ledger(session);
+                    assert_eq!(ledger.generation, 0);
+                    assert!(ledger.unresolved.is_empty() && ledger.confirmed.is_empty());
+                    let mut token = OTHER_HOOK_INSTANCE.to_owned(); // valid shape, no receipt
+                    let mut original = None;
+                    let mut phase = Missing;
+                    let mut permits = 0;
+                    for &event in *trace {
+                        let (reply, next) = expected(phase, event);
+                        if event == Consume {
+                            assert_eq!(
+                                shell_execution_receipt_context(&token, CHANNEL).is_ok(),
+                                matches!(phase, Armed | Pending | Durable)
+                            );
+                        }
+                        let result = match event {
+                            Prepare => {
+                                let new = create_shell_execution_receipt(
+                                    &preflight,
+                                    CHANNEL,
+                                    true,
+                                    false,
+                                    Duration::from_secs(60),
+                                )
+                                .unwrap();
+                                let minted = lock_receipt(&new).unwrap().receipt;
+                                assert_eq!(minted.state, ReceiptState::Prepared);
+                                if phase == Missing {
+                                    token = new;
+                                    original = Some(minted);
+                                } else {
+                                    let first = original.as_ref().unwrap();
+                                    assert!(new != token);
+                                    assert_ne!(minted.execution_id, first.execution_id);
+                                    assert_ne!(evidence_id(&minted), evidence_id(first));
+                                }
+                                Ok(Accepted)
+                            }
+                            Arm => arm_shell_execution_receipt(&token, CHANNEL, None, false)
+                                .map(|()| Accepted),
+                            Consume | ReplayArmed => {
+                                if event == ReplayArmed {
+                                    let armed = lock_receipt(&token).unwrap().receipt.state;
+                                    interrupt(&token, session, true);
+                                    let mut locked = lock_receipt(&token).unwrap();
+                                    locked.receipt.state = armed;
+                                    locked.publish().unwrap();
+                                }
+                                consume_shell_execution_receipt(
+                                    &token,
+                                    CHANNEL,
+                                    COMMAND,
+                                    fresh(session),
+                                    TIMEOUT,
+                                )
+                                .map(|outcome| {
+                                    assert_eq!(
+                                        outcome,
+                                        PromotionOutcome::Committed { generation: 1 }
+                                    );
+                                    Permit
+                                })
+                            }
+                            Discard => {
+                                discard_shell_execution_receipt(&token, CHANNEL).map(|()| Accepted)
+                            }
+                            Reconcile => {
+                                reconcile_shell_execution_receipt(&token, CHANNEL, TIMEOUT)
+                                    .map(|found| if found { Found } else { Absent })
+                            }
+                            Ack => acknowledge_shell_execution_receipt(&token, CHANNEL)
+                                .map(|()| Accepted),
+                            Interrupt | LoseReply => {
+                                interrupt(&token, session, event == LoseReply);
+                                Ok(Accepted)
+                            }
+                        };
+                        let actual = result.as_ref().copied().unwrap_or(Refused);
+                        assert_eq!(
+                            actual, reply,
+                            "{trace:?}: {phase:?} + {event:?}: {result:?}"
+                        );
+                        permits += usize::from(actual == Permit);
+                        assert!(permits <= 1, "{trace:?} authorized twice");
+                        let after = test_receipt_ledger(session);
+                        assert_eq!(after.instance_id, ledger.instance_id);
+                        let generation_delta = after.generation - ledger.generation;
+                        let observations_added = after.unresolved.len() - ledger.unresolved.len();
+                        if (phase, event) == (Committed, Ack) {
+                            let retained = after.unresolved[0].retention_until_unix_ms;
+                            assert!(retained < ledger.unresolved[0].retention_until_unix_ms);
+                            ledger.unresolved[0].retention_until_unix_ms = retained;
+                            ledger.generation += 1;
+                            ledger.next_sequence += 1;
+                        }
+                        if reply != Permit && !matches!(event, LoseReply | ReplayArmed) {
+                            assert_eq!(after, ledger, "{phase:?} + {event:?} changed history");
+                        }
+                        let observed = check_state(next, &token, original.as_ref(), &after);
+                        ledger = after;
+                        if !matches!(event, Interrupt | LoseReply | ReplayArmed) {
+                            let hit = &mut seen[phase as usize][event as usize];
+                            let step = NativeStep {
+                                reply: actual,
+                                after: observed,
+                                generation_delta,
+                                observations_added,
+                            };
+                            if let Some(previous) = hit.replace(step) {
+                                assert_eq!(previous, step, "{trace:?}: {phase:?} + {event:?}");
+                            } else {
+                                witnesses[actual as usize] += 1;
+                            }
+                        }
+                        phase = observed;
+                        steps += 1;
+                    }
+                });
+            }
+            assert_eq!((traces.len(), steps), (11, 102));
+            assert!(seen.iter().flatten().all(Option::is_some));
+            // Accepted / Refused / Permit / Found / Absent, unique pairs only.
+            assert_eq!(witnesses, [20, 30, 2, 3, 5]);
+            check_live_receipt_words(&seen);
+        }
+
+        #[test]
+        fn missing_ledger_is_not_a_missing_transition() {
+            for durable in [false, true] {
+                isolated_state(|_, session| {
+                    let token = create(
+                        &allow_verdict(),
+                        &Policy::default(),
+                        COMMAND,
+                        session,
+                        false,
+                    );
+                    arm_allow(&token);
+                    interrupt(&token, session, durable);
+                    let prior = test_receipt_ledger(session);
+                    let retry = fresh(session);
+                    let journal = fs::read(receipt_path(&token)).unwrap();
+                    let state = crate::session_warnings::session_state_path(session).unwrap();
+                    let path = strict_state_path(state.parent().unwrap(), session);
+                    let saved = path.with_extension("unavailable");
+                    fs::rename(&path, &saved).unwrap();
+                    assert!(reconcile_shell_execution_receipt(&token, CHANNEL, TIMEOUT).is_err());
+                    assert!(consume_shell_execution_receipt(
+                        &token, CHANNEL, COMMAND, retry, TIMEOUT
+                    )
+                    .is_err());
+                    assert!(!path.exists());
+                    assert_eq!(fs::read(receipt_path(&token)).unwrap(), journal);
+
+                    fs::rename(saved, path).unwrap();
+                    assert_eq!(
+                        reconcile_shell_execution_receipt(&token, CHANNEL, TIMEOUT).unwrap(),
+                        durable
+                    );
+                    assert_eq!(test_receipt_ledger(session), prior);
+                    acknowledge_shell_execution_receipt(&token, CHANNEL).unwrap();
+                    assert!(consume_shell_execution_receipt(
+                        &token,
+                        CHANNEL,
+                        COMMAND,
+                        fresh(session),
+                        TIMEOUT
+                    )
+                    .is_err());
+                    assert_eq!(strict_generation(session), if durable { 2 } else { 0 });
+                });
+            }
+        }
+
+        #[test]
+        fn consuming_recovery_rejects_a_different_durable_observation() {
+            isolated_state(|_, session| {
+                let token = create(
+                    &allow_verdict(),
+                    &Policy::default(),
+                    COMMAND,
+                    session,
+                    false,
+                );
+                arm_allow(&token);
+                let mut draft = fresh(session);
+                force_consuming(&token, &mut draft);
+                let gate =
+                    ExecutionGate::acquire(draft.into_authorizable_draft().unwrap(), TIMEOUT)
+                        .unwrap();
+                // A real publication for the very same draft is not sufficient
+                // when the observation differs from the authenticated journal.
+                gate.promote_shell_unresolved("unrelated-observation")
+                    .unwrap();
+                let ledger = test_receipt_ledger(session);
+                let journal = fs::read(receipt_path(&token)).unwrap();
+                let retry = fresh(session);
+                for error in [
+                    reconcile_shell_execution_receipt(&token, CHANNEL, TIMEOUT).unwrap_err(),
+                    consume_shell_execution_receipt(&token, CHANNEL, COMMAND, retry, TIMEOUT)
+                        .unwrap_err(),
+                ] {
+                    assert!(error.contains("different durable evidence"), "{error}");
+                }
+                assert!(acknowledge_shell_execution_receipt(&token, CHANNEL).is_err());
+                assert_eq!(fs::read(receipt_path(&token)).unwrap(), journal);
+                assert_eq!(test_receipt_ledger(session), ledger);
+            });
+        }
+
+        #[test]
+        fn policy_drift_and_expiry_refuse_consumption_but_allow_cleanup() {
+            isolated_state(|_, session| {
+                let policy = Policy::default();
+                let token = create(&allow_verdict(), &policy, COMMAND, session, false);
+                arm_allow(&token);
+                let mut changed = policy;
+                changed.blocklist.push("receipt.example.invalid".into());
+                let fresh_policy = prepare(&allow_verdict(), &changed, COMMAND, session);
+                assert!(consume_shell_execution_receipt(
+                    &token,
+                    CHANNEL,
+                    COMMAND,
+                    fresh_policy,
+                    TIMEOUT
+                )
+                .unwrap_err()
+                .contains("decision changed"));
+                let mut locked = lock_receipt(&token).unwrap();
+                assert!(matches!(locked.receipt.state, ReceiptState::Armed { .. }));
+                let expiry = unix_time_ms().unwrap();
+                locked.receipt.created_unix_ms = expiry - 60_000;
+                locked.receipt.expires_unix_ms = expiry;
+                locked.publish().unwrap();
+                for (now, eligible) in [(expiry - 1, false), (expiry, true), (expiry + 1, true)] {
+                    assert_eq!(
+                        receipt_is_cleanup_eligible(&locked.receipt, now, 0),
+                        eligible
+                    );
+                }
+                drop(locked);
+                assert!(consume_shell_execution_receipt(
+                    &token,
+                    CHANNEL,
+                    COMMAND,
+                    fresh(session),
+                    TIMEOUT
+                )
+                .unwrap_err()
+                .contains("expired"));
+                assert!(arm_shell_execution_receipt(&token, CHANNEL, None, false).is_err());
+                discard_shell_execution_receipt(&token, CHANNEL).unwrap();
+                acknowledge_shell_execution_receipt(&token, CHANNEL).unwrap();
+                assert!(!reconcile_shell_execution_receipt(&token, CHANNEL, TIMEOUT).unwrap());
+                assert_eq!(strict_generation(session), 0);
+            });
+        }
+
+        #[test]
+        fn two_consumers_and_cleanup_preserve_one_live_observation() {
+            isolated_state(|_, session| {
+                let make = || {
+                    create(
+                        &allow_verdict(),
+                        &Policy::default(),
+                        COMMAND,
+                        session,
+                        false,
+                    )
+                };
+                let old = make();
+                let live = make();
+                arm_allow(&live);
+                discard_shell_execution_receipt(&old, CHANNEL).unwrap();
+                acknowledge_shell_execution_receipt(&old, CHANNEL).unwrap();
+                let original = lock_receipt(&live).unwrap().receipt;
+                let start = std::sync::Barrier::new(3);
+                let sibling = fresh(session);
+                let (left, right, new) = std::thread::scope(|scope| {
+                    let consume = |prepared| {
+                        start.wait();
+                        consume_shell_execution_receipt(&live, CHANNEL, COMMAND, prepared, TIMEOUT)
+                    };
+                    let a = fresh(session);
+                    let b = fresh(session);
+                    let left = scope.spawn(move || consume(a));
+                    let right = scope.spawn(move || consume(b));
+                    start.wait();
+                    // Creation does the normal registry sweep under its real lock.
+                    let new = create_shell_execution_receipt(
+                        &sibling,
+                        CHANNEL,
+                        true,
+                        false,
+                        Duration::from_secs(60),
+                    )
+                    .unwrap();
+                    (left.join().unwrap(), right.join().unwrap(), new)
+                });
+                assert!(matches!(
+                    (left, right),
+                    (Ok(PromotionOutcome::Committed { generation: 1 }), Err(error))
+                        | (Err(error), Ok(PromotionOutcome::Committed { generation: 1 }))
+                        if error.contains("already consumed")
+                ));
+                assert!(!receipt_path(&old).exists());
+                assert_eq!(
+                    lock_receipt(&new).unwrap().receipt.state,
+                    ReceiptState::Prepared
+                );
+                check_state(
+                    Committed,
+                    &live,
+                    Some(&original),
+                    &test_receipt_ledger(session),
+                );
+                assert!(reconcile_shell_execution_receipt(&live, CHANNEL, TIMEOUT).unwrap());
+                commit_allow_receipt(&new, COMMAND, session);
+                let ledger = test_receipt_ledger(session);
+                assert_eq!(ledger.generation, 2);
+                assert!(ledger.confirmed.is_empty());
+                assert_eq!(ledger.unresolved.len(), 2);
+                assert_ne!(
+                    ledger.unresolved[0].evidence_id,
+                    ledger.unresolved[1].evidence_id
+                );
+                // Two independent grants need six events, outside the word
+                // bound. Neither receipt regains permission from the other.
+                for (index, token) in [&live, &new].into_iter().enumerate() {
+                    let receipt = lock_receipt(token).unwrap().receipt;
+                    let record = &ledger.unresolved[index];
+                    assert_eq!(record.generation, index as u64 + 1);
+                    assert!(record.execution_id == receipt.execution_id);
+                    assert!(record.evidence_id == evidence_id(&receipt));
+                    assert!(consume(token, session).is_err_and(|e| e.contains("already consumed")));
+                    assert!(test_receipt_ledger(session) == ledger);
+                }
+            });
+        }
+    }
+
     #[test]
     fn acknowledged_clean_record_keeps_observation_until_pressure_but_ends_retention() {
         isolated_state(|_, session| {
@@ -4822,14 +6326,18 @@ mod tests {
     #[test]
     fn acknowledged_retention_uses_real_clock_boundary_without_extending_or_fabricating_time() {
         assert_eq!(
-            acknowledged_clean_retention_end(200, 100, 120).unwrap(),
+            acknowledged_clean_retention_end(200, 100, 120, 120).unwrap(),
             120
         );
         assert_eq!(
-            acknowledged_clean_retention_end(120, 100, 150).unwrap(),
+            acknowledged_clean_retention_end(120, 100, 120, 150).unwrap(),
             120
         );
-        assert!(acknowledged_clean_retention_end(200, 100, 99).is_err());
+        assert_eq!(
+            acknowledged_clean_retention_end(120, 100, 120, 110).unwrap(),
+            120
+        );
+        assert!(acknowledged_clean_retention_end(200, 100, 120, 99).is_err());
         let mut times = [120, 121].into_iter();
         wait_for_acknowledged_retention_end(120, Instant::now() + Duration::from_secs(1), || {
             Ok(times.next().unwrap())
@@ -5291,7 +6799,7 @@ mod tests {
             );
             let path = receipt_lock_path(&token);
             let first = lock_receipt(&token).unwrap();
-            let retained = first._lock_file.try_clone().unwrap();
+            let retained = first.lock_file.try_clone().unwrap();
             assert!(open_receipt_lock(&path, Duration::ZERO, false).is_err());
             drop(first);
             let next = open_receipt_lock(&path, Duration::ZERO, false)
@@ -5694,18 +7202,24 @@ mod tests {
     const CAPABILITY_PROCESS_HELPER: &str =
         "execution_state::shell_receipt::tests::protocol_v3_capability_process_helper";
 
+    fn capability_process_command() -> std::process::Command {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"));
+        command.args([
+            "--ignored",
+            "--exact",
+            CAPABILITY_PROCESS_HELPER,
+            "--nocapture",
+        ]);
+        command
+    }
+
     fn run_capability_process_helper(
         mode: &str,
         temporary: &tempfile::TempDir,
         session_id: &str,
     ) -> std::process::Output {
-        std::process::Command::new(std::env::current_exe().expect("test executable path"))
-            .args([
-                "--ignored",
-                "--exact",
-                CAPABILITY_PROCESS_HELPER,
-                "--nocapture",
-            ])
+        capability_process_command()
             .env("TIRITH_CAPABILITY_PROCESS_HELPER", mode)
             .env("TIRITH_SESSION_ID", session_id)
             .env("XDG_STATE_HOME", temporary.path())
@@ -5735,13 +7249,157 @@ mod tests {
         fs::read_dir(directory)
             .expect("scan receipt artifacts")
             .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".json"))
-            })
+            .filter(|entry| entry.file_name().as_encoded_bytes().ends_with(b".json"))
             .count()
+    }
+
+    #[test]
+    fn receipt_preflight_requires_complete_locked_records_to_reclaim_expiry() {
+        isolated_state(|_, session| {
+            let prepared = prepare(
+                &allow_verdict(),
+                &Policy::default(),
+                "printf sweep",
+                session,
+            );
+            let issue = || {
+                create_shell_execution_receipt(
+                    &prepared,
+                    ShellReceiptChannel::Zsh,
+                    true,
+                    false,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+            };
+            let expired = issue();
+            arm_allow(&expired);
+            let unacknowledged = issue();
+            discard_shell_execution_receipt(&unacknowledged, ShellReceiptChannel::Zsh).unwrap();
+            let missing_lock = issue();
+            let malformed = issue();
+            let now = lock_receipt(&malformed).unwrap().receipt.expires_unix_ms;
+            fs::remove_file(receipt_lock_path(&missing_lock)).unwrap();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(receipt_path(&malformed)).unwrap()).unwrap();
+            value["unexpected"] = true.into();
+            let original = serde_json::to_vec(&value).unwrap();
+            replace_receipt_bytes(&malformed, &original);
+
+            test_io::scoped(&test_io::CLOCK, Ok(now), issue);
+            assert!(!receipt_path(&expired).exists());
+            assert!(!receipt_lock_path(&expired).exists());
+            assert!(receipt_path(&missing_lock).is_file());
+            assert!(!receipt_lock_path(&missing_lock).exists());
+            assert_eq!(fs::read(receipt_path(&malformed)).unwrap(), original);
+            assert!(receipt_lock_path(&malformed).is_file());
+            assert!(matches!(
+                lock_receipt(&unacknowledged).unwrap().receipt.state,
+                ReceiptState::Discarded { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn receipt_orphan_sweep_requires_absence_and_handles_lone_temps() {
+        isolated_state(|_, session| {
+            let issue = || {
+                create(
+                    &allow_verdict(),
+                    &Policy::default(),
+                    "printf orphan",
+                    session,
+                    false,
+                )
+            };
+            let orphan = issue();
+            let dangling = issue();
+            fs::remove_file(receipt_path(&orphan)).unwrap();
+            fs::remove_file(receipt_path(&dangling)).unwrap();
+            symlink("missing-receipt", receipt_path(&dangling)).unwrap();
+            let directory = receipt_directory().unwrap();
+            let _registry = open_receipt_registry_lock(&directory).unwrap();
+            let sweep = || {
+                let later = unix_time_ms().unwrap() + MAX_RECEIPT_TTL.as_millis() as u64;
+                test_io::scoped(&test_io::CLOCK, Ok(later), || {
+                    cleanup_receipts_locked(&directory, None)
+                })
+                .unwrap();
+            };
+            sweep();
+            assert!(!receipt_lock_path(&orphan).exists());
+            assert!(receipt_lock_path(&dangling).is_file());
+            let temp = directory.join(format!(".receipt-{}.tmp", uuid::Uuid::new_v4().simple()));
+            fs::write(&temp, b"interrupted").unwrap();
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+            sweep();
+            assert!(!temp.exists());
+            assert!(receipt_lock_path(&dangling).is_file());
+        });
+    }
+
+    #[test]
+    fn receipt_pressure_counts_unknown_names_and_reclaims_only_unlocked_slots() {
+        isolated_state(|_, session| {
+            let directory = receipt_directory().unwrap();
+            let prepared = prepare(
+                &allow_verdict(),
+                &Policy::default(),
+                "printf pressure",
+                session,
+            );
+            let issue = || {
+                create_shell_execution_receipt(
+                    &prepared,
+                    ShellReceiptChannel::Zsh,
+                    true,
+                    false,
+                    Duration::from_secs(60),
+                )
+            };
+            let token = issue().unwrap();
+            discard_shell_execution_receipt(&token, ShellReceiptChannel::Zsh).unwrap();
+            acknowledge_shell_execution_receipt(&token, ShellReceiptChannel::Zsh).unwrap();
+            let locked = lock_receipt(&token).unwrap();
+            let unknown = directory.join("unknown.json");
+            symlink("missing-receipt", &unknown).unwrap();
+            for index in 0..MAX_RECEIPTS - 2 {
+                fs::write(directory.join(format!("{index}.json")), b"{}").unwrap();
+            }
+            assert!(issue().unwrap_err().contains("capacity is exhausted"));
+            assert!(receipt_path(&token).is_file());
+            assert!(receipt_lock_path(&token).is_file());
+
+            let extra = directory.join("extra.json");
+            fs::write(&extra, b"{}").unwrap();
+            drop(locked);
+            assert!(issue().unwrap_err().contains("capacity is exhausted"));
+            assert!(!receipt_path(&token).exists());
+            assert!(!receipt_lock_path(&token).exists());
+            assert_eq!(receipt_artifact_count(&directory), MAX_RECEIPTS);
+
+            fs::remove_file(extra).unwrap();
+            let last = issue().unwrap();
+            assert_eq!(
+                lock_receipt(&last).unwrap().receipt.state,
+                ReceiptState::Prepared
+            );
+            assert_eq!(receipt_artifact_count(&directory), MAX_RECEIPTS);
+            assert!(unknown.is_symlink());
+        });
+    }
+
+    #[test]
+    fn receipt_capacity_counts_non_utf8_json_names() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        // Not every Unix filesystem accepts non-UTF-8 paths on disk.
+        let entries = (0..MAX_RECEIPTS - 1)
+            .map(|index| Ok(OsString::from(format!("{index}.json"))))
+            .chain([Ok(OsString::from_vec(b"\xff.json".to_vec()))]);
+        assert!(enforce_receipt_capacity(entries)
+            .unwrap_err()
+            .contains("capacity is exhausted"));
     }
 
     #[test]
@@ -5912,6 +7570,49 @@ mod tests {
     }
 
     #[test]
+    fn nested_process_cannot_inherit_receipt_authority_or_reconciliation() {
+        isolated_state_with_guard(|temporary, session, environment| {
+            let command = "printf nested-session";
+            let token = create(
+                &allow_verdict(),
+                &Policy::default(),
+                command,
+                session,
+                false,
+            );
+            environment.set_env("TIRITH_TEST_PARENT_RECEIPT", &token);
+            let foreign = crate::session::new_session_id();
+            assert_ne!(session, foreign);
+            arm_allow(&token);
+            for committed in [false, true] {
+                if committed {
+                    consume_shell_execution_receipt(
+                        &token,
+                        ShellReceiptChannel::Zsh,
+                        command,
+                        prepare(&allow_verdict(), &Policy::default(), command, session),
+                        Duration::from_secs(1),
+                    )
+                    .unwrap();
+                }
+                let bytes = fs::read(receipt_path(&token)).unwrap();
+                let ledger = test_receipt_ledger(session);
+                for child_session in [foreign.as_str(), session] {
+                    let output = run_capability_process_helper("inherit", temporary, child_session);
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    assert_eq!(fs::read(receipt_path(&token)).unwrap(), bytes);
+                    assert_eq!(test_receipt_ledger(session), ledger);
+                    assert_eq!(strict_generation(&foreign), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn dead_nested_process_capability_and_anchor_are_cleaned_as_a_pair() {
         isolated_state(|temporary, session_id| {
             let output = run_capability_process_helper("coordinate", temporary, session_id);
@@ -5936,6 +7637,44 @@ mod tests {
     fn protocol_v3_capability_process_helper() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         match std::env::var("TIRITH_CAPABILITY_PROCESS_HELPER").as_deref() {
+            Ok(
+                mode @ ("receipt-bind"
+                | "receipt-stop"
+                | "receipt-recover"
+                | "receipt-overlap"
+                | "receipt-issue"
+                | "receipt-owner-exit"
+                | "receipt-storage"
+                | "receipt-race-arm"
+                | "receipt-race-consume"),
+            ) => {
+                receipt_contracts::native_receipt_helper(mode);
+            }
+            Ok("inherit") => {
+                let token = std::env::var("TIRITH_TEST_PARENT_RECEIPT").unwrap();
+                let session = crate::session::resolve_session_id();
+                let parent = lock_receipt(&token).unwrap().receipt;
+                let expected = if parent.session_id == session {
+                    "direct child"
+                } else {
+                    "different shell session"
+                };
+                let command = "printf nested-session";
+                let channel = ShellReceiptChannel::Zsh;
+                let timeout = Duration::from_secs(1);
+                let draft = prepare(&allow_verdict(), &Policy::default(), command, &session);
+                for error in [
+                    shell_execution_receipt_context(&token, channel).unwrap_err(),
+                    arm_shell_execution_receipt(&token, channel, None, false).unwrap_err(),
+                    consume_shell_execution_receipt(&token, channel, command, draft, timeout)
+                        .unwrap_err(),
+                    discard_shell_execution_receipt(&token, channel).unwrap_err(),
+                    reconcile_shell_execution_receipt(&token, channel, timeout).unwrap_err(),
+                    acknowledge_shell_execution_receipt(&token, channel).unwrap_err(),
+                ] {
+                    assert!(error.contains(expected), "{error}");
+                }
+            }
             Ok("register") => {
                 let session_id = crate::session::resolve_session_id();
                 let shell_pid = unsafe { libc::getppid() } as u32;
@@ -6901,15 +8640,24 @@ mod tests {
             );
             assert!(shell_execution_receipt_context(&unknown, ShellReceiptChannel::Zsh).is_err());
 
-            let insecure_mode = create(&verdict, &policy, command, session_id, false);
-            fs::set_permissions(
-                receipt_path(&insecure_mode),
-                fs::Permissions::from_mode(0o644),
-            )
-            .expect("make receipt mode insecure");
-            assert!(
-                shell_execution_receipt_context(&insecure_mode, ShellReceiptChannel::Zsh).is_err()
+            let bounded = create(&verdict, &policy, command, session_id, false);
+            arm_allow(&bounded);
+            let channel = ShellReceiptChannel::Zsh;
+            assert_eq!(
+                shell_execution_receipt_context(&bounded, channel)
+                    .unwrap()
+                    .channel(),
+                channel
             );
+            let path = receipt_path(&bounded);
+            let mut bytes = fs::read(&path).unwrap();
+            let ledger = test_receipt_ledger(session_id);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                shell_execution_receipt_context(&bounded, channel).unwrap_err(),
+                "shell receipt is accessible by group/other"
+            );
+            assert_eq!(test_receipt_ledger(session_id), ledger);
 
             let linked = create(&verdict, &policy, command, session_id, false);
             let linked_path = receipt_path(&linked);
@@ -6921,9 +8669,43 @@ mod tests {
             symlink(&linked_target, &linked_path).expect("replace receipt with symlink");
             assert!(shell_execution_receipt_context(&linked, ShellReceiptChannel::Zsh).is_err());
 
-            let oversized = create(&verdict, &policy, command, session_id, false);
-            replace_receipt_bytes(&oversized, &vec![b'x'; RECEIPT_FILE_CAP as usize + 1]);
-            assert!(shell_execution_receipt_context(&oversized, ShellReceiptChannel::Zsh).is_err());
+            // Whitespace leaves the armed, sealed JSON otherwise identical.
+            bytes.resize(RECEIPT_FILE_CAP as usize + 1, b' ');
+            replace_receipt_bytes(&bounded, &bytes);
+            assert_eq!(
+                shell_execution_receipt_context(&bounded, channel).unwrap_err(),
+                "shell receipt is empty or oversized"
+            );
+            assert_eq!(test_receipt_ledger(session_id), ledger);
+            bytes.pop();
+            replace_receipt_bytes(&bounded, &bytes);
+            assert_eq!(
+                shell_execution_receipt_context(&bounded, channel)
+                    .unwrap()
+                    .channel(),
+                channel
+            );
+            let consume = || {
+                consume_shell_execution_receipt(
+                    &bounded,
+                    channel,
+                    command,
+                    prepare(&verdict, &policy, command, session_id),
+                    Duration::from_secs(1),
+                )
+            };
+            assert_eq!(
+                consume().unwrap(),
+                PromotionOutcome::Committed { generation: 1 }
+            );
+            acknowledge_shell_execution_receipt(&bounded, channel).unwrap();
+            let retired = test_receipt_ledger(session_id);
+            assert_eq!(retired.generation, 2);
+            assert_eq!(retired.unresolved.len(), 1);
+            assert!(retired.confirmed.is_empty());
+            acknowledge_shell_execution_receipt(&bounded, channel).unwrap();
+            assert!(consume().unwrap_err().contains("acknowledged"));
+            assert_eq!(test_receipt_ledger(session_id), retired);
         });
     }
 

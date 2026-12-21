@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use tirith_core::ecosystem_scan::DEFAULT_MAX_INSTALLED_ENTRIES;
 use tirith_core::ecosystem_scan::{
-    self, DependencyAssessment, EcosystemScanReport, OnlineMode, ScanMode, ScanRequest,
+    self, package_allowlisted, DependencyAssessment, EcosystemScanReport, OnlineMode, ScanMode,
+    ScanRequest,
 };
 use tirith_core::package_risk::ApiSignals;
 use tirith_core::policy::Policy;
@@ -88,30 +89,33 @@ pub fn scan(
     // a specific lockfile (shipping behavior).
     let mode = pick_mode(&scan_root, installed_effective);
 
-    // Threat DB — offline name/typosquat signals. `None` is not an error: the
-    // scan still runs (weaker) and a note records the missing DB.
-    let db = ThreatDb::cached();
-
     // PR #121 fix-list item 14 — discover policy from the SCAN TARGET, not cwd,
     // so `tirith ecosystem scan /repo` from elsewhere honors the repo's
     // `.tirith/policy.yaml` (matches the per-file analysis paths).
     let policy = Policy::discover(scan_root.to_str());
+    // Let the core produce the auditable refusal in the ordinary report shape.
+    // Don't estimate a tree or ask permission for lookups it cannot perform.
+    let policy_unavailable = policy.effective_unavailable();
+    let db = if policy_unavailable {
+        None
+    } else {
+        ThreatDb::cached()
+    };
 
-    // Allowlist predicate: exact match on the bare name or `ecosystem:name` (a
-    // substring match would let `react` silence `react-dom`). Honors both the
-    // global allowlist and the supply-chain rule-scoped `allowlist_rules`.
+    // Only global entries suppress a dependency. The core checks rule-scoped
+    // entries against individual findings and age coverage.
     let is_allowlisted = |eco: Ecosystem, name: &str| package_allowlisted(&policy, eco, name);
 
     // Registry-API resolver — only when `--online` and not forced offline.
     // Offline-safe (degrades any failure to `ApiSignals::Unavailable`) and
     // memoized inside `ecosystem_scan::scan`, so a package is fetched at most once.
-    let use_online = online && !offline && !super::offline_env_active();
+    let use_online = !policy_unavailable && online && !offline && !super::offline_env_active();
     tirith_core::audit_upload::set_offline(offline);
-    let http_client = HttpRegistryClient::new();
+    let http_client = std::cell::LazyCell::new(HttpRegistryClient::new);
     // Fold `gather_api_signals`'s existence result into provenance (as `tirith
     // install` does) so the `PackageNotFoundInRegistry` gate can read it.
     let resolver = |eco: Ecosystem, name: &str| -> ApiSignals {
-        let (mut signals, existence) = registry_api::gather_api_signals(&http_client, eco, name);
+        let (mut signals, existence) = registry_api::gather_api_signals(&*http_client, eco, name);
         use tirith_core::package_risk::{ApiProvenance, PackageExistence};
         match &mut signals {
             ApiSignals::Available { provenance } => {
@@ -214,7 +218,7 @@ pub fn scan(
             return if code == 0 { 1 } else { code };
         }
     } else {
-        print_human(&report);
+        print_human(&report, policy_unavailable);
     }
 
     exit_code(report.action())
@@ -227,23 +231,6 @@ fn exit_code(action: Action) -> i32 {
         Action::Warn | Action::WarnAck => 2,
         Action::Allow => 0,
     }
-}
-
-/// repo-0380: an exact, case-insensitive match (bare `react` or qualified
-/// `npm:react`) against the GLOBAL allowlist only. Rule-scoped entries are
-/// applied per-finding by the scan engine — folding them into this Boolean
-/// suppressed every finding (including malicious-package intelligence) for the
-/// dependency.
-fn package_allowlisted(policy: &Policy, eco: Ecosystem, name: &str) -> bool {
-    let bare = name.to_lowercase();
-    let qualified = format!("{}:{}", eco, bare);
-
-    let matches_entry = |entry: &str| {
-        let e = entry.trim().to_lowercase();
-        e == bare || e == qualified
-    };
-
-    policy.allowlist.iter().any(|e| matches_entry(e))
 }
 
 /// Emit the full report (a `schema_version`-tagged wrapper over
@@ -265,13 +252,15 @@ fn print_json(report: &EcosystemScanReport) -> bool {
 
 /// Render the report: summary to stderr, findings to stdout (the `tirith scan`
 /// convention).
-fn print_human(report: &EcosystemScanReport) {
+fn print_human(report: &EcosystemScanReport, policy_unavailable: bool) {
     let finding_count = report.verdict.findings.len();
 
     // scan_root and the discovered manifest paths/names are untrusted (the scanned
     // tree can hold attacker-named files); sanitize each before display.
     let scan_root = super::sanitize_for_human_output(&report.scan_root, false);
-    if report.manifests.is_empty() {
+    if policy_unavailable {
+        eprintln!("tirith ecosystem scan: refused because the effective policy is unavailable");
+    } else if report.manifests.is_empty() {
         eprintln!("tirith ecosystem scan: {scan_root} — no dependency manifests found");
     } else {
         eprintln!(
@@ -591,6 +580,26 @@ mod tests {
             Ecosystem::PyPI,
             "scoped-thing"
         ));
+    }
+
+    #[test]
+    fn package_allowlisted_preserves_go_module_case() {
+        for entry in ["example.test/M", " GO:example.test/M "] {
+            let policy = Policy {
+                allowlist: vec![entry.into()],
+                ..Default::default()
+            };
+            assert!(package_allowlisted(
+                &policy,
+                Ecosystem::Go,
+                "example.test/M"
+            ));
+            assert!(!package_allowlisted(
+                &policy,
+                Ecosystem::Go,
+                "example.test/m"
+            ));
+        }
     }
 
     #[test]

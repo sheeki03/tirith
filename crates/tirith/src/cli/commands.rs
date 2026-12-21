@@ -1017,14 +1017,7 @@ pub fn check(command_parts: &[String], shell: &str, json: bool) -> i32 {
         }
     };
     // Reuse the exact `tirith check` path — no divergent second code path.
-    super::check::run(
-        &cmd, shell_type, json, /* legacy JSON schema */ 3, /* non_interactive */ false,
-        /* interactive_flag */ false, /* interactive_comments */ true,
-        /* approval_check */ false, /* execution_receipt */ None,
-        /* strict_warn */ false, /* no_daemon */ true, /* warn_only */ false,
-        /* defer */ false, /* offline */ false, /* suggest_safe_command */ false,
-        /* card */ None,
-    )
+    super::check::Request::local(cmd, shell_type, json.then_some(3)).run()
 }
 
 /// The [`ShellType`](tirith_core::tokenize::ShellType) the safety re-check

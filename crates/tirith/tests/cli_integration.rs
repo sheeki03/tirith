@@ -4190,11 +4190,10 @@ PATH='{}'
 export PATH
 capture="$(_tirith_v3_new_capture_file)" || exit 61
 command "$_TIRITH_WC_BIN" -c <"$capture" >/dev/null || exit 62
-command "$_TIRITH_ENV_BIN" "$_TIRITH_BIN" __execution-receipt capability >/dev/null || exit 63
 _tirith_v3_cleanup_registration_files "" "$capture" || exit 64
 [[ ! -e "$capture" ]] || exit 66
 command "$_TIRITH_BIN" __execution-receipt capability >/dev/null || exit 65
-print -r -- "$_TIRITH_MKTEMP_BIN|$_TIRITH_RM_BIN|$_TIRITH_WC_BIN|$_TIRITH_ENV_BIN"
+print -r -- "$_TIRITH_MKTEMP_BIN|$_TIRITH_RM_BIN|$_TIRITH_WC_BIN"
 "#,
         zsh_hook.display(),
         fake_bin.display(),
@@ -4227,12 +4226,12 @@ print -r -- "$_TIRITH_MKTEMP_BIN|$_TIRITH_RM_BIN|$_TIRITH_WC_BIN|$_TIRITH_ENV_BI
 set -gx PATH '{}'
 set capture (_tirith_v3_new_capture_file); or exit 71
 command "$_TIRITH_WC_BIN" -c <"$capture" >/dev/null; or exit 72
-command "$_TIRITH_ENV_BIN" "$_TIRITH_SH_BIN" -c ':'; or exit 73
+command "$_TIRITH_SH_BIN" -c ':'; or exit 73
 _tirith_v3_cleanup_registration_files "" "$capture"; or exit 74
 not test -e "$capture"; or exit 77
 command "$_TIRITH_BIN" __execution-receipt capability >/dev/null; or exit 75
 command "$_TIRITH_BASH_TIMEOUT_BIN" -c ':'; or exit 76
-builtin printf '%s|%s|%s|%s|%s|%s\n' "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN" "$_TIRITH_ENV_BIN" "$_TIRITH_SH_BIN" "$_TIRITH_BASH_TIMEOUT_BIN"
+builtin printf '%s|%s|%s|%s|%s\n' "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN" "$_TIRITH_SH_BIN" "$_TIRITH_BASH_TIMEOUT_BIN"
 "#,
         fish_hook.display(),
         fake_bin.display(),
@@ -4294,14 +4293,6 @@ builtin printf '%s|%s|%s|%s|%s|%s\n' "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_
                 hook.display()
             );
         }
-        assert!(
-            source.contains("command \"$_TIRITH_ENV_BIN\"")
-                && source.contains("_tirith_v3_new_capture_file")
-                && source.contains("_tirith_v3_remove_capture_files")
-                && source.contains("_tirith_v3_cleanup_registration_files"),
-            "v3 transport must route through pinned helpers: {}",
-            hook.display()
-        );
         // Receipt operations pass the bound directory to Tirith itself: no
         // `sh -c cd` hop between the shell and Tirith, and no separate
         // acknowledgement process after a successful operation.
@@ -4327,7 +4318,7 @@ builtin printf '%s|%s|%s|%s|%s|%s\n' "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_
                 .expect("zsh v3 transport start")
         } else {
             source
-                .find("    set -l outfile \"\"")
+                .find("function _tirith_check_command")
                 .expect("fish v3 transport start")
         };
         let v3_end = source[v3_start..]
@@ -4369,6 +4360,86 @@ fn init_unsupported_shell() {
         .output()
         .expect("failed to run tirith");
     assert_eq!(out.status.code(), Some(1));
+}
+
+// Only Unix redirects the console profile via XDG_CONFIG_HOME. Windows
+// resolves the real Known Folder even when HOME is isolated.
+#[cfg(unix)]
+#[test]
+fn pwsh_setup_preserves_unrelated_tool_init_and_only_removes_enrolled_repo_bytes() {
+    let home = fresh_command_environment();
+    let config = home.join("config");
+    let profile = config.join("powershell/Microsoft.PowerShell_profile.ps1");
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        tirith()
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("TIRITH_OFFLINE", "1")
+            .env_remove("SUDO_UID")
+            .env_remove("ZDOTDIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let setup = |args: &[&str]| {
+        let mut command = vec!["setup", "shell", "--shell", "pwsh"];
+        command.extend_from_slice(args);
+        run(&command)
+    };
+    let personal = "\u{feff}& \"$env:LOCALAPPDATA\\Programs\\theme\\theme.exe\" init pwsh | Invoke-Expression\r\n# no final newline";
+    fs::write(&profile, personal).unwrap();
+    let git = config.join(".git");
+    fs::create_dir(&git).unwrap();
+    let refused = setup(&["--force"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("repository"));
+    assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+    let unowned = "# BEGIN tirith-hook v1\n# personal example\n# END tirith-hook\n";
+    fs::write(&profile, unowned).unwrap();
+    assert_eq!(setup(&["--remove"]).status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&profile).unwrap(), unowned);
+    fs::write(&profile, personal).unwrap();
+    fs::remove_dir(&git).unwrap();
+
+    let installed = setup(&[]);
+    assert!(installed.status.success(), "{installed:?}");
+    let managed = fs::read_to_string(&profile).unwrap();
+    assert!(managed.starts_with(personal));
+    assert_eq!(managed.matches("# BEGIN tirith-hook v1").count(), 1);
+    let mixed = format!("{managed}& \"$env:TOOLS\\tirith.exe\" init --shell pwsh | iex\r\n");
+    fs::write(&profile, &mixed).unwrap();
+    let conflict = setup(&["--force"]);
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("manual"));
+    assert_eq!(fs::read_to_string(&profile).unwrap(), mixed);
+
+    fs::create_dir(&git).unwrap();
+    assert_eq!(setup(&["--remove"]).status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&profile).unwrap(), mixed);
+    fs::write(&profile, &managed).unwrap();
+    let preview = setup(&["--remove", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(fs::read_to_string(&profile).unwrap(), managed);
+    let removed = setup(&["--remove"]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+    let message = String::from_utf8(removed.stderr).unwrap();
+    let id = message
+        .split_once("undo with tirith policy operation ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let reactivate = run(&["policy", "operation", id, "--action", "undo", "--json"]);
+    assert!(!reactivate.status.success());
+    assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+    assert!(setup(&["--remove"]).status.success());
+    assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
 }
 
 #[cfg(unix)]
@@ -6780,11 +6851,11 @@ probe unsupported_rc '{}' 3
              block=1:\n\
              block_with_token=2:{token}\n\
              empty_allow=2:\n\
-             extra=2:\n\
+             extra=2:{token}\n\
              untagged=2:\n\
-             unterminated=2:\n\
-             trailing_unterminated=2:\n\
-             trailing_nul=2:\n\
+             unterminated=2:{token}\n\
+             trailing_unterminated=2:{token}\n\
+             trailing_nul=2:{token}\n\
              unsupported_rc=2:{token}\n"
         )
     );
@@ -7880,6 +7951,54 @@ fn mcp_server_starts_the_team_policy_background_refresh() {
         !team_refresh_claimed(offline.path()),
         "TIRITH_OFFLINE=1 must keep the MCP server from starting a refresh"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn gateway_invalid_legacy_container_refuses_before_spawn() {
+    let project = tempfile::tempdir().unwrap();
+    let org = tempfile::tempdir().unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(project.path().join("gateway.yaml"), "guarded_tools: []\n").unwrap();
+    let policy_dir = org.path().join(".tirith");
+    fs::create_dir(&policy_dir).unwrap();
+    let marker = project.path().join("started");
+    let run = |yaml: &str| {
+        fs::write(policy_dir.join("policy.yaml"), yaml).unwrap();
+        tirith_in_proj(project.path())
+            .env("TIRITH_POLICY_ROOT", org.path())
+            .env("TIRITH_OFFLINE", "1")
+            .env_remove("TIRITH_GATEWAY_DEPTH")
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .args([
+                "gateway",
+                "run",
+                "--config",
+                "gateway.yaml",
+                "--upstream-bin",
+                "/bin/sh",
+                "--upstream-arg=-c",
+                "--upstream-arg",
+                "printf 'started\\n' >> started; while IFS= read -r line; do :; done",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let refused = run("schema_version: 1\ngateway_profile: secure\ninternal_package_names: null\n");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("effective policy is unavailable"));
+    assert!(refused.stdout.is_empty());
+    assert!(!marker.exists());
+
+    // Neither a closed posture nor a colliding rule ID is a discovery failure.
+    let allowed = run(
+        "fail_mode: closed\ninternal_package_names: [legacy-tool]\n\
+         custom_rules: [{id: tirith-effective-policy-unavailable, pattern: never, title: local}]\n",
+    );
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_eq!(fs::read_to_string(marker).unwrap(), "started\n");
 }
 
 #[cfg(unix)]
@@ -10129,6 +10248,62 @@ fn tirith_ecosystem(tmp: &std::path::Path) -> Command {
         .env("APPDATA", tmp.join("data"))
         .env_remove("TIRITH_POLICY_ROOT");
     cmd
+}
+
+#[test]
+fn ecosystem_mixed_legacy_list_blocks_instead_of_scoring_with_defaults() {
+    let project = tempfile::tempdir().unwrap();
+    let org = tempfile::tempdir().unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(
+        project.path().join("package.json"),
+        r#"{"dependencies":{"legacy-tool":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let policy_dir = org.path().join(".tirith");
+    fs::create_dir(&policy_dir).unwrap();
+    fs::write(
+        policy_dir.join("policy.yaml"),
+        "internal_package_names: [legacy-tool, false]\n\
+         package_policy: {warn_aggregate_score: 10, block_aggregate_score: 10}\n",
+    )
+    .unwrap();
+    let run = |format: &str| {
+        tirith_in_proj(project.path())
+            .env("TIRITH_POLICY_ROOT", org.path())
+            .env("TIRITH_OFFLINE", "1")
+            .env_remove("TIRITH_FORCE_INSTALLED")
+            .args(["ecosystem", "scan", "--format", format, "."])
+            .output()
+            .unwrap()
+    };
+    let refused = run("json");
+    assert_eq!(refused.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["verdict"]["action"], "block");
+    assert_eq!(report["assessments"], serde_json::json!([]));
+    let finding = &report["verdict"]["findings"][0];
+    assert_eq!(finding["rule_id"], "analysis_incomplete");
+    assert!(finding["title"].as_str().unwrap().contains("policy"));
+    let human = run("human");
+    assert_eq!(human.status.code(), Some(1));
+    let summary = String::from_utf8_lossy(&human.stderr);
+    assert!(summary.contains("effective policy is unavailable"));
+    assert!(!summary.contains("no dependency manifests"));
+
+    fs::write(
+        policy_dir.join("policy.yaml"),
+        "fail_mode: closed\ninternal_package_names: [legacy-tool]\n",
+    )
+    .unwrap();
+    let valid = run("json");
+    assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+    let report: serde_json::Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(report["verdict"]["action"], "allow");
+    assert_eq!(
+        report["assessments"][0]["dependency"]["name"],
+        "legacy-tool"
+    );
 }
 
 #[test]
@@ -23271,6 +23446,295 @@ fn scan_ci_fails_on_unreadable_ordinary_subtree_but_scans_readable_sibling() {
         json["scanned_count"], 1,
         "the readable sibling must still be scanned: {json}"
     );
+}
+
+#[test]
+fn scan_invalid_nested_name_fails_ci_without_analyzed_files() {
+    let repo = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    fs::create_dir(caller.path().join(".git")).unwrap();
+    fs::create_dir(repo.path().join(".git")).unwrap();
+    let target = repo.path().join("review-marker");
+    fs::create_dir(&target).unwrap();
+    let org = tempfile::tempdir().unwrap();
+    fs::create_dir(org.path().join(".tirith")).unwrap();
+    fs::write(
+        org.path().join(".tirith/policy.yaml"),
+        "dlp_custom_patterns: ['review-marker']\n",
+    )
+    .unwrap();
+    let policy_dir = repo.path().join(".tirith");
+    fs::create_dir(&policy_dir).unwrap();
+    fs::write(
+        policy_dir.join("policy.yaml"),
+        "scan: {require_complete: true}\n\
+         package_policy: {internal_package_names: [{ecosystem: npm}]}\n",
+    )
+    .unwrap();
+    let run = |format: &str, code| {
+        let mut cmd = tirith_in_proj(caller.path());
+        cmd.env("TIRITH_OFFLINE", "1")
+            .env("TIRITH_POLICY_ROOT", org.path())
+            .args(["scan", "--format", format]);
+        if format == "human" {
+            cmd.args(["--fail-on", "high"]);
+        } else {
+            cmd.args(["--ci", "--fail-on", "critical"]);
+        }
+        let out = cmd.arg(&target).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("review-marker"));
+        }
+        if format == "human" {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Effective policy is unavailable")
+            );
+            assert!(out.stdout.is_empty());
+            return serde_json::Value::Null;
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    for populated in [false, true] {
+        if populated {
+            fs::File::create(target.join("CLAUDE.md"))
+                .unwrap()
+                .set_len(10 * 1024 * 1024 + 1)
+                .unwrap();
+        }
+        run("human", 1);
+        let json = run("json", 1);
+        assert_eq!(json["scanned_count"], 0);
+        assert_eq!(json["skipped_count"], 0, "no collection on refusal");
+        assert_eq!(json["analysis_incomplete"], true);
+        assert_eq!(json["scan_analysis_incomplete"], true);
+        assert!(json["policy_diagnostics_count"].as_u64().unwrap() > 0);
+        let finding = &json["files"][0]["findings"][0];
+        assert_eq!(finding["rule_id"], "analysis_incomplete");
+        assert!(finding["description"].as_str().unwrap().contains("policy"));
+
+        let report = run("sarif", 1);
+        let sarif = &report["runs"][0];
+        assert_eq!(sarif["properties"]["scan_analysis_incomplete"], true);
+        assert!(
+            sarif["properties"]["policy_diagnostics_count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(sarif["results"].as_array().unwrap().iter().any(|result| {
+            result["level"] == "error"
+                && result.get("locations").is_none()
+                && result["message"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("policy")
+        }));
+    }
+
+    fs::write(
+        policy_dir.join("policy.yaml"),
+        "fail_mode: closed\npackage_policy: {internal_package_names: [{name: legacy-tool}]}\n",
+    )
+    .unwrap();
+    let valid = run("json", 0);
+    assert_eq!(valid["scanned_count"], 0);
+    assert_eq!(valid["coverage_gaps"][0]["kind"], "oversized");
+}
+
+#[test]
+fn scan_nested_policy_refusal_is_not_a_thresholded_custom_rule() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let child = root.join("sub");
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(root.join(".tirith")).unwrap();
+    fs::write(root.join(".tirith/policy.yaml"), "fail_mode: closed\n").unwrap();
+    fs::write(root.join("keep.txt"), "ordinary sibling").unwrap();
+    fs::create_dir_all(child.join(".tirith")).unwrap();
+    fs::write(child.join("note.txt"), "nested-review-control").unwrap();
+    let write_policy = |names: &str, severity: &str| {
+        fs::write(
+            child.join(".tirith/policy.yaml"),
+            format!(
+                "schema_version: 1\ninternal_package_names: {names}\n\
+                 custom_rules:\n  - id: tirith-effective-policy-unavailable\n    \
+                 context: [file]\n    pattern: nested-review-control\n    \
+                 title: Local control\n    severity: {severity}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let run = |format: &str, code| {
+        let out = tirith_in_proj(root)
+            .env("TIRITH_OFFLINE", "1")
+            .args([
+                "scan",
+                "--ci",
+                "--fail-on",
+                "critical",
+                "--include",
+                "*.txt",
+                "--format",
+                format,
+            ])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    write_policy("broken", "critical");
+    let json = run("json", 1);
+    assert_eq!(json["scanned_count"], 1, "valid sibling still analyzed");
+    assert_eq!(json["skipped_count"], 1);
+    assert_eq!(json["analysis_incomplete"], true);
+    assert_eq!(json["scan_analysis_incomplete"], true);
+    let refusal = &json["files"][0];
+    assert_eq!(refusal["path"], "");
+    assert_eq!(refusal["findings"][0]["rule_id"], "analysis_incomplete");
+    assert!(!json.to_string().contains("nested-review-control"));
+
+    let sarif = run("sarif", 1);
+    let run_report = &sarif["runs"][0];
+    assert_eq!(run_report["properties"]["scan_analysis_incomplete"], true);
+    assert_eq!(run_report["results"][0]["ruleId"], "analysis_incomplete");
+    assert_eq!(run_report["results"][0]["level"], "error");
+    assert!(run_report["results"][0].get("locations").is_none());
+
+    // The very same ID is a normal user rule when discovery succeeded.
+    write_policy("[legacy-tool]", "high");
+    let valid = run("json", 0);
+    assert_eq!(valid["analysis_incomplete"], false);
+    assert_eq!(
+        valid["files"][0]["findings"][0]["custom_rule_id"],
+        "tirith-effective-policy-unavailable"
+    );
+    write_policy("[legacy-tool]", "critical");
+    assert_eq!(run("json", 1)["scan_analysis_incomplete"], false);
+}
+
+#[test]
+fn scan_nested_policy_governs_oversized_and_uninspectable_candidates() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(root.join(".tirith")).unwrap();
+    fs::write(root.join(".tirith/policy.yaml"), "fail_mode: closed\n").unwrap();
+    fs::write(root.join("keep.sh"), "ordinary sibling").unwrap();
+    let child = root.join("nested-private");
+    fs::create_dir_all(child.join(".tirith")).unwrap();
+    let source = child.join(".tirith/policy.yaml");
+    fs::File::create(child.join("large.sh"))
+        .unwrap()
+        .set_len(10 * 1024 * 1024 + 1)
+        .unwrap();
+    fs::write(child.join("unknown.so"), b"\x7fELF unsupported").unwrap();
+
+    let run = |include: &str, code, refused| {
+        let out = tirith_in_proj(root)
+            .env("TIRITH_OFFLINE", "1")
+            .args([
+                "scan",
+                "--ci",
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+                "--include",
+                include,
+                ".",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if refused {
+            for stream in [&out.stdout, &out.stderr] {
+                assert!(!String::from_utf8_lossy(stream).contains("nested-private"));
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    fs::write(&source, "[").unwrap();
+    for include in ["*.sh", "*.so"] {
+        let report = run(include, 1, true);
+        assert_eq!(report["skipped_count"], 1);
+        assert_eq!(report["analysis_incomplete"], true);
+        assert_eq!(report["coverage_gaps"], serde_json::json!([]));
+        assert_eq!(report["files"][0]["path"], "");
+        assert_eq!(
+            report["files"][0]["findings"][0]["rule_id"],
+            "analysis_incomplete"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("absent", child.join("CLAUDE.md")).unwrap();
+        let report = run("CLAUDE.md", 1, true);
+        assert_eq!(report["skipped_count"], 1);
+        assert_eq!(report["coverage_gaps"], serde_json::json!([]));
+    }
+    let excluded = run("keep.sh", 0, false);
+    assert_eq!(excluded["scanned_count"], 1);
+    assert_eq!(excluded["analysis_incomplete"], false);
+
+    fs::write(
+        &source,
+        "scan: {oversized_file_action: fail, unsupported_artifact_action: fail}\n",
+    )
+    .unwrap();
+    for (include, kind) in [("*.sh", "oversized"), ("*.so", "unsupported")] {
+        let report = run(include, 1, false);
+        assert_eq!(report["coverage_gaps"][0]["kind"], kind);
+        assert_eq!(report["files"][0]["findings"][0]["severity"], "HIGH");
+    }
+    fs::write(&source, "fail_mode: closed\n").unwrap();
+    let ordinary = run("*.so", 0, false);
+    assert_eq!(ordinary["coverage_gaps"][0]["kind"], "unsupported");
+    assert_eq!(ordinary["files"][0]["findings"][0]["severity"], "MEDIUM");
+
+    fs::write(
+        root.join(".tirith/policy.yaml"),
+        "scan: {unsupported_artifact_action: fail}\n",
+    )
+    .unwrap();
+    let stricter_root = run("*.so", 1, false);
+    assert_eq!(stricter_root["files"][0]["findings"][0]["severity"], "HIGH");
+}
+
+#[test]
+fn scan_refuses_unavailable_policy_before_file_exclusion_or_empty_stdin() {
+    let repo = tempfile::tempdir().unwrap();
+    fs::create_dir(repo.path().join(".git")).unwrap();
+    fs::create_dir(repo.path().join(".tirith")).unwrap();
+    fs::write(
+        repo.path().join(".tirith/policy.yaml"),
+        "internal_package_names: [legacy-tool, false]\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("private-note.txt"), "private-content").unwrap();
+    for input in [
+        &["--file", "private-note.txt", "--exclude", "*"][..],
+        &["private-note.txt"][..],
+        &["--stdin"][..],
+    ] {
+        let out = tirith_in_proj(repo.path())
+            .env("TIRITH_OFFLINE", "1")
+            .args(["scan", "--format", "json", "--ci", "--fail-on", "critical"])
+            .args(input)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["analysis_incomplete"], true);
+        assert_eq!(json["findings"][0]["rule_id"], "analysis_incomplete");
+        assert_eq!(json["path"], "");
+        assert!(!json.to_string().contains("private-content"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-note.txt"));
+    }
 }
 
 /// A2 — `tirith scan --ci` with a repo-scoped `require_complete: true` over a
