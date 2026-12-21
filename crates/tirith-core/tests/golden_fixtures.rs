@@ -11,17 +11,13 @@ use tirith_core::verdict::Action;
 fn isolate_fixture_state() -> tirith_test_support::GlobalStateGuard {
     let mut global =
         tirith_test_support::GlobalStateGuard::new().expect("isolate golden-fixture process state");
-    // Non-threat fixtures must not inherit an operator database override. With
-    // these absent, lookup falls back inside the guard's intentionally empty,
-    // isolated XDG data root.
-    global.remove_env("TIRITH_THREATDB_PATH");
-    global.remove_env("TIRITH_THREATDB_SUPPLEMENTAL_PATH");
+    // Every test in this binary enters here with both DB paths redirected to
+    // fresh, empty locations. Refresh only here, never after restoring the
+    // operator's paths: a newer signed DB would raise the process-wide
+    // generation floor even after the next guard hides its files.
     tirith_core::threatdb::ThreatDb::refresh_cache();
     tirith_core::context_detect::invalidate_cache();
-    global.after_restore(|| {
-        tirith_core::threatdb::ThreatDb::refresh_cache();
-        tirith_core::context_detect::invalidate_cache();
-    });
+    global.after_restore(tirith_core::context_detect::invalidate_cache);
     global
 }
 
@@ -654,24 +650,24 @@ fn test_aifile_fixtures() {
 
 #[test]
 fn test_threatintel_fixtures() {
-    let mut global = isolate_fixture_state();
+    let global = isolate_fixture_state();
     use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
     use tirith_core::threatdb::{Confidence, Ecosystem, ThreatDbWriter, ThreatSource};
 
-    // Point the threat DB cache at the test fixture DB so DB-dependent rules can fire.
+    // Install only the committed primary so a preferred v2 sibling in the
+    // checkout cannot shadow it during path resolution.
     let test_db_path = fixtures_dir().join("test-threatdb.dat");
-    assert!(
-        test_db_path.exists(),
-        "Test threat DB not found at {}. Run: cargo test -p tirith-core --test generate_test_fixtures -- --ignored",
-        test_db_path.display()
-    );
+    fs::copy(&test_db_path, &global.roots().threatdb).unwrap_or_else(|error| {
+        panic!(
+            "Failed to install test threat DB from {}: {error}. Run: cargo test -p tirith-core --test generate_test_fixtures -- --ignored",
+            test_db_path.display()
+        )
+    });
 
     // The committed primary fixture's signing key is intentionally unavailable.
     // Add the Maven regression record through the supported unsigned local
     // supplemental layer instead of rotating the embedded production trust key.
-    let supplemental_dir = tempfile::tempdir().expect("create supplemental fixture dir");
-    let supplemental_path = supplemental_dir.path().join("maven-supplemental.dat");
     let signing_key = SigningKey::generate(&mut OsRng);
     let mut supplemental = ThreatDbWriter::new(1_700_000_001, 1);
     supplemental.add_package(
@@ -684,11 +680,9 @@ fn test_threatintel_fixtures() {
         Some("https://example.com/advisory/malicious-maven-plugin"),
     );
     supplemental
-        .write_to(&supplemental_path, &signing_key)
+        .write_to(&global.roots().threatdb_supplemental, &signing_key)
         .expect("write Maven supplemental fixture");
 
-    global.set_env("TIRITH_THREATDB_PATH", &test_db_path);
-    global.set_env("TIRITH_THREATDB_SUPPLEMENTAL_PATH", &supplemental_path);
     tirith_core::threatdb::ThreatDb::refresh_cache();
 
     let fixtures = load_fixtures("threatintel.toml");

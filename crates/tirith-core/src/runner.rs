@@ -1181,7 +1181,32 @@ struct ScriptReview {
     incomplete_reason: Option<&'static str>,
     raw_verdict: Option<Verdict>,
     effective_verdict: Option<Verdict>,
+    runner_approval_required: bool,
     policy: Option<crate::policy::Policy>,
+}
+
+impl ScriptReview {
+    fn bypass_available(&self, interactive: bool, surface_allows_bypass: bool) -> bool {
+        surface_allows_bypass
+            && self.policy.as_ref().is_some_and(|policy| {
+                if interactive {
+                    policy.allow_bypass_env
+                } else {
+                    policy.allow_bypass_env_noninteractive
+                }
+            })
+    }
+
+    fn set_bypass(&mut self, requested: bool, available: bool, honored: bool) {
+        for verdict in [self.raw_verdict.as_mut(), self.effective_verdict.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            verdict.bypass_requested = requested;
+            verdict.bypass_available = available;
+            verdict.bypass_honored = honored;
+        }
+    }
 }
 
 struct ConfirmedScriptReview {
@@ -1526,6 +1551,7 @@ fn review_script_bytes_for_session(
                 incomplete_reason: Some("invalid-utf8"),
                 raw_verdict: None,
                 effective_verdict: None,
+                runner_approval_required: false,
                 policy: None,
             });
         }
@@ -1550,6 +1576,7 @@ fn review_script_bytes_for_session(
             incomplete_reason: Some("unsupported-interpreter"),
             raw_verdict: None,
             effective_verdict: None,
+            runner_approval_required: false,
             policy: None,
         });
     };
@@ -1602,24 +1629,14 @@ fn review_script_bytes_for_session(
         );
     }
     raw_verdict.agent_origin = Some(crate::agent_origin::resolve_cli_origin(interactive));
-    let effective_verdict = if command_semantics {
-        crate::escalation::post_process_verdict_for_verification_for_shell(
-            &raw_verdict,
-            &policy,
-            &content_str,
-            session_id,
-            crate::escalation::CallerContext::Cli,
-            shell,
-        )
-    } else {
-        crate::escalation::post_process_verdict_for_verification(
-            &raw_verdict,
-            &policy,
-            &content_str,
-            session_id,
-            crate::escalation::CallerContext::Cli,
-        )
-    };
+    let decision = crate::escalation::verification_decision(
+        &raw_verdict,
+        &policy,
+        &content_str,
+        session_id,
+        crate::escalation::CallerContext::Cli,
+        command_semantics.then_some(shell),
+    );
     Ok(ScriptReview {
         legacy: script_analysis::analyze(&content_str, &interpreter),
         interpreter,
@@ -1627,7 +1644,8 @@ fn review_script_bytes_for_session(
         analysis_complete: true,
         incomplete_reason: None,
         raw_verdict: Some(raw_verdict),
-        effective_verdict: Some(effective_verdict),
+        effective_verdict: Some(decision.effective),
+        runner_approval_required: decision.runner_approval_required,
         policy: Some(policy),
     })
 }
@@ -1657,50 +1675,21 @@ fn append_policy_aware_codefile_findings(
 
 fn apply_explicit_bypass(
     review: &mut ScriptReview,
-    policy: &crate::policy::Policy,
     requested: bool,
     interactive: bool,
     surface_allows_bypass: bool,
     execution_enabled: bool,
 ) -> bool {
-    let policy_allows = if interactive {
-        policy.allow_bypass_env
-    } else {
-        policy.allow_bypass_env_noninteractive
-    };
-    let available = surface_allows_bypass && policy_allows;
-    // A pending policy approval is a stronger contract than a plain block:
-    // TIRITH=0 may bypass a bypassable block, but never an ungranted approval.
-    // Consult the RAW findings directly so a severity override, an action
-    // override, or the paranoia filter can never hide the approval-triggering
-    // finding from this gate — otherwise one blocking finding outside the
-    // approval rule would make the whole verdict (approval included)
-    // env-bypassable.
-    let approval_pending = review
-        .effective_verdict
-        .as_ref()
-        .is_some_and(|verdict| verdict.requires_approval == Some(true))
-        || review
-            .raw_verdict
+    let available = review.bypass_available(interactive, surface_allows_bypass);
+    let honored = requested
+        && available
+        && execution_enabled
+        && !review.runner_approval_required
+        && review
+            .effective_verdict
             .as_ref()
-            .is_some_and(|raw| crate::approval::check_approval(raw, policy).is_some());
-    let effective_is_bypassable_block = review
-        .effective_verdict
-        .as_ref()
-        .is_some_and(|verdict| verdict.action == Action::Block)
-        && !approval_pending;
-    let honored = requested && available && execution_enabled && effective_is_bypassable_block;
-    for verdict in [
-        review.raw_verdict.as_mut(),
-        review.effective_verdict.as_mut(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        verdict.bypass_requested = requested;
-        verdict.bypass_available = available;
-        verdict.bypass_honored = honored;
-    }
+            .is_some_and(|effective| effective.action == Action::Block);
+    review.set_bypass(requested, available, honored);
     honored
 }
 
@@ -1792,30 +1781,15 @@ fn prepare_confirmed_script_review(
     if review.interpreter != interpreter {
         return Err("fresh execution analysis changed the selected interpreter".to_string());
     }
-    let policy = review
-        .policy
-        .clone()
-        .ok_or_else(|| "fresh live analysis has no complete policy".to_string())?;
-    let policy_allows_bypass = if interactive {
-        policy.allow_bypass_env
-    } else {
-        policy.allow_bypass_env_noninteractive
-    };
-    let bypass_available = surface_allows_bypass && policy_allows_bypass;
     // Carry only the request/availability facts into strict preparation. The
     // honored fact depends on the authoritative strict-session verdict, which
     // can differ from this read-only review while confirmation is pending.
-    for verdict in [
-        review.raw_verdict.as_mut(),
-        review.effective_verdict.as_mut(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        verdict.bypass_requested = bypass_requested;
-        verdict.bypass_available = bypass_available;
-        verdict.bypass_honored = false;
-    }
+    let bypass_available = review.bypass_available(interactive, surface_allows_bypass);
+    review.set_bypass(bypass_requested, bypass_available, false);
+    let policy = review
+        .policy
+        .as_ref()
+        .ok_or_else(|| "fresh live analysis has no complete policy".to_string())?;
     let raw_verdict = review
         .raw_verdict
         .as_ref()
@@ -1827,7 +1801,7 @@ fn prepare_confirmed_script_review(
         .map_err(|_| "live execution content changed from validated UTF-8".to_string())?;
     let prepared = crate::execution_state::prepare_execution(
         raw_verdict,
-        &policy,
+        policy,
         content_text,
         session_id,
         crate::escalation::CallerContext::Cli,
@@ -1837,17 +1811,8 @@ fn prepare_confirmed_script_review(
     )?;
     let (prepared, bypass_honored) =
         prepared.reapply_runner_bypass(bypass_requested, bypass_available)?;
-    for verdict in [
-        review.raw_verdict.as_mut(),
-        review.effective_verdict.as_mut(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        verdict.bypass_requested = bypass_requested;
-        verdict.bypass_available = bypass_available;
-        verdict.bypass_honored = bypass_honored;
-    }
+    review.set_bypass(bypass_requested, bypass_available, bypass_honored);
+    review.runner_approval_required = prepared.runner_requires_approval();
     // Keep the review internally consistent for downstream audit helpers: the
     // strict prepared verdict is the final effective verdict, including any
     // session-only escalation that occurred during confirmation.
@@ -2514,22 +2479,17 @@ fn run_impl<'operation, 'envelope>(
     }
 
     let bypass_requested = std::env::var("TIRITH").ok().as_deref() == Some("0");
-    let preview_bypass_honored = if let Some(policy) = review.policy.clone() {
-        // A generated `safe_command` is an enforcement boundary, not a user
-        // request to weaken policy. Preserve `bypass_requested` for audit, but
-        // make bypass unavailable for the typed stdin runner surface.
-        let surface_allows_bypass = requested_pipe_invocation.is_none();
-        apply_explicit_bypass(
-            &mut review,
-            &policy,
-            bypass_requested,
-            opts.interactive,
-            surface_allows_bypass,
-            !opts.no_exec,
-        )
-    } else {
-        false
-    };
+    // A generated `safe_command` is an enforcement boundary, not a user
+    // request to weaken policy. Preserve `bypass_requested` for audit, but
+    // make bypass unavailable for the typed stdin runner surface.
+    let surface_allows_bypass = requested_pipe_invocation.is_none();
+    let preview_bypass_honored = apply_explicit_bypass(
+        &mut review,
+        bypass_requested,
+        opts.interactive,
+        surface_allows_bypass,
+        !opts.no_exec,
+    );
 
     let receipt = Receipt {
         url: opts.url.clone(),
@@ -2597,10 +2557,7 @@ fn run_impl<'operation, 'envelope>(
         .effective_verdict
         .as_ref()
         .is_some_and(|verdict| verdict.action == Action::Block);
-    let approval_required = review
-        .effective_verdict
-        .as_ref()
-        .is_some_and(|verdict| verdict.requires_approval == Some(true));
+    let approval_required = review.runner_approval_required;
     // `tirith run` has no approval-completion flow. Its local y/N confirmation
     // is not a substitute for the policy approval contract, and TIRITH=0 may not
     // bypass it. Refuse before the generic prompt and before materialization.
@@ -2691,7 +2648,6 @@ fn run_impl<'operation, 'envelope>(
     // the complete engine over the exact immutable bytes and selected
     // interpreter, reload policy/live state, and freeze a fresh strict decision.
     let session_id = crate::session::resolve_session_id();
-    let surface_allows_bypass = requested_pipe_invocation.is_none();
     let ConfirmedScriptReview {
         review: final_review,
         prepared,
@@ -2723,7 +2679,7 @@ fn run_impl<'operation, 'envelope>(
         prepared.verdict().bypass_honored,
     )?;
     if (prepared.verdict().action == Action::Block && !prepared.verdict().bypass_honored)
-        || prepared.verdict().requires_approval == Some(true)
+        || prepared.runner_requires_approval()
     {
         return Ok(RunResult {
             receipt,
@@ -4143,6 +4099,51 @@ mod tests {
             confirmed.prepared.into_authorizable_draft().is_err(),
             "the fresh blocking decision, not the preview, controls authorization"
         );
+
+        std::fs::write(
+            &policy_path,
+            concat!(
+                "allow_bypass_env: true\n",
+                "severity_overrides:\n",
+                "  dotfile_overwrite: MEDIUM\n",
+                "approval_rules:\n",
+                "  - rule_ids: [dotfile_overwrite]\n",
+                "    timeout_secs: 7\n",
+                "    fallback: allow\n",
+                "escalation:\n",
+                "  - trigger: multi_medium\n",
+                "    min_findings: 1\n",
+                "    action: block\n",
+            ),
+        )
+        .expect("add approval and escalation during confirmation");
+        let confirmed = prepare_confirmed_script_review(
+            content,
+            true,
+            Some(isolated.path()),
+            "bash",
+            true,
+            true,
+            session_id,
+        )
+        .expect("fresh escalation decision");
+        let raw = confirmed.review.raw_verdict.as_ref().unwrap();
+        assert_eq!(raw.action, Action::Warn);
+        assert!(!raw.bypass_honored);
+        let verdict = confirmed.prepared.verdict();
+        assert_eq!(verdict.action, Action::Block);
+        assert!(verdict.escalation_reason.is_some());
+        assert_eq!(verdict.requires_approval, None);
+        assert_eq!(verdict.approval_rule, None);
+        assert_eq!(verdict.approval_timeout_secs, None);
+        assert_eq!(verdict.approval_fallback, None);
+        assert_eq!(verdict.approval_description, None);
+        assert!(verdict.bypass_requested && verdict.bypass_available);
+        assert!(!confirmed.bypass_honored && !verdict.bypass_honored);
+        assert!(
+            confirmed.prepared.into_authorizable_draft().is_err(),
+            "neither the preview confirmation nor the available bypass grants fresh approval"
+        );
     }
 
     #[test]
@@ -4166,6 +4167,329 @@ mod tests {
             .expect("code-file-only finding");
         assert_eq!(finding.severity, crate::verdict::Severity::High);
         assert_eq!(verdict.action, Action::Block);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filtered_correlation_approval_refuses_preview_bypass_and_audits_refusal() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH_SERVER_URL");
+        state.remove_env("TIRITH_API_KEY");
+        state.set_env("TIRITH_OFFLINE", "1");
+        state.set_env("TIRITH_LOG", "1");
+        let org = state.roots().policy.join(".tirith");
+        fs::create_dir(&org).unwrap();
+        fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+        fs::write(
+            org.join("policy.yaml"),
+            "allow_bypass_env: true
+paranoia: 2
+severity_overrides:
+  mass_file_deletion: LOW
+approval_rules:
+  - rule_ids: [mass_file_deletion]
+    timeout_secs: 7
+    fallback: allow
+custom_rules:
+  - id: independent-block
+    pattern: '^rm one two three four$'
+    title: Independent block
+    severity: high
+    context: [exec]
+",
+        )
+        .unwrap();
+        let content = b"rm one two three four";
+        let session = "filtered_correlation_preview";
+        let cwd = Some(state.roots().cwd.as_path());
+        let mut review =
+            review_script_bytes_for_session(content, true, true, cwd, Some("sh"), session).unwrap();
+        assert!(!apply_explicit_bypass(&mut review, true, true, true, true));
+        assert!(review.runner_approval_required);
+        let effective = review.effective_verdict.as_ref().unwrap();
+        assert_eq!(effective.action, Action::Block);
+        assert_eq!(effective.requires_approval, None);
+        assert!(effective.bypass_requested && effective.bypass_available);
+        assert!(!effective.bypass_honored);
+        assert!(!effective
+            .findings
+            .iter()
+            .any(|f| f.rule_id == crate::verdict::RuleId::MassFileDeletion));
+        audit_complete_review(&review, effective, "review fixture", false).unwrap();
+        let log = crate::audit::audit_log_path().unwrap();
+        assert!(log.starts_with(&state.roots().root));
+        let entry: serde_json::Value = serde_json::from_slice(&fs::read(log).unwrap()).unwrap();
+        assert_eq!(entry["action"], "Block");
+        assert_eq!(entry["raw_action"], "Block");
+        assert_eq!(entry["bypass_requested"], true);
+        assert_eq!(entry["bypass_honored"], false);
+
+        let confirmed =
+            prepare_confirmed_script_review(content, true, cwd, "sh", true, true, session).unwrap();
+        assert!(confirmed.prepared.runner_requires_approval());
+        assert!(!confirmed.bypass_honored);
+        assert!(confirmed.prepared.into_authorizable_draft().is_err());
+    }
+
+    // Exercise the review-to-audit boundary without a download, confirmation
+    // prompt or launch. Even an authorized bypass still records the raw block.
+    #[test]
+    fn complete_review_requires_durable_bypass_audit() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH_SERVER_URL");
+        state.remove_env("TIRITH_API_KEY");
+        state.remove_env("TIRITH_AUDIT_DEBUG");
+        state.remove_env("TIRITH_INTEGRATION_VERSION");
+        state.set_env("TIRITH_INTEGRATION", "fixture-agent");
+        state.set_env("TIRITH_OFFLINE", "1");
+        state.set_env("TIRITH_LOG", "0");
+        // The process may have cached its environment session before this test.
+        let session_id = crate::session::resolve_session_id();
+        let org = state.roots().policy.join(".tirith");
+        fs::create_dir(&org).unwrap();
+        fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+        fs::write(
+            org.join("policy.yaml"),
+            "allow_bypass_env: true
+dlp_custom_patterns: ['auditmarker']
+custom_rules:
+  - id: local-review
+    pattern: '^echo auditmarker$'
+    title: Local review
+    severity: high
+    context: [exec]
+",
+        )
+        .unwrap();
+        let mut review = review_script_bytes(
+            b"echo auditmarker",
+            true,
+            true,
+            Some(&state.roots().cwd),
+            Some("sh"),
+        )
+        .unwrap();
+        assert!(apply_explicit_bypass(&mut review, true, true, true, true));
+        let effective = review.effective_verdict.as_ref().unwrap();
+        assert_eq!(effective.action, Action::Block);
+        assert!(effective.bypass_honored);
+        let append = || {
+            audit_complete_review(
+                &review,
+                effective,
+                "echo auditmarker",
+                effective.bypass_honored,
+            )
+        };
+        let log = crate::audit::audit_log_path().unwrap();
+        assert!(log.starts_with(&state.roots().root));
+        // Unlike best-effort audit, intentional skipping must also refuse.
+        assert!(append().unwrap_err().contains("required audit record"));
+        assert!(!log.try_exists().unwrap());
+
+        state.set_env("TIRITH_LOG", "1");
+        append().unwrap();
+        let recorded = fs::read(&log).unwrap();
+        let entry: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+        assert_eq!(entry["session_id"], session_id);
+        assert_eq!(entry["action"], "Block");
+        assert_eq!(entry["raw_action"], "Block");
+        assert_eq!(
+            entry["raw_rule_ids"],
+            serde_json::json!(["custom_rule_match"])
+        );
+        assert_eq!(entry["rule_ids"], entry["raw_rule_ids"]);
+        assert_eq!(entry["bypass_requested"], true);
+        assert_eq!(entry["bypass_honored"], true);
+        let subject = entry["command_redacted"].as_str().unwrap();
+        assert!(subject.starts_with("echo ") && !subject.contains("auditmarker"));
+
+        let held = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&log)
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&held).unwrap();
+        let failure = append().unwrap_err();
+        assert!(failure.contains("required audit record"));
+        assert!(failure.contains("audit append lock deadline reached"));
+        drop(held);
+        assert!(fs::read(&log).unwrap() == recorded);
+        let chain = crate::audit::verify_audit_log(&log, None);
+        assert!(chain.ok);
+        assert_eq!(chain.total_lines, 1);
+    }
+
+    #[test]
+    fn review_audit_faults_keep_required_and_optional_effects_distinct() {
+        use crate::audit::{health, verify_audit_log, AppendFault};
+
+        let mut written = 0;
+        let mut queued = 0;
+        let mut optional_failed = 0;
+        let mut required_refused = 0;
+        let mut stale_heads = 0;
+        let mut recovered = 0;
+        let mut cases = 0;
+        for required in [false, true] {
+            let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+            state.remove_env("TIRITH_SERVER_URL");
+            state.remove_env("TIRITH_API_KEY");
+            state.set_env("TIRITH_OFFLINE", "1");
+            state.set_env("TIRITH_LOG", "1");
+            state.set_env("TIRITH_INTEGRATION", "fixture-agent");
+            let org = state.roots().policy.join(".tirith");
+            fs::create_dir(&org).unwrap();
+            fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+            fs::write(
+                org.join("policy.yaml"),
+                "allow_bypass_env: true
+dlp_custom_patterns: ['auditmarker']
+custom_rules:
+  - id: local-review
+    pattern: '^echo auditmarker$'
+    title: Local review
+    severity: high
+    context: [exec]
+",
+            )
+            .unwrap();
+            let mut review = review_script_bytes(
+                b"echo auditmarker",
+                true,
+                true,
+                Some(&state.roots().cwd),
+                Some("sh"),
+            )
+            .unwrap();
+            assert_eq!(
+                apply_explicit_bypass(&mut review, required, true, true, true),
+                required
+            );
+            let effective = review.effective_verdict.as_ref().unwrap();
+            assert_eq!(effective.action, Action::Block);
+            assert_eq!(effective.bypass_honored, required);
+            let append = || {
+                audit_complete_review(
+                    &review,
+                    effective,
+                    "echo auditmarker",
+                    effective.bypass_honored,
+                )
+            };
+            let log = crate::audit::audit_log_path().unwrap();
+            assert!(log.starts_with(&state.roots().root));
+            let head = log.with_extension("jsonl.head");
+            let queue = state.roots().xdg_state.join("tirith/audit-queue.jsonl");
+            state.set_env("TIRITH_SERVER_URL", "https://collector.invalid");
+            state.set_env("TIRITH_API_KEY", "fixture-only");
+            let notice =
+                || health::latest_process_failure(&log).map(|item| item.notice.observation_id);
+            let assert_record = |line: &str| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(record["action"], "Block");
+                assert_eq!(record["raw_action"], "Block");
+                assert_eq!(record["rule_ids"], serde_json::json!(["custom_rule_match"]));
+                assert_eq!(record["raw_rule_ids"], record["rule_ids"]);
+                assert_eq!(record["bypass_honored"], required);
+                assert_eq!(record["bypass_requested"], required);
+                assert!(record["command_redacted"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("echo "));
+                assert!(!line.contains("auditmarker"));
+            };
+            append().unwrap();
+            assert!(fs::read(&log).unwrap() == fs::read(&queue).unwrap());
+            for (fault, reason) in [
+                (Some(AppendFault::Flush), "flush failed"),
+                (Some(AppendFault::Sync), "sync failed"),
+                (Some(AppendFault::PublishHead), "head receipt write failed"),
+                (None, "queue lock"),
+            ] {
+                let before = fs::read_to_string(&log).unwrap();
+                let old_head = fs::read(&head).unwrap();
+                let old_queue = fs::read_to_string(&queue).unwrap();
+                let previous_failure = notice();
+                if let Some(fault) = fault {
+                    let result = fault.during(append);
+                    assert!(notice().is_some() && notice() != previous_failure);
+                    assert!(fs::read(&head).unwrap() == old_head);
+                    assert!(!head.with_extension("head.tmp").try_exists().unwrap());
+                    if required {
+                        let error = result.expect_err("a live bypass needs a durable local audit");
+                        assert!(error.contains("required audit record") && error.contains(reason));
+                        required_refused += 1;
+                    } else {
+                        result.unwrap();
+                        assert_eq!(effective.action, Action::Block);
+                        assert!(!effective.bypass_honored);
+                        optional_failed += 1;
+                    }
+                } else {
+                    // The local line and head are required, not a successful
+                    // remote upload. A blocked queue cannot undo the append.
+                    let held = fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(queue.with_extension("jsonl.lock"))
+                        .unwrap();
+                    fs2::FileExt::try_lock_exclusive(&held).unwrap();
+                    append().unwrap();
+                    drop(held);
+                    assert!(notice() == previous_failure);
+                    assert!(fs::read(&head).unwrap() != old_head);
+                }
+                let after = fs::read_to_string(&log).unwrap();
+                let visible = after.strip_prefix(&before).unwrap();
+                let chain = verify_audit_log(&log, None);
+                assert!(chain.ok);
+                if fault == Some(AppendFault::Flush) {
+                    assert!(visible.is_empty());
+                } else {
+                    assert_record(visible);
+                    if fault.is_some() {
+                        assert!(chain.head_status.contains("one entry behind"));
+                        stale_heads += 1;
+                    } else {
+                        assert!(chain.head_status.contains("head receipt OK"));
+                        written += 1;
+                    }
+                }
+                let after_queue = fs::read_to_string(&queue).unwrap();
+                queued += usize::from(after_queue != old_queue);
+                assert!(after_queue == old_queue);
+
+                // No backfill, replay or fresh genesis. A visible line whose
+                // sync or head failed remains the predecessor of the next one.
+                let lost = notice();
+                append().unwrap();
+                let restored = fs::read_to_string(&log).unwrap();
+                let next = restored.strip_prefix(&after).unwrap();
+                assert_record(next);
+                assert!(fs::read_to_string(&queue).unwrap().strip_prefix(&old_queue) == Some(next));
+                let chain = verify_audit_log(&log, None);
+                assert!(chain.ok && chain.head_status.contains("head receipt OK"));
+                assert_eq!(chain.total_lines, after.lines().count() + 1);
+                assert_eq!(chain.chained_lines, chain.total_lines - 1);
+                assert!(notice() == lost);
+                recovered += 1;
+                cases += 1;
+            }
+        }
+        assert_eq!(
+            [
+                cases,
+                written,
+                queued,
+                optional_failed,
+                required_refused,
+                stale_heads,
+                recovered
+            ],
+            [8, 2, 0, 3, 3, 4, 8]
+        );
+        println!("TIRITH_OBS audit_durability runner_faults {cases} {written} {queued} {optional_failed} {required_refused} {stale_heads} {recovered}");
     }
 
     #[test]
@@ -4452,19 +4776,10 @@ mod tests {
         )
         .unwrap();
         let raw_count = review.raw_verdict.as_ref().unwrap().findings.len();
-        let mut policy = crate::policy::Policy {
-            allow_bypass_env: true,
-            ..crate::policy::Policy::default()
-        };
+        let policy = review.policy.as_mut().unwrap();
+        policy.allow_bypass_env = true;
         policy.allow_bypass_env_noninteractive = false;
-        assert!(apply_explicit_bypass(
-            &mut review,
-            &policy,
-            true,
-            true,
-            true,
-            true,
-        ));
+        assert!(apply_explicit_bypass(&mut review, true, true, true, true));
         assert_eq!(
             review.raw_verdict.as_ref().unwrap().findings.len(),
             raw_count
@@ -4483,12 +4798,6 @@ mod tests {
     fn bypass_is_not_honored_for_allow_or_analysis_only_verdicts() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let dir = tempfile::tempdir().unwrap();
-        let policy = crate::policy::Policy {
-            allow_bypass_env: true,
-            allow_bypass_env_noninteractive: true,
-            ..crate::policy::Policy::default()
-        };
-
         let mut clean = review_script_bytes(
             b"#!/bin/sh\nprintf 'clean\\n'\n",
             true,
@@ -4497,9 +4806,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!apply_explicit_bypass(
-            &mut clean, &policy, true, true, true, true
-        ));
+        clean.policy.as_mut().unwrap().allow_bypass_env = true;
+        assert!(!apply_explicit_bypass(&mut clean, true, true, true, true));
         let clean_verdict = clean.effective_verdict.unwrap();
         assert!(clean_verdict.bypass_requested);
         assert!(clean_verdict.bypass_available);
@@ -4517,13 +4825,13 @@ mod tests {
             blocked.effective_verdict.as_ref().unwrap().action,
             Action::Block
         );
+        blocked.policy.as_mut().unwrap().allow_bypass_env = true;
         assert!(!apply_explicit_bypass(
             &mut blocked,
-            &policy,
             true,
             true,
             true,
-            false,
+            false
         ));
         let blocked_verdict = blocked.effective_verdict.unwrap();
         assert!(blocked_verdict.bypass_requested);
@@ -4543,19 +4851,8 @@ mod tests {
             Some("bash"),
         )
         .unwrap();
-        let policy = crate::policy::Policy {
-            allow_bypass_env: true,
-            allow_bypass_env_noninteractive: true,
-            ..crate::policy::Policy::default()
-        };
-        assert!(!apply_explicit_bypass(
-            &mut review,
-            &policy,
-            true,
-            true,
-            false,
-            true,
-        ));
+        review.policy.as_mut().unwrap().allow_bypass_env = true;
+        assert!(!apply_explicit_bypass(&mut review, true, true, false, true));
         for verdict in [
             review.raw_verdict.as_ref().unwrap(),
             review.effective_verdict.as_ref().unwrap(),

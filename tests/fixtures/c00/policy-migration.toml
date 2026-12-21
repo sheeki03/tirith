@@ -1,0 +1,511 @@
+# INV-20: Tirith 0.5.0 policy semantics, independent of the YAML implementation.
+# Each accepted document is the named org policy for `curl docs.example.invalid/guide`
+# (analysis only). Findings are engine evidence; action and both obligations are
+# after policy enforcement. Absent approval means no approval metadata at all.
+
+[[accepted]]
+id = "omitted-controls"
+yaml = "{}"
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+ack = false
+
+[[accepted]]
+id = "setup-block-mapping"
+yaml = '''
+---
+# User-owned comments and document markers surround the edited setting.
+strict_warn: true  # confirm warnings
+scan:
+  require_complete: true
+...
+'''
+strict_warn = true
+require_complete = true
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+ack = true
+
+[[accepted]]
+id = "explicit-false-with-approval"
+yaml = '''
+strict_warn: false
+approval_rules:
+  - rule_ids: [schemeless_to_sink]
+    timeout_secs: 12
+    fallback: warn
+'''
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+approval = { timeout_secs = 12, fallback = "warn" }
+ack = false
+
+[[accepted]]
+id = "standard-tag-and-sequence-alias"
+yaml = '''
+strict_warn: !!bool true
+approval_rules:
+  - rule_ids: &sinks [schemeless_to_sink]
+    timeout_secs: 8
+    fallback: allow
+  - rule_ids: *sinks
+    timeout_secs: 3
+    fallback: block
+'''
+strict_warn = true
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+approval = { timeout_secs = 8, fallback = "block" }
+ack = true
+
+[[accepted]]
+id = "unknown-fields-and-omitted-approval-defaults"
+yaml = '''
+strict_warm: true
+approval_rules:
+  - rule_ids: [schemeless_to_sink]
+    timeout_secondz: 25
+scan:
+  profiles:
+    release:
+      incldue: [src]
+'''
+warnings = ["approval_rules[0].timeout_secondz", "scan.profiles.release.incldue", "strict_warm"]
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+approval = { timeout_secs = 0, fallback = "block" }
+ack = false
+
+[[accepted]]
+id = "aliased-deny-beats-grant"
+yaml = '''
+strict_warn: true
+allowlist: &hosts [docs.example.invalid]
+blocklist: *hosts
+approval_rules: [{rule_ids: [schemeless_to_sink]}]
+'''
+warnings = ["allowlist/blocklist"]
+strict_warn = true
+findings = [["schemeless_to_sink", "MEDIUM"], ["policy_blocklisted", "CRITICAL"]]
+action = "block"
+ack = false
+
+[[accepted]]
+id = "migration-preserves-deny-and-unknown-nested-field"
+yaml = '''
+schema_version: 1
+internal_package_names: [shared]
+package_policy:
+  internal_package_names: [{name: shared, ecosystem: npm, extra: true}]
+allowlist: [docs.example.invalid]
+blocklist: [docs.example.invalid]
+approval_rules: [{rule_ids: [schemeless_to_sink]}]
+'''
+warnings = ["allowlist/blocklist", "package_policy.internal_package_names[0].extra"]
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"], ["policy_blocklisted", "CRITICAL"]]
+action = "block"
+ack = false
+
+[[accepted]]
+id = "trusted-grant-removes-approval-trigger"
+yaml = '''
+strict_warn: true
+allowlist_rules:
+  - rule_id: schemeless_to_sink
+    patterns: [docs.example.invalid]
+approval_rules: [{rule_ids: [schemeless_to_sink]}]
+'''
+strict_warn = true
+findings = []
+action = "allow"
+ack = false
+
+[[accepted]]
+id = "lowercase-severity-alias"
+yaml = "severity_overrides: {schemeless_to_sink: high}"
+strict_warn = false
+findings = [["schemeless_to_sink", "HIGH"]]
+action = "block"
+ack = false
+
+[[accepted]]
+id = "override-blocks-before-approval"
+yaml = '''
+strict_warn: true
+action_overrides: {schemeless_to_sink: block}
+approval_rules: [{rule_ids: [schemeless_to_sink], fallback: allow}]
+'''
+strict_warn = true
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "block"
+ack = false
+
+# This is a validation error, NOT a loader refusal or permission to downgrade.
+[[accepted]]
+id = "invalid-action-loads-but-cannot-grant"
+yaml = "action_overrides: {schemeless_to_sink: allow}"
+errors = ["action_overrides.schemeless_to_sink"]
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+ack = false
+
+# Aliases resolve, but the policy loader does not apply YAML merge keys.
+[[accepted]]
+id = "merge-key-is-not-an-overlay"
+yaml = '''
+settings: &settings {strict_warn: true}
+<<: *settings
+'''
+warnings = ["<<", "settings"]
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+ack = false
+
+# Only the policy loader's treatment of a misplaced document is in scope.
+[[accepted]]
+id = "workflow-in-policy-location"
+yaml = '''
+name: local
+on: [push]
+jobs:
+  sample:
+    runs-on: linux
+    steps: []
+'''
+warnings = ["jobs", "name", "on"]
+strict_warn = false
+findings = [["schemeless_to_sink", "MEDIUM"]]
+action = "warn"
+ack = false
+
+# Reasons describe Tirith's diagnostic stage, not backend line/column prose.
+[[refused]]
+id = "conflicting-duplicate"
+yaml = "strict_warn: true\nstrict_warn: false"
+reason = "yaml parse error:"
+
+[[refused]]
+id = "nested-duplicate"
+yaml = "approval_rules: [{rule_ids: [schemeless_to_sink], fallback: block, fallback: allow}]"
+reason = "yaml parse error:"
+
+[[refused]]
+id = "duplicate-in-unknown-mapping"
+yaml = "extension: {choice: 1, choice: 1}"
+reason = "yaml parse error:"
+
+[[refused]]
+id = "dangling-alias"
+yaml = "blocklist: *missing"
+reason = "yaml parse error:"
+
+[[refused]]
+id = "unterminated-flow"
+yaml = "strict_warn: false\nblocklist: [docs.example.invalid"
+reason = "yaml parse error:"
+
+[[refused]]
+id = "multiple-documents"
+yaml = "---\nstrict_warn: true\n---\nstrict_warn: false"
+reason = "yaml parse error:"
+
+[[refused]]
+id = "quoted-boolean"
+yaml = "strict_warn: 'false'"
+reason = "deserialize error:"
+
+[[refused]]
+id = "legacy-boolean-spelling"
+yaml = "strict_warn: yes"
+reason = "deserialize error:"
+
+[[refused]]
+id = "null-is-not-omission"
+yaml = "strict_warn: null"
+reason = "deserialize error:"
+
+[[refused]]
+id = "numeric-boolean"
+yaml = "strict_warn: 1"
+reason = "deserialize error:"
+
+[[refused]]
+id = "nested-duration-type"
+yaml = "approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: '30'}]"
+reason = "deserialize error:"
+
+[[refused]]
+id = "missing-required-rule-ids"
+yaml = "approval_rules: [{fallback: allow}]"
+reason = "deserialize error:"
+
+[[refused]]
+id = "colliding-serde-alias"
+yaml = "custom_rules: [{id: sample, title: first, message: second, pattern: sample}]"
+reason = "deserialize error:"
+
+[[refused]]
+id = "missing-rule-matcher"
+yaml = "custom_rules: [{id: sample, title: example}]"
+reason = "has neither"
+field = "custom_rules.sample"
+
+[[refused]]
+id = "string-tag-on-version"
+yaml = "schema_version: !!str 2"
+reason = "positive integer"
+field = "schema_version"
+
+[[refused]]
+id = "zero-version"
+yaml = "schema_version: 0"
+reason = "positive integer"
+field = "schema_version"
+
+[[refused]]
+id = "overflow-version"
+yaml = "schema_version: 4294967296"
+reason = "positive integer"
+field = "schema_version"
+
+[[refused]]
+id = "future-version"
+yaml = "schema_version: 9999\nstrict_warn: true"
+reason = "requires a newer tirith"
+field = "schema_version"
+
+[[refused]]
+id = "current-schema-missing-package-name"
+yaml = "schema_version: 2\npackage_policy: {internal_package_names: [{ecosystem: npm}]}"
+reason = "package_policy.internal_package_names[0].name"
+field = "package_policy.internal_package_names[0].name"
+
+[[refused]]
+id = "current-schema-blank-package-name"
+yaml = "schema_version: 2\npackage_policy: {internal_package_names: [{name: first}, {name: '   ', ecosystem: npm}]}"
+reason = "package_policy.internal_package_names[1].name"
+field = "package_policy.internal_package_names[1].name"
+
+# INV-20: run every v1 body with both omitted and explicit schema_version: 1.
+# The named org policy also carries the same strict Docker approval gate on
+# both sides of each migration. A bad update must not install even part of it.
+[packages]
+legacy_container = [
+  "internal_package_names: legacy-tool",
+  "internal_package_names: null",
+  "internal_package_names: {name: legacy-tool}",
+]
+legacy_entry = [
+  "internal_package_names: [legacy-tool, {name: second-tool}]",
+  "internal_package_names: [legacy-tool, 42]",
+  "internal_package_names: [legacy-tool, null]",
+  "internal_package_names: [legacy-tool, false]",
+  "internal_package_names: [legacy-tool, '   ']",
+]
+nested_container = [
+  "internal_package_names: [legacy-tool]\npackage_policy: false",
+  "package_policy: false",
+  "package_policy: null",
+  "package_policy: []\ninternal_package_names: []",
+]
+nested_list = [
+  "internal_package_names: [legacy-tool]\npackage_policy: {internal_package_names: second-tool}",
+  "package_policy: {internal_package_names: second-tool}",
+  "package_policy: {internal_package_names: null}",
+  "package_policy: {internal_package_names: {name: second-tool}}\ninternal_package_names: [legacy-tool]",
+]
+nested_entry = [
+  "internal_package_names: [legacy-tool]\npackage_policy: {internal_package_names: [{name: first}, second]}",
+  "package_policy: {internal_package_names: [{name: first}, null]}",
+  "package_policy: {internal_package_names: [{name: first}, []]}",
+]
+nested_name = [
+  "internal_package_names: [legacy-tool]\npackage_policy: {internal_package_names: [{name: first}, {ecosystem: npm}]}",
+  "package_policy: {internal_package_names: [{name: first}, {name: 42}]}",
+  "package_policy: {internal_package_names: [{name: first}, {name: '  '}]}",
+]
+nested_ecosystem = [
+  "internal_package_names: [legacy-tool]\npackage_policy: {internal_package_names: [{name: first}, {name: second, ecosystem: [npm]}]}",
+  "package_policy: {internal_package_names: [{name: first}, {name: second, ecosystem: false}]}",
+]
+
+# Each risk triple is [name, npm risk, PyPI risk], not a launch decision.
+# An unrelated public-tool is always checked separately.
+[packages.legacy_only]
+v1 = ["internal_package_names: [legacy-tool]"]
+v2 = "schema_version: 2\npackage_policy: {internal_package_names: [{name: legacy-tool}]}"
+risks = [["legacy-tool", true, true]]
+
+[packages.all_strings]
+v1 = ["internal_package_names: [legacy-tool, second-tool]"]
+v2 = "schema_version: 2\npackage_policy: {internal_package_names: [{name: legacy-tool}, {name: second-tool}]}"
+risks = [["legacy-tool", true, true], ["second-tool", true, true]]
+
+[packages.nested]
+v1 = ['''
+internal_package_names: [legacy-tool, shared, shared]
+package_policy:
+  block_repo_mismatch: true
+  internal_package_names: [{name: shared}, {name: second-tool}]
+''']
+v2 = '''
+schema_version: 2
+package_policy:
+  block_repo_mismatch: true
+  internal_package_names: [{name: shared}, {name: second-tool}, {name: legacy-tool}]
+'''
+block_repo_mismatch = true
+risks = [["legacy-tool", true, true], ["second-tool", true, true], ["shared", true, true]]
+
+[packages.scoped_only]
+v1 = ["package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}"]
+v2 = "schema_version: 2\npackage_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}"
+risks = [["shared", true, false]]
+
+[packages.scoped_overlap]
+v1 = [
+  "internal_package_names: [shared]\npackage_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}",
+  "package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}\ninternal_package_names: [shared]",
+]
+v2 = '''
+schema_version: 2
+package_policy:
+  internal_package_names: [{name: shared, ecosystem: npm}, {name: shared}]
+'''
+risks = [["shared", true, true]]
+
+# INV-20 reader pairs. Each cell has one primary document; the named controls
+# discriminate nearby outcomes and are not additional matrix cells. These are
+# complete org files, not fragments for a particular reader to reassemble.
+# The valid pair is the same grant in v1 and v2. Conflicts put the two
+# declarations in opposite orders; losing the all-ecosystem one loses PyPI.
+
+[reader.legacy_omitted]
+primary = '''
+internal_package_names: [legacy-tool]
+strict_warn: true
+allow_bypass_env: false
+approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: 17, fallback: warn}]
+'''
+
+[reader.legacy_valid]
+primary = '''
+schema_version: 1
+internal_package_names: [legacy-tool]
+strict_warn: false
+allow_bypass_env: true
+'''
+
+[reader.legacy_malformed]
+primary = '''
+schema_version: "1"
+internal_package_names: [legacy-tool]
+allow_bypass_env: true
+'''
+blank = '''
+schema_version: 1
+internal_package_names: [legacy-tool, '   ']
+strict_warn: true
+allow_bypass_env: true
+approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: 17, fallback: warn}]
+'''
+
+[reader.legacy_conflicting]
+primary = '''
+schema_version: 1
+internal_package_names: [shared]
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+strict_warn: true
+allow_bypass_env: false
+approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: 17, fallback: warn}]
+'''
+duplicate = '''
+schema_version: 1
+internal_package_names: [legacy-tool]
+allow_bypass_env: false
+allow_bypass_env: true
+'''
+
+[reader.legacy_unknown_future]
+primary = '''
+schema_version: 3
+internal_package_names: [legacy-tool]
+future_grant: true
+allow_bypass_env: false
+action_overrides: {schemeless_to_sink: block}
+'''
+unknown = '''
+schema_version: 1
+internal_package_names: [legacy-tool]
+future_grant: true
+allow_bypass_env: false
+action_overrides: {schemeless_to_sink: block}
+'''
+
+[reader.nested_omitted]
+primary = '''
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+strict_warn: true
+allow_bypass_env: false
+approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: 17, fallback: warn}]
+'''
+
+[reader.nested_valid]
+primary = '''
+schema_version: 2
+package_policy: {internal_package_names: [{name: legacy-tool}]}
+strict_warn: false
+allow_bypass_env: true
+'''
+
+[reader.nested_malformed]
+primary = '''
+schema_version: "2"
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+allow_bypass_env: true
+'''
+blank = '''
+schema_version: 2
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}, {name: '   '}]}
+strict_warn: true
+allow_bypass_env: true
+approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: 17, fallback: warn}]
+'''
+
+[reader.nested_conflicting]
+primary = '''
+schema_version: 1
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+internal_package_names: [shared]
+strict_warn: true
+allow_bypass_env: false
+approval_rules: [{rule_ids: [schemeless_to_sink], timeout_secs: 17, fallback: warn}]
+'''
+duplicate = '''
+schema_version: 2
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+allow_bypass_env: false
+allow_bypass_env: true
+'''
+
+[reader.nested_unknown_future]
+primary = '''
+schema_version: 3
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+future_grant: true
+allow_bypass_env: false
+action_overrides: {schemeless_to_sink: block}
+'''
+unknown = '''
+schema_version: 2
+package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}
+future_grant: true
+allow_bypass_env: false
+action_overrides: {schemeless_to_sink: block}
+'''

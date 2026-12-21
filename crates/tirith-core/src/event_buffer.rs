@@ -823,20 +823,8 @@ fn within_window(ts: &str, cutoff: &str, now_rfc3339: &str) -> bool {
     ts >= cutoff
 }
 
-fn correlation_provenance(events: &[&TypedEvent]) -> EventProvenance {
-    if events
-        .iter()
-        .any(|event| event.provenance == EventProvenance::Provisional)
-    {
-        EventProvenance::Provisional
-    } else if events
-        .iter()
-        .any(|event| event.provenance == EventProvenance::Unresolved)
-    {
-        EventProvenance::Unresolved
-    } else {
-        EventProvenance::Confirmed
-    }
+fn correlation_provenance(left: EventProvenance, right: EventProvenance) -> EventProvenance {
+    std::cmp::max_by_key(left, right, |source| event_provenance_rank(*source))
 }
 
 fn provenance_safe_description(
@@ -856,28 +844,52 @@ fn provenance_safe_description(
 /// instant). `events` need not be sorted. Returns one [`CorrelationHit`] per rule
 /// that matched (a rule fires at most once per call).
 pub fn correlate(events: &[TypedEvent], now_rfc3339: &str) -> Vec<CorrelationHit> {
+    // Presentation considers every event a possible completion.
+    correlate_with_history(std::iter::empty(), events, now_rfc3339)
+}
+
+/// Enforcement only considers matches completed by the current command.
+/// Select the terminal source from `candidates` before ranking matches: a
+/// historical completion must neither trigger on its own nor mask a retry.
+/// Membership comes from the caller's snapshot, not a stored provenance tag.
+pub(crate) fn correlate_with_history<'a>(
+    history: impl Iterator<Item = &'a TypedEvent>,
+    candidates: &[TypedEvent],
+    now_rfc3339: &str,
+) -> Vec<CorrelationHit> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     // `TypedEvent` keeps public fields for compatibility, so callers can bypass
     // its safe constructor/serde paths with a struct literal. Never match or
     // render those borrowed values directly. The private clone is fully
     // projected and receives a sequence-only identity before any description,
     // ordering key, or signature is built.
-    let events: Vec<TypedEvent> = events
-        .iter()
+    let events: Vec<TypedEvent> = history
         .map(privacy_project_correlation_event)
+        .chain(candidates.iter().map(privacy_project_correlation_event))
         .collect();
+    let first_candidate = events.len() - candidates.len();
+    let candidates = &events[first_candidate..];
     let mut hits = Vec::new();
 
-    if let Some(hit) = secret_then_network(&events, now_rfc3339) {
-        hits.push(hit);
+    if candidates.iter().any(|e| e.kind == EventKind::Network) {
+        if let Some(hit) = secret_then_network(&events, candidates, now_rfc3339) {
+            hits.push(hit);
+        }
+        if let Some(hit) = dependency_change_then_network(&events, candidates, now_rfc3339) {
+            hits.push(hit);
+        }
     }
-    if let Some(hit) = dependency_change_then_network(&events, now_rfc3339) {
-        hits.push(hit);
+    if candidates.iter().any(|e| e.kind == EventKind::GitForcePush) {
+        if let Some(hit) = delete_then_force_push(&events, candidates, now_rfc3339) {
+            hits.push(hit);
+        }
     }
-    if let Some(hit) = delete_then_force_push(&events, now_rfc3339) {
-        hits.push(hit);
-    }
-    if let Some(hit) = mass_file_deletion(&events, now_rfc3339) {
-        hits.push(hit);
+    if candidates.iter().any(|e| e.kind == EventKind::FileDelete) {
+        if let Some(hit) = mass_file_deletion(&events, first_candidate, now_rfc3339) {
+            hits.push(hit);
+        }
     }
 
     // Keep this final projection even though each current constructor consumes
@@ -902,19 +914,6 @@ fn privacy_project_correlation_event(event: &TypedEvent) -> TypedEvent {
         String::new()
     };
     projected
-}
-
-/// Find the earliest event of `kind` within the window, returning the event.
-fn earliest_in_window<'a>(
-    events: &'a [TypedEvent],
-    kind: EventKind,
-    cutoff: &str,
-    now_rfc3339: &str,
-) -> Option<&'a TypedEvent> {
-    events
-        .iter()
-        .filter(|e| e.kind == kind && within_window(&e.timestamp, cutoff, now_rfc3339))
-        .min_by(|a, b| event_order(a, b))
 }
 
 fn event_order(left: &TypedEvent, right: &TypedEvent) -> std::cmp::Ordering {
@@ -973,27 +972,43 @@ fn causally_after(candidate: &TypedEvent, prior: &TypedEvent) -> bool {
     }
 }
 
-/// `B` of kind `b_kind` happened strictly after `after`, within the wall-clock
-/// window. Stable non-zero session sequences are authoritative, including when
-/// two separate transitions share a timestamp; legacy/mixed events retain the
-/// timestamp fallback.
-fn any_after<'a>(
+/// Choose the earliest eligible A and then the earliest candidate B. A
+/// read-only preview has no sequence yet, but sequenced observations already
+/// in its snapshot precede it even if the wall clock repeated or rolled back.
+/// Do not invent sequence ids for the preview or infer order within it.
+fn ordered_pair<'a>(
     events: &'a [TypedEvent],
-    b_kind: EventKind,
-    after: &TypedEvent,
+    candidates: &'a [TypedEvent],
+    starts: impl Fn(&TypedEvent) -> bool,
+    end_kind: EventKind,
     cutoff: &str,
     now_rfc3339: &str,
-) -> Option<&'a TypedEvent> {
-    // Return the EARLIEST matching B by timestamp, not the first by slice order, so
-    // the result is deterministic regardless of how the ring was filled.
-    events
+) -> Option<(&'a TypedEvent, &'a TypedEvent)> {
+    let history_len = events.len() - candidates.len();
+    let pending = history_len > 0
+        && candidates
+            .iter()
+            .all(|e| e.sequence == 0 && e.provenance == EventProvenance::Provisional);
+    let precedes_preview =
+        |index: usize, e: &TypedEvent| pending && index < history_len && e.sequence > 0;
+    let (index, first) = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| starts(e) && within_window(&e.timestamp, cutoff, now_rfc3339))
+        .min_by(|(i, a), (j, b)| {
+            precedes_preview(*j, b)
+                .cmp(&precedes_preview(*i, a))
+                .then_with(|| event_order(a, b))
+        })?;
+    let second = candidates
         .iter()
         .filter(|e| {
-            e.kind == b_kind
+            e.kind == end_kind
                 && within_window(&e.timestamp, cutoff, now_rfc3339)
-                && causally_after(e, after)
+                && (precedes_preview(index, first) || causally_after(e, first))
         })
-        .min_by(|a, b| event_order(a, b))
+        .min_by(|a, b| event_order(a, b))?;
+    Some((first, second))
 }
 
 /// Stable signature part for one source event. A non-zero session sequence is
@@ -1095,17 +1110,27 @@ impl LiveCorrelationEvents {
 }
 
 /// SecretWrite THEN Network within 30s -> CRITICAL.
-fn secret_then_network(events: &[TypedEvent], now_rfc3339: &str) -> Option<CorrelationHit> {
+fn secret_then_network(
+    events: &[TypedEvent],
+    candidates: &[TypedEvent],
+    now_rfc3339: &str,
+) -> Option<CorrelationHit> {
     let cut = cutoff(now_rfc3339, SECRET_THEN_NETWORK_WINDOW_SECS)?;
-    let secret = earliest_in_window(events, EventKind::SecretWrite, &cut, now_rfc3339)?;
-    let net = any_after(events, EventKind::Network, secret, &cut, now_rfc3339)?;
+    let (secret, net) = ordered_pair(
+        events,
+        candidates,
+        |e| e.kind == EventKind::SecretWrite,
+        EventKind::Network,
+        &cut,
+        now_rfc3339,
+    )?;
     let host = net
         .metadata
         .get("host")
         .or_else(|| net.metadata.get("domain"))
         .map(|h| h.as_str())
         .unwrap_or("a network destination");
-    let provenance = correlation_provenance(&[secret, net]);
+    let provenance = correlation_provenance(secret.provenance, net.provenance);
     Some(CorrelationHit {
         rule_id: RuleId::SecretWriteThenNetwork,
         severity: Severity::Critical,
@@ -1127,28 +1152,25 @@ fn secret_then_network(events: &[TypedEvent], now_rfc3339: &str) -> Option<Corre
 /// Dependency-manifest FileWrite THEN Network within 60s -> WARN.
 fn dependency_change_then_network(
     events: &[TypedEvent],
+    candidates: &[TypedEvent],
     now_rfc3339: &str,
 ) -> Option<CorrelationHit> {
     let cut = cutoff(now_rfc3339, DEP_CHANGE_THEN_NETWORK_WINDOW_SECS)?;
     // A manifest write is a FileWrite carrying the manifest flag, OR (defence in
     // depth) a FileWrite whose path basename is itself a known manifest.
-    let manifest_write = events
-        .iter()
-        .filter(|e| {
-            e.kind == EventKind::FileWrite && within_window(&e.timestamp, &cut, now_rfc3339)
-        })
-        .filter(|e| {
-            e.metadata.get(MANIFEST_FLAG_KEY).map(|v| v == "true") == Some(true)
-                || e.path()
-                    .map(basename)
-                    .map(is_dependency_manifest)
-                    .unwrap_or(false)
-        })
-        .min_by(|a, b| event_order(a, b))?;
-    let net = any_after(
+    let (manifest_write, net) = ordered_pair(
         events,
+        candidates,
+        |e| {
+            e.kind == EventKind::FileWrite
+                && (e
+                    .metadata
+                    .get(MANIFEST_FLAG_KEY)
+                    .is_some_and(|v| v == "true")
+                    || e.path()
+                        .is_some_and(|p| is_dependency_manifest(basename(p))))
+        },
         EventKind::Network,
-        manifest_write,
         &cut,
         now_rfc3339,
     )?;
@@ -1163,7 +1185,7 @@ fn dependency_change_then_network(
         .or_else(|| net.metadata.get("domain"))
         .map(|h| h.as_str())
         .unwrap_or("a network destination");
-    let provenance = correlation_provenance(&[manifest_write, net]);
+    let provenance = correlation_provenance(manifest_write.provenance, net.provenance);
     Some(CorrelationHit {
         rule_id: RuleId::DependencyChangeThenNetwork,
         severity: Severity::Medium,
@@ -1183,11 +1205,21 @@ fn dependency_change_then_network(
 }
 
 /// FileDelete THEN GitForcePush within 60s -> CRITICAL.
-fn delete_then_force_push(events: &[TypedEvent], now_rfc3339: &str) -> Option<CorrelationHit> {
+fn delete_then_force_push(
+    events: &[TypedEvent],
+    candidates: &[TypedEvent],
+    now_rfc3339: &str,
+) -> Option<CorrelationHit> {
     let cut = cutoff(now_rfc3339, DELETE_THEN_FORCE_PUSH_WINDOW_SECS)?;
-    let del = earliest_in_window(events, EventKind::FileDelete, &cut, now_rfc3339)?;
-    let push = any_after(events, EventKind::GitForcePush, del, &cut, now_rfc3339)?;
-    let provenance = correlation_provenance(&[del, push]);
+    let (del, push) = ordered_pair(
+        events,
+        candidates,
+        |e| e.kind == EventKind::FileDelete,
+        EventKind::GitForcePush,
+        &cut,
+        now_rfc3339,
+    )?;
+    let provenance = correlation_provenance(del.provenance, push.provenance);
     Some(CorrelationHit {
         rule_id: RuleId::DeleteThenForcePush,
         severity: Severity::Critical,
@@ -1217,54 +1249,54 @@ fn delete_then_force_push(events: &[TypedEvent], now_rfc3339: &str) -> Option<Co
 /// the rule, three separate single-path source deletes still do, and a mixed
 /// `rm app.rs dist/x dist/y` contributes only its one non-build path, no longer
 /// letting the single sampled path decide for the whole batch.
-fn mass_file_deletion(events: &[TypedEvent], now_rfc3339: &str) -> Option<CorrelationHit> {
+fn mass_file_deletion(
+    events: &[TypedEvent],
+    first_candidate: usize,
+    now_rfc3339: &str,
+) -> Option<CorrelationHit> {
     let cut = cutoff(now_rfc3339, MASS_DELETE_WINDOW_SECS)?;
-    let matched: Vec<&TypedEvent> = events
-        .iter()
-        .filter(|e| {
-            e.kind == EventKind::FileDelete && within_window(&e.timestamp, &cut, now_rfc3339)
-        })
-        .collect();
-    // Sum NON-BUILD deleted PATHS across the matching events: each event reports its
-    // own non-build path count, so a mixed command contributes exactly its real
-    // non-build paths rather than all-or-nothing on one representative path.
-    let count: usize = matched.iter().map(|e| e.non_build_delete_count()).sum();
-    if count >= MASS_DELETE_THRESHOLD {
-        // Signature spans the latest CONTRIBUTING delete so a later burst (a
-        // genuinely new mass deletion) re-surfaces while the same set does not.
-        // Only deletes that actually contribute a non-build path are eligible: a
-        // zero-contribution artifact-only delete (`rm dist/x`) landing later in the
-        // window must NOT change the signature, or it would let the SAME already
-        // surfaced non-build burst be re-emitted on a pure artifact-cleanup command.
-        let mut contributing: Vec<&TypedEvent> = matched
-            .iter()
-            .filter(|e| e.non_build_delete_count() > 0)
-            .copied()
-            .collect();
-        contributing.sort_unstable_by(|left, right| event_order(left, right));
-        let provenance = correlation_provenance(&contributing);
-        Some(CorrelationHit {
-            rule_id: RuleId::MassFileDeletion,
-            severity: Severity::Critical,
-            title: "Mass file deletion in a short window".to_string(),
-            description: provenance_safe_description(
-                provenance,
-                format!(
-                    "{count} non-build files were deleted within {MASS_DELETE_WINDOW_SECS}s. A burst of deletions can be destructive (ransomware-like or an accidental recursive wipe)."
-                ),
-                format!(
-                    "{count} non-build file-deletion observations fell within {MASS_DELETE_WINDOW_SECS}s. This burst has a destructive shape (ransomware-like or an accidental recursive wipe)."
-                ),
-            ),
-            provenance,
-            signature: signature(
-                RuleId::MassFileDeletion,
-                &[contributing.last().copied()?],
-            ),
-        })
-    } else {
-        None
+    let mut count = 0usize;
+    let mut provenance = EventProvenance::Confirmed;
+    let mut latest = None;
+    for (index, event) in events.iter().enumerate() {
+        if event.kind != EventKind::FileDelete
+            || !within_window(&event.timestamp, &cut, now_rfc3339)
+        {
+            continue;
+        }
+        let deleted = event.non_build_delete_count();
+        if deleted == 0 {
+            continue;
+        }
+        count = count.saturating_add(deleted);
+        provenance = correlation_provenance(provenance, event.provenance);
+        if index >= first_candidate && latest.is_none_or(|prior| event_order(prior, event).is_lt())
+        {
+            latest = Some(event);
+        }
     }
+    // Anchor only on an actual contributor. An artifact cleanup after a
+    // completed burst neither renews its signature nor requires approval.
+    let latest = latest?;
+    if count < MASS_DELETE_THRESHOLD {
+        return None;
+    }
+    Some(CorrelationHit {
+        rule_id: RuleId::MassFileDeletion,
+        severity: Severity::Critical,
+        title: "Mass file deletion in a short window".to_string(),
+        description: provenance_safe_description(
+            provenance,
+            format!(
+                "{count} non-build files were deleted within {MASS_DELETE_WINDOW_SECS}s. A burst of deletions can be destructive (ransomware-like or an accidental recursive wipe)."
+            ),
+            format!(
+                "{count} non-build file-deletion observations fell within {MASS_DELETE_WINDOW_SECS}s. This burst has a destructive shape (ransomware-like or an accidental recursive wipe)."
+            ),
+        ),
+        provenance,
+        signature: signature(RuleId::MassFileDeletion, &[latest]),
+    })
 }
 
 /// Final path component, split on both `/` and `\`.
@@ -1722,9 +1754,70 @@ mod tests {
     }
 
     #[test]
+    fn candidate_completions_do_not_replay_or_hide_earlier_pairs() {
+        let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let now = base.to_rfc3339();
+        let mut history = [
+            ev(ts(base, -5), EventKind::SecretWrite),
+            ev_path(ts(base, -4), EventKind::FileWrite, "Cargo.toml"),
+            ev(ts(base, -3), EventKind::Network).with_meta("host", "previous.example"),
+            ev_path(ts(base, -2), EventKind::FileDelete, "src/old.rs"),
+            ev(ts(base, -1), EventKind::GitForcePush),
+        ];
+        for (index, event) in history.iter_mut().enumerate() {
+            event.sequence = index as u64 + 1;
+        }
+        history[0].provenance = EventProvenance::Unresolved;
+        let unrelated = ev(now.clone(), EventKind::PackageInstall);
+        assert!(correlate_with_history(history.iter(), &[unrelated], &now).is_empty());
+
+        let mut retry = ev(now.clone(), EventKind::Network).with_meta("host", "current.example");
+        retry.sequence = 6;
+        retry.provenance = EventProvenance::Provisional;
+        let hits = correlate_with_history(history.iter(), &[retry], &now);
+        assert!(hits.iter().map(|hit| hit.rule_id).eq([
+            RuleId::SecretWriteThenNetwork,
+            RuleId::DependencyChangeThenNetwork
+        ]));
+        for hit in hits {
+            assert_eq!(hit.provenance, EventProvenance::Provisional);
+            assert!(hit.description.contains("current.example"));
+            assert!(!hit.description.contains("previous.example"));
+        }
+
+        let mut push = ev(now.clone(), EventKind::GitForcePush);
+        push.sequence = 7;
+        push.provenance = EventProvenance::Provisional;
+        let hits = correlate_with_history(history.iter(), &[push], &now);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, RuleId::DeleteThenForcePush);
+        assert_eq!(hits[0].provenance, EventProvenance::Provisional);
+        let presentation = correlate(&history, &now);
+        assert_eq!(presentation.len(), 3);
+        assert_eq!(presentation[0].provenance, EventProvenance::Unresolved);
+        assert!(presentation[0].description.contains("previous.example"));
+    }
+
+    #[test]
+    fn candidate_deletion_must_contribute_non_build_paths() {
+        let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let now = base.to_rfc3339();
+        let mut previous = ev_path_count(ts(base, -1), EventKind::FileDelete, "old.rs", 4);
+        previous.provenance = EventProvenance::Unresolved;
+        let history = [previous];
+        let cleanup = ev_mixed_delete(now.clone(), "dist/one", 4, 0);
+        assert!(correlate_with_history(history.iter(), &[cleanup], &now).is_empty());
+        let mixed = ev_mixed_delete(now.clone(), "dist/one", 4, 1);
+        let hits = correlate_with_history(history.iter(), &[mixed], &now);
+        assert_eq!(hits[0].rule_id, RuleId::MassFileDeletion);
+        assert_eq!(hits[0].provenance, EventProvenance::Unresolved);
+        assert!(hits[0].description.starts_with("5 non-build"));
+    }
+
+    #[test]
     fn any_after_returns_earliest_match_regardless_of_slice_order() {
-        // A8: with two valid B candidates after A, `any_after` (via the time-ordered
-        // correlations) must key on the EARLIEST B by timestamp, deterministically,
+        // A8: with two valid B candidates after A, the correlation must
+        // key on the EARLIEST B by timestamp, deterministically,
         // not the first by slice order. Place the later B first in the slice.
         let base = now();
         let secret_ts = ts(base, -20);

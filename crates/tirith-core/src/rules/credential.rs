@@ -13,85 +13,210 @@
 
 use once_cell::sync::Lazy;
 use regex::Regex;
-use serde::Deserialize;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use crate::extract::ScanContext;
 use crate::sensitive_assets::{DetectionContext as SensitiveDetectionContext, SensitiveAssetKind};
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 
-#[derive(Deserialize)]
-struct PatternFile {
-    #[serde(default)]
-    pattern: Vec<PatternDef>,
-    #[serde(default)]
-    private_key_pattern: Vec<PrivateKeyDef>,
+/// Detection and redaction share compiled providers, never scan results.
+pub(crate) struct CredentialPattern {
+    pub(crate) label: &'static str,
+    name: &'static str,
+    source: &'static str,
+    min_len: usize,
+    prefixes: &'static [&'static str],
+    compiled: OnceLock<Regex>,
 }
 
-#[derive(Deserialize)]
-struct PatternDef {
-    #[allow(dead_code)]
-    id: String,
-    name: String,
-    regex: String,
-    #[allow(dead_code)]
-    tier1_fragment: String,
-    #[allow(dead_code)]
-    severity: String,
+impl CredentialPattern {
+    const fn new(
+        label: &'static str,
+        name: &'static str,
+        source: &'static str,
+        min_len: usize,
+        prefixes: &'static [&'static str],
+    ) -> Self {
+        Self {
+            label,
+            name,
+            source,
+            min_len,
+            prefixes,
+            compiled: OnceLock::new(),
+        }
+    }
+
+    /// These necessary conditions come from the full regex, not Tier 1.
+    /// Always match the original input to preserve boundaries and byte spans.
+    pub(crate) fn regex_for(&self, input: &str) -> Option<&Regex> {
+        if input.len() < self.min_len
+            || (!self.prefixes.is_empty() && !self.prefixes.iter().any(|&p| input.contains(p)))
+        {
+            return None;
+        }
+        Some(self.compiled.get_or_init(|| {
+            Regex::new(self.source).unwrap_or_else(|e| {
+                panic!(
+                    "bad regex in credential_patterns.toml ({}): {e}",
+                    self.label
+                )
+            })
+        }))
+    }
 }
 
-#[derive(Deserialize)]
-struct PrivateKeyDef {
-    // Read in the `PRIVATE_KEY_RES` panic message on a bad regex.
-    id: String,
-    #[allow(dead_code)]
-    name: String,
-    regex: String,
-    #[allow(dead_code)]
-    tier1_fragment: String,
-    #[allow(dead_code)]
-    severity: String,
+include!(concat!(env!("OUT_DIR"), "/credential_patterns.rs"));
+
+pub(crate) fn redaction_patterns() -> impl Iterator<Item = &'static CredentialPattern> {
+    KNOWN_PATTERNS.iter().chain(&PRIVATE_KEY_REDACTIONS)
 }
 
-struct CompiledPattern {
-    name: String,
-    regex: Regex,
-}
-
-static KNOWN_PATTERNS: Lazy<Vec<CompiledPattern>> = Lazy::new(|| {
-    let toml_src = include_str!("../../assets/data/credential_patterns.toml");
-    let file: PatternFile = toml::from_str(toml_src).expect("credential_patterns.toml parse error");
-    file.pattern
-        .into_iter()
-        .map(|p| CompiledPattern {
-            name: p.name,
-            regex: Regex::new(&p.regex).unwrap_or_else(|e| {
-                panic!("bad regex in credential_patterns.toml ({}): {e}", p.id)
-            }),
-        })
-        .collect()
+// Each `[[private_key_pattern]]` (PEM, PGP, …) identifies candidate headers.
+// Redaction deliberately remains stricter: it need not prove a payload exists.
+// Guard only the common literal: PEM accepts Unicode whitespace after BEGIN.
+const PRIVATE_KEY_BEGIN: &str = "-----BEGIN";
+static PRIVATE_KEY_RES: Lazy<[Regex; PRIVATE_KEY_HEADERS.len()]> = Lazy::new(|| {
+    PRIVATE_KEY_HEADERS.map(|(id, source)| {
+        Regex::new(source).unwrap_or_else(|e| panic!("bad private key regex in {id}: {e}"))
+    })
 });
 
-// ALL private-key patterns, not just the first: each `[[private_key_pattern]]`
-// (PEM `private_key`, `pgp_private_key`, …) is detected independently. The
-// header-only `regex` is the detector; the multi-line `redact_regex` (used by
-// `redact.rs`) is not needed here.
-static PRIVATE_KEY_RES: Lazy<Vec<Regex>> = Lazy::new(|| {
-    let toml_src = include_str!("../../assets/data/credential_patterns.toml");
-    let file: PatternFile = toml::from_str(toml_src).expect("credential_patterns.toml parse error");
-    assert!(
-        !file.private_key_pattern.is_empty(),
-        "credential_patterns.toml must contain at least one [[private_key_pattern]]"
-    );
-    file.private_key_pattern
-        .iter()
-        .map(|p| {
-            Regex::new(&p.regex)
-                .unwrap_or_else(|e| panic!("bad private key regex in {}: {e}", p.id))
-        })
-        .collect()
+// One local source-literal join is allowed before the first line break.
+// Never search ahead through unrelated source for a possible body.
+static ARMOR_JOIN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"\A["'`][ \t\r\n]{0,64}(?:\+[ \t\r\n]{0,64})?b?["'`]"#)
+        .expect("armor literal join regex")
 });
+
+// Physical, backslash-escaped and PowerShell-escaped line breaks. Consume
+// CRLF as one break, including when the next line starts in a joined literal.
+static ARMOR_BREAK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?x)
+            (?:(?:\r|\\+r|`r)(?:\n|\\+n|`n)?|\n|\\+n|`n)
+            [\x20\t]*(?:["'`]\s*(?:\+\s*)?b?["'`])?"#,
+    )
+    .expect("armor line break regex")
+});
+
+static ARMOR_FIELD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\A(?i:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):")
+        .expect("armor metadata regex")
+});
+
+// Physical and PowerShell fields can contain literal backslashes. A mixed
+// PowerShell literal can also use an explicit backslash-escaped CRLF.
+static LITERAL_FIELD_BREAK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[\r\n]|`[rn]|\\+r\\+n").expect("literal armor field break regex"));
+
+fn is_pgp_field(line: &str) -> bool {
+    // Unknown keys are allowed. Bound the name, not the UTF-8 value, and
+    // never read through a logical break to find the ": " separator.
+    let key_len = line
+        .bytes()
+        .take(64)
+        .take_while(|&b| b.is_ascii_graphic() && !matches!(b, b':' | b'\\' | b'`'))
+        .count();
+    key_len > 0 && line[key_len..].starts_with(": ")
+}
+
+fn after_armor_break(text: &str) -> Option<&str> {
+    if !text.starts_with(['\r', '\n', '\\', '`']) {
+        return None;
+    }
+    let line_break = ARMOR_BREAK.find(text)?;
+    (line_break.start() == 0).then_some(&text[line_break.end()..])
+}
+
+fn after_armor_field(line: &str, opening: u8) -> Option<&str> {
+    if opening == b'\\' {
+        return Some(&line[ARMOR_BREAK.find(line)?.end()..]);
+    }
+    let marker = LITERAL_FIELD_BREAK
+        .find_iter(line)
+        .find(|m| opening == b'`' || !m.as_str().starts_with('\\'))?;
+    after_armor_break(&line[marker.start()..])
+}
+
+fn armor_body(mut text: &str, pgp: bool) -> Option<&str> {
+    if let Some(join) = ARMOR_JOIN.find(text) {
+        text = &text[join.end()..];
+    }
+    let mut line = after_armor_break(text)?;
+    let mut separated = false;
+    loop {
+        if ARMOR_FIELD.is_match(line) || (pgp && is_pgp_field(line)) {
+            // A PGP blank line ends metadata. A field there is neither
+            // payload nor permission to keep looking for a later body.
+            if pgp && separated {
+                return None;
+            }
+            line = after_armor_field(line, text.as_bytes()[0])?;
+        } else if let Some(next) = after_armor_break(line) {
+            separated = true;
+            line = next;
+        } else {
+            return Some(line);
+        }
+    }
+}
+
+fn has_private_key_payload(text: &str, pgp: bool) -> bool {
+    const LONG_PREFIX: usize = 16;
+    let prefix_len = |s: &str| {
+        s.bytes()
+            .take(LONG_PREFIX)
+            .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            .count()
+    };
+
+    // A long prefix suffices even inline or with a damaged tail.
+    let text = text.trim_start_matches([' ', '\t']);
+    if prefix_len(text) == LONG_PREFIX {
+        return true;
+    }
+    let Some(mut body) = armor_body(text, pgp) else {
+        return false;
+    };
+
+    // The first quartet may wrap. Each continuation must contribute at
+    // least one symbol; don't skip blank lines, fields or a footer here.
+    let mut symbols = 0;
+    loop {
+        let n = prefix_len(body);
+        if n == 0 {
+            return false;
+        }
+        symbols += n;
+        if symbols >= LONG_PREFIX {
+            return true;
+        }
+        body = &body[n..];
+        if symbols >= 4 {
+            break;
+        }
+        // Only horizontal padding may precede the required line break.
+        let Some(next) = after_armor_break(body.trim_start_matches([' ', '\t'])) else {
+            return false;
+        };
+        body = next;
+    }
+
+    // Short fragments require a boundary or explicit truncation.
+    let tail = body
+        .strip_prefix("==")
+        .or_else(|| body.strip_prefix('='))
+        .unwrap_or(body);
+    let end = tail.trim_start_matches([' ', '\t']);
+    tail.starts_with("...")
+        || end.is_empty()
+        || end.starts_with(['"', '\'', '`'])
+        || end.starts_with("-----")
+        || after_armor_break(end).is_some()
+}
 
 // Generic secret regex: keyword context + assignment + value capture.
 // Ported from ripsecrets RANDOM_STRING_REGEX.
@@ -202,12 +327,22 @@ fn structural_secret_finding(title: &str, description: &str, detail: &str) -> Fi
 
 fn check_known_patterns(input: &str, shell: ShellType, context: ScanContext) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for pat in KNOWN_PATTERNS.iter() {
-        for m in pat.regex.find_iter(input) {
-            // Exec/Paste companion command rules emit SensitiveEnvExport. A
-            // FileScan has no command-rule producer, so suppressing here would
-            // erase the only deterministic credential finding.
-            if context != ScanContext::FileScan && is_covered_by_env_export(input, &m, shell) {
+    // Use the command producer's execution view and budgets, once and only
+    // when an Exec/Paste provider match actually needs the assignment check.
+    let segments = std::cell::LazyCell::new(|| {
+        super::command::bounded_command_analysis_segments(input, shell).1
+    });
+    for pat in &KNOWN_PATTERNS {
+        let Some(regex) = pat.regex_for(input) else {
+            continue;
+        };
+        for m in regex.find_iter(input) {
+            // A file scan has no command producer. A skipped command pass
+            // cannot take over reporting either.
+            if context != ScanContext::FileScan
+                && !crate::extract::scan_work_exhausted()
+                && is_covered_by_env_export(input, &m, shell, &segments)
+            {
                 continue;
             }
             // AWS access keys legitimately appear in SigV4 pre-signed URLs /
@@ -239,23 +374,22 @@ fn check_known_patterns(input: &str, shell: ShellType, context: ScanContext) -> 
 
 fn check_private_keys(input: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for re in PRIVATE_KEY_RES.iter() {
-        for _ in re.find_iter(input) {
-            findings.push(Finding {
-                rule_id: RuleId::PrivateKeyExposed,
-                severity: Severity::Critical,
-                title: "Private key block detected".to_string(),
-                description: "A private key block header was found in the input. \
-                              Private keys should never be pasted into a terminal or used inline."
-                    .to_string(),
-                evidence: vec![Evidence::Text {
-                    detail: "Matched a BEGIN PRIVATE KEY block".to_string(),
-                }],
-                human_view: None,
-                agent_view: None,
-                mitre_id: None,
-                custom_rule_id: None,
-            });
+    if !input.contains(PRIVATE_KEY_BEGIN) {
+        return findings;
+    }
+    for (re, &(id, _)) in PRIVATE_KEY_RES.iter().zip(&PRIVATE_KEY_HEADERS) {
+        let mut headers = re.find_iter(input).peekable();
+        while let Some(header) = headers.next() {
+            // Disjoint slices keep even repeated headers in metadata linear.
+            let end = headers.peek().map_or(input.len(), |next| next.start());
+            if has_private_key_payload(&input[header.end()..end], id == "pgp_private_key") {
+                findings.push(structural_secret_finding(
+                    "Private key block detected",
+                    "A private key header is followed by encoded material. \
+                     Private keys should never be pasted into a terminal or used inline.",
+                    "Matched private key armor with a Base64-like payload",
+                ));
+            }
         }
     }
     findings
@@ -263,6 +397,11 @@ fn check_private_keys(input: &str) -> Vec<Finding> {
 
 fn check_generic_secrets(input: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
+    // Every assignment operator in GENERIC_SECRET_RE contains one of these,
+    // including `<-` and `>` which need neither a colon nor an equals sign.
+    if !input.contains([':', '=', '<', '>']) {
+        return findings;
+    }
     for caps in GENERIC_SECRET_RE.captures_iter(input) {
         let value = match caps.get(1) {
             Some(m) => m.as_str(),
@@ -295,129 +434,63 @@ fn check_generic_secrets(input: &str) -> Vec<Finding> {
 /// behind `export VAR=` / `env VAR=` / fish `set ... VAR` where `VAR` is
 /// classified as secret-bearing by the central exact/prefix registry. Avoids
 /// double-reporting.
-fn is_covered_by_env_export(input: &str, m: &regex::Match<'_>, shell: ShellType) -> bool {
-    // First bind the regex match to its actual executable shell segment. This
-    // prevents text such as `echo env VAR=<secret> | nc ...` from borrowing an
-    // `env` word that is merely data.
-    let segments = tokenize::tokenize(input, shell);
-    let Some(seg) = segments
-        .iter()
-        .find(|seg| m.start() >= seg.byte_range.start && m.end() <= seg.byte_range.end)
-    else {
+fn is_covered_by_env_export(
+    input: &str,
+    m: &regex::Match<'_>,
+    shell: ShellType,
+    segments: &[tokenize::Segment],
+) -> bool {
+    // Bind the match to one admitted executable segment. Heredoc masking
+    // must not let a command at a different offset claim the match.
+    let index = segments.partition_point(|seg| seg.byte_range.end <= m.start());
+    let Some(seg) = segments.get(index) else {
         return false;
     };
+    if m.start() < seg.byte_range.start
+        || m.end() > seg.byte_range.end
+        || input.get(seg.byte_range.clone()) != Some(seg.raw.as_str())
+    {
+        return false;
+    }
     let Some(command) = seg.command.as_deref() else {
         return false;
     };
     let command = command_basename(command, shell);
-    if !matches!(command.as_str(), "export" | "env" | "set") {
-        return false;
-    }
-
-    let segment_prefix = &input[seg.byte_range.start..m.start()];
-    let Some((var, space_form)) = sensitive_assignment_before_match(segment_prefix) else {
+    let prefix = &input[seg.byte_range.start..m.start()];
+    let Some(token) = prefix.split_whitespace().next_back() else {
         return false;
     };
 
+    if command == "set" {
+        // The command producer takes the first non-option as the entire
+        // name. `set NAME=value` has no separate value and emits nothing.
+        let mut words = seg
+            .args
+            .iter()
+            .map(|arg| arg.trim())
+            .skip_while(|word| word.starts_with('-'));
+        return prefix.ends_with(char::is_whitespace)
+            && words.next() == Some(token)
+            && words.next().is_some_and(|value| value.contains(m.as_str()))
+            && crate::sensitive_assets::is_sensitive_env_name(token);
+    }
+
+    let Some(var) = ["='", "=\"", "="]
+        .into_iter()
+        .find_map(|suffix| token.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    if !crate::sensitive_assets::is_sensitive_env_name(var) {
+        return false;
+    }
     match command.as_str() {
-        "export" => export_assignment_is_argument(&seg.args, &var, m.as_str()),
-        "env" => env_assignment_precedes_command(&seg.args, &var, m.as_str()),
-        "set" => set_assignment_is_argument(&seg.args, &var, m.as_str(), space_form),
+        "export" => {
+            super::command::export_assignment_is_argument(&seg.args, shell, var, m.as_str())
+        }
+        "env" => super::command::env_assignment_precedes_command(seg, shell, var, m.as_str()),
         _ => false,
     }
-}
-
-fn sensitive_assignment_before_match(prefix: &str) -> Option<(String, bool)> {
-    let trimmed = prefix.trim_end();
-    let token = trimmed.split_whitespace().last().unwrap_or(trimmed);
-    for suffix in ["='", "=\"", "="] {
-        if let Some(var) = token.strip_suffix(suffix) {
-            if crate::sensitive_assets::is_sensitive_env_name(var) {
-                return Some((var.to_string(), false));
-            }
-        }
-    }
-    if prefix.chars().last().is_some_and(char::is_whitespace)
-        && crate::sensitive_assets::is_sensitive_env_name(token)
-    {
-        return Some((token.to_string(), true));
-    }
-    None
-}
-
-fn export_assignment_is_argument(args: &[String], var: &str, secret: &str) -> bool {
-    args.iter().any(|raw| {
-        let arg = strip_outer_quotes(raw);
-        arg.strip_prefix(&format!("{var}="))
-            .is_some_and(|value| value.contains(secret))
-    })
-}
-
-fn env_assignment_precedes_command(args: &[String], var: &str, secret: &str) -> bool {
-    let mut idx = 0;
-    while idx < args.len() {
-        let arg = strip_outer_quotes(&args[idx]);
-        if arg == "--" {
-            break;
-        }
-        if let Some((name, value)) = arg.split_once('=') {
-            if name == var && value.contains(secret) {
-                return true;
-            }
-            if tokenize::is_env_assignment(arg) {
-                idx += 1;
-                continue;
-            }
-        }
-        if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
-            if args.get(idx + 1).is_none() {
-                return false;
-            }
-            idx += 2;
-            continue;
-        }
-        if arg.starts_with("--unset=")
-            || arg.starts_with("--chdir=")
-            || (arg.starts_with("-u") && arg.len() > 2)
-            || (arg.starts_with("-C") && arg.len() > 2)
-        {
-            idx += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            // `env -S` changes the argv grammar; do not suppress a credential
-            // found inside its string payload here.
-            if arg == "-S" || arg == "--split-string" || arg.starts_with("--split-string=") {
-                return false;
-            }
-            idx += 1;
-            continue;
-        }
-        // First ordinary positional is the command executed by env. Anything
-        // after it is command data, never an env assignment.
-        return false;
-    }
-    false
-}
-
-fn set_assignment_is_argument(args: &[String], var: &str, secret: &str, space_form: bool) -> bool {
-    let mut idx = 0;
-    while idx < args.len() && strip_outer_quotes(&args[idx]).starts_with('-') {
-        idx += 1;
-    }
-    let Some(raw) = args.get(idx) else {
-        return false;
-    };
-    let candidate = strip_outer_quotes(raw);
-    if space_form {
-        return candidate == var
-            && args
-                .get(idx + 1)
-                .is_some_and(|value| strip_outer_quotes(value).contains(secret));
-    }
-    candidate
-        .strip_prefix(&format!("{var}="))
-        .is_some_and(|value| value.contains(secret))
 }
 
 /// Suppress an `AWS Access Key` match inside a SigV4 signed URL or Authorization
@@ -632,11 +705,7 @@ fn covered_by_header_sigv4(input: &str, m: &regex::Match) -> bool {
         .map(|i| sig_value_start + i)
         .unwrap_or(header_value.len());
     let sig_value = header_value[sig_value_start..sig_value_end].trim();
-    if sig_value.is_empty() {
-        return false;
-    }
-
-    true
+    !sig_value.is_empty()
 }
 
 /// Last byte position in `haystack` where `needle` occurs, ASCII-case-insensitive.
@@ -721,10 +790,8 @@ fn is_random(s: &[u8]) -> bool {
         return false;
     }
     let contains_num = s.iter().any(|b| b.is_ascii_digit());
-    if !contains_num && p < 1.0 / 1e4 {
-        return false;
-    }
-    true
+    // An unordered score is not below either rejection threshold.
+    contains_num || p >= 1.0 / 1e4 || p.is_nan()
 }
 
 static BIGRAMS: Lazy<HashSet<&'static [u8]>> = Lazy::new(|| {
@@ -872,6 +939,56 @@ mod repo_0324_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_inputs_keep_provider_regexes_cold() {
+        let long = "q".repeat(4096);
+        for pattern in &KNOWN_PATTERNS {
+            // Other tests may already have warmed the shared registry.
+            let local = CredentialPattern {
+                compiled: OnceLock::new(),
+                ..*pattern
+            };
+            for input in ["printf '%s' hello", "github_pat_", long.as_str()] {
+                assert!(local.regex_for(input).is_none(), "{}", local.label);
+                assert!(local.compiled.get().is_none(), "{}", local.label);
+            }
+        }
+    }
+
+    #[test]
+    fn provider_dispatch_keeps_order_multiplicity_and_contextual_suppression() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        let export = format!("export AWS_ACCESS_KEY_ID={key}");
+        let signed = format!(
+            "https://bucket.example/file?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={key}%2Fscope&X-Amz-Signature=abc"
+        );
+        let token = format!("github_pat_{}", "λ".repeat(82));
+        let mixed = format!("printf '%s' {token} '{signed}' {key} {token} λ{token}");
+        for context in [ScanContext::Exec, ScanContext::Paste, ScanContext::FileScan] {
+            let findings = check_known_patterns(&mixed, ShellType::Posix, context);
+            assert_eq!(
+                findings
+                    .iter()
+                    .map(|f| f.title.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "AWS Access Key detected",
+                    "GitHub Fine-Grained PAT detected",
+                    "GitHub Fine-Grained PAT detected",
+                ]
+            );
+            assert_eq!(
+                check_known_patterns(&export, ShellType::Posix, context).len(),
+                usize::from(context == ScanContext::FileScan)
+            );
+        }
+        // Neither SigV4 nor export deduplication exempts the data from DLP.
+        for input in [&export, &mixed] {
+            assert!(!crate::redact::redact_supported_secrets(input).contains(key));
+        }
+    }
 
     #[test]
     fn test_export_aws_key_suppressed() {
@@ -1265,6 +1382,116 @@ mod tests {
     }
 
     #[test]
+    fn detection_cost_armor_gate_covers_the_registry_and_unicode_separators() {
+        for (id, source) in PRIVATE_KEY_HEADERS {
+            let hir = regex_syntax::Parser::new().parse(source).unwrap();
+            let prefixes = regex_syntax::hir::literal::Extractor::new()
+                .limit_class(0)
+                .extract(&hir);
+            let literals = prefixes
+                .literals()
+                .expect("header needs a finite literal prefix");
+            assert!(!literals.is_empty(), "{id}");
+            assert!(
+                literals
+                    .iter()
+                    .all(|prefix| prefix.as_bytes().starts_with(PRIVATE_KEY_BEGIN.as_bytes())),
+                "{id}"
+            );
+        }
+        for (input, expected) in [
+            ("-----BEGIN\u{2003}PRIVATE KEY-----\nQUJD", 1),
+            ("-----BEGIN\tRSA PRIVATE KEY-----\\nQUJD", 1),
+            (
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: fixture\n\nQUJD",
+                1,
+            ),
+            ("-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----", 0),
+            ("----BEGIN PRIVATE KEY-----\nQUJD", 0),
+        ] {
+            let findings = check_private_keys(input);
+            assert_eq!(findings.len(), expected, "{input:?}");
+            for finding in findings {
+                assert_eq!(finding.rule_id, RuleId::PrivateKeyExposed);
+                assert_eq!(finding.severity, Severity::Critical);
+                assert!(
+                    matches!(finding.evidence.as_slice(), [Evidence::Text { detail }] if detail == "Matched private key armor with a Base64-like payload")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detection_cost_generic_operators_keep_quotes_and_paste_scope() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let value = "xK9mP2vL7nR4wQ8jF3hB6dT1yC5uA0eG";
+        for operator in ["=", ":", ":=", "=>", "<-", ">", " ", "≤"] {
+            for quote in ["'", "\"", "`", ""] {
+                let input =
+                    format!("map[\"to\u{212A}en\"]\u{2003}{operator}\t{quote}{value}{quote}");
+                let expected = GENERIC_SECRET_RE.is_match(&input);
+                assert_eq!(expected, !matches!(operator, " " | "≤"), "{input:?}");
+                for context in [ScanContext::Exec, ScanContext::Paste, ScanContext::FileScan] {
+                    let findings = check(&input, ShellType::Posix, context);
+                    let generic = findings
+                        .iter()
+                        .filter(|finding| finding.rule_id == RuleId::HighEntropySecret);
+                    assert_eq!(
+                        generic.count(),
+                        usize::from(expected && context == ScanContext::Paste),
+                        "{context:?} {input:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detection_cost_armor_keeps_evidence_across_policy_overrides() {
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let input = "printf '-----BEGIN\u{2003}PRIVATE KEY-----\\nQUJD'";
+        let ctx = crate::engine::AnalysisContext {
+            input: input.to_string(),
+            shell: ShellType::Posix,
+            scan_context: ScanContext::Exec,
+            raw_bytes: None,
+            interactive: false,
+            cwd: None,
+            file_path: None,
+            repo_root: None,
+            is_config_override: false,
+            clipboard_html: None,
+            card_ref: None,
+            clipboard_source: crate::clipboard::ClipboardSourceState::Unread,
+            python_inspect_inherited: false,
+            cdpath_inherited: false,
+            interactive_comments: true,
+        };
+        let base = crate::policy::Policy::default();
+        let override_policy = crate::policy::Policy::try_parse_yaml(
+            "severity_overrides: {private_key_exposed: high}",
+        )
+        .unwrap();
+        let expected = check_private_keys(input);
+        assert_eq!(expected.len(), 1);
+        for (policy, severity) in [
+            (&base, Severity::Critical),
+            (&override_policy, Severity::High),
+            (&base, Severity::Critical),
+        ] {
+            let verdict = crate::engine::analyze_with_policy_without_bypass(&ctx, policy);
+            let found = verdict
+                .findings
+                .iter()
+                .find(|finding| finding.rule_id == RuleId::PrivateKeyExposed)
+                .unwrap();
+            assert_eq!(found.severity, severity);
+            assert_eq!(found.title, expected[0].title);
+            assert_eq!(found.evidence, expected[0].evidence);
+        }
+    }
+
+    #[test]
     fn test_private_key_detected() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let input = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/yGaV...\n-----END RSA PRIVATE KEY-----";
@@ -1533,18 +1760,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fish_set_eq_suppressed() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        // Some fish versions accept POSIX-style VAR= after `set`.
-        let input = "set -gx AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE";
-        let findings = check(input, ShellType::Fish, ScanContext::Exec);
-        assert!(
-            findings.is_empty(),
-            "fish set -gx VAR= should be suppressed: {findings:?}"
-        );
-    }
-
-    #[test]
     fn test_fish_set_space_suppressed() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // Canonical fish form: `set -gx VAR value` (space, no `=`).
@@ -1554,5 +1769,24 @@ mod tests {
             findings.is_empty(),
             "fish set -gx VAR value should be suppressed: {findings:?}"
         );
+    }
+
+    #[test]
+    fn command_omissions_keep_the_provider_finding() {
+        use crate::rules::command;
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let assignment = format!("GITHUB_TOKEN=ghp_{}", "0".repeat(36));
+        let long = "x".repeat(command::MAX_COMMAND_NORMALIZED_TOKEN_BYTES + 1);
+        let oversized = format!("env {assignment} printf {long}; export {assignment}");
+        let findings = check_known_patterns(&oversized, ShellType::Posix, ScanContext::Exec);
+        assert!(matches!(findings.as_slice(), [f] if f.rule_id == RuleId::CredentialInText));
+
+        let _scope = crate::extract::ScanWorkScope::enter_with(0);
+        let input = format!("export {assignment}");
+        let findings = command::check(&input, ShellType::Posix, None, ScanContext::Exec);
+        assert!(findings.is_empty());
+        let findings = check_known_patterns(&input, ShellType::Posix, ScanContext::Exec);
+        assert!(matches!(findings.as_slice(), [f] if f.rule_id == RuleId::CredentialInText));
     }
 }

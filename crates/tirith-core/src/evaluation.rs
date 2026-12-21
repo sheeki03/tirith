@@ -117,8 +117,29 @@ impl FrozenEvaluation {
         origin: Option<AgentOrigin>,
         session: SessionEvidence,
     ) -> Self {
-        let captured_at = chrono::Utc::now();
-        let observed = crate::engine::capture_observed(&context, policy);
+        Self::capture_at(
+            context,
+            policy,
+            caller,
+            origin,
+            session,
+            chrono::Utc::now(),
+            crate::engine::capture_observed,
+        )
+    }
+
+    // Choose the instant before observation: cache freshness and session
+    // windows must use the same clock, including on an independent cold walk.
+    fn capture_at(
+        context: AnalysisContext,
+        policy: &Policy,
+        caller: CallerContext,
+        origin: Option<AgentOrigin>,
+        session: SessionEvidence,
+        captured_at: chrono::DateTime<chrono::Utc>,
+        observe: impl FnOnce(&AnalysisContext, &Policy) -> ObservedAnalysis,
+    ) -> Self {
+        let observed = observe(&context, policy);
         let (runtime_threat_findings, runtime_threat_complete) =
             crate::threatdb_api::capture_cached_enrichment(
                 &context.input,
@@ -150,7 +171,10 @@ impl FrozenEvaluation {
     /// change requires fresh observations and produces an explicit refusal,
     /// never an Allow computed from findings that are no longer applicable.
     pub fn evaluate(&self, proposed_policy: &Policy) -> EvaluationResult {
-        let compatible = detector_inputs(&self.policy) == detector_inputs(proposed_policy)
+        // evaluate_current borrows the very same immutable policy. Avoid
+        // projecting it twice, but never skip an approval's identity check.
+        let compatible = (std::ptr::eq(&self.policy, proposed_policy)
+            || detector_inputs(&self.policy) == detector_inputs(proposed_policy))
             && (!self.observed.approval_policy_bound()
                 || self
                     .policy
@@ -198,9 +222,11 @@ impl FrozenEvaluation {
                         self.observed.extracted_urls(),
                     ),
                     |provisional_events| {
-                        let mut events = session.typed_events.iter().cloned().collect::<Vec<_>>();
-                        events.extend_from_slice(provisional_events);
-                        crate::event_buffer::correlate(&events, &self.captured_at.to_rfc3339())
+                        crate::event_buffer::correlate_with_history(
+                            session.typed_events.iter(),
+                            provisional_events,
+                            &self.captured_at.to_rfc3339(),
+                        )
                     },
                 );
             }
@@ -381,31 +407,26 @@ fn explain(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::extract::ScanContext;
     use crate::tokenize::ShellType;
+    use tirith_test_support::GlobalStateGuard;
 
     fn capture(command: &str, policy: &Policy) -> FrozenEvaluation {
-        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let state = GlobalStateGuard::new().unwrap();
+        capture_in(&state, command, policy)
+    }
+
+    // Provider tests must capture under the same isolated roots as the live
+    // request that populated the cache, without reacquiring the exclusive lock.
+    pub(crate) fn capture_in(
+        state: &GlobalStateGuard,
+        command: &str,
+        policy: &Policy,
+    ) -> FrozenEvaluation {
         FrozenEvaluation::capture_with_policy(
-            AnalysisContext {
-                input: command.to_string(),
-                shell: ShellType::Posix,
-                scan_context: ScanContext::Exec,
-                raw_bytes: None,
-                interactive: true,
-                cwd: Some(state.roots().cwd.display().to_string()),
-                file_path: None,
-                repo_root: None,
-                is_config_override: false,
-                clipboard_html: None,
-                card_ref: None,
-                clipboard_source: crate::clipboard::ClipboardSourceState::AbsentOrInvalid,
-                python_inspect_inherited: false,
-                cdpath_inherited: false,
-                interactive_comments: true,
-            },
+            context_in(state, command),
             policy,
             CallerContext::Cli,
             None,
@@ -413,10 +434,459 @@ mod tests {
         )
     }
 
+    fn context_in(state: &GlobalStateGuard, command: &str) -> AnalysisContext {
+        AnalysisContext {
+            input: command.to_string(),
+            shell: ShellType::Posix,
+            scan_context: ScanContext::Exec,
+            raw_bytes: None,
+            interactive: true,
+            cwd: Some(state.roots().cwd.display().to_string()),
+            file_path: None,
+            repo_root: None,
+            is_config_override: false,
+            clipboard_html: None,
+            card_ref: None,
+            clipboard_source: crate::clipboard::ClipboardSourceState::AbsentOrInvalid,
+            python_inspect_inherited: false,
+            cdpath_inherited: false,
+            interactive_comments: true,
+        }
+    }
+
+    fn assert_same_preview(expected: &EvaluationResult, actual: &EvaluationResult) {
+        // Verdict serialization redacts evidence. Compare the original ordered
+        // findings and provenance instead, omitting only elapsed time.
+        let (a, b) = (&expected.verdict, &actual.verdict);
+        ObservedAnalysis::assert_ordered_findings(&a.findings, &b.findings);
+        assert_eq!(a.action, b.action);
+        assert_eq!(a.tier_reached, b.tier_reached);
+        assert_eq!(a.urls_extracted_count, b.urls_extracted_count);
+        assert_eq!(a.interactive_detected, b.interactive_detected);
+        assert_eq!(a.bypass_requested, b.bypass_requested);
+        assert_eq!(a.bypass_honored, b.bypass_honored);
+        assert_eq!(a.bypass_available, b.bypass_available);
+        assert!(a.policy_path_used == b.policy_path_used);
+        assert!(a.agent_origin == b.agent_origin);
+        assert!(a.manifest_allowed_match == b.manifest_allowed_match);
+        assert_eq!(a.requires_approval, b.requires_approval);
+        assert_eq!(a.approval_timeout_secs, b.approval_timeout_secs);
+        assert!(a.approval_fallback == b.approval_fallback);
+        assert!(a.approval_rule == b.approval_rule);
+        assert!(a.approval_description == b.approval_description);
+        assert!(a.escalation_reason == b.escalation_reason);
+        assert_eq!(expected.explanation.gaps, actual.explanation.gaps);
+        assert_eq!(
+            serde_json::to_value(&expected.explanation).unwrap(),
+            serde_json::to_value(&actual.explanation).unwrap()
+        );
+        assert!(actual.explanation.preview_only && !actual.explanation.execution_permitted);
+    }
+
+    fn paired_preview(
+        ctx: &AnalysisContext,
+        policy: &Policy,
+        session: &SessionWarnings,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (FrozenEvaluation, EvaluationResult) {
+        let capture = |observe: fn(&AnalysisContext, &Policy) -> ObservedAnalysis| {
+            FrozenEvaluation::capture_at(
+                ctx.clone(),
+                policy,
+                CallerContext::Cli,
+                Some(AgentOrigin::Human { interactive: true }),
+                SessionEvidence::Captured(Box::new(session.clone())),
+                now,
+                observe,
+            )
+        };
+        let cold = capture(ObservedAnalysis::capture_eager);
+        let warm = capture(crate::engine::capture_observed);
+        let expected = cold.evaluate_current();
+        assert_same_preview(&expected, &warm.evaluate_current());
+        assert_same_preview(&expected, &warm.evaluate(policy));
+        assert_eq!(cold.captured_at, now);
+        assert_eq!(warm.captured_at, now);
+        cold.observed.assert_same_evidence(&warm.observed);
+        ObservedAnalysis::assert_ordered_findings(
+            &cold.runtime_threat_findings,
+            &warm.runtime_threat_findings,
+        );
+        assert_eq!(cold.runtime_threat_complete, warm.runtime_threat_complete);
+        assert!(expected.verdict.agent_origin == Some(AgentOrigin::Human { interactive: true }));
+        assert!(!expected.verdict.bypass_requested && !expected.verdict.bypass_honored);
+        (warm, expected)
+    }
+
+    // Include directories as well as bytes: even creating an empty receipt,
+    // session, audit, baseline or provider-cache directory is observable.
+    fn preview_tree(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        let mut tree = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            let bytes = if kind.is_dir() {
+                tree.append(&mut preview_tree(&path));
+                None
+            } else {
+                assert!(kind.is_file());
+                Some(std::fs::read(&path).unwrap())
+            };
+            tree.insert(path, bytes);
+        }
+        tree
+    }
+
+    #[test]
+    fn reuse_equivalence_matrix() {
+        use crate::custom_rule_dsl::WhenClause;
+        use crate::event_buffer::{EventKind, TypedEvent};
+        use crate::policy::{CustomRule, ThreatIntelConfig};
+        use crate::threatdb::{tests::isolated_global_state, tests::signed_fixture_db_path};
+        use crate::threatdb::{ThreatDb, ThreatDbWriter, ThreatSource};
+        use ed25519_dalek::SigningKey;
+        use std::fs;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Change {
+            Identical,
+            Policy,
+            Executable,
+            Session,
+            Directory,
+            Manifest,
+            Feed,
+        }
+
+        fn detector(id: &str, when: WhenClause) -> CustomRule {
+            CustomRule {
+                id: id.into(),
+                pattern: None,
+                when: Some(when),
+                context: vec!["exec".into()],
+                severity: Severity::High,
+                title: "Review this command".into(),
+                description: String::new(),
+                action: None,
+            }
+        }
+
+        fn set_manifest(path: &std::path::Path, operand: &str) -> (u64, std::time::SystemTime) {
+            use std::io::Write;
+            let mut file = fs::File::create(path).unwrap();
+            writeln!(
+                file,
+                "allowed:\n  - name: report\n    command: printf report\ndangerous:\n  - pattern: printf {operand}"
+            )
+            .unwrap();
+            file.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap();
+            drop(file);
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.len(), metadata.modified().unwrap())
+        }
+
+        fn replace_overlay(state: &GlobalStateGuard, host: &str, key: &SigningKey) {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            writer.add_hostname(host, ThreatSource::Urlhaus);
+            writer
+                .write_to(&state.roots().threatdb_supplemental, key)
+                .unwrap();
+            ThreatDb::refresh_cache();
+        }
+
+        const HOST: &str = "example.test";
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let overlay_key = SigningKey::generate(&mut rand_core::OsRng);
+        let (mut total, mut equivalent, mut fresh_required, mut changed_input_refused) =
+            (0, 0, 0, 0);
+        for change in [
+            Change::Identical,
+            Change::Policy,
+            Change::Executable,
+            Change::Session,
+            Change::Directory,
+            Change::Manifest,
+            Change::Feed,
+        ] {
+            let mut state = isolated_global_state();
+            state.after_restore(crate::commands_manifest::invalidate_cache);
+            for name in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                state.remove_env(name);
+            }
+            let cwd = &state.roots().cwd;
+            fs::create_dir(cwd.join(".git")).unwrap();
+            let watched = cwd.join("watched");
+            let manifest = cwd.join(".tirith").join("commands.yaml");
+            let bin = cwd.join("bin");
+            let mut policy = Policy {
+                paranoia: 4,
+                threat_intel: ThreatIntelConfig {
+                    osv_enabled: false,
+                    deps_dev_enabled: false,
+                    ..ThreatIntelConfig::default()
+                },
+                ..Policy::default()
+            };
+            let mut session = SessionWarnings::new("preview-reuse");
+            session.session_start = (now - chrono::Duration::minutes(1)).to_rfc3339();
+            let mut manifest_stamp = None;
+            let command = match change {
+                Change::Identical => {
+                    // Multiple ordered sources: a URL, an executable body and
+                    // a late package gap. No actual command or baseline write.
+                    policy.baseline_enabled = true;
+                    policy.threat_intel.osv_enabled = true;
+                    for rule in [RuleId::PlainHttpToSink, RuleId::PackageLookupIncomplete] {
+                        policy
+                            .severity_overrides
+                            .insert(rule.to_string(), Severity::Medium);
+                    }
+                    "curl http://example.test/status; sh -c 'printf done > preview-marker'; pip install preview-sample"
+                }
+                Change::Executable => {
+                    policy.exec_guard_enabled = true;
+                    policy.strict_warn = true;
+                    fs::create_dir(&bin).unwrap();
+                    state.set_env("PATH", std::env::join_paths([&bin]).unwrap());
+                    #[cfg(windows)]
+                    state.set_env("PATHEXT", ".EXE");
+                    "preview-reader"
+                }
+                Change::Directory => {
+                    fs::create_dir(&watched).unwrap();
+                    policy.custom_rules.push(detector(
+                        "watched-directory",
+                        WhenClause::CommandCwdIn(vec![watched
+                            .to_str()
+                            .unwrap()
+                            .replace('\\', "/")]),
+                    ));
+                    "printf report"
+                }
+                Change::Manifest => {
+                    fs::create_dir(manifest.parent().unwrap()).unwrap();
+                    manifest_stamp = Some(set_manifest(&manifest, "stable"));
+                    "printf report"
+                }
+                Change::Feed => {
+                    fs::copy(signed_fixture_db_path(), &state.roots().threatdb).unwrap();
+                    replace_overlay(&state, "archive.test", &overlay_key);
+                    "curl https://example.test/status"
+                }
+                Change::Policy | Change::Session => "curl https://example.test/status",
+            };
+            let mut ctx = context_in(&state, command);
+            let original_tree = preview_tree(&state.roots().root);
+            let (frozen, before) = paired_preview(&ctx, &policy, &session, now);
+            assert!(preview_tree(&state.roots().root) == original_tree);
+            if change == Change::Identical {
+                assert_eq!(before.explanation.decision, DecisionKind::Advisory);
+                assert_eq!(
+                    before.explanation.gaps,
+                    [
+                        EvidenceGap::RuntimeThreatEnrichmentNotCaptured,
+                        EvidenceGap::BaselineNotCaptured,
+                        EvidenceGap::AnalysisIncomplete,
+                    ]
+                );
+                assert!(before
+                    .verdict
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == RuleId::PlainHttpToSink));
+                assert_eq!(
+                    before.verdict.findings.last().unwrap().rule_id,
+                    RuleId::PackageLookupIncomplete
+                );
+                equivalent += 1;
+                total += 1;
+                continue;
+            }
+            assert_eq!(
+                before.explanation.decision,
+                DecisionKind::Allowed,
+                "{change:?}"
+            );
+            assert!(before.explanation.gaps.is_empty());
+            assert!(before.verdict.findings.is_empty());
+
+            // Change one input, not the clock, command, caller or other roots.
+            let expected_rule = match change {
+                Change::Identical => unreachable!(),
+                Change::Policy => {
+                    policy
+                        .custom_rules
+                        .push(detector("watched-host", WhenClause::UrlHost(HOST.into())));
+                    RuleId::CustomRuleMatch
+                }
+                Change::Executable => {
+                    let executable =
+                        bin.join(format!("preview-reader{}", std::env::consts::EXE_SUFFIX));
+                    fs::write(&executable, b"inert fixture").unwrap();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))
+                            .unwrap();
+                    }
+                    RuleId::ExecInRepoBin
+                }
+                Change::Session => {
+                    let mut event = TypedEvent::new(
+                        &(now - chrono::Duration::seconds(5)).to_rfc3339(),
+                        EventKind::SecretWrite,
+                        "history",
+                    );
+                    event.migrate_legacy_identity(&session.session_id, 1);
+                    session.typed_events.push_back(event);
+                    session.next_typed_event_sequence = 2;
+                    RuleId::SecretWriteThenNetwork
+                }
+                Change::Directory => {
+                    ctx.cwd = Some(watched.display().to_string());
+                    RuleId::CustomRuleMatch
+                }
+                Change::Manifest => {
+                    assert_eq!(
+                        before.verdict.manifest_allowed_match.as_deref(),
+                        Some("report")
+                    );
+                    assert_eq!(Some(set_manifest(&manifest, "report")), manifest_stamp);
+                    RuleId::RepoCommandDangerousPattern
+                }
+                Change::Feed => {
+                    let prior = ThreatDb::cached().unwrap();
+                    prior.verify_signature().unwrap();
+                    assert!(prior.check_hostname("archive.test").is_some());
+                    assert!(prior.check_hostname(HOST).is_none());
+                    replace_overlay(&state, HOST, &overlay_key);
+                    let accepted = ThreatDb::cached().unwrap();
+                    accepted.verify_signature().unwrap();
+                    assert_eq!(accepted.build_sequence(), prior.build_sequence());
+                    assert!(accepted.check_hostname("archive.test").is_none());
+                    assert_eq!(
+                        accepted.check_hostname(HOST).unwrap().source,
+                        ThreatSource::Urlhaus
+                    );
+                    assert!(prior.check_hostname(HOST).is_none());
+                    RuleId::ThreatMaliciousUrl
+                }
+            };
+
+            let changed_tree = preview_tree(&state.roots().root);
+            let (fresh, after) = paired_preview(&ctx, &policy, &session, now);
+            assert_same_preview(&before, &frozen.evaluate_current());
+            assert!(after.explanation.gaps.is_empty());
+            let finding = after
+                .verdict
+                .findings
+                .iter()
+                .find(|f| f.rule_id == expected_rule)
+                .unwrap_or_else(|| panic!("recapture missed {change:?}"));
+            match change {
+                Change::Policy => {
+                    assert_eq!(finding.custom_rule_id.as_deref(), Some("watched-host"))
+                }
+                Change::Directory => {
+                    assert_eq!(finding.custom_rule_id.as_deref(), Some("watched-directory"))
+                }
+                Change::Executable => {
+                    let expected =
+                        bin.join(format!("preview-reader{}", std::env::consts::EXE_SUFFIX));
+                    let path = format!("resolved_path={}", expected.display());
+                    assert!(
+                        matches!(&finding.evidence[..], [Evidence::Text { detail }] if detail == &path)
+                    );
+                }
+                Change::Session => frozen.observed.assert_same_evidence(&fresh.observed),
+                Change::Manifest => {
+                    assert_eq!(
+                        after.verdict.manifest_allowed_match.as_deref(),
+                        Some("report")
+                    );
+                    assert!(
+                        matches!(&finding.evidence[..], [Evidence::CommandPattern { pattern, matched }]
+                        if pattern == command && matched == command)
+                    );
+                }
+                Change::Feed => {
+                    assert!(
+                        matches!(&finding.evidence[..], [Evidence::ThreatIntel { source, .. }]
+                        if source == ThreatSource::Urlhaus.label())
+                    );
+                    assert!(
+                        frozen.runtime_threat_findings.is_empty()
+                            && fresh.runtime_threat_findings.is_empty()
+                    );
+                    assert!(!crate::policy::state_dir()
+                        .unwrap()
+                        .join("threatdb-api-cache")
+                        .exists());
+                }
+                Change::Identical => unreachable!(),
+            }
+            if change == Change::Executable {
+                assert_eq!(after.verdict.action, Action::Warn);
+                assert_eq!(
+                    after.explanation.decision,
+                    DecisionKind::AcknowledgementRequired
+                );
+            } else {
+                assert_eq!(after.verdict.action, Action::Block);
+                assert_eq!(after.explanation.decision, DecisionKind::Blocked);
+            }
+
+            let candidate = frozen.evaluate(&policy);
+            if change == Change::Policy {
+                assert_eq!(candidate.verdict.action, Action::Block);
+                assert_eq!(candidate.explanation.decision, DecisionKind::Blocked);
+                assert!(
+                    candidate.explanation.preview_only
+                        && !candidate.explanation.execution_permitted
+                );
+                assert_eq!(
+                    candidate.explanation.gaps,
+                    [
+                        EvidenceGap::DetectorPolicyChanged,
+                        EvidenceGap::AnalysisIncomplete
+                    ]
+                );
+                assert!(
+                    matches!(&candidate.verdict.findings[..], [f] if f.rule_id == RuleId::AnalysisIncomplete)
+                );
+                changed_input_refused += 1;
+            } else {
+                assert_same_preview(&before, &candidate);
+                fresh_required += 1;
+            }
+            assert_same_preview(&before, &frozen.evaluate_current());
+            assert!(preview_tree(&state.roots().root) == changed_tree);
+            total += 1;
+        }
+        assert_eq!(
+            (total, equivalent, fresh_required, changed_input_refused),
+            (7, 1, 5, 1)
+        );
+        println!("TIRITH_OBS reuse_equivalence cold_warm {total} {equivalent} {fresh_required} {changed_input_refused}");
+    }
+
     /// The frozen preview shares the live/verification session pipeline: a
     /// correlation needs an event from THIS command, so history alone (a past
-    /// secret write and network call still inside the window) must not turn a
-    /// command that derives no typed events into a correlation Block.
+    /// secret write and network call still inside the window) must not turn
+    /// eventless or unrelated commands into a correlation Block.
     #[test]
     fn session_history_alone_does_not_correlate_a_command_without_events() {
         use crate::event_buffer::{EventKind, TypedEvent};
@@ -436,39 +906,30 @@ mod tests {
             session.typed_events.push_back(event);
         }
         session.next_typed_event_sequence = 3;
-        let frozen = FrozenEvaluation::capture_with_policy(
-            AnalysisContext {
-                input: "printf hello".to_string(),
-                shell: ShellType::Posix,
-                scan_context: ScanContext::Exec,
-                raw_bytes: None,
-                interactive: true,
-                cwd: Some(state.roots().cwd.display().to_string()),
-                file_path: None,
-                repo_root: None,
-                is_config_override: false,
-                clipboard_html: None,
-                card_ref: None,
-                clipboard_source: crate::clipboard::ClipboardSourceState::AbsentOrInvalid,
-                python_inspect_inherited: false,
-                cdpath_inherited: false,
-                interactive_comments: true,
-            },
-            &Policy::default(),
-            CallerContext::Cli,
-            None,
-            SessionEvidence::Captured(Box::new(session)),
-        );
-        let verdict = frozen.evaluate_current().verdict;
-        assert!(
-            !verdict
-                .findings
-                .iter()
-                .any(|finding| finding.rule_id == RuleId::SecretWriteThenNetwork),
-            "{:?}",
-            verdict.findings
-        );
-        assert_ne!(verdict.action, Action::Block);
+        let policy = Policy::default();
+        for (command, clock_offset, expected) in [
+            ("printf hello", 0, false),
+            ("rm one", 0, false),
+            ("curl https://example.test/status", 0, true),
+            // The pending retry has no sequence. A clock rollback cannot
+            // erase its relationship to the sequenced write in the snapshot.
+            ("curl https://example.test/status", -10, true),
+        ] {
+            let mut frozen = capture_in(&state, command, &policy);
+            frozen.session = SessionEvidence::Captured(Box::new(session.clone()));
+            frozen.captured_at = now + chrono::Duration::seconds(clock_offset);
+            let verdict = frozen.evaluate_current().verdict;
+            assert_eq!(
+                verdict
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == RuleId::SecretWriteThenNetwork),
+                expected,
+                "{command}: {:?}",
+                verdict.findings
+            );
+            assert_eq!(verdict.action == Action::Block, expected, "{command}");
+        }
     }
 
     #[test]

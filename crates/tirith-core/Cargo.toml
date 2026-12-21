@@ -185,6 +185,7 @@ arboard = { workspace = true }
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 
 [dev-dependencies]
 tirith-test-support = { workspace = true }

@@ -30,6 +30,23 @@ use crate::threatdb::Ecosystem;
 type RegistryUrlValidator =
     std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync + 'static>;
 
+// A lookup is synchronous. Count the actual work on its own test thread so
+// concurrent lookups in other fixtures cannot affect the observations.
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RegistryWork {
+    cache_probes: usize,
+    http_attempts: usize,
+    provenance_builds: usize,
+    maintainer_folds: usize,
+    repository_checks: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static REGISTRY_WORK: std::cell::RefCell<RegistryWork> = std::cell::RefCell::default();
+}
+
 /// HTTP timeout for one registry request (short — a degraded score beats a hang).
 const REQUEST_TIMEOUT_SECS: u64 = 12;
 /// Hard cap on a registry JSON response (npm "full" docs can be large).
@@ -91,6 +108,16 @@ pub struct RegistryMetadata {
     /// non-npm registry or a record with no `dist` object.
     #[serde(default)]
     pub npm_dist_facts: Option<crate::provenance::npm_facts::NpmDistFacts>,
+}
+
+impl RegistryMetadata {
+    fn selected_publication_unix(&self) -> Option<u64> {
+        self.selected_version_unix.or_else(|| {
+            self.latest_version_unix.filter(|_| {
+                self.selected_version.is_none() || self.selected_version == self.latest_version
+            })
+        })
+    }
 }
 
 /// Why a registry fetch could not produce usable metadata. Every variant is a
@@ -179,17 +206,15 @@ pub trait RegistryClient {
         version: &str,
     ) -> Result<RegistryMetadata, FetchError> {
         let mut metadata = self.fetch(ecosystem, name)?;
-        if metadata.selected_version.as_deref() == Some(version)
-            || metadata.latest_version.as_deref() == Some(version)
-        {
+        if metadata.selected_version.as_deref() == Some(version) {
+            metadata.selected_version_unix = metadata.selected_publication_unix();
+        } else if metadata.latest_version.as_deref() == Some(version) {
             metadata.selected_version = Some(version.to_string());
-            if metadata.selected_version_unix.is_none() {
-                metadata.selected_version_unix = metadata.latest_version_unix;
-            }
-            Ok(metadata)
+            metadata.selected_version_unix = metadata.latest_version_unix;
         } else {
-            Err(FetchError::VersionNotFound(version.to_string()))
+            return Err(FetchError::VersionNotFound(version.to_string()));
         }
+        Ok(metadata)
     }
 }
 
@@ -203,7 +228,7 @@ pub fn gather_api_signals(
     ecosystem: Ecosystem,
     name: &str,
 ) -> (ApiSignals, PackageExistence) {
-    gather_api_signals_result(client.fetch(ecosystem, name), ecosystem, name, true)
+    gather_api_signals_result(client.fetch(ecosystem, name), ecosystem, name, None)
 }
 
 /// Resolve only whether `name` exists in its native registry.
@@ -217,9 +242,7 @@ pub fn gather_name_existence(
     ecosystem: Ecosystem,
     name: &str,
 ) -> PackageExistence {
-    let (_signals, existence) =
-        gather_api_signals_result(client.fetch(ecosystem, name), ecosystem, name, false);
-    existence
+    classify_lookup(&client.fetch(ecosystem, name), ecosystem, name, None)
 }
 
 /// Version-bound registry provenance for an install. A successful result is
@@ -236,82 +259,89 @@ pub fn gather_api_signals_exact(
         client.fetch_exact(ecosystem, name, version),
         ecosystem,
         name,
-        false,
+        Some(version),
     )
+}
+
+/// Only a bound response or an explicit missing release proves the package
+/// exists. Name-only callers need neither a formatted reason nor provenance.
+fn classify_lookup(
+    result: &Result<RegistryMetadata, FetchError>,
+    ecosystem: Ecosystem,
+    name: &str,
+    exact_version: Option<&str>,
+) -> PackageExistence {
+    match result {
+        Ok(meta) if metadata_identity_matches(meta, ecosystem, name, exact_version) => {
+            PackageExistence::Exists
+        }
+        Err(FetchError::VersionNotFound(_)) => PackageExistence::Exists,
+        Err(FetchError::NotFound) => PackageExistence::NotFound,
+        _ => PackageExistence::Unknown,
+    }
 }
 
 fn gather_api_signals_result(
     result: Result<RegistryMetadata, FetchError>,
     ecosystem: Ecosystem,
     name: &str,
-    record_history: bool,
+    exact_version: Option<&str>,
 ) -> (ApiSignals, PackageExistence) {
-    match result {
-        Ok(meta) if !metadata_identity_matches(&meta, ecosystem, name) => (
-            ApiSignals::unavailable(
-                FetchError::BadResponse(
-                    "registry response package identity did not match the request".to_string(),
-                )
-                .reason(),
-            ),
-            PackageExistence::Unknown,
-        ),
-        Ok(meta) => {
-            // M6 ch6 — record a snapshot from this response (no extra request).
-            let maintainers: Vec<crate::package_risk::MaintainerRef> = meta
-                .maintainers
-                .as_ref()
-                .map(|m| {
-                    m.iter()
-                        .map(|s| crate::package_risk::MaintainerRef {
-                            id: s.to_lowercase(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if record_history {
-                let _ = crate::registry_history::record_snapshot_with_maintainers(
-                    ecosystem,
-                    name,
-                    maintainers,
-                    meta.latest_version.clone(),
-                    meta.repository_url.clone(),
-                );
-            }
-
-            let mut provenance = provenance_from_metadata(&meta);
-            provenance.package_existence = PackageExistence::Exists;
-            (
-                ApiSignals::Available { provenance },
-                PackageExistence::Exists,
-            )
+    let existence = classify_lookup(&result, ecosystem, name, exact_version);
+    let meta = match result {
+        Ok(meta) if existence == PackageExistence::Exists => meta,
+        Ok(_) => {
+            let error = FetchError::BadResponse(
+                "registry response package identity did not match the request".to_string(),
+            );
+            return (ApiSignals::unavailable(error.reason()), existence);
         }
-        Err(FetchError::NotFound) => (
-            ApiSignals::unavailable(FetchError::NotFound.reason()),
-            PackageExistence::NotFound,
-        ),
-        Err(error @ FetchError::VersionNotFound(_)) => (
-            ApiSignals::unavailable(error.reason()),
-            PackageExistence::Exists,
-        ),
-        Err(e) => (
-            ApiSignals::unavailable(e.reason()),
-            PackageExistence::Unknown,
-        ),
+        Err(error) => return (ApiSignals::unavailable(error.reason()), existence),
+    };
+
+    let mut provenance = provenance_from_metadata(&meta);
+    provenance.package_existence = existence;
+    // Only an unbound provenance lookup records registry history. Install
+    // requests authorize no snapshot, even for a successfully bound release.
+    if exact_version.is_none() {
+        let maintainers = meta
+            .maintainers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut id| {
+                #[cfg(test)]
+                REGISTRY_WORK.with_borrow_mut(|work| work.maintainer_folds += 1);
+                if id.is_ascii() {
+                    id.make_ascii_lowercase();
+                } else {
+                    id = id.to_lowercase();
+                }
+                crate::package_risk::MaintainerRef { id }
+            })
+            .collect();
+        let _ = crate::registry_history::record_snapshot_with_maintainers(
+            ecosystem,
+            name,
+            maintainers,
+            meta.latest_version,
+            meta.repository_url,
+        );
     }
+    (ApiSignals::Available { provenance }, existence)
 }
 
 /// Turn normalized [`RegistryMetadata`] into the [`ApiProvenance`] signal
 /// booleans the factor model consumes. Pure (no I/O beyond `now`-derived ages).
 pub fn provenance_from_metadata(meta: &RegistryMetadata) -> ApiProvenance {
+    #[cfg(test)]
+    REGISTRY_WORK.with_borrow_mut(|work| work.provenance_builds += 1);
     let now = unix_now();
 
     let package_age_days = meta
         .created_unix
         .map(|t| now.saturating_sub(t) / SECONDS_PER_DAY);
     let latest_version_age_days = meta
-        .selected_version_unix
-        .or(meta.latest_version_unix)
+        .selected_publication_unix()
         .map(|t| now.saturating_sub(t) / SECONDS_PER_DAY);
 
     // Ownership signal — assessed only when the registry exposes maintainers
@@ -338,17 +368,12 @@ pub fn provenance_from_metadata(meta: &RegistryMetadata) -> ApiProvenance {
         _ => None,
     };
 
-    // `None` (no repository field) is distinct from `Some(false)` (field
-    // present, no usable URL).
-    let has_source_repo = meta.repository_url.as_deref().map(is_usable_repo_url);
-
-    // Carry the repo URL only when it parses as usable (callers want a fetchable
-    // URL, not the raw field).
-    let repository_url = meta
-        .repository_url
-        .as_deref()
-        .filter(|u| is_usable_repo_url(u))
-        .map(|s| s.to_string());
+    // A missing field is unknown. Only a usable field may supply a URL.
+    let (has_source_repo, repository_url) = match &meta.repository_url {
+        None => (None, None),
+        Some(url) if is_usable_repo_url(url) => (Some(true), Some(url.clone())),
+        Some(_) => (Some(false), None),
+    };
 
     #[allow(deprecated)] // M6 ch6 grace period
     ApiProvenance {
@@ -361,14 +386,30 @@ pub fn provenance_from_metadata(meta: &RegistryMetadata) -> ApiProvenance {
         recent_downloads: meta.recent_downloads,
         has_source_repo,
         yanked_or_deprecated: meta.yanked_or_deprecated,
-        latest_version: meta
-            .selected_version
-            .clone()
-            .or_else(|| meta.latest_version.clone()),
+        latest_version: selected_or_latest.cloned(),
         install_script_signals: meta.install_script_signals.clone(),
         repository_url,
         npm_dist: meta.npm_dist_facts.clone(),
         ..Default::default()
+    }
+}
+
+/// Only explicit age thresholds require coverage. The built-in warning for
+/// known young packages must not turn every ordinary offline run into a gap.
+pub(crate) fn package_age_policy_gap(
+    api: &ApiSignals,
+    thresholds: &policy::PackagePolicy,
+) -> Option<&'static str> {
+    if thresholds.block_newer_than_days.is_none() && thresholds.warn_newer_than_days.is_none() {
+        return None;
+    }
+    match api {
+        ApiSignals::Available { provenance } if provenance.package_age_days.is_some() => None,
+        ApiSignals::Available { .. } => {
+            Some("registry metadata did not establish the first publication date")
+        }
+        ApiSignals::Unavailable { .. } => Some("registry provenance was unavailable"),
+        ApiSignals::NotComputed { .. } => Some("registry provenance was not computed"),
     }
 }
 
@@ -397,6 +438,8 @@ fn leading_number(v: &str) -> Option<u64> {
 /// `true` when a repository URL string looks like a real, usable source link.
 /// Rejects empty / whitespace strings and obvious placeholders.
 fn is_usable_repo_url(url: &str) -> bool {
+    #[cfg(test)]
+    REGISTRY_WORK.with_borrow_mut(|work| work.repository_checks += 1);
     let u = url.trim();
     if u.is_empty() {
         return false;
@@ -522,6 +565,8 @@ impl HttpRegistryClient {
 
     /// GET `url` and return the body, capped at [`MAX_RESPONSE_BYTES`].
     fn get_json_bytes(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        #[cfg(test)]
+        REGISTRY_WORK.with_borrow_mut(|work| work.http_attempts += 1);
         let parsed = url::Url::parse(url).map_err(|e| FetchError::Network(e.to_string()))?;
         if self.enforce_destination_guard {
             crate::url_validate::validate_server_url(url).map_err(FetchError::Network)?;
@@ -737,23 +782,26 @@ impl HttpRegistryClient {
             return Err(FetchError::InvalidName);
         }
 
+        // A cache entry cannot confer registry support. Resolve the native
+        // adapter before even looking up the state directory.
+        let fetch = match ecosystem {
+            Ecosystem::Npm => fetch_npm,
+            Ecosystem::PyPI => fetch_pypi,
+            Ecosystem::Crates => fetch_crates,
+            other => return Err(FetchError::UnsupportedEcosystem(other)),
+        };
+
         if self.use_cache {
             if let Some(cached) = load_cache(ecosystem, name, exact_version) {
-                // Cache entries written before package-identity binding have no
-                // native name. Ignore them and refresh instead of treating a
-                // path-key match as proof about the cached response body.
-                if metadata_identity_matches(&cached, ecosystem, name) {
+                // The cache path alone proves neither the native package
+                // identity nor the release selected by an exact lookup.
+                if metadata_identity_matches(&cached, ecosystem, name, exact_version) {
                     return Ok(cached);
                 }
             }
         }
 
-        let meta = match ecosystem {
-            Ecosystem::Npm => fetch_npm(self, name, exact_version)?,
-            Ecosystem::PyPI => fetch_pypi(self, name, exact_version)?,
-            Ecosystem::Crates => fetch_crates(self, name, exact_version)?,
-            other => return Err(FetchError::UnsupportedEcosystem(other)),
-        };
+        let meta = fetch(self, name, exact_version)?;
 
         if self.use_cache {
             store_cache(ecosystem, name, exact_version, &meta);
@@ -1117,24 +1165,43 @@ fn fetch_pypi(
         None => latest_version.clone().unwrap_or_default(),
     };
 
-    // First publication = earliest upload time across all releases.
+    // An unreadable upload could predate every readable one. Independent
+    // release dates are still useful when the package age is unknown.
+    let mut complete_history = true;
     let mut earliest: Option<u64> = None;
     let mut latest_ver_unix: Option<u64> = None;
     let mut selected_ver_unix: Option<u64> = None;
     for (ver, files) in &doc.releases {
+        if files.is_empty() {
+            complete_history = false;
+            continue;
+        }
+        let latest = Some(ver) == latest_version.as_ref();
+        let selected = ver == &selected_release_key;
+        let need_release_date = latest || selected;
+        if !complete_history && !need_release_date {
+            continue;
+        }
         for f in files {
-            if let Some(t) = f
+            let Some(t) = f
                 .upload_time_iso_8601
                 .as_deref()
                 .and_then(parse_rfc3339_to_unix)
-            {
+            else {
+                complete_history = false;
+                if !need_release_date {
+                    break;
+                }
+                continue;
+            };
+            if complete_history {
                 earliest = Some(earliest.map_or(t, |e| e.min(t)));
-                if Some(ver) == latest_version.as_ref() {
-                    latest_ver_unix = Some(latest_ver_unix.map_or(t, |e| e.max(t)));
-                }
-                if ver == &selected_release_key {
-                    selected_ver_unix = Some(selected_ver_unix.map_or(t, |e| e.max(t)));
-                }
+            }
+            if latest {
+                latest_ver_unix = Some(latest_ver_unix.map_or(t, |e| e.max(t)));
+            }
+            if selected {
+                selected_ver_unix = Some(selected_ver_unix.map_or(t, |e| e.max(t)));
             }
         }
     }
@@ -1164,7 +1231,7 @@ fn fetch_pypi(
     Ok(RegistryMetadata {
         source: "pypi".to_string(),
         package_name: Some(canonical_registry_name(Ecosystem::PyPI, &doc.info.name)),
-        created_unix: earliest,
+        created_unix: earliest.filter(|_| complete_history),
         latest_version_unix: latest_ver_unix,
         latest_version,
         selected_version,
@@ -1387,18 +1454,22 @@ pub(crate) fn canonical_registry_name(ecosystem: Ecosystem, name: &str) -> Strin
 }
 
 fn registry_names_match(ecosystem: Ecosystem, requested: &str, returned: &str) -> bool {
-    canonical_registry_name(ecosystem, requested) == canonical_registry_name(ecosystem, returned)
+    requested == returned
+        || canonical_registry_name(ecosystem, requested)
+            == canonical_registry_name(ecosystem, returned)
 }
 
 fn metadata_identity_matches(
     metadata: &RegistryMetadata,
     ecosystem: Ecosystem,
     requested: &str,
+    exact_version: Option<&str>,
 ) -> bool {
-    metadata
-        .package_name
-        .as_deref()
-        .is_some_and(|returned| registry_names_match(ecosystem, requested, returned))
+    exact_version.is_none_or(|version| metadata.selected_version.as_deref() == Some(version))
+        && metadata
+            .package_name
+            .as_deref()
+            .is_some_and(|returned| registry_names_match(ecosystem, requested, returned))
 }
 
 /// Whether `name` can be safely interpolated into a registry URL path. A
@@ -1494,9 +1565,12 @@ fn parse_leading_u64(s: &str) -> Option<u64> {
 // on-disk cache (mirrors threatdb_api.rs)
 
 #[derive(Debug, Serialize, Deserialize)]
-struct CacheEnvelope {
+struct CacheEnvelope<T = RegistryMetadata> {
     fetched_at: u64,
-    value: RegistryMetadata,
+    // Absent on legacy entries. An explicit false records a checked but
+    // incomplete history and is reusable for the normal TTL.
+    pypi_history_complete: Option<bool>,
+    value: T,
 }
 
 /// Cache file path for a package, under the tirith state dir.
@@ -1518,11 +1592,21 @@ fn load_cache(
     name: &str,
     exact_version: Option<&str>,
 ) -> Option<RegistryMetadata> {
+    #[cfg(test)]
+    REGISTRY_WORK.with_borrow_mut(|work| work.cache_probes += 1);
     let path = cache_path(ecosystem, name, exact_version)?;
     let content = std::fs::read_to_string(path).ok()?;
-    let envelope: CacheEnvelope = serde_json::from_str(&content).ok()?;
+    let mut envelope: CacheEnvelope = serde_json::from_str(&content).ok()?;
     if unix_now().saturating_sub(envelope.fetched_at) > CACHE_TTL_SECS {
         return None;
+    }
+    if ecosystem == Ecosystem::PyPI {
+        // Only the caller's authorized fetch path can refresh a legacy entry.
+        match envelope.pypi_history_complete {
+            None => return None,
+            Some(false) => envelope.value.created_unix = None,
+            Some(true) => {}
+        }
     }
     Some(envelope.value)
 }
@@ -1546,13 +1630,13 @@ fn store_cache(
     }
     let envelope = CacheEnvelope {
         fetched_at: unix_now(),
-        value: value.clone(),
+        pypi_history_complete: Some(ecosystem == Ecosystem::PyPI && value.created_unix.is_some()),
+        value,
     };
-    let parent_owned = parent.to_path_buf();
     if let Ok(serialized) = serde_json::to_vec(&envelope) {
-        let _ = std::fs::write(path, serialized);
+        let _ = std::fs::write(&path, serialized);
     }
-    evict_stale_cache_once(&parent_owned);
+    evict_stale_cache_once(parent);
 }
 
 static EVICTION_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1907,16 +1991,49 @@ mod tests {
             "an existence-only lookup must not create registry-history state"
         );
 
-        let mut mismatched = meta_clean();
-        mismatched.package_name = Some("replacement".to_string());
+        for package_name in [None, Some("replacement".to_string())] {
+            let client = FakeClient {
+                result: Ok(RegistryMetadata {
+                    package_name,
+                    ..meta_clean()
+                }),
+            };
+            assert_eq!(
+                gather_name_existence(&client, Ecosystem::Npm, "react"),
+                PackageExistence::Unknown,
+                "an unbound or mismatched package cannot prove existence"
+            );
+            let (signals, existence) = gather_api_signals(&client, Ecosystem::Npm, "react");
+            assert_eq!(existence, PackageExistence::Unknown);
+            assert!(matches!(
+                signals,
+                ApiSignals::Unavailable { reason } if reason.contains("package identity")
+            ));
+        }
+        assert!(crate::registry_history::read_snapshots(Ecosystem::Npm, "react").is_empty());
+    }
+
+    #[test]
+    fn missing_release_proves_existence_but_supplies_no_provenance() {
+        let _global = tirith_test_support::GlobalStateGuard::new().unwrap();
         let client = FakeClient {
-            result: Ok(mismatched),
+            result: Err(FetchError::VersionNotFound("1.0.0".into())),
         };
         assert_eq!(
-            gather_name_existence(&client, Ecosystem::Npm, "react"),
-            PackageExistence::Unknown,
-            "a successful response for another package cannot prove existence"
+            gather_name_existence(&client, Ecosystem::Npm, "probe"),
+            PackageExistence::Exists
         );
+        for (signals, existence) in [
+            gather_api_signals(&client, Ecosystem::Npm, "probe"),
+            gather_api_signals_exact(&client, Ecosystem::Npm, "probe", "1.0.0"),
+        ] {
+            assert_eq!(existence, PackageExistence::Exists);
+            assert!(matches!(
+                signals,
+                ApiSignals::Unavailable { reason } if reason.contains("no exact version '1.0.0'")
+            ));
+        }
+        assert!(crate::registry_history::read_snapshots(Ecosystem::Npm, "probe").is_empty());
     }
 
     #[test]
@@ -1931,6 +2048,38 @@ mod tests {
             gather_api_signals_exact(&client, Ecosystem::Npm, "demo", "1.0.0");
         assert!(matches!(signals, ApiSignals::Unavailable { .. }));
         assert_eq!(existence, PackageExistence::Exists);
+    }
+
+    #[test]
+    fn exact_lookup_only_borrows_the_matching_latest_publication() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut metadata = meta_clean();
+        metadata.latest_version_unix = Some(unix_now());
+        let unbound = provenance_from_metadata(&metadata);
+        assert_eq!(unbound.latest_version_age_days, Some(0));
+        metadata.selected_version = metadata.latest_version.clone();
+        let matching = provenance_from_metadata(&metadata);
+        assert_eq!(matching.latest_version_age_days, Some(0));
+
+        metadata.selected_version = Some("1.0.0".into());
+        let mut client = FakeClient {
+            result: Ok(metadata),
+        };
+        let (signals, _) = gather_api_signals_exact(&client, Ecosystem::Npm, "react", "1.0.0");
+        let ApiSignals::Available { provenance } = signals else {
+            panic!("the selected version exists even without a publication date");
+        };
+        assert_eq!(provenance.latest_version.as_deref(), Some("1.0.0"));
+        assert_eq!(provenance.latest_version_age_days, None);
+
+        // Conversely, selecting latest must discard an earlier selection's date.
+        let metadata = client.result.as_mut().unwrap();
+        metadata.selected_version_unix = Some(100);
+        metadata.latest_version_unix = None;
+        let latest = client
+            .fetch_exact(Ecosystem::Npm, "react", "4.18.2")
+            .unwrap();
+        assert_eq!(latest.selected_version_unix, None);
     }
 
     #[test]
@@ -2535,7 +2684,314 @@ mod tests {
     fn rfc3339_parsing() {
         assert!(parse_rfc3339_to_unix("2020-01-01T00:00:00Z").is_some());
         assert!(parse_rfc3339_to_unix("2020-01-01T00:00:00.000Z").is_some());
+        assert!(parse_rfc3339_to_unix("2016-12-31T23:59:60Z").is_some());
+        assert_eq!(
+            parse_rfc3339_to_unix(" 1970-01-01T01:00:00.999+01:00 "),
+            Some(0)
+        );
+        assert_eq!(parse_rfc3339_to_unix("1970-01-01T00:59:59.999+01:00"), None);
         assert!(parse_rfc3339_to_unix("not-a-date").is_none());
+    }
+
+    fn warm_registry_client(ecosystem: Ecosystem) -> HttpRegistryClient {
+        let mut metadata = RegistryMetadata {
+            source: ecosystem.to_string(),
+            package_name: Some("probe".into()),
+            latest_version: Some("3.0.0".into()),
+            maintainers: Some(vec!["Ada".into(), "ÉLI".into()]),
+            repository_url: Some("https://source.example.test/team/probe".into()),
+            ..Default::default()
+        };
+        for version in [None, Some("1.0.0")] {
+            metadata.selected_version = Some(version.unwrap_or("3.0.0").into());
+            store_cache(ecosystem, "probe", version, &metadata);
+            // Prove that even the unsupported fixture has a matching, live
+            // envelope under the real cache key before observing the lookup.
+            assert_eq!(load_cache(ecosystem, "probe", version).unwrap(), metadata);
+        }
+        let _ = REGISTRY_WORK.take();
+        // Relative URLs cannot reach a registry if a cache hit regresses.
+        HttpRegistryClient {
+            use_cache: true,
+            ..HttpRegistryClient::with_base_url_for_test("")
+        }
+    }
+
+    fn assert_registry_work(operation: &str, expected: RegistryWork) {
+        let actual = REGISTRY_WORK.take();
+        eprintln!(
+            "registry_work operation={operation} cache_probes={} http_attempts={} provenance_builds={} maintainer_folds={} repository_checks={}",
+            actual.cache_probes,
+            actual.http_attempts,
+            actual.provenance_builds,
+            actual.maintainer_folds,
+            actual.repository_checks,
+        );
+        assert_eq!(actual, expected, "{operation}");
+    }
+
+    #[test]
+    fn warm_supported_lookups_only_build_requested_signals() {
+        let _global = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let client = warm_registry_client(Ecosystem::Npm);
+        assert_eq!(
+            gather_name_existence(&client, Ecosystem::Npm, "probe"),
+            PackageExistence::Exists
+        );
+        assert_registry_work(
+            "warm_existence",
+            RegistryWork {
+                cache_probes: 1,
+                ..Default::default()
+            },
+        );
+
+        let (signals, existence) =
+            gather_api_signals_exact(&client, Ecosystem::Npm, "probe", "1.0.0");
+        assert_eq!(existence, PackageExistence::Exists);
+        let ApiSignals::Available { provenance } = signals else {
+            panic!("expected the cached exact release");
+        };
+        assert_eq!(provenance.package_existence, existence);
+        assert_eq!(provenance.latest_version.as_deref(), Some("1.0.0"));
+        assert_eq!(provenance.has_source_repo, Some(true));
+        assert_eq!(
+            provenance.repository_url.as_deref(),
+            Some("https://source.example.test/team/probe")
+        );
+        assert_registry_work(
+            "warm_exact",
+            RegistryWork {
+                cache_probes: 1,
+                provenance_builds: 1,
+                repository_checks: 1,
+                ..Default::default()
+            },
+        );
+        assert!(!policy::state_dir()
+            .unwrap()
+            .join("registry_snapshots")
+            .exists());
+
+        let (signals, existence) = gather_api_signals(&client, Ecosystem::Npm, "probe");
+        assert_eq!(existence, PackageExistence::Exists);
+        let ApiSignals::Available { provenance } = signals else {
+            panic!("expected the cached latest release");
+        };
+        assert_eq!(provenance.latest_version.as_deref(), Some("3.0.0"));
+        let rows = crate::registry_history::read_snapshots(Ecosystem::Npm, "probe");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].latest_version, provenance.latest_version);
+        assert_eq!(rows[0].repository_url, provenance.repository_url);
+        assert_eq!(rows[0].maintainers.len(), 2);
+        assert_eq!(rows[0].maintainers[0].id, "ada");
+        assert_eq!(rows[0].maintainers[1].id, "éli");
+        assert_registry_work(
+            "warm_history",
+            RegistryWork {
+                cache_probes: 1,
+                provenance_builds: 1,
+                maintainer_folds: 2,
+                repository_checks: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn warm_unsupported_lookup_cannot_claim_package_or_release() {
+        let _global = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let client = warm_registry_client(Ecosystem::Go);
+        assert!(matches!(
+            client.fetch(Ecosystem::Go, ".."),
+            Err(FetchError::InvalidName)
+        ));
+        assert!(matches!(
+            client.fetch(Ecosystem::Go, "probe"),
+            Err(FetchError::UnsupportedEcosystem(Ecosystem::Go))
+        ));
+        assert!(matches!(
+            client.fetch_exact(Ecosystem::Go, "probe", "1.0.0"),
+            Err(FetchError::UnsupportedEcosystem(Ecosystem::Go))
+        ));
+        assert_eq!(
+            gather_name_existence(&client, Ecosystem::Go, "probe"),
+            PackageExistence::Unknown
+        );
+        for (signals, existence) in [
+            gather_api_signals(&client, Ecosystem::Go, "probe"),
+            gather_api_signals_exact(&client, Ecosystem::Go, "probe", "1.0.0"),
+        ] {
+            assert_eq!(existence, PackageExistence::Unknown);
+            assert!(matches!(
+                signals,
+                ApiSignals::Unavailable { reason } if reason.contains("no registry adapter for go")
+            ));
+        }
+        assert!(!policy::state_dir()
+            .unwrap()
+            .join("registry_snapshots")
+            .exists());
+        assert_registry_work("warm_unsupported", RegistryWork::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_cache_refreshes_when_either_identity_is_wrong() {
+        use crate::ssrf_guard::test_support::http_response;
+
+        let _global = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let body = br#"{"name":"probe","versions":{"1.0.0":{}}}"#;
+        let fixture =
+            PathKeyedRegistryServer::start(vec![("/probe", http_response("200 OK", &[], body))], 2);
+        let mut client =
+            HttpRegistryClient::with_base_url_for_test(&format!("http://{}", fixture.address()));
+        client.use_cache = true;
+        let _ = REGISTRY_WORK.take();
+        for (package, version) in [("other", "1.0.0"), ("probe", "2.0.0")] {
+            let mismatched = RegistryMetadata {
+                source: "npm".into(),
+                package_name: Some(package.into()),
+                selected_version: Some(version.into()),
+                ..Default::default()
+            };
+            store_cache(Ecosystem::Npm, "probe", Some("1.0.0"), &mismatched);
+            let fresh = client
+                .fetch_exact(Ecosystem::Npm, "probe", "1.0.0")
+                .unwrap();
+            assert_eq!(fresh.package_name.as_deref(), Some("probe"));
+            assert_eq!(fresh.selected_version.as_deref(), Some("1.0.0"));
+        }
+        assert_eq!(fixture.finish().get("/probe"), Some(&2));
+        assert_registry_work(
+            "mismatched_exact",
+            RegistryWork {
+                cache_probes: 2,
+                http_attempts: 2,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn pypi_cache_only_replays_first_publication_from_a_complete_history() {
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let metadata = RegistryMetadata {
+            source: "pypi".into(),
+            package_name: Some("probe".into()),
+            created_unix: Some(100),
+            latest_version: Some("2.0".into()),
+            latest_version_unix: Some(200),
+            selected_version: Some("1.0".into()),
+            ..Default::default()
+        };
+        let version = Some("1.0");
+        let path = cache_path(Ecosystem::PyPI, "probe", version).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut entry = serde_json::json!({"fetched_at": unix_now(), "value": metadata});
+        std::fs::write(&path, entry.to_string()).unwrap();
+        assert!(load_cache(Ecosystem::PyPI, "probe", version).is_none());
+
+        // Even a stale minimum cannot override an explicit history gap.
+        entry["pypi_history_complete"] = false.into();
+        std::fs::write(path, entry.to_string()).unwrap();
+        let cached = load_cache(Ecosystem::PyPI, "probe", version).unwrap();
+        assert_eq!(cached.created_unix, None);
+        assert_eq!(cached.latest_version_unix, Some(200));
+        assert_eq!(
+            provenance_from_metadata(&cached).latest_version_age_days,
+            None
+        );
+        store_cache(Ecosystem::PyPI, "probe", version, &cached);
+        assert_eq!(load_cache(Ecosystem::PyPI, "probe", version), Some(cached));
+
+        store_cache(Ecosystem::PyPI, "probe", version, &metadata);
+        assert_eq!(
+            load_cache(Ecosystem::PyPI, "probe", version),
+            Some(metadata)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pypi_age_cache_refreshes_legacy_only_on_online_lookup() {
+        use crate::install_txn::{
+            plan_install, InstallCoverageState, OnlineMode, PackageManager, PlanRequest,
+        };
+        use crate::ssrf_guard::test_support::http_response;
+        use crate::verdict::{Action, RuleId};
+
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let body = serde_json::json!({
+            "info": {"name": "probe", "version": "1.2.3"},
+            "releases": {"1.2.3": [{"upload_time_iso_8601": yesterday}]}
+        });
+        let fixture = PathKeyedRegistryServer::start(
+            vec![(
+                "/pypi/probe/json",
+                http_response("200 OK", &[], body.to_string().as_bytes()),
+            )],
+            2,
+        );
+        let mut client =
+            HttpRegistryClient::with_base_url_for_test(&format!("http://{}", fixture.address()));
+        client.use_cache = true;
+        let mut policy = policy::Policy::default();
+        policy.package_policy.block_newer_than_days = Some(7);
+        let plan = |online| {
+            let exact = |eco, name: &str, version: &str| {
+                gather_api_signals_exact(&client, eco, name, version).0
+            };
+            plan_install(&PlanRequest {
+                manager: PackageManager::Pip,
+                user_args: &["probe==1.2.3".into()],
+                db: None,
+                policy: &policy,
+                cwd: None,
+                interactive: false,
+                online: if online {
+                    OnlineMode::Resolver {
+                        exact: &exact,
+                        name_only: &|_, _| panic!("exact pin must not probe the name"),
+                    }
+                } else {
+                    OnlineMode::Off
+                },
+            })
+        };
+
+        let cold = plan(true);
+        let path = cache_path(Ecosystem::PyPI, "probe", Some("1.2.3")).unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("pypi_history_complete");
+        legacy["value"]["created_unix"] = 100.into();
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let offline = plan(false);
+        assert_eq!(offline.coverage.state, InstallCoverageState::Incomplete);
+        assert!(matches!(
+            offline.packages[0].risk.api_signals,
+            ApiSignals::NotComputed { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let refreshed = plan(true);
+        assert_eq!(fixture.finish().get("/pypi/probe/json"), Some(&2));
+        for result in [cold, refreshed, plan(true)] {
+            assert_eq!(result.coverage.state, InstallCoverageState::Complete);
+            assert_eq!(result.verdict.action, Action::Block);
+            assert!(result
+                .verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::PackagePolicyNewerThanDays));
+        }
     }
 
     #[test]
@@ -2559,7 +3015,7 @@ mod tests {
         );
         assert_eq!(env.value.package_name, None);
         assert!(
-            !metadata_identity_matches(&env.value, Ecosystem::Npm, "react"),
+            !metadata_identity_matches(&env.value, Ecosystem::Npm, "react", None),
             "pre-binding cache entries must be refreshed, never accepted by path alone"
         );
 

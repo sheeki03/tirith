@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,34 +40,92 @@ const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 /// Safe Browsing batches this many URL entries per request (API limit 500).
 const GSB_BATCH_SIZE: usize = 450;
 
-/// Read a JSON response body through a `limit + 1` bounded reader and only
-/// then deserialize. A missing or dishonest Content-Length cannot bypass the
-/// streaming cap.
-fn read_json_bounded<T: DeserializeOwned>(
-    resp: reqwest::blocking::Response,
-    max_bytes: u64,
-) -> Option<T> {
-    read_json_bounded_result(resp, max_bytes).ok()
+// A synchronous serde poll cannot be preempted by tokio's timeout. Keep the
+// slice fast path for small replies; larger ones yield to the clock every 8 KiB.
+const DECODE_INTERVAL: usize = 8 * 1024;
+
+struct DeadlineReader<'a> {
+    bytes: &'a [u8],
+    until_check: usize,
+    expired: &'a dyn Fn() -> bool,
 }
 
-fn read_json_bounded_result<T: DeserializeOwned>(
-    resp: reqwest::blocking::Response,
-    max_bytes: u64,
+impl std::io::Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.until_check == 0 {
+            if (self.expired)() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.until_check = DECODE_INTERVAL;
+        }
+        let limit = self.until_check.min(buf.len());
+        let read = std::io::Read::read(&mut self.bytes, &mut buf[..limit])?;
+        self.until_check -= read;
+        Ok(read)
+    }
+}
+
+fn decode_provider_json<T: DeserializeOwned>(
+    bytes: &[u8],
+    expired: impl Fn() -> bool,
 ) -> Result<T, LookupFailure> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes {
-            return Err(LookupFailure::Response);
+    // All replies must be objects. Serde also accepts a positional sequence
+    // for a struct, so `[]` could otherwise mean a complete negative.
+    for chunk in bytes.chunks(DECODE_INTERVAL) {
+        if expired() {
+            return Err(LookupFailure::Deadline);
+        }
+        match chunk.trim_ascii_start().first() {
+            None => continue,
+            Some(b'{') => break,
+            _ => return Err(LookupFailure::Response),
         }
     }
-    use std::io::Read as _;
-    let mut buf = Vec::new();
-    resp.take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| LookupFailure::Response)?;
-    if buf.len() as u64 > max_bytes {
+    let decoded = if bytes.len() <= DECODE_INTERVAL {
+        serde_json::from_slice(bytes)
+    } else {
+        serde_json::from_reader(DeadlineReader {
+            bytes,
+            until_check: DECODE_INTERVAL,
+            expired: &expired,
+        })
+    };
+    // The final visitor (or the entire small reply) may have crossed the
+    // deadline without another read. Never publish that answer to the cache.
+    if expired() {
+        return Err(LookupFailure::Deadline);
+    }
+    decoded.map_err(|_| LookupFailure::Response)
+}
+
+/// DNS, connect, headers, response chunks and decoding share one deadline.
+async fn fetch_json_bounded<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<T, LookupFailure> {
+    let mut resp = request
+        .send()
+        .await
+        .map_err(|error| classify_request_error(&error))?;
+    if !resp.status().is_success() {
+        return Err(LookupFailure::HttpStatus);
+    }
+    if resp.content_length().is_some_and(|len| len > max_bytes) {
         return Err(LookupFailure::Response);
     }
-    serde_json::from_slice(&buf).map_err(|_| LookupFailure::Response)
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| LookupFailure::Response)? {
+        if Instant::now() >= deadline {
+            return Err(LookupFailure::Deadline);
+        }
+        // Check before copying, even with absent or dishonest Content-Length.
+        if chunk.len() as u64 > max_bytes - buf.len() as u64 {
+            return Err(LookupFailure::Response);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    decode_provider_json(&buf, || Instant::now() >= deadline)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +173,7 @@ enum LookupFailure {
     Transport,
     HttpStatus,
     Response,
+    PublicationHistory,
 }
 
 impl LookupFailure {
@@ -125,6 +185,7 @@ impl LookupFailure {
             Self::Transport => "transport failed",
             Self::HttpStatus => "upstream returned an error status",
             Self::Response => "upstream response was invalid or exceeded its bound",
+            Self::PublicationHistory => "could not establish the first publication date",
         }
     }
 }
@@ -136,6 +197,115 @@ enum LookupOutcome<T> {
     Incomplete(LookupFailure),
 }
 
+/// One window starts before extraction. Slices never restart the clock, even
+/// if client setup or an earlier request ran past its allotted time.
+#[derive(Clone, Copy)]
+struct EnrichmentBudget {
+    deadline: Instant,
+}
+
+impl EnrichmentBudget {
+    fn new(duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+        }
+    }
+
+    fn first_half(self) -> Self {
+        Self {
+            deadline: service_deadline(self.deadline, 1),
+        }
+    }
+}
+
+/// Share the remaining slice with independent, still-pending providers. A
+/// conditional KEV correlation is only admitted if OSV actually found evidence.
+fn service_deadline(deadline: Instant, later: u32) -> Instant {
+    if later == 0 {
+        return deadline;
+    }
+    let now = Instant::now().min(deadline);
+    now + (deadline - now) / (1 + later)
+}
+
+#[derive(Debug)]
+struct DepsSummary {
+    default_version: Option<String>,
+    first_published_at_secs: Option<i64>,
+}
+
+/// Request identity is narrower than version intent. Keep only the fields
+/// needed by later intents, not a full advisory/registry response per package.
+#[derive(Default)]
+struct PackageObservations {
+    resolves_default: bool,
+    deps: Option<LookupOutcome<DepsSummary>>,
+    metadata: Option<MetadataLookup>,
+    osv: HashMap<String, OsvObservation>,
+    reported_kev: HashSet<String>,
+}
+
+#[derive(Default)]
+struct OsvObservation {
+    gaps: Vec<String>,
+    // A pin may precede the one resolution that proves an older cache key.
+    pending_legacy: bool,
+}
+
+/// Only after a pin or a successful resolution has proved a release may
+/// different intents share an OSV answer. Retain its spelling on the wire and
+/// for reads of older cache entries; never fold local builds into their base.
+#[derive(Clone, Copy)]
+struct OsvRelease<'a> {
+    wire: &'a str,
+    key: &'a str,
+    legacy: Option<&'a str>,
+}
+
+impl<'a> OsvRelease<'a> {
+    fn new(
+        ecosystem: Ecosystem,
+        wire: &'a str,
+        key: &'a str,
+        deps: Option<&'a LookupOutcome<DepsSummary>>,
+    ) -> Self {
+        let legacy = if wire != key {
+            Some(wire)
+        } else if let Some(LookupOutcome::Complete(summary)) = deps {
+            summary.default_version.as_deref().filter(|v| {
+                *v != key && normalized_osv_version(ecosystem, v).as_deref() == Some(key)
+            })
+        } else {
+            None
+        };
+        Self { wire, key, legacy }
+    }
+}
+
+fn normalized_osv_version(ecosystem: Ecosystem, version: &str) -> Option<String> {
+    use crate::version_intent::{
+        canonical_composer_version, canonical_nuget_version, canonical_pep440_version,
+        canonical_rubygems_version, VersionIntent,
+    };
+
+    match ecosystem {
+        Ecosystem::PyPI => canonical_pep440_version(version).map(|v| v.full()),
+        Ecosystem::RubyGems => canonical_rubygems_version(version),
+        Ecosystem::NuGet => canonical_nuget_version(version),
+        Ecosystem::Packagist => canonical_composer_version(version),
+        // Strip npm's optional prefix only on a complete SemVer. Unlike
+        // precedence comparisons, exact provider queries retain build metadata.
+        Ecosystem::Npm if version.starts_with(['v', 'V']) => {
+            match VersionIntent::from_npm_version(version) {
+                VersionIntent::Exact(version) => Some(version),
+                _ => None,
+            }
+        }
+        // Go's v prefix, Cargo builds and Maven coordinates stay literal.
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MetadataLookup {
     signal: Option<SuspiciousPackageSignal>,
@@ -143,91 +313,172 @@ struct MetadataLookup {
 }
 
 trait PackageThreatBackend {
-    fn resolve_default_version(
+    fn cache(&self) -> Option<&CacheReadContext>;
+
+    fn deps_package(
         &self,
         ecosystem: Ecosystem,
         name: &str,
         deadline: Instant,
-    ) -> LookupOutcome<Option<String>>;
+    ) -> LookupOutcome<DepsSummary>;
 
     fn query_osv(
         &self,
         ecosystem: Ecosystem,
         name: &str,
-        version: &str,
+        version: OsvRelease<'_>,
         deadline: Instant,
-    ) -> LookupOutcome<Vec<OsvVuln>>;
+    ) -> LookupOutcome<OsvQueryResponse>;
 
     fn find_kev_alias(
         &self,
         advisories: &[OsvVuln],
         deadline: Instant,
-    ) -> LookupOutcome<Option<String>>;
+    ) -> KevEvidence<Option<String>>;
 
     fn collect_package_metadata(
         &self,
         ecosystem: Ecosystem,
         name: &str,
-        version: Option<&str>,
+        deps: &LookupOutcome<DepsSummary>,
         deadline: Instant,
     ) -> MetadataLookup;
 }
 
+/// Synchronous callers (including the daemon's blocking request handler) drive
+/// one runtime only while waiting for provider I/O. Dropping a timed-out send
+/// cancels its resolver future; there is no libc DNS worker to wait for on drop.
+struct ProviderClient {
+    http: reqwest::Client,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl ProviderClient {
+    fn new() -> Result<Self, LookupFailure> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|_| LookupFailure::Client)?;
+        let http = {
+            let _entered = runtime.enter();
+            #[cfg(not(test))]
+            let resolver = crate::network::dns::AsyncSystemResolver::for_classification()
+                .map_err(|_| LookupFailure::Client)?;
+            #[cfg(test)]
+            let resolver = provider_contracts::local_client();
+            crate::ssrf_guard::provider_client_builder(resolver)
+                .build()
+                .map_err(|_| LookupFailure::Client)?
+        };
+        Ok(Self { http, runtime })
+    }
+}
+
+/// Owned by this invocation only. Neither observations nor an HTTP client
+/// cross a recapture, daemon request, or receipt preparation/consumption.
 struct LivePackageThreatBackend {
     network: RuntimeThreatNetwork,
     cache: CacheReadContext,
+    client: OnceCell<Result<ProviderClient, LookupFailure>>,
+    kev: OnceCell<KevEvidence<HashSet<String>>>,
+}
+
+impl LivePackageThreatBackend {
+    fn new(network: RuntimeThreatNetwork, cache: CacheReadContext) -> Self {
+        Self {
+            network,
+            cache,
+            client: OnceCell::new(),
+            kev: OnceCell::new(),
+        }
+    }
+
+    fn fetch<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        deadline: Instant,
+        max_bytes: u64,
+        request: impl FnOnce(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    ) -> Result<T, LookupFailure> {
+        if !self.network.allows_network() {
+            return Err(LookupFailure::Offline);
+        }
+        let deadline = deadline.min(self.cache.budget.deadline);
+        if Instant::now() >= deadline {
+            return Err(LookupFailure::Deadline);
+        }
+        let client = self
+            .client
+            .get_or_init(ProviderClient::new)
+            .as_ref()
+            .map_err(|failure| *failure)?;
+        if Instant::now() >= deadline {
+            return Err(LookupFailure::Deadline);
+        }
+        #[cfg(test)]
+        let endpoint = &provider_contracts::endpoint(endpoint, deadline);
+        let request = request(&client.http, endpoint);
+        client.runtime.block_on(async {
+            // A ready future can be polled even after timeout_at expires.
+            // Charge synchronous setup and serialization before beginning I/O.
+            if Instant::now() >= deadline {
+                return Err(LookupFailure::Deadline);
+            }
+            tokio::time::timeout_at(
+                deadline.into(),
+                fetch_json_bounded(request, max_bytes, deadline),
+            )
+            .await
+            .map_err(|_| LookupFailure::Deadline)?
+        })
+    }
 }
 
 impl PackageThreatBackend for LivePackageThreatBackend {
-    fn resolve_default_version(
+    fn cache(&self) -> Option<&CacheReadContext> {
+        Some(&self.cache)
+    }
+
+    fn deps_package(
         &self,
         ecosystem: Ecosystem,
         name: &str,
         deadline: Instant,
-    ) -> LookupOutcome<Option<String>> {
-        resolve_default_version(ecosystem, name, deadline, self.network, &self.cache)
+    ) -> LookupOutcome<DepsSummary> {
+        deps_package(ecosystem, name, deadline, self)
     }
 
     fn query_osv(
         &self,
         ecosystem: Ecosystem,
         name: &str,
-        version: &str,
+        version: OsvRelease<'_>,
         deadline: Instant,
-    ) -> LookupOutcome<Vec<OsvVuln>> {
-        query_osv(
-            ecosystem,
-            name,
-            version,
-            deadline,
-            self.network,
-            &self.cache,
-        )
+    ) -> LookupOutcome<OsvQueryResponse> {
+        #[cfg(test)]
+        provider_contracts::method("osv", deadline);
+        query_osv(ecosystem, name, version, deadline, self)
     }
 
     fn find_kev_alias(
         &self,
         advisories: &[OsvVuln],
         deadline: Instant,
-    ) -> LookupOutcome<Option<String>> {
-        find_kev_alias(advisories, deadline, self.network, &self.cache)
+    ) -> KevEvidence<Option<String>> {
+        #[cfg(test)]
+        provider_contracts::method("kev", deadline);
+        find_kev_alias(advisories, deadline, self)
     }
 
     fn collect_package_metadata(
         &self,
         ecosystem: Ecosystem,
         name: &str,
-        version: Option<&str>,
+        deps: &LookupOutcome<DepsSummary>,
         deadline: Instant,
     ) -> MetadataLookup {
-        collect_package_metadata(
-            ecosystem,
-            name,
-            version,
-            deadline,
-            self.network,
-            &self.cache,
-        )
+        collect_package_metadata(ecosystem, name, deps, deadline, self)
     }
 }
 
@@ -255,6 +506,8 @@ fn deduplicate_packages(packages: Vec<threatintel::PackageRef>) -> Vec<threatint
                 version_intent_identity(&package.version),
             ))
         })
+        // One extra identity is enough to prove truncation across readings.
+        .take(MAX_ENRICH_PACKAGES + 1)
         .collect()
 }
 
@@ -289,176 +542,259 @@ fn package_incomplete_finding(
     })
 }
 
+fn resolved_version<'a>(
+    intent: &crate::version_intent::VersionIntent,
+    deps: &'a LookupOutcome<DepsSummary>,
+) -> Result<&'a str, String> {
+    use crate::version_intent::{ReleaseVersion, VersionIntent};
+    let resolved = match deps {
+        LookupOutcome::Complete(summary) => summary
+            .default_version
+            .as_deref()
+            .filter(|version| !version.is_empty())
+            .ok_or_else(|| "the registry returned no default version".to_string())?,
+        LookupOutcome::Unsupported => {
+            return Err("default-version resolution is unsupported for this ecosystem".into());
+        }
+        LookupOutcome::Incomplete(failure) => {
+            return Err(format!("default-version resolution {}", failure.label()));
+        }
+    };
+    if let VersionIntent::Constraint { parsed, raw } = intent {
+        let constraint = parsed
+            .as_ref()
+            .ok_or_else(|| format!("constraint '{raw}' is outside the supported proof grammar"))?;
+        let version = ReleaseVersion::parse(resolved).ok_or_else(|| {
+            "the registry default was not a supported concrete version".to_string()
+        })?;
+        if !constraint.matches(&version) {
+            return Err(format!(
+                "the registry default does not satisfy constraint '{raw}'"
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+fn report_osv_version(
+    package: &threatintel::PackageRef,
+    version: &str,
+    outcome: LookupOutcome<OsvQueryResponse>,
+    kev_deadline: Instant,
+    backend: &dyn PackageThreatBackend,
+    reported_kev: &mut HashSet<String>,
+    findings: &mut Vec<Finding>,
+) -> Vec<String> {
+    let ecosystem = package.ecosystem;
+    let name = package.name.as_str();
+    let response = match outcome {
+        LookupOutcome::Complete(response) => response,
+        LookupOutcome::Unsupported => {
+            return vec!["OSV lookup is unsupported for this ecosystem".into()];
+        }
+        LookupOutcome::Incomplete(failure) => {
+            return vec![format!("OSV lookup {}", failure.label())];
+        }
+    };
+    let mut gaps = Vec::new();
+    match response.has_more_pages {
+        Some(true) => gaps.push("OSV lookup has more pages; continuation was not fetched".into()),
+        None => gaps.push("cached OSV lookup has unknown pagination coverage".into()),
+        Some(false) => {}
+    }
+    if response.truncated == Some(true) {
+        gaps.push(format!("OSV lookup exceeded {MAX_DECODED_ITEMS} records"));
+    } else if response.truncated.is_none() && response.vulns.len() == MAX_DECODED_ITEMS {
+        gaps.push(format!(
+            "cached OSV lookup may have been truncated at {MAX_DECODED_ITEMS} records"
+        ));
+    }
+    if response.vulns.is_empty() {
+        return gaps;
+    }
+    findings.push(build_osv_finding(ecosystem, name, version, &response.vulns));
+    let kev = backend.find_kev_alias(&response.vulns, kev_deadline);
+    if let Some(hit) = kev.known.filter(|hit| !reported_kev.contains(hit)) {
+        findings.push(build_kev_finding(ecosystem, name, version, &hit));
+        reported_kev.insert(hit);
+    }
+    if let Some(failure) = kev.gap {
+        gaps.push(format!("CISA KEV correlation {}", failure.label()));
+    }
+    gaps
+}
+
 fn enrich_packages_with_backend(
     packages: Vec<threatintel::PackageRef>,
     config: &ThreatIntelConfig,
-    timeout: Duration,
+    budget: EnrichmentBudget,
     backend: &dyn PackageThreatBackend,
 ) -> (Vec<Finding>, bool) {
-    let deduplicated = deduplicate_packages(packages);
-    let budget_truncated = deduplicated.len() > MAX_ENRICH_PACKAGES;
-    let packages: Vec<_> = deduplicated.into_iter().take(MAX_ENRICH_PACKAGES).collect();
+    let mut packages = deduplicate_packages(packages);
+    let budget_truncated = packages.len() > MAX_ENRICH_PACKAGES;
+    packages.truncate(MAX_ENRICH_PACKAGES);
     if packages.is_empty() {
         return (Vec::new(), budget_truncated);
     }
 
-    // Give every distinct package an equal wall-clock slice. A slow first
-    // registry request can consume only its own slice; it cannot starve every
-    // later package of the one shared deadline as it did in #211.
-    let divisor = u32::try_from(packages.len()).unwrap_or(u32::MAX);
-    let per_package = (timeout / divisor).max(Duration::from_millis(1));
+    // Extraction and admission have already spent part of this window.
+    // Cap each package by its share, and apportion any overrun among the
+    // remaining packages rather than charging it all to the next one.
+    let per_package =
+        budget.deadline.saturating_duration_since(Instant::now()) / packages.len() as u32;
     let mut findings = Vec::new();
-    let mut seen = HashSet::new();
-
-    for package in packages {
-        let deadline = Instant::now()
-            .checked_add(per_package)
-            .unwrap_or_else(Instant::now);
+    let mut observations: HashMap<_, PackageObservations> = HashMap::new();
+    // Only an admitted default-resolution intent can add an OSV spelling.
+    // An unrelated pin's age lookup must not change which keys are eligible.
+    if config.osv_enabled && config.deps_dev_enabled && packages.len() > 1 {
+        for package in &packages {
+            if package.version.exact_version().is_none() {
+                observations
+                    .entry((package.ecosystem, package.name.as_str()))
+                    .or_default()
+                    .resolves_default = true;
+            }
+        }
+    }
+    for (index, package) in packages.iter().enumerate() {
+        let later = (packages.len() - index - 1) as u32;
+        let deadline = service_deadline(budget.deadline, later).min(Instant::now() + per_package);
         let mut incomplete = Vec::new();
+        let ecosystem = package.ecosystem;
+        let name = package.name.as_str();
+        let observed = observations.entry((ecosystem, name)).or_default();
+        let registry_pending = u32::from(
+            config.deps_dev_enabled
+                && observed.metadata.is_none()
+                && ecosystems_registry_name(ecosystem).is_some(),
+        );
 
-        // Only a concrete version is a valid OSV `version`. Constraints and
-        // unspecified requests first resolve through deps.dev, but every
-        // resolver outcome remains typed so failure cannot masquerade as a
-        // clean negative result.
-        let effective_version = if let Some(version) = package.version.exact_version() {
-            Some(version.to_string())
-        } else if config.deps_dev_enabled {
-            match backend.resolve_default_version(package.ecosystem, &package.name, deadline) {
-                LookupOutcome::Complete(Some(resolved)) => match &package.version {
-                    crate::version_intent::VersionIntent::Constraint { parsed, raw } => {
-                        match parsed {
-                            Some(constraint) => {
-                                match crate::version_intent::ReleaseVersion::parse(&resolved) {
-                                    Some(version) if constraint.matches(&version) => Some(resolved),
-                                    Some(_) => {
-                                        incomplete.push(format!(
-                                            "the registry default does not satisfy constraint '{raw}'"
-                                        ));
-                                        None
-                                    }
-                                    None => {
-                                        incomplete.push(
-                                            "the registry default was not a supported concrete version"
-                                                .to_string(),
-                                        );
-                                        None
-                                    }
-                                }
-                            }
-                            None => {
-                                incomplete.push(format!(
-                                    "constraint '{raw}' is outside the supported proof grammar"
-                                ));
-                                None
-                            }
-                        }
-                    }
-                    crate::version_intent::VersionIntent::Unspecified => Some(resolved),
-                    crate::version_intent::VersionIntent::Exact(_)
-                    | crate::version_intent::VersionIntent::Resolved(_) => {
-                        unreachable!("concrete versions are handled before registry resolution")
-                    }
-                },
-                LookupOutcome::Complete(None) => {
-                    incomplete.push("the registry returned no default version".to_string());
-                    None
-                }
-                LookupOutcome::Unsupported => {
-                    incomplete.push(
-                        "default-version resolution is unsupported for this ecosystem".to_string(),
-                    );
-                    None
-                }
-                LookupOutcome::Incomplete(failure) => {
-                    incomplete.push(format!("default-version resolution {}", failure.label()));
-                    None
+        // Only OSV needs a concrete release. Metadata can establish age and
+        // maintainer count even when the registry designates no default.
+        let effective_version = if !config.osv_enabled {
+            None
+        } else {
+            let exact_version = package.version.exact_version();
+            if config.deps_dev_enabled
+                && observed.deps.is_none()
+                && (exact_version.is_none() || observed.resolves_default)
+            {
+                let deadline = service_deadline(deadline, registry_pending + 1);
+                if exact_version.is_none() {
+                    #[cfg(test)]
+                    provider_contracts::method("resolve", deadline);
+                    observed.deps = Some(backend.deps_package(ecosystem, name, deadline));
+                } else {
+                    // A later admitted resolution can prove a legacy spelling for
+                    // the pin. Consult its cache now without reordering cold HTTP.
+                    observed.deps = backend
+                        .cache()
+                        .and_then(|cache| {
+                            let system = deps_system_name(ecosystem)?;
+                            let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC);
+                            cache.deps_summary(&format!("{system}:{encoded}"), deadline)
+                        })
+                        .map(LookupOutcome::Complete);
                 }
             }
-        } else {
-            incomplete.push(
-                "no concrete version was available and deps.dev resolution is disabled".to_string(),
-            );
-            None
+            if let Some(version) = exact_version {
+                Some(version)
+            } else if let Some(deps) = observed.deps.as_ref() {
+                match resolved_version(&package.version, deps) {
+                    Ok(version) => Some(version),
+                    Err(reason) => {
+                        incomplete.push(reason);
+                        None
+                    }
+                }
+            } else {
+                incomplete.push(
+                    "no concrete version was available and deps.dev resolution is disabled".into(),
+                );
+                None
+            }
         };
 
-        if config.osv_enabled {
-            if let Some(version) = effective_version.as_deref() {
-                match backend.query_osv(package.ecosystem, &package.name, version, deadline) {
-                    LookupOutcome::Complete(advisories) => {
-                        if !advisories.is_empty()
-                            && seen.insert(format!(
-                                "osv:{}:{}:{version}",
-                                package.ecosystem as u8, package.name
-                            ))
-                        {
-                            findings.push(build_osv_finding(
-                                package.ecosystem,
-                                &package.name,
-                                version,
-                                &advisories,
-                            ));
-                        }
-
-                        if !advisories.is_empty() {
-                            match backend.find_kev_alias(&advisories, deadline) {
-                                LookupOutcome::Complete(Some(kev_hit)) => {
-                                    if seen.insert(format!(
-                                        "kev:{}:{}:{kev_hit}",
-                                        package.ecosystem as u8, package.name
-                                    )) {
-                                        findings.push(build_kev_finding(
-                                            package.ecosystem,
-                                            &package.name,
-                                            version,
-                                            &kev_hit,
-                                        ));
-                                    }
-                                }
-                                LookupOutcome::Complete(None) => {}
-                                LookupOutcome::Unsupported => incomplete
-                                    .push("CISA KEV correlation is unsupported".to_string()),
-                                LookupOutcome::Incomplete(failure) => incomplete
-                                    .push(format!("CISA KEV correlation {}", failure.label())),
-                            }
-                        }
-                    }
-                    LookupOutcome::Unsupported => {
-                        incomplete.push("OSV lookup is unsupported for this ecosystem".to_string())
-                    }
-                    LookupOutcome::Incomplete(failure) => {
-                        incomplete.push(format!("OSV lookup {}", failure.label()));
-                    }
+        if let Some(version) = effective_version {
+            let deps = observed.deps.as_ref();
+            let pending = registry_pending
+                + u32::from(
+                    config.deps_dev_enabled
+                        && deps.is_none()
+                        && deps_system_name(ecosystem).is_some(),
+                );
+            // One request per proven release, including failed requests. If
+            // the registry was cold, a later intent can still contribute its
+            // newly proven spelling from disk, never a second OSV request.
+            use std::collections::hash_map::Entry;
+            let key = normalized_osv_version(ecosystem, version).unwrap_or_else(|| version.into());
+            let mut entry = observed.osv.entry(key);
+            let outcome = match &mut entry {
+                Entry::Vacant(slot) => {
+                    let alias_deps = if observed.resolves_default {
+                        deps
+                    } else {
+                        None
+                    };
+                    let release = OsvRelease::new(ecosystem, version, slot.key(), alias_deps);
+                    Some(backend.query_osv(
+                        ecosystem,
+                        name,
+                        release,
+                        service_deadline(deadline, pending),
+                    ))
                 }
+                Entry::Occupied(prior) if prior.get().pending_legacy && version != prior.key() => {
+                    prior.get_mut().pending_legacy = false;
+                    backend
+                        .cache()
+                        .and_then(|cache| {
+                            let label = ecosystem_label(ecosystem)?;
+                            let key = format!("{label}:{name}:{version}");
+                            cache.osv_entry(&key, service_deadline(deadline, pending))
+                        })
+                        .map(|entry| LookupOutcome::Complete(entry.value))
+                }
+                _ => None,
+            };
+            let result = entry.or_default();
+            if let Some(outcome) = outcome {
+                result.pending_legacy = observed.resolves_default
+                    && deps.is_none()
+                    && !matches!(&outcome, LookupOutcome::Complete(r) if !r.vulns.is_empty());
+                result.gaps = report_osv_version(
+                    package,
+                    version,
+                    outcome,
+                    service_deadline(deadline, pending),
+                    backend,
+                    &mut observed.reported_kev,
+                    &mut findings,
+                );
             }
+            incomplete.extend(result.gaps.iter().cloned());
         }
 
         if config.deps_dev_enabled {
-            let metadata = backend.collect_package_metadata(
-                package.ecosystem,
-                &package.name,
-                effective_version.as_deref(),
-                deadline,
-            );
-            for (source, failure) in metadata.incomplete {
-                incomplete.push(format!("{source} metadata lookup {}", failure.label()));
-            }
-            if let Some(signal) = metadata.signal {
-                if signal.is_suspicious()
-                    && seen.insert(format!(
-                        "suspicious:{}:{}",
-                        package.ecosystem as u8, package.name
-                    ))
-                {
-                    findings.push(build_suspicious_package_finding(
-                        package.ecosystem,
-                        &package.name,
-                        &signal,
-                    ));
+            let metadata = observed.metadata.get_or_insert_with(|| {
+                #[cfg(test)]
+                provider_contracts::method("metadata", deadline);
+                let deps = observed.deps.get_or_insert_with(|| {
+                    let deadline = service_deadline(deadline, registry_pending);
+                    backend.deps_package(ecosystem, name, deadline)
+                });
+                let metadata = backend.collect_package_metadata(ecosystem, name, deps, deadline);
+                if let Some(signal) = metadata.signal.as_ref().filter(|s| s.is_suspicious()) {
+                    findings.push(build_suspicious_package_finding(ecosystem, name, signal));
                 }
+                metadata
+            });
+            for (source, failure) in &metadata.incomplete {
+                incomplete.push(format!("{source} metadata lookup {}", failure.label()));
             }
         }
 
-        if let Some(finding) = package_incomplete_finding(&package, incomplete) {
+        if let Some(finding) = package_incomplete_finding(package, incomplete) {
             findings.push(finding);
         }
     }
@@ -472,7 +808,12 @@ pub fn enrich_command(
     config: &ThreatIntelConfig,
     mode: RuntimeThreatMode,
 ) -> Vec<Finding> {
-    enrich_command_with_network(input, shell, config, mode, RuntimeThreatNetwork::Online)
+    let network = if crate::network::offline_env_active() {
+        RuntimeThreatNetwork::CacheOnly
+    } else {
+        RuntimeThreatNetwork::Online
+    };
+    enrich_command_with_network(input, shell, config, mode, network)
 }
 
 /// Runtime enrichment with an explicit network policy. CLI entry points must
@@ -506,7 +847,6 @@ pub fn enrich_command_readings_with_network(
         &readings(input, interactive_comments_reading),
         shell,
         config,
-        mode,
         network,
         CacheReadContext::new(unix_now(), mode.timeout()),
     )
@@ -533,11 +873,10 @@ pub(crate) fn capture_cached_enrichment(
         &readings(input, interactive_comments_reading),
         shell,
         config,
-        RuntimeThreatMode::Inline,
         RuntimeThreatNetwork::CacheOnly,
         CacheReadContext::new(
             captured_at.timestamp().max(0) as u64,
-            Duration::from_millis(500),
+            RuntimeThreatMode::Inline.timeout(),
         ),
     );
     let complete = !findings.iter().any(|finding| {
@@ -549,16 +888,32 @@ pub(crate) fn capture_cached_enrichment(
     (findings, complete)
 }
 
+/// A bare, alphabetic-initial word cannot name a public HTTP origin without
+/// punctuation. Keep dots (schemeless destinations), numeric words (packed
+/// IPs), every wrapper option, and all quoting/expansion syntax on the full
+/// extraction path. In particular, encoded commands need no literal colon.
+fn may_have_browsing_origin(input: &str) -> bool {
+    let mut word_start = true;
+    for byte in input.bytes() {
+        match byte {
+            b' ' | b'\t' => word_start = true,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => word_start = false,
+            b'0'..=b'9' | b'=' if !word_start => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 fn enrich_command_with_cache(
     inputs: &[&str],
     shell: ShellType,
     config: &ThreatIntelConfig,
-    mode: RuntimeThreatMode,
     network: RuntimeThreatNetwork,
     cache: CacheReadContext,
 ) -> Vec<Finding> {
-    if !config.osv_enabled && !config.deps_dev_enabled && config.google_safe_browsing_key.is_none()
-    {
+    let package_checks = config.osv_enabled || config.deps_dev_enabled;
+    if !package_checks && config.google_safe_browsing_key.is_none() {
         return Vec::new();
     }
 
@@ -570,96 +925,109 @@ fn enrich_command_with_cache(
         // literal `npm install pkg` it is proven to run.
         let literal_view = crate::extract::posix_variable_command_literal_view(input, shell);
         let input = literal_view.as_deref().unwrap_or(input);
-        let segments = crate::tokenize::tokenize(input, shell);
-        // `extract_packages_detail_for_shell`, not the bare variant: the detail
-        // form exists precisely so a consumer whose output is a security
-        // decision can see that the package list was cut. Discarding it made a
-        // runtime verdict read as a complete assessment of a command it had
-        // only partly looked at.
-        let extracted = threatintel::extract_packages_detail_for_shell(&segments, shell);
-        extraction_truncated |= extracted.truncated;
-        // Repeats across readings are looked up once (`deduplicate_packages`,
-        // and the URL candidate set below).
-        packages.extend(extracted.packages);
-        urls.extend(extract::extract_urls(input, shell));
+        if package_checks {
+            let segments = crate::tokenize::tokenize(input, shell);
+            let extracted = threatintel::extract_packages_detail_for_shell(&segments, shell);
+            extraction_truncated |= extracted.truncated;
+            packages.extend(extracted.packages);
+        }
+        if config.google_safe_browsing_key.is_some() && may_have_browsing_origin(input) {
+            #[cfg(test)]
+            provider_contracts::url_extraction();
+            urls.extend(extract::extract_urls(input, shell));
+        }
     }
-    let backend = LivePackageThreatBackend { network, cache };
-    let (mut findings, package_budget_truncated) =
-        enrich_packages_with_backend(packages, config, mode.timeout(), &backend);
-    let mut seen = HashSet::new();
-    // URL enrichment receives its own phase budget. Package lookups cannot
-    // silently consume the entire Safe Browsing deadline.
-    let deadline = Instant::now() + mode.timeout();
 
-    let mut url_budget_truncated = false;
-    let safe_browsing_offline = network == RuntimeThreatNetwork::CacheOnly
-        && config.google_safe_browsing_key.is_some()
-        && !urls.is_empty();
-    if network.allows_network() {
-        if let Some(api_key) = config.google_safe_browsing_key.as_deref() {
-            // Privacy scrub BEFORE anything is transmitted or cached: userinfo,
-            // query (presigned tokens, reset links, bearer params), and fragments
-            // never leave the process, and private/credential-bearing URLs are not
-            // sent to a third party at all (repo-0346). Scrubbed URLs are also
-            // deduplicated, capped, and batched into as few requests as possible
-            // (repo-0348).
-            let mut candidates: Vec<String> = Vec::new();
-            let mut candidate_set: HashSet<String> = HashSet::new();
-            let dns_resolver = crate::network::SystemDnsResolver::new().ok();
-            // DNS classification shares the enrichment deadline and one lookup per
-            // candidate at most. If system DNS is unavailable or time is exhausted,
-            // dotted hostnames fail closed and are not disclosed to Google.
-            let mut dns_budget =
-                crate::network::DnsRequestBudget::new(deadline, MAX_ENRICH_URLS, MAX_ENRICH_URLS);
-            // Same ordering as the package budget: the cap counts candidates that
-            // will actually be looked up, so repeats cannot displace a distinct URL.
-            for url_info in urls {
-                if candidates.len() >= MAX_ENRICH_URLS {
-                    // Third silent cut, same class as the two package caps.
-                    url_budget_truncated = true;
-                    break;
-                }
-                if let Some(url) = safe_browsing_candidate_url(
-                    &url_info.parsed,
-                    &url_info.raw,
-                    dns_resolver
-                        .as_ref()
-                        .map(|resolver| resolver as &dyn crate::network::DnsResolver),
-                    &mut dns_budget,
-                ) {
-                    if candidate_set.insert(url.clone()) {
-                        candidates.push(url);
-                    }
-                }
+    // Explicit requests (notably daemon clients) already resolved their
+    // environment. An enclosing offline scope can only tighten that choice.
+    let network = if policy::check_offline() {
+        RuntimeThreatNetwork::CacheOnly
+    } else {
+        network
+    };
+    // A private origin excluded locally is not a skipped network check.
+    // Peek once without DNS, retaining the first eligible origin for the batch.
+    let mut origins = urls
+        .into_iter()
+        .filter_map(|url| browsing_origin(&url.parsed, &url.raw))
+        .peekable();
+    let browsing_key = config
+        .google_safe_browsing_key
+        .as_deref()
+        .filter(|_| origins.peek().is_some());
+    if packages.is_empty() && !extraction_truncated && browsing_key.is_none() {
+        return Vec::new();
+    }
+    let budget = cache.budget;
+    let backend = LivePackageThreatBackend::new(network, cache);
+    let reserve_browsing =
+        network.allows_network() && !packages.is_empty() && browsing_key.is_some();
+    let package_budget = if reserve_browsing {
+        budget.first_half()
+    } else {
+        budget
+    };
+    let (mut findings, package_budget_truncated) =
+        enrich_packages_with_backend(packages, config, package_budget, &backend);
+
+    let mut coverage = BrowsingCoverage::default();
+    if let Some(api_key) = browsing_key {
+        let resolver = BrowsingDns::default();
+        let resolver = network
+            .allows_network()
+            .then_some(&resolver as &dyn crate::network::DnsResolver);
+        let mut dns_budget = crate::network::DnsRequestBudget::new(
+            service_deadline(budget.deadline, 1),
+            MAX_ENRICH_URLS,
+            MAX_ENRICH_URLS,
+        );
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for origin in origins {
+            if seen.contains(origin.url.as_str()) {
+                continue;
             }
-            for batch in candidates.chunks(GSB_BATCH_SIZE) {
-                for (url, match_type) in
-                    query_safe_browsing_batch(batch, api_key, deadline, &backend.cache)
-                {
-                    let key = format!("safe-browsing:{url}");
-                    if seen.insert(key) {
-                        findings.push(Finding {
-                            rule_id: RuleId::ThreatSafeBrowsing,
-                            severity: Severity::High,
-                            title: "Google Safe Browsing match".to_string(),
-                            description: format!(
-                                "URL '{}' matched Google Safe Browsing threat type '{}'.",
-                                url, match_type
-                            ),
-                            evidence: vec![Evidence::ThreatIntel {
-                                source: "Google Safe Browsing".to_string(),
-                                threat_type: "safe_browsing".to_string(),
-                                confidence: Confidence::Confirmed,
-                                reference: Some(url.to_string()),
-                            }],
-                            human_view: None,
-                            agent_view: None,
-                            mitre_id: None,
-                            custom_rule_id: None,
-                        });
-                    }
-                }
+            let Some(candidate) = origin.classify(resolver, &mut dns_budget) else {
+                continue;
+            };
+            if candidates.len() == MAX_ENRICH_URLS {
+                coverage.truncated = true;
+                break;
             }
+            seen.insert(candidate.origin().to_owned());
+            if network.allows_network() && matches!(candidate, BrowsingCandidate::Unverified(_)) {
+                coverage.dns_incomplete = true;
+            }
+            candidates.push(candidate);
+        }
+        coverage.offline = !network.allows_network() && !candidates.is_empty();
+        let mut hits = Vec::new();
+        for batch in candidates.chunks(GSB_BATCH_SIZE) {
+            if let Err(failure) =
+                query_safe_browsing_batch(batch, api_key, budget.deadline, &backend, &mut hits)
+            {
+                coverage.failure = Some(failure);
+            }
+        }
+        for (url, match_type) in hits {
+            findings.push(Finding {
+                rule_id: RuleId::ThreatSafeBrowsing,
+                severity: Severity::High,
+                title: "Google Safe Browsing match".to_string(),
+                description: format!(
+                    "URL '{url}' matched Google Safe Browsing threat type '{match_type}'."
+                ),
+                evidence: vec![Evidence::ThreatIntel {
+                    source: "Google Safe Browsing".to_string(),
+                    threat_type: "safe_browsing".to_string(),
+                    confidence: Confidence::Confirmed,
+                    reference: Some(url),
+                }],
+                human_view: None,
+                agent_view: None,
+                mitre_id: None,
+                custom_rule_id: None,
+            });
         }
     }
 
@@ -671,12 +1039,9 @@ fn enrich_command_with_cache(
     // Inserted at the FRONT for the same reason the MCP projections sort
     // completeness findings first: the presentation bound drops the tail, and
     // the caveat is the last thing that should be dropped.
-    if let Some(finding) = incomplete_enrichment_finding(
-        extraction_truncated,
-        package_budget_truncated,
-        url_budget_truncated,
-        safe_browsing_offline,
-    ) {
+    if let Some(finding) =
+        incomplete_enrichment_finding(extraction_truncated, package_budget_truncated, coverage)
+    {
         findings.insert(0, finding);
     }
 
@@ -688,76 +1053,101 @@ fn enrich_command_with_cache(
 // No mutable global cache or thread-local input can change a frozen preview.
 struct CacheReadContext {
     now: u64,
-    deadline: Instant,
+    budget: EnrichmentBudget,
     state: std::cell::RefCell<CacheReadState>,
 }
 
 #[derive(Default)]
 struct CacheReadState {
     bytes: u64,
-    entries: std::collections::BTreeMap<PathBuf, Option<std::rc::Rc<CachedValue>>>,
-}
-
-struct CachedValue {
-    fetched_at: u64,
-    value: serde_json::Value,
+    files: usize,
+    entries: std::collections::BTreeMap<PathBuf, Option<CacheEnvelope<serde_json::Value>>>,
 }
 
 const MAX_CAPTURE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CAPTURE_CACHE_FILES: usize = 128;
+// Each admitted intent can prove at most two OSV spellings and consult two
+// registries. Missing paths cost a probe, not one of the file reads.
+const MAX_CAPTURE_CACHE_PROBES: usize = 4 * MAX_ENRICH_PACKAGES + 1 + MAX_ENRICH_URLS;
 const MAX_CACHE_JSON_NODES: usize = 65_536;
 
 impl CacheReadContext {
     fn new(now: u64, timeout: Duration) -> Self {
         Self {
             now,
-            deadline: Instant::now() + timeout,
+            budget: EnrichmentBudget::new(timeout),
             state: Default::default(),
         }
     }
 
-    fn load<T: DeserializeOwned>(&self, kind: &str, key: &str, ttl_secs: u64) -> Option<T> {
-        if Instant::now() >= self.deadline {
+    fn load<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        key: &str,
+        ttl_secs: u64,
+        deadline: Instant,
+    ) -> Option<CacheEnvelope<T>> {
+        use std::collections::btree_map::Entry;
+        let deadline = deadline.min(self.budget.deadline);
+        if Instant::now() >= deadline {
             return None;
         }
         let path = cache_path(kind, key)?;
-        let cached = {
-            let mut state = self.state.borrow_mut();
-            if let Some(prior) = state.entries.get(&path) {
-                prior.clone()
-            } else {
-                if state.entries.len() >= MAX_CAPTURE_CACHE_FILES {
+        let mut state = self.state.borrow_mut();
+        let CacheReadState {
+            bytes,
+            files,
+            entries,
+        } = &mut *state;
+        let has_room = entries.len() < MAX_CAPTURE_CACHE_PROBES;
+        let cached = match entries.entry(path) {
+            Entry::Occupied(prior) => prior.into_mut(),
+            Entry::Vacant(slot) => {
+                if !has_room || *files >= MAX_CAPTURE_CACHE_FILES || Instant::now() >= deadline {
                     return None;
                 }
-                let remaining = MAX_CAPTURE_CACHE_BYTES.saturating_sub(state.bytes);
-                let cap = remaining.min(MAX_RESPONSE_BYTES);
-                let observed = self
-                    .read(&path, cap, &mut state.bytes)
-                    .map(std::rc::Rc::new);
-                state.entries.insert(path, observed.clone());
-                observed
+                let observed = Self::read(kind, slot.key(), bytes, files, deadline);
+                slot.insert(observed)
             }
-        }?;
+        }
+        .as_ref()?;
         // Future clocks are unknown, never fresh forever via saturating_sub.
         if cached.fetched_at > self.now
             || self.now - cached.fetched_at > ttl_secs
-            || Instant::now() >= self.deadline
+            || Instant::now() >= deadline
         {
             return None;
         }
-        serde_json::from_value(cached.value.clone()).ok()
+        let value = T::deserialize(&cached.value).ok()?;
+        (Instant::now() < deadline).then_some(CacheEnvelope {
+            fetched_at: cached.fetched_at,
+            value,
+        })
     }
 
-    fn read(&self, path: &std::path::Path, cap: u64, bytes_read: &mut u64) -> Option<CachedValue> {
+    fn read(
+        kind: &str,
+        path: &std::path::Path,
+        bytes_read: &mut u64,
+        files: &mut usize,
+        deadline: Instant,
+    ) -> Option<CacheEnvelope<serde_json::Value>> {
         use crate::util::dirfd::{file_generation, DirCapability};
         use std::io::Read as _;
+        let cap = MAX_CAPTURE_CACHE_BYTES
+            .saturating_sub(*bytes_read)
+            .min(MAX_RESPONSE_BYTES);
         if cap == 0 {
             return None;
         }
         let parent = DirCapability::open_root(path.parent()?).ok()?;
         let parent_identity = parent.identity().ok()?;
         let name = path.file_name()?.to_str()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
         let mut file = parent.open_child_file(name, cap).ok()?;
+        *files += 1;
         let generation = file_generation(&file).ok()?;
         let mut bytes = Vec::new();
         let result = (&mut file)
@@ -766,6 +1156,7 @@ impl CacheReadContext {
         *bytes_read = bytes_read.saturating_add(bytes.len() as u64);
         if result.is_err()
             || bytes.len() as u64 > cap
+            || Instant::now() >= deadline
             || file_generation(&file).ok()? != generation
             || file_generation(&parent.open_child_file(name, cap).ok()?).ok()? != generation
             || DirCapability::open_root(path.parent()?)
@@ -773,28 +1164,45 @@ impl CacheReadContext {
                 .identity()
                 .ok()?
                 != parent_identity
-            || Instant::now() >= self.deadline
+            || Instant::now() >= deadline
         {
             return None;
         }
         let text = std::str::from_utf8(&bytes).ok()?;
-        let value = crate::mcp_lock::parse_json_no_duplicates(text).ok()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut value = crate::mcp_lock::parse_json_no_duplicates(text).ok()?;
+        // Serde also accepts positional arrays for structs. Neither an array
+        // nor absent fields constitute a cache writer's coverage assertion.
+        let envelope = value.as_object()?;
+        // Only the OSV record list has a defined positive-prefix projection.
+        // Charge its entire input to the node bound, including discarded items.
+        let records = if kind == "osv" {
+            Some(envelope.get("value")?.as_object()?.get("vulns")?)
+        } else {
+            None
+        };
         let mut pending = vec![&value];
         let mut nodes = 0;
-        while let Some(value) = pending.pop() {
-            nodes += 1;
-            if nodes > MAX_CACHE_JSON_NODES {
+        while let Some(item) = pending.pop() {
+            if nodes % 1024 == 0 && Instant::now() >= deadline {
                 return None;
             }
-            match value {
+            nodes += 1;
+            let remaining = MAX_CACHE_JSON_NODES - nodes - pending.len();
+            match item {
                 serde_json::Value::Array(values) => {
-                    if values.len() > MAX_DECODED_ITEMS {
+                    if values.len() > remaining
+                        || (values.len() > MAX_DECODED_ITEMS
+                            && !records.is_some_and(|list| std::ptr::eq(item, list)))
+                    {
                         return None;
                     }
                     pending.extend(values.iter());
                 }
                 serde_json::Value::Object(values) => {
-                    if values.len() > MAX_DECODED_ITEMS {
+                    if values.len() > remaining.min(MAX_DECODED_ITEMS) {
                         return None;
                     }
                     pending.extend(values.values());
@@ -802,15 +1210,39 @@ impl CacheReadContext {
                 _ => (),
             }
         }
-        let envelope: CacheEnvelope<serde_json::Value> = serde_json::from_value(value).ok()?;
-        Some(CachedValue {
-            fetched_at: envelope.fetched_at,
-            value: envelope.value,
-        })
+        if records
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|list| list.len() > MAX_DECODED_ITEMS)
+        {
+            let response = value.get_mut("value")?.as_object_mut()?;
+            if response.get("truncated").is_some_and(|v| !v.is_boolean()) {
+                return None;
+            }
+            response
+                .get_mut("vulns")?
+                .as_array_mut()?
+                .truncate(MAX_DECODED_ITEMS);
+            response.insert("truncated".into(), true.into());
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+
+    fn deps_summary(&self, key: &str, deadline: Instant) -> Option<DepsSummary> {
+        self.load::<DepsPackageResponse>("deps-package", key, CACHE_TTL_SECS, deadline)
+            .map(|entry| entry.value.summary())
+    }
+
+    fn osv_entry(&self, key: &str, deadline: Instant) -> Option<CacheEnvelope<OsvQueryResponse>> {
+        self.load::<OsvQueryResponse>("osv", key, CACHE_TTL_SECS, deadline)
+            .filter(|entry| entry.value.cacheable())
     }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CacheEnvelope<T> {
     fetched_at: u64,
     value: T,
@@ -829,10 +1261,17 @@ fn cache_path(kind: &str, key: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 fn load_cache<T: DeserializeOwned>(kind: &str, key: &str, ttl_secs: u64) -> Option<T> {
-    CacheReadContext::new(unix_now(), Duration::from_secs(5)).load(kind, key, ttl_secs)
+    let cache = CacheReadContext::new(unix_now(), Duration::from_secs(5));
+    cache
+        .load(kind, key, ttl_secs, cache.budget.deadline)
+        .map(|entry| entry.value)
 }
 
 fn store_cache<T: Serialize>(kind: &str, key: &str, value: &T) {
+    store_cache_at(kind, key, value, unix_now());
+}
+
+fn store_cache_at<T: Serialize>(kind: &str, key: &str, value: &T, fetched_at: u64) {
     let Some(path) = cache_path(kind, key) else {
         return;
     };
@@ -842,10 +1281,7 @@ fn store_cache<T: Serialize>(kind: &str, key: &str, value: &T) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let envelope = CacheEnvelope {
-        fetched_at: unix_now(),
-        value,
-    };
+    let envelope = CacheEnvelope { fetched_at, value };
     let parent_owned = parent.to_path_buf();
     if let Ok(serialized) = serde_json::to_vec(&envelope) {
         let _ = std::fs::write(path, serialized);
@@ -909,22 +1345,6 @@ fn evict_stale_cache_once(cache_dir: &std::path::Path) {
     }
 }
 
-fn remaining_timeout(deadline: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(Instant::now())
-}
-
-fn build_client(deadline: Instant) -> Option<reqwest::blocking::Client> {
-    build_client_result(deadline).ok()
-}
-
-fn build_client_result(deadline: Instant) -> Result<reqwest::blocking::Client, LookupFailure> {
-    let timeout = remaining_timeout(deadline).ok_or(LookupFailure::Deadline)?;
-    reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|_| LookupFailure::Client)
-}
-
 fn classify_request_error(error: &reqwest::Error) -> LookupFailure {
     if error.is_timeout() {
         LookupFailure::Deadline
@@ -940,13 +1360,96 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct OsvQueryResponse {
-    #[serde(default)]
-    vulns: Vec<OsvVuln>,
+// Inline checks and package-risk scoring retain different advisory fields,
+// but share one wire contract. Never persist or display the opaque cursor.
+// {} is a valid negative. A status-200 error object is not an empty page.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OsvPage<V> {
+    #[serde(default = "Vec::new")]
+    pub(crate) vulns: Vec<V>,
+    #[serde(default, alias = "nextPageToken")]
+    next_page_token: String,
+}
+
+impl<V> OsvPage<V> {
+    pub(crate) fn has_more_pages(&self) -> bool {
+        !self.next_page_token.is_empty()
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct OsvQueryResponse {
+    vulns: Vec<OsvVuln>,
+    // Older caches kept a prefix without saying whether it was complete.
+    #[serde(
+        default,
+        deserialize_with = "osv_truncation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    truncated: Option<bool>,
+    // Older writers discarded the cursor even when the local list fit.
+    #[serde(
+        default,
+        deserialize_with = "osv_truncation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    has_more_pages: Option<bool>,
+}
+
+impl OsvQueryResponse {
+    fn complete(&self) -> bool {
+        // A legacy prefix shorter than the local cap cannot have been cut
+        // there, but its pagination still has to be known.
+        self.has_more_pages == Some(false)
+            && !self
+                .truncated
+                .unwrap_or(self.vulns.len() == MAX_DECODED_ITEMS)
+    }
+
+    fn cacheable(&self) -> bool {
+        // Preserve partial positives, but never let an unproven empty page
+        // suppress a new request, including under another release spelling.
+        !self.vulns.is_empty() || self.complete()
+    }
+}
+
+impl CacheEnvelope<OsvQueryResponse> {
+    fn preferred_osv(self, other: Self) -> Self {
+        // A fresh negative cannot disprove a positive under another spelling.
+        let priority = |entry: &Self| (!entry.value.vulns.is_empty(), entry.fetched_at);
+        match priority(&self).cmp(&priority(&other)) {
+            std::cmp::Ordering::Greater => return self,
+            std::cmp::Ordering::Less => return other,
+            std::cmp::Ordering::Equal => {}
+        }
+
+        let (complete, partial) = match (self.value.complete(), other.value.complete()) {
+            (true, false) => (self, other),
+            (false, true) => (other, self),
+            // With equal coverage retain explicit markers over legacy unknowns.
+            _ => {
+                return std::cmp::max_by_key(self, other, |entry| {
+                    (entry.value.truncated, entry.value.has_more_pages)
+                })
+            }
+        };
+        // A same-second answer closes the gap only for the same evidence.
+        // Do not discard a different partial hit or its KEV aliases.
+        if complete.value.vulns == partial.value.vulns {
+            complete
+        } else {
+            partial
+        }
+    }
+}
+
+fn osv_truncation<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 struct OsvVuln {
     id: String,
     #[serde(default)]
@@ -957,7 +1460,7 @@ struct OsvVuln {
     references: Vec<OsvReference>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 struct OsvReference {
     url: String,
 }
@@ -965,58 +1468,54 @@ struct OsvReference {
 fn query_osv(
     ecosystem: Ecosystem,
     name: &str,
-    version: &str,
+    version: OsvRelease<'_>,
     deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
-) -> LookupOutcome<Vec<OsvVuln>> {
+    backend: &LivePackageThreatBackend,
+) -> LookupOutcome<OsvQueryResponse> {
     let Some(label) = ecosystem_label(ecosystem) else {
         return LookupOutcome::Unsupported;
     };
     let Some(ecosystem_name) = osv_ecosystem_name(ecosystem) else {
         return LookupOutcome::Unsupported;
     };
-    let cache_key = format!("{label}:{name}:{version}");
-    if let Some(response) = cache.load::<OsvQueryResponse>("osv", &cache_key, CACHE_TTL_SECS) {
-        return LookupOutcome::Complete(response.vulns);
+    let cache_key = format!("{label}:{name}:{}", version.key);
+    let current = backend.cache.osv_entry(&cache_key, deadline);
+    let legacy = version.legacy.and_then(|wire| {
+        backend
+            .cache
+            .osv_entry(&format!("{label}:{name}:{wire}"), deadline)
+    });
+    if let Some(entry) = current
+        .into_iter()
+        .chain(legacy)
+        .reduce(CacheEnvelope::preferred_osv)
+    {
+        return LookupOutcome::Complete(entry.value);
     }
-    if !network.allows_network() {
-        return LookupOutcome::Incomplete(LookupFailure::Offline);
-    }
-
-    let client = match build_client_result(deadline) {
-        Ok(client) => client,
+    let page: OsvPage<OsvVuln> = match backend.fetch(
+        "https://api.osv.dev/v1/query",
+        deadline,
+        MAX_RESPONSE_BYTES,
+        |client, endpoint| {
+            client.post(endpoint).json(&serde_json::json!({
+                "package": { "name": name, "ecosystem": ecosystem_name },
+                "version": version.wire,
+            }))
+        },
+    ) {
+        Ok(response) => response,
         Err(error) => return LookupOutcome::Incomplete(error),
     };
-    let body = serde_json::json!({
-        "package": {
-            "name": name,
-            "ecosystem": ecosystem_name,
-        },
-        "version": version,
-    });
-
-    let response = match client
-        .post("https://api.osv.dev/v1/query")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-    {
-        Ok(response) => response,
-        Err(error) => return LookupOutcome::Incomplete(classify_request_error(&error)),
+    let mut response = OsvQueryResponse {
+        truncated: Some(page.vulns.len() > MAX_DECODED_ITEMS),
+        has_more_pages: Some(page.has_more_pages()),
+        vulns: page.vulns,
     };
-    let response = match response.error_for_status() {
-        Ok(response) => response,
-        Err(_) => return LookupOutcome::Incomplete(LookupFailure::HttpStatus),
-    };
-    let mut response: OsvQueryResponse =
-        match read_json_bounded_result(response, MAX_RESPONSE_BYTES) {
-            Ok(response) => response,
-            Err(error) => return LookupOutcome::Incomplete(error),
-        };
     response.vulns.truncate(MAX_DECODED_ITEMS);
-    store_cache("osv", &cache_key, &response);
-    LookupOutcome::Complete(response.vulns)
+    if response.cacheable() {
+        store_cache("osv", &cache_key, &response);
+    }
+    LookupOutcome::Complete(response)
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -1025,24 +1524,53 @@ struct DepsPackageResponse {
     versions: Vec<DepsPackageVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_version: Option<String>,
+    // A legacy `first_published_at_secs` could be a partial minimum. Only
+    // carry forward a date computed from the complete, untruncated history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    first_published_at_secs: Option<i64>,
+    complete_first_published_at_secs: Option<i64>,
 }
 
 impl DepsPackageResponse {
+    fn first_publication(&self) -> Option<i64> {
+        let mut earliest: Option<i64> = None;
+        for version in &self.versions {
+            let published = parse_rfc3339_secs(version.published_at.as_deref()?)?;
+            earliest = Some(earliest.map_or(published, |first| first.min(published)));
+        }
+        earliest
+    }
+
+    fn summary(self) -> DepsSummary {
+        // A full prefix cannot prove that no discarded date was unreadable.
+        let first_published_at_secs = if self.versions.len() == MAX_DECODED_ITEMS {
+            self.complete_first_published_at_secs
+        } else {
+            self.first_publication()
+        };
+        let default_version = self
+            .versions
+            .into_iter()
+            .find(|version| version.is_default)
+            .map(|version| version.version_key.version)
+            .or(self.default_version);
+        DepsSummary {
+            default_version,
+            first_published_at_secs,
+        }
+    }
+
     fn bound_versions(&mut self) {
         self.default_version = None;
-        self.first_published_at_secs = None;
+        // At exactly the cap the cache shape is indistinguishable from a
+        // truncated response, so record the complete-history result there too.
+        self.complete_first_published_at_secs = if self.versions.len() >= MAX_DECODED_ITEMS {
+            self.first_publication()
+        } else {
+            None
+        };
         if self.versions.len() > MAX_DECODED_ITEMS {
-            // Retain semantic metadata, not an arbitrary replacement record.
             // Moving a late default avoids copying; the original prefix stays
             // readable by older cache readers without losing its oldest entry.
-            self.first_published_at_secs = self
-                .versions
-                .iter()
-                .filter_map(|version| version.published_at.as_deref())
-                .filter_map(parse_rfc3339_secs)
-                .min();
             if let Some(index) = self.versions.iter().position(|version| version.is_default) {
                 if index >= MAX_DECODED_ITEMS {
                     self.default_version = Some(std::mem::take(
@@ -1074,74 +1602,34 @@ fn deps_package(
     ecosystem: Ecosystem,
     name: &str,
     deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
-) -> LookupOutcome<DepsPackageResponse> {
+    backend: &LivePackageThreatBackend,
+) -> LookupOutcome<DepsSummary> {
     let Some(system) = deps_system_name(ecosystem) else {
         return LookupOutcome::Unsupported;
     };
     let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC).to_string();
     let cache_key = format!("{system}:{encoded}");
-    if let Some(response) =
-        cache.load::<DepsPackageResponse>("deps-package", &cache_key, CACHE_TTL_SECS)
-    {
-        return LookupOutcome::Complete(response);
+    if let Some(summary) = backend.cache.deps_summary(&cache_key, deadline) {
+        return LookupOutcome::Complete(summary);
     }
-    if !network.allows_network() {
-        return LookupOutcome::Incomplete(LookupFailure::Offline);
-    }
-
-    let client = match build_client_result(deadline) {
-        Ok(client) => client,
-        Err(error) => return LookupOutcome::Incomplete(error),
-    };
-    let response = match client
-        .get(format!(
-            "https://api.deps.dev/v3/systems/{system}/packages/{encoded}"
-        ))
-        .send()
-    {
-        Ok(response) => response,
-        Err(error) => return LookupOutcome::Incomplete(classify_request_error(&error)),
-    };
-    let response = match response.error_for_status() {
-        Ok(response) => response,
-        Err(_) => return LookupOutcome::Incomplete(LookupFailure::HttpStatus),
-    };
+    let endpoint = format!("https://api.deps.dev/v3/systems/{system}/packages/{encoded}");
     let mut response: DepsPackageResponse =
-        match read_json_bounded_result(response, MAX_RESPONSE_BYTES) {
+        match backend.fetch(&endpoint, deadline, MAX_RESPONSE_BYTES, |client, url| {
+            client.get(url)
+        }) {
             Ok(response) => response,
             Err(error) => return LookupOutcome::Incomplete(error),
         };
+    if response.versions.is_empty() {
+        return LookupOutcome::Incomplete(LookupFailure::Response);
+    }
     response.bound_versions();
     store_cache("deps-package", &cache_key, &response);
-    LookupOutcome::Complete(response)
-}
-
-fn resolve_default_version(
-    ecosystem: Ecosystem,
-    name: &str,
-    deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
-) -> LookupOutcome<Option<String>> {
-    match deps_package(ecosystem, name, deadline, network, cache) {
-        LookupOutcome::Complete(package) => LookupOutcome::Complete(
-            package
-                .versions
-                .into_iter()
-                .find(|version| version.is_default)
-                .map(|version| version.version_key.version)
-                .or(package.default_version),
-        ),
-        LookupOutcome::Unsupported => LookupOutcome::Unsupported,
-        LookupOutcome::Incomplete(error) => LookupOutcome::Incomplete(error),
-    }
+    LookupOutcome::Complete(response.summary())
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct EcosystemsPackageResponse {
-    #[serde(default)]
     maintainers: Vec<EcosystemsMaintainer>,
 }
 
@@ -1154,8 +1642,7 @@ fn ecosystems_package(
     ecosystem: Ecosystem,
     name: &str,
     deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
+    backend: &LivePackageThreatBackend,
 ) -> LookupOutcome<EcosystemsPackageResponse> {
     let Some(registry) = ecosystems_registry_name(ecosystem) else {
         return LookupOutcome::Unsupported;
@@ -1163,33 +1650,18 @@ fn ecosystems_package(
     let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC).to_string();
     let cache_key = format!("{registry}:{encoded}");
     if let Some(response) =
-        cache.load::<EcosystemsPackageResponse>("ecosystems-package", &cache_key, CACHE_TTL_SECS)
+        backend
+            .cache
+            .load("ecosystems-package", &cache_key, CACHE_TTL_SECS, deadline)
     {
-        return LookupOutcome::Complete(response);
+        return LookupOutcome::Complete(response.value);
     }
-    if !network.allows_network() {
-        return LookupOutcome::Incomplete(LookupFailure::Offline);
-    }
-
-    let client = match build_client_result(deadline) {
-        Ok(client) => client,
-        Err(error) => return LookupOutcome::Incomplete(error),
-    };
-    let response = match client
-        .get(format!(
-            "https://packages.ecosyste.ms/api/v1/registries/{registry}/packages/{encoded}"
-        ))
-        .send()
-    {
-        Ok(response) => response,
-        Err(error) => return LookupOutcome::Incomplete(classify_request_error(&error)),
-    };
-    let response = match response.error_for_status() {
-        Ok(response) => response,
-        Err(_) => return LookupOutcome::Incomplete(LookupFailure::HttpStatus),
-    };
+    let endpoint =
+        format!("https://packages.ecosyste.ms/api/v1/registries/{registry}/packages/{encoded}");
     let mut response: EcosystemsPackageResponse =
-        match read_json_bounded_result(response, MAX_RESPONSE_BYTES) {
+        match backend.fetch(&endpoint, deadline, MAX_RESPONSE_BYTES, |client, url| {
+            client.get(url)
+        }) {
             Ok(response) => response,
             Err(error) => return LookupOutcome::Incomplete(error),
         };
@@ -1214,35 +1686,32 @@ impl SuspiciousPackageSignal {
 fn collect_package_metadata(
     ecosystem: Ecosystem,
     name: &str,
-    _version: Option<&str>,
+    deps: &LookupOutcome<DepsSummary>,
     deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
+    backend: &LivePackageThreatBackend,
 ) -> MetadataLookup {
     let mut incomplete = Vec::new();
-    let first_release_days = match deps_package(ecosystem, name, deadline, network, cache) {
-        LookupOutcome::Complete(response) => response
-            .first_published_at_secs
-            .or_else(|| {
-                response
-                    .versions
-                    .iter()
-                    .filter_map(|version| version.published_at.as_deref())
-                    .filter_map(parse_rfc3339_secs)
-                    .min()
-            })
-            .map(|first_seen| {
-                let now = cache.now as i64;
-                now.saturating_sub(first_seen).max(0) / 86_400
-            }),
+    let first_release_days = match deps {
+        LookupOutcome::Complete(response) => match response.first_published_at_secs {
+            Some(first_seen) => {
+                let now = backend.cache.now as i64;
+                Some(now.saturating_sub(first_seen).max(0) / 86_400)
+            }
+            None => {
+                // A usable default version proves nothing about the age of
+                // a release when even one publication date was unreadable.
+                incomplete.push(("deps.dev", LookupFailure::PublicationHistory));
+                None
+            }
+        },
         LookupOutcome::Unsupported => None,
         LookupOutcome::Incomplete(error) => {
-            incomplete.push(("deps.dev", error));
+            incomplete.push(("deps.dev", *error));
             None
         }
     };
 
-    let maintainers = match ecosystems_package(ecosystem, name, deadline, network, cache) {
+    let maintainers = match ecosystems_package(ecosystem, name, deadline, backend) {
         LookupOutcome::Complete(package) => Some(package.maintainers.len()),
         LookupOutcome::Unsupported => None,
         LookupOutcome::Incomplete(error) => {
@@ -1260,78 +1729,177 @@ fn collect_package_metadata(
     MetadataLookup { signal, incomplete }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Deserialize)]
 struct KevCatalog {
-    #[serde(default)]
-    vulnerabilities: Vec<KevVulnerability>,
+    vulnerabilities: Vec<KevEntry>,
+    count: Option<usize>,
+    error: Option<serde::de::IgnoredAny>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct KevVulnerability {
-    #[serde(default, alias = "cveID")]
-    cve_id: String,
+// Decode records independently: a missing or wrongly typed identifier does
+// not disprove a different record. The wire uses objects, the cache strings.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KevEntry {
+    Record {
+        #[serde(rename = "cveID", alias = "cve_id")]
+        id: String,
+    },
+    Alias(String),
+    Invalid(serde::de::IgnoredAny),
+}
+
+// Complete catalogs retain the original array format. An older reader must
+// miss a partial catalog rather than treat its unlisted aliases as clean.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum CachedKev<T> {
+    Complete(T),
+    Partial { partial_aliases: T },
+}
+
+#[derive(Default)]
+struct KevEvidence<T> {
+    known: T,
+    gap: Option<LookupFailure>,
+}
+
+fn valid_kev_id(id: &str) -> bool {
+    let Some((year, sequence)) = id.strip_prefix("CVE-").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    year.len() == 4
+        && sequence.len() >= 4
+        && year
+            .bytes()
+            .chain(sequence.bytes())
+            .all(|b| b.is_ascii_digit())
+}
+
+fn collect_kev(
+    ids: impl Iterator<Item = Option<String>>,
+    incomplete: bool,
+    deadline: Instant,
+) -> KevEvidence<HashSet<String>> {
+    let mut result = KevEvidence {
+        known: HashSet::new(),
+        gap: incomplete.then_some(LookupFailure::Response),
+    };
+    for (index, id) in ids.enumerate() {
+        if index % 256 == 0 && Instant::now() >= deadline {
+            result.gap = Some(LookupFailure::Deadline);
+            break;
+        }
+        if let Some(id) = id.filter(|id| valid_kev_id(id)) {
+            result.known.insert(id);
+        } else {
+            result.gap = Some(LookupFailure::Response);
+        }
+    }
+    if Instant::now() >= deadline {
+        result.gap = Some(LookupFailure::Deadline);
+    }
+    result
 }
 
 fn kev_aliases(
     deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
-) -> LookupOutcome<HashSet<String>> {
-    if let Some(cached) = cache.load::<Vec<String>>("kev", "active", KEV_CACHE_TTL_SECS) {
-        return LookupOutcome::Complete(cached.into_iter().collect());
+    backend: &LivePackageThreatBackend,
+) -> KevEvidence<HashSet<String>> {
+    let mut prior = KevEvidence::default();
+    let mut prior_time = None;
+    if let Some(cached) = backend.cache.load::<CachedKev<Vec<KevEntry>>>(
+        "kev",
+        "active",
+        KEV_CACHE_TTL_SECS,
+        deadline,
+    ) {
+        let (entries, partial) = match cached.value {
+            CachedKev::Complete(entries) => (entries, false),
+            CachedKev::Partial { partial_aliases } => (partial_aliases, true),
+        };
+        prior = collect_kev(
+            entries.into_iter().map(|entry| match entry {
+                KevEntry::Alias(id) => Some(id),
+                _ => None,
+            }),
+            partial,
+            deadline,
+        );
+        if prior.gap.is_none() || !backend.network.allows_network() {
+            return prior;
+        }
+        if !prior.known.is_empty() {
+            prior_time = Some(cached.fetched_at);
+        }
     }
-    if !network.allows_network() {
-        return LookupOutcome::Incomplete(LookupFailure::Offline);
+
+    // A partial catalog is positive evidence only. Try once per capture to
+    // replace it; a failed refresh cannot erase a still-fresh confirmed hit.
+    let response: KevCatalog =
+        match backend.fetch(KEV_URL, deadline, KEV_MAX_RESPONSE_BYTES, |client, url| {
+            client.get(url)
+        }) {
+            Ok(response) => response,
+            Err(error) => {
+                prior.gap = Some(error);
+                return prior;
+            }
+        };
+    let incomplete = response.error.is_some()
+        || response
+            .count
+            .is_some_and(|count| count != response.vulnerabilities.len());
+    let mut current = collect_kev(
+        response
+            .vulnerabilities
+            .into_iter()
+            .map(|entry| match entry {
+                KevEntry::Record { id } => Some(id),
+                _ => None,
+            }),
+        incomplete,
+        deadline,
+    );
+    if current.gap.is_none() {
+        store_cache("kev", "active", &CachedKev::Complete(&current.known));
+    } else {
+        let has_new_evidence = !current.known.is_empty();
+        current.known.extend(prior.known);
+        // A second partial reply cannot disprove a still-fresh hit. Keep
+        // both on replay, without extending the older observation's TTL.
+        if has_new_evidence && Instant::now() < deadline {
+            store_cache_at(
+                "kev",
+                "active",
+                &CachedKev::Partial {
+                    partial_aliases: &current.known,
+                },
+                prior_time.unwrap_or_else(unix_now),
+            );
+        }
     }
-    let client = match build_client_result(deadline) {
-        Ok(client) => client,
-        Err(error) => return LookupOutcome::Incomplete(error),
-    };
-    let response = match client.get(KEV_URL).send() {
-        Ok(response) => response,
-        Err(error) => return LookupOutcome::Incomplete(classify_request_error(&error)),
-    };
-    let response = match response.error_for_status() {
-        Ok(response) => response,
-        Err(_) => return LookupOutcome::Incomplete(LookupFailure::HttpStatus),
-    };
-    let response: KevCatalog = match read_json_bounded_result(response, KEV_MAX_RESPONSE_BYTES) {
-        Ok(response) => response,
-        Err(error) => return LookupOutcome::Incomplete(error),
-    };
-    let aliases: Vec<String> = response
-        .vulnerabilities
-        .into_iter()
-        .map(|vuln| vuln.cve_id)
-        .filter(|id| !id.is_empty())
-        .collect();
-    store_cache("kev", "active", &aliases);
-    LookupOutcome::Complete(aliases.into_iter().collect())
+    current
 }
 
 fn find_kev_alias(
     advisories: &[OsvVuln],
     deadline: Instant,
-    network: RuntimeThreatNetwork,
-    cache: &CacheReadContext,
-) -> LookupOutcome<Option<String>> {
-    if advisories.is_empty() {
-        return LookupOutcome::Complete(None);
-    }
-    match kev_aliases(deadline, network, cache) {
-        LookupOutcome::Complete(kev) => LookupOutcome::Complete(
-            advisories
-                .iter()
-                .flat_map(|advisory| advisory.aliases.iter().chain(std::iter::once(&advisory.id)))
-                .find(|alias| kev.contains(*alias))
-                .cloned(),
-        ),
-        LookupOutcome::Unsupported => LookupOutcome::Unsupported,
-        LookupOutcome::Incomplete(error) => LookupOutcome::Incomplete(error),
+    backend: &LivePackageThreatBackend,
+) -> KevEvidence<Option<String>> {
+    let kev = backend.kev.get_or_init(|| kev_aliases(deadline, backend));
+    KevEvidence {
+        known: advisories
+            .iter()
+            .flat_map(|advisory| advisory.aliases.iter().chain(std::iter::once(&advisory.id)))
+            .find(|alias| kev.known.contains(*alias))
+            .cloned(),
+        gap: kev.gap,
     }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct SafeBrowsingResponse {
     #[serde(default)]
     matches: Vec<SafeBrowsingMatch>,
@@ -1341,7 +1909,7 @@ struct SafeBrowsingResponse {
 struct SafeBrowsingMatch {
     #[serde(default, rename = "threatType")]
     threat_type: String,
-    #[serde(default, rename = "threatEntry")]
+    #[serde(default, rename = "threatEntry", alias = "threat")]
     threat_entry: SafeBrowsingThreatEntry,
 }
 
@@ -1351,69 +1919,72 @@ struct SafeBrowsingThreatEntry {
     url: String,
 }
 
-/// Batch form of the Safe Browsing lookup (repo-0348): one request carries
-/// the whole chunk of scrubbed candidate URLs instead of one request per URL.
-/// Returns `(url, threat_type)` for every matched entry. Per-URL results are
-/// cached individually; a full cache hit avoids the network entirely.
+/// Cache observations are independent of the missing origins' request. A
+/// failed batch must not discard an earlier positive or imply a negative.
 fn query_safe_browsing_batch(
-    urls: &[String],
+    urls: &[BrowsingCandidate],
     api_key: &str,
     deadline: Instant,
-    cache: &CacheReadContext,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut missing: Vec<&str> = Vec::new();
-    for url in urls {
-        if let Some(response) =
-            cache.load::<SafeBrowsingResponse>("safe-browsing", url, CACHE_TTL_SECS)
-        {
-            if let Some(m) = response.matches.first() {
-                out.push((url.clone(), m.threat_type.clone()));
+    backend: &LivePackageThreatBackend,
+    hits: &mut Vec<(String, String)>,
+) -> Result<(), LookupFailure> {
+    #[cfg(test)]
+    if backend.network.allows_network() {
+        provider_contracts::method("browsing", deadline);
+    }
+    let mut missing = Vec::new();
+    for candidate in urls {
+        let url = candidate.origin();
+        if let Some(response) = backend.cache.load::<SafeBrowsingResponse>(
+            "safe-browsing",
+            url,
+            CACHE_TTL_SECS,
+            deadline,
+        ) {
+            let Some(matched) = response.value.matches.into_iter().next() else {
+                continue;
+            };
+            if matched.threat_entry.url == url && !matched.threat_type.trim().is_empty() {
+                hits.push((matched.threat_entry.url, matched.threat_type));
+                continue;
             }
-        } else {
+        }
+        if backend.network.allows_network() && matches!(candidate, BrowsingCandidate::Public(_)) {
             missing.push(url);
         }
     }
     if missing.is_empty() {
-        return out;
+        return Ok(());
     }
 
-    let Some(client) = build_client(deadline) else {
-        return out;
-    };
-    let entries: Vec<serde_json::Value> = missing
-        .iter()
-        .map(|url| serde_json::json!({ "url": url }))
-        .collect();
-    let body = serde_json::json!({
-        "client": {
-            "clientId": "tirith",
-            "clientVersion": env!("CARGO_PKG_VERSION"),
+    let parsed = backend.fetch(
+        "https://safebrowsing.googleapis.com/v4/threatMatches:find",
+        deadline,
+        MAX_RESPONSE_BYTES,
+        |client, endpoint| {
+            let entries: Vec<_> = missing
+                .iter()
+                .map(|url| serde_json::json!({ "url": url }))
+                .collect();
+            let body = serde_json::json!({
+                "client": {
+                    "clientId": "tirith",
+                    "clientVersion": env!("CARGO_PKG_VERSION"),
+                },
+                "threatInfo": {
+                    "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"],
+                    "platformTypes": ["ANY_PLATFORM"],
+                    "threatEntryTypes": ["URL"],
+                    "threatEntries": entries,
+                },
+            });
+            client
+                .post(endpoint)
+                .header("x-goog-api-key", api_key)
+                .json(&body)
         },
-        "threatInfo": {
-            "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"],
-            "platformTypes": ["ANY_PLATFORM"],
-            "threatEntryTypes": ["URL"],
-            "threatEntries": entries,
-        },
-    });
-
-    let Some(response) = client
-        .post("https://safebrowsing.googleapis.com/v4/threatMatches:find")
-        .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .ok()
-        .and_then(|r| r.error_for_status().ok())
-    else {
-        return out;
-    };
-    let Some(parsed) = read_json_bounded::<SafeBrowsingResponse>(response, MAX_RESPONSE_BYTES)
-    else {
-        return out;
-    };
-    out.extend(cache_successful_safe_browsing_batch(&missing, parsed));
-    out
+    )?;
+    cache_successful_safe_browsing_batch(&missing, parsed, hits)
 }
 
 /// Persist every outcome from one successfully parsed Safe Browsing response.
@@ -1424,7 +1995,8 @@ fn query_safe_browsing_batch(
 fn cache_successful_safe_browsing_batch(
     requested: &[&str],
     mut parsed: SafeBrowsingResponse,
-) -> Vec<(String, String)> {
+    hits: &mut Vec<(String, String)>,
+) -> Result<(), LookupFailure> {
     // If the decoded match list exceeds our cap, omitted entries are unknown,
     // not confirmed clean. Positive entries within the cap remain actionable,
     // but no negative cache entry may be synthesized from an incomplete view.
@@ -1438,26 +2010,29 @@ fn cache_successful_safe_browsing_batch(
         let url = matched.threat_entry.url.clone();
         // A compromised/malformed response cannot plant cache entries for URLs
         // that were absent from this authenticated request batch.
-        if requested_set.contains(url.as_str()) {
+        if requested_set.contains(url.as_str()) && !matched.threat_type.trim().is_empty() {
             by_url.entry(url).or_default().push(matched);
         } else {
             response_mappable = false;
         }
     }
 
-    let mut out = Vec::new();
     for &url in requested {
         let single = SafeBrowsingResponse {
             matches: by_url.remove(url).unwrap_or_default(),
         };
         if let Some(matched) = single.matches.first() {
-            out.push((url.to_string(), matched.threat_type.clone()));
+            hits.push((url.to_string(), matched.threat_type.clone()));
             store_cache("safe-browsing", url, &single);
         } else if response_complete && response_mappable {
             store_cache("safe-browsing", url, &single);
         }
     }
-    out
+    if response_complete && response_mappable {
+        Ok(())
+    } else {
+        Err(LookupFailure::Response)
+    }
 }
 
 fn build_osv_finding(
@@ -1506,19 +2081,19 @@ fn build_osv_finding(
     }
 }
 
-/// Disclose that runtime enrichment did not look at the whole command.
-///
-/// Three independent caps can cut what gets assessed, and each one used to be
-/// silent: the extraction grammar's `MAX_PACKAGES_PER_INVOCATION`, the package
-/// lookup budget `MAX_ENRICH_PACKAGES`, and the URL lookup budget
-/// `MAX_ENRICH_URLS`. Offline Safe Browsing is also reported because its DNS
-/// classification and API request are intentionally forbidden. Returns `None`
-/// when nothing was cut, so a complete analysis carries no extra finding.
+#[derive(Default)]
+struct BrowsingCoverage {
+    truncated: bool,
+    offline: bool,
+    dns_incomplete: bool,
+    failure: Option<LookupFailure>,
+}
+
+/// Preserve independent admission cuts and operational failures together.
 fn incomplete_enrichment_finding(
     extraction_truncated: bool,
     package_budget_truncated: bool,
-    url_budget_truncated: bool,
-    safe_browsing_offline: bool,
+    browsing: BrowsingCoverage,
 ) -> Option<Finding> {
     let mut reasons: Vec<String> = Vec::new();
     if extraction_truncated {
@@ -1531,38 +2106,64 @@ fn incomplete_enrichment_finding(
     if package_budget_truncated {
         reasons.push(format!(
             "more than {MAX_ENRICH_PACKAGES} distinct package/version requests were named, so \
-             only the first {MAX_ENRICH_PACKAGES} were looked up against live threat intelligence"
+             only the first {MAX_ENRICH_PACKAGES} were admitted for package lookups"
         ));
     }
-    if url_budget_truncated {
+    if browsing.truncated {
         reasons.push(format!(
-            "more than {MAX_ENRICH_URLS} distinct URLs were named, so only the first \
-             {MAX_ENRICH_URLS} were checked against Safe Browsing"
+            "more than {MAX_ENRICH_URLS} distinct URL origins were identified, so only the first \
+             {MAX_ENRICH_URLS} were admitted for Safe Browsing"
         ));
     }
-    if safe_browsing_offline {
+    if browsing.offline {
         reasons.push(
-            "Safe Browsing URL checks were skipped because offline mode forbids DNS and HTTP"
+            "Safe Browsing URL checks were skipped because offline mode forbids DNS and HTTP; \
+             only cached matches could be reported"
                 .to_string(),
         );
+    }
+    if browsing.dns_incomplete {
+        reasons.push(
+            "Safe Browsing DNS classification failed; unverified origins were not sent".into(),
+        );
+    }
+    if let Some(failure) = browsing.failure {
+        reasons.push(format!("Safe Browsing URL lookup {}", failure.label()));
     }
     if reasons.is_empty() {
         return None;
     }
+    let mut evidence = Vec::new();
+    let capped = extraction_truncated || package_budget_truncated || browsing.truncated;
+    if capped {
+        evidence.push(Evidence::CommandPattern {
+            pattern: "bounded threat-intelligence enrichment budget exhausted".to_string(),
+            matched: "candidates omitted after the enrichment cap".to_string(),
+        });
+    }
+    if browsing.offline || browsing.dns_incomplete || browsing.failure.is_some() {
+        evidence.push(Evidence::ThreatIntel {
+            source: "Google Safe Browsing".into(),
+            threat_type: "lookup_incomplete".into(),
+            confidence: Confidence::Low,
+            reference: None,
+        });
+    }
+    let guidance = if capped {
+        " Split the command into smaller invocations to have everything assessed."
+    } else {
+        ""
+    };
     Some(Finding {
         rule_id: RuleId::AnalysisIncomplete,
         severity: Severity::High,
         title: "Threat-intelligence enrichment did not cover the whole command".to_string(),
         description: format!(
-            "Tirith could not assess every candidate this command names: {}. The remainder was \
-             never looked up, so this result is reported as incompletely analyzed rather than \
-             clean. Split the command into smaller invocations to have everything assessed.",
+            "Tirith could not assess every candidate this command names: {}. This result is \
+             reported as incompletely analyzed rather than clean.{guidance}",
             reasons.join("; ")
         ),
-        evidence: vec![Evidence::CommandPattern {
-            pattern: "bounded threat-intelligence enrichment budget exhausted".to_string(),
-            matched: "candidates omitted after the enrichment cap".to_string(),
-        }],
+        evidence,
         human_view: None,
         agent_view: None,
         mitre_id: None,
@@ -1634,21 +2235,79 @@ fn parse_rfc3339_secs(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-fn safe_browsing_candidate_url(
-    parsed: &UrlLike,
-    raw: &str,
-    resolver: Option<&dyn crate::network::DnsResolver>,
-    dns_budget: &mut crate::network::DnsRequestBudget,
-) -> Option<String> {
-    let candidate = match parsed {
-        UrlLike::Standard { parsed, .. } if matches!(parsed.scheme(), "http" | "https") => {
-            parsed.as_str()
+#[derive(Default)]
+struct BrowsingDns(OnceCell<Option<crate::network::SystemDnsResolver>>);
+
+impl crate::network::DnsResolver for BrowsingDns {
+    fn lookup_ips(&self, name: &str, deadline: Instant) -> Option<Vec<std::net::IpAddr>> {
+        #[cfg(test)]
+        if provider_contracts::unresolved_dns(deadline) {
+            return None;
         }
+        let resolver = self
+            .0
+            .get_or_init(|| crate::network::SystemDnsResolver::for_classification().ok())
+            .as_ref()?;
+        crate::network::DnsResolver::lookup_ips(resolver, name, deadline)
+    }
+}
+
+/// A failed DNS classification permits a read of an existing local positive,
+/// never publication or transmission of the unverified origin.
+#[derive(Debug, PartialEq, Eq)]
+enum BrowsingCandidate {
+    Public(String),
+    Unverified(String),
+}
+
+impl BrowsingCandidate {
+    fn origin(&self) -> &str {
+        match self {
+            Self::Public(origin) | Self::Unverified(origin) => origin,
+        }
+    }
+}
+
+/// Locally eligible, not yet cleared for disclosure. A retained client DNS
+/// authority cannot be recovered by reparsing the serialized origin.
+struct BrowsingOrigin {
+    url: String,
+    dns_name: Option<String>,
+}
+
+impl BrowsingOrigin {
+    fn classify(
+        self,
+        resolver: Option<&dyn crate::network::DnsResolver>,
+        dns_budget: &mut crate::network::DnsRequestBudget,
+    ) -> Option<BrowsingCandidate> {
+        if let Some(name) = self.dns_name {
+            match resolver.and_then(|dns| dns_budget.resolve_subject(dns, &name)) {
+                Some(addresses) if !addresses.is_empty() => {
+                    if addresses.iter().any(|address| {
+                        !crate::url_validate::is_public_addr(&std::net::SocketAddr::new(
+                            *address, 0,
+                        ))
+                    }) {
+                        return None;
+                    }
+                }
+                _ => return Some(BrowsingCandidate::Unverified(self.url)),
+            }
+        }
+        Some(BrowsingCandidate::Public(self.url))
+    }
+}
+
+fn browsing_origin(parsed: &UrlLike, raw: &str) -> Option<BrowsingOrigin> {
+    let metadata;
+    let parsed = match parsed {
+        UrlLike::Standard { parsed, .. } => parsed,
         UrlLike::Unparsed {
             raw_host: Some(host),
             ..
         } if matches!(parsed.scheme(), Some("http" | "https")) => {
-            let metadata = url::Url::parse(raw).ok()?;
+            metadata = url::Url::parse(raw).ok()?;
             if let Some(domain) = crate::parse::curl_empty_hex_dns_url_host(raw) {
                 if domain != *host {
                     return None;
@@ -1660,43 +2319,17 @@ fn safe_browsing_candidate_url(
                     metadata.scheme(),
                     url::Host::Domain(domain.as_str()),
                     metadata.port(),
-                    resolver,
-                    dns_budget,
                 );
             }
-            raw
+            &metadata
         }
         UrlLike::Unparsed { .. } if raw.starts_with("http://") || raw.starts_with("https://") => {
-            raw
+            metadata = url::Url::parse(raw).ok()?;
+            &metadata
         }
         _ => return None,
     };
-    privacy_scrub_url(candidate, resolver, dns_budget)
-}
-
-/// Reduce a URL to the minimum form Safe Browsing can evaluate, and refuse
-/// URLs that must never leave the machine (repo-0346):
-///
-///  * userinfo, path, query string, and fragment are stripped — presigned URLs,
-///    password-reset links, route identifiers, and bearer tokens must not be
-///    transmitted to a third party (or persisted in the on-disk cache);
-///  * private, loopback, link-local, and otherwise non-public destinations
-///    are excluded, including dotted split-DNS names that resolve to any
-///    non-public address;
-///  * anything that does not parse as an http(s) URL is excluded.
-fn privacy_scrub_url(
-    raw: &str,
-    resolver: Option<&dyn crate::network::DnsResolver>,
-    dns_budget: &mut crate::network::DnsRequestBudget,
-) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    privacy_scrub_authority(
-        parsed.scheme(),
-        parsed.host()?,
-        parsed.port(),
-        resolver,
-        dns_budget,
-    )
+    privacy_scrub_authority(parsed.scheme(), parsed.host()?, parsed.port())
 }
 
 /// Host kind has already been selected by the originating parser. Never
@@ -1705,16 +2338,11 @@ fn privacy_scrub_authority(
     scheme: &str,
     host: url::Host<&str>,
     port: Option<u16>,
-    resolver: Option<&dyn crate::network::DnsResolver>,
-    dns_budget: &mut crate::network::DnsRequestBudget,
-) -> Option<String> {
+) -> Option<BrowsingOrigin> {
     if !matches!(scheme, "http" | "https") {
         return None;
     }
-    // Classify literals locally and DNS names through the bounded resolver.
-    // Never connect to the candidate; only its scrubbed origin can leave the
-    // machine after every observed address has passed the public-address check.
-    match host {
+    let dns_name = match host {
         url::Host::Ipv4(v4) => {
             if !crate::url_validate::is_public_addr(&std::net::SocketAddr::new(
                 std::net::IpAddr::V4(v4),
@@ -1722,6 +2350,7 @@ fn privacy_scrub_authority(
             )) {
                 return None;
             }
+            None
         }
         url::Host::Ipv6(v6) => {
             if !crate::url_validate::is_public_addr(&std::net::SocketAddr::new(
@@ -1730,6 +2359,7 @@ fn privacy_scrub_authority(
             )) {
                 return None;
             }
+            None
         }
         url::Host::Domain(domain) => {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -1742,20 +2372,16 @@ fn privacy_scrub_authority(
             if intranet {
                 return None;
             }
-            let addresses = dns_budget.resolve_subject(resolver?, &lower)?;
-            if addresses.is_empty()
-                || addresses.iter().any(|address| {
-                    !crate::url_validate::is_public_addr(&std::net::SocketAddr::new(*address, 0))
-                })
-            {
-                return None;
-            }
+            Some(lower)
         }
-    }
+    };
     // Keep only the origin. Secrets embedded in path segments are as sensitive
     // as query tokens, and Safe Browsing does not justify disclosing them.
-    let port = port.map(|port| format!(":{port}")).unwrap_or_default();
-    Some(format!("{scheme}://{host}{port}/"))
+    let url = match port {
+        Some(port) => format!("{scheme}://{host}:{port}/"),
+        None => format!("{scheme}://{host}/"),
+    };
+    Some(BrowsingOrigin { url, dns_name })
 }
 
 fn ecosystem_label(ecosystem: Ecosystem) -> Option<&'static str> {
@@ -1841,6 +2467,9 @@ fn ecosystems_registry_name(ecosystem: Ecosystem) -> Option<&'static str> {
 }
 
 #[cfg(test)]
+mod provider_contracts;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
@@ -1887,7 +2516,7 @@ mod tests {
                     })
                     .collect(),
                 default_version: None,
-                first_published_at_secs: None,
+                complete_first_published_at_secs: None,
             };
             // Preserve the first default's meaning even if malformed upstream
             // metadata designates a different later version as default too.
@@ -1902,17 +2531,14 @@ mod tests {
                 &format!("npm:{}", utf8_percent_encode(name, NON_ALPHANUMERIC)),
                 &response,
             );
-            let cache = CacheReadContext::new(unix_now(), Duration::from_secs(5));
-            let result = resolve_default_version(
-                Ecosystem::Npm,
-                name,
-                Instant::now() + Duration::from_secs(5),
+            let backend = LivePackageThreatBackend::new(
                 RuntimeThreatNetwork::CacheOnly,
-                &cache,
+                CacheReadContext::new(unix_now(), Duration::from_secs(5)),
             );
+            let result = backend.deps_package(Ecosystem::Npm, name, backend.cache.budget.deadline);
             match result {
-                LookupOutcome::Complete(version) => {
-                    assert_eq!(version.as_deref(), expected, "{name}");
+                LookupOutcome::Complete(summary) => {
+                    assert_eq!(summary.default_version.as_deref(), expected, "{name}");
                 }
                 other => panic!("bounded cache must remain usable for {name}: {other:?}"),
             }
@@ -1923,53 +2549,98 @@ mod tests {
     fn bounded_package_cache_preserves_package_age_with_a_late_default() {
         let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
         let now = parse_rfc3339_secs("2026-01-15T00:00:00Z").unwrap() as u64;
-        for (name, oldest_index) in [
-            ("oldest-boundary", MAX_DECODED_ITEMS - 1),
-            ("oldest-beyond-prefix", MAX_DECODED_ITEMS + 8),
+        let cap = MAX_DECODED_ITEMS;
+        let old = Some("2000-01-01T00:00:00Z");
+        let recent = Some("2026-01-01T00:00:00Z");
+        let invalid = Some("2025-02-30T00:00:00Z");
+        let leap = Some("2016-12-31T23:59:60Z");
+        for (name, count, index, date, first) in [
+            ("oldest-boundary", cap + 17, cap - 1, old, old),
+            ("oldest-beyond-prefix", cap + 17, cap + 8, old, old),
+            ("exact-cap", cap, 0, recent, recent),
+            ("leap-second", 2, 0, leap, leap),
+            ("unreadable-short", 2, 0, invalid, None),
+            ("unreadable-boundary", cap + 17, cap - 1, invalid, None),
+            ("unreadable-beyond", cap + 17, cap + 8, invalid, None),
+            ("missing-beyond", cap + 17, cap + 8, None, None),
         ] {
             let mut response = DepsPackageResponse {
-                versions: (0..MAX_DECODED_ITEMS + 17)
-                    .map(|index| DepsPackageVersion {
+                versions: (0..count)
+                    .map(|i| DepsPackageVersion {
                         version_key: DepsVersionKey {
-                            version: format!("1.{index}.0"),
+                            version: format!("1.{i}.0"),
                         },
-                        published_at: Some(if index == oldest_index {
-                            "2000-01-01T00:00:00Z".into()
-                        } else {
-                            "2026-01-01T00:00:00Z".into()
-                        }),
-                        is_default: index == MAX_DECODED_ITEMS + 16,
+                        published_at: if i == index { date } else { recent }.map(str::to_owned),
+                        is_default: i == count - 1,
                     })
                     .collect(),
                 default_version: None,
-                first_published_at_secs: None,
+                complete_first_published_at_secs: None,
             };
             response.bound_versions();
+            let key = format!("npm:{}", utf8_percent_encode(name, NON_ALPHANUMERIC));
             write_cache_fixture(
                 "deps-package",
-                &format!("npm:{}", utf8_percent_encode(name, NON_ALPHANUMERIC)),
+                &key,
                 &serde_json::json!({"fetched_at": now, "value": response}).to_string(),
             );
-            let cache = CacheReadContext::new(now, Duration::from_secs(5));
-            let metadata = collect_package_metadata(
-                Ecosystem::Npm,
-                name,
-                None,
-                Instant::now() + Duration::from_secs(5),
+            let live = response.summary();
+            let expected = first.map(|date| parse_rfc3339_secs(date).unwrap());
+            assert_eq!(live.first_published_at_secs, expected, "{name}");
+
+            let backend = LivePackageThreatBackend::new(
                 RuntimeThreatNetwork::CacheOnly,
-                &cache,
+                CacheReadContext::new(now, Duration::from_secs(5)),
             );
-            let signal = metadata.signal.expect("cached package age");
+            let deadline = backend.cache.budget.deadline;
+            let deps = backend.deps_package(Ecosystem::Npm, name, deadline);
+            let LookupOutcome::Complete(cached) = &deps else {
+                panic!("missing cached version resolution for {name}");
+            };
+            assert_eq!(cached.default_version, Some(format!("1.{}.0", count - 1)));
+            assert_eq!(cached.first_published_at_secs, expected, "{name}");
+            let metadata = backend.collect_package_metadata(Ecosystem::Npm, name, &deps, deadline);
             assert_eq!(
-                signal.first_release_days,
-                Some((now as i64 - parse_rfc3339_secs("2000-01-01T00:00:00Z").unwrap()) / 86_400),
+                metadata
+                    .incomplete
+                    .contains(&("deps.dev", LookupFailure::PublicationHistory)),
+                first.is_none(),
+                "{name}"
+            );
+            assert_eq!(
+                metadata.signal.as_ref().and_then(|s| s.first_release_days),
+                expected.map(|t| (now as i64 - t) / 86_400),
                 "{name}",
             );
-            assert!(
-                !signal.is_suspicious(),
-                "established package cannot become new: {name}"
+            assert_eq!(
+                metadata.signal.is_some_and(|s| s.is_suspicious()),
+                first == recent,
+                "{name}",
             );
         }
+    }
+
+    #[test]
+    fn legacy_bounded_cache_does_not_assert_a_partial_minimum() {
+        // The discarded tail may have had unreadable dates even when all
+        // dates in the retained prefix are valid.
+        let mut response: DepsPackageResponse = serde_json::from_str(
+            r#"{
+                "versions": [{
+                    "versionKey": {"version":"1.0"},
+                    "publishedAt": "2026-01-01T00:00:00Z"
+                }],
+                "default_version": "2.0",
+                "first_published_at_secs": 1767225600
+            }"#,
+        )
+        .unwrap();
+        response
+            .versions
+            .resize(MAX_DECODED_ITEMS, response.versions[0].clone());
+        let summary = response.summary();
+        assert_eq!(summary.first_published_at_secs, None);
+        assert_eq!(summary.default_version.as_deref(), Some("2.0"));
     }
 
     #[test]
@@ -1981,30 +2652,21 @@ mod tests {
             r#"{"fetched_at":100,"value":["first"]}"#,
         );
         let cache = CacheReadContext::new(100, Duration::from_secs(5));
-        assert_eq!(
-            cache.load::<Vec<String>>("fixture", "known", 60).unwrap(),
-            ["first"]
-        );
+        let load = |cache: &CacheReadContext, key| {
+            cache
+                .load::<Vec<String>>("fixture", key, 60, cache.budget.deadline)
+                .map(|entry| entry.value)
+        };
+        assert_eq!(load(&cache, "known").unwrap(), ["first"]);
         let bytes = cache.state.borrow().bytes;
         std::fs::write(&path, r#"{"fetched_at":100,"value":["changed"]}"#).unwrap();
-        assert_eq!(
-            cache.load::<Vec<String>>("fixture", "known", 60).unwrap(),
-            ["first"]
-        );
+        assert_eq!(load(&cache, "known").unwrap(), ["first"]);
         assert_eq!(cache.state.borrow().bytes, bytes);
-        assert!(cache
-            .load::<Vec<String>>("fixture", "missing", 60)
-            .is_none());
+        assert!(load(&cache, "missing").is_none());
         write_cache_fixture("fixture", "missing", r#"{"fetched_at":100,"value":[]}"#);
-        assert!(cache
-            .load::<Vec<String>>("fixture", "missing", 60)
-            .is_none());
-        assert_eq!(
-            CacheReadContext::new(100, Duration::from_secs(5))
-                .load::<Vec<String>>("fixture", "known", 60)
-                .unwrap(),
-            ["changed"]
-        );
+        assert!(load(&cache, "missing").is_none());
+        let fresh = CacheReadContext::new(100, Duration::from_secs(5));
+        assert_eq!(load(&fresh, "known").unwrap(), ["changed"]);
     }
 
     #[test]
@@ -2024,9 +2686,10 @@ mod tests {
             ),
         ] {
             write_cache_fixture("fixture", key, &text);
+            let cache = CacheReadContext::new(100, Duration::from_secs(5));
             assert!(
-                CacheReadContext::new(100, Duration::from_secs(5))
-                    .load::<Vec<String>>("fixture", key, 60)
+                cache
+                    .load::<Vec<String>>("fixture", key, 60, cache.budget.deadline)
                     .is_none(),
                 "{key}"
             );
@@ -2039,7 +2702,9 @@ mod tests {
             .set_len(MAX_RESPONSE_BYTES + 1)
             .unwrap();
         let cache = CacheReadContext::new(100, Duration::from_secs(5));
-        assert!(cache.load::<Vec<String>>("fixture", "large", 60).is_none());
+        assert!(cache
+            .load::<Vec<String>>("fixture", "large", 60, cache.budget.deadline)
+            .is_none());
         assert_eq!(
             cache.state.borrow().bytes,
             0,
@@ -2049,10 +2714,41 @@ mod tests {
         write_cache_fixture("fixture", "small", r#"{"fetched_at":100,"value":[]}"#);
         let cache = CacheReadContext::new(100, Duration::from_secs(5));
         cache.state.borrow_mut().bytes = MAX_CAPTURE_CACHE_BYTES - 1;
-        assert!(cache.load::<Vec<String>>("fixture", "small", 60).is_none());
+        assert!(cache
+            .load::<Vec<String>>("fixture", "small", 60, cache.budget.deadline)
+            .is_none());
         let cache = CacheReadContext::new(100, Duration::ZERO);
-        assert!(cache.load::<Vec<String>>("fixture", "small", 60).is_none());
+        assert!(cache
+            .load::<Vec<String>>("fixture", "small", 60, cache.budget.deadline)
+            .is_none());
         assert!(cache.state.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn opened_invalid_files_spend_the_read_budget_but_absent_aliases_do_not() {
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let valid = r#"{"fetched_at":100,"value":{"vulns":[{"id":"OSV-HIT"}]}}"#;
+        write_cache_fixture("osv", "pypi:probe:1.0.0", valid);
+        write_cache_fixture("osv", "pypi:other:1", valid);
+        let cache = CacheReadContext::new(100, Duration::from_secs(5));
+        cache.state.borrow_mut().files = MAX_CAPTURE_CACHE_FILES - 1;
+        let deadline = cache.budget.deadline;
+        assert!(cache.osv_entry("pypi:probe:1", deadline).is_none());
+        let hit = cache.osv_entry("pypi:probe:1.0.0", deadline).unwrap();
+        assert_eq!(hit.value.vulns[0].id, "OSV-HIT");
+        assert!(cache.osv_entry("pypi:other:1", deadline).is_none());
+
+        // The OSV record bound is not a waiver for oversized nested arrays.
+        let oversized = serde_json::json!({
+            "fetched_at": 100,
+            "value": {"vulns":[{"id":"OSV-HIT","aliases":vec!["alias"; MAX_DECODED_ITEMS + 1]}]}
+        });
+        write_cache_fixture("osv", "pypi:probe:1", &oversized.to_string());
+        let cache = CacheReadContext::new(100, Duration::from_secs(5));
+        cache.state.borrow_mut().files = MAX_CAPTURE_CACHE_FILES - 1;
+        let deadline = cache.budget.deadline;
+        assert!(cache.osv_entry("pypi:probe:1", deadline).is_none());
+        assert!(cache.osv_entry("pypi:probe:1.0.0", deadline).is_none());
     }
 
     #[cfg(unix)]
@@ -2067,13 +2763,14 @@ mod tests {
         let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
         let cache = CacheReadContext::new(100, Duration::from_secs(5));
-        assert!(cache.load::<Vec<String>>("fixture", "link", 60).is_none());
-        assert!(cache.load::<Vec<String>>("fixture", "fifo", 60).is_none());
+        let load = |key| cache.load::<Vec<String>>("fixture", key, 60, cache.budget.deadline);
+        assert!(load("link").is_none());
+        assert!(load("fifo").is_none());
         let directory = source.parent().unwrap();
         let moved = directory.with_extension("moved");
         std::fs::rename(directory, &moved).unwrap();
         symlink(&moved, directory).unwrap();
-        assert!(cache.load::<Vec<String>>("fixture", "source", 60).is_none());
+        assert!(load("source").is_none());
     }
 
     #[test]
@@ -2099,6 +2796,278 @@ mod tests {
     }
 
     #[test]
+    fn offline_provider_gaps_follow_enabled_providers_and_candidates() {
+        use crate::verdict::{action_from_findings, Action};
+        use RuleId::{AnalysisIncomplete, PackageLookupIncomplete};
+
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let directory = policy::state_dir().unwrap().join("threatdb-api-cache");
+        let mut cases = 0;
+        // All eight provider configurations, crossed with neither, either or
+        // both candidate types. An exact version needs no registry resolution.
+        for (osv, metadata) in [(false, false), (true, false), (false, true), (true, true)] {
+            for browsing in [false, true] {
+                let mut config = package_config(osv, metadata);
+                config.google_safe_browsing_key = browsing.then(|| "offline-only".into());
+                for (input, package, url) in [
+                    ("echo hello", false, false),
+                    ("pip install probe==1", true, false),
+                    ("curl https://probe.example/", false, true),
+                    (
+                        "pip install probe==1; curl https://probe.example/",
+                        true,
+                        true,
+                    ),
+                ] {
+                    let (findings, complete) = capture_cached_enrichment(
+                        input,
+                        None,
+                        ShellType::Posix,
+                        &config,
+                        chrono::DateTime::from_timestamp(100, 0).unwrap(),
+                    );
+                    let package_gap = package && (osv || metadata);
+                    let url_gap = url && browsing;
+                    let (rules, action): (&[RuleId], Action) = match (package_gap, url_gap) {
+                        (false, false) => (&[], Action::Allow),
+                        (true, false) => (&[PackageLookupIncomplete], Action::Warn),
+                        (false, true) => (&[AnalysisIncomplete], Action::Block),
+                        (true, true) => (
+                            &[AnalysisIncomplete, PackageLookupIncomplete],
+                            Action::Block,
+                        ),
+                    };
+                    assert!(
+                        findings.iter().map(|f| f.rule_id).eq(rules.iter().copied()),
+                        "{input} osv={osv} metadata={metadata} browsing={browsing}: {findings:?}"
+                    );
+                    assert_eq!(complete, rules.is_empty(), "{input}");
+                    assert_eq!(action_from_findings(&findings), action, "{input}");
+                    for (reason, expected) in [
+                        ("OSV lookup", package && osv),
+                        ("deps.dev metadata lookup", package && metadata),
+                        ("ecosyste.ms metadata lookup", package && metadata),
+                        ("offline mode forbids DNS and HTTP", url_gap),
+                    ] {
+                        assert_eq!(
+                            findings.iter().any(|f| f.description.contains(reason)),
+                            expected,
+                            "{input}: {reason}: {findings:?}"
+                        );
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 32);
+        assert!(
+            !directory.exists(),
+            "offline misses must not publish a cache"
+        );
+    }
+
+    #[test]
+    fn package_capture_reuses_provider_hits_and_misses_until_recapture() {
+        use crate::verdict::{action_from_findings, Action};
+
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let initial = [
+            (
+                "deps-package",
+                "pypi:probe",
+                r#"{"fetched_at":100,"value":{"default_version":"1"}}"#,
+            ),
+            (
+                "osv",
+                "pypi:probe:1",
+                r#"{"fetched_at":100,"value":{"vulns":[{"id":"CVE-2099-1001"}],"has_more_pages":false}}"#,
+            ),
+            (
+                "kev",
+                "active",
+                r#"{"fetched_at":100,"value":["CVE-2099-1001"]}"#,
+            ),
+        ];
+        let mut bytes = 0;
+        for (kind, key, text) in initial {
+            write_cache_fixture(kind, key, text);
+            bytes += text.len() as u64;
+        }
+        let config = package_config(true, true);
+        let backend = LivePackageThreatBackend::new(
+            RuntimeThreatNetwork::CacheOnly,
+            CacheReadContext::new(100, Duration::from_secs(5)),
+        );
+        let input = "pip install probe";
+        let check_capture = || {
+            let (findings, truncated) = enrich_packages_with_backend(
+                extracted_packages(input),
+                &config,
+                backend.cache.budget,
+                &backend,
+            );
+            assert!(!truncated);
+            let [osv, kev, gap] = findings.as_slice() else {
+                panic!("expected two proven hits and a metadata gap: {findings:?}");
+            };
+            assert_eq!(osv.rule_id, RuleId::ThreatOsvVulnerable);
+            assert!(osv.title.contains("probe@1"));
+            assert_eq!(kev.rule_id, RuleId::ThreatCisaKev);
+            assert!(kev.description.contains("CVE-2099-1001"));
+            assert_eq!(gap.rule_id, RuleId::PackageLookupIncomplete);
+            assert!(gap.description.contains("ecosyste.ms metadata lookup"));
+            assert_eq!(action_from_findings(&findings), Action::Block);
+            // Resolution and metadata both consult deps.dev. The capture
+            // pays for its bytes once, including across repeated evaluations.
+            assert_eq!(backend.cache.state.borrow().bytes, bytes);
+        };
+        check_capture();
+
+        for (kind, key, _) in initial {
+            std::fs::remove_file(cache_path(kind, key).unwrap()).unwrap();
+        }
+        write_cache_fixture(
+            "deps-package",
+            "pypi:probe",
+            r#"{"fetched_at":100,"value":{"versions":[{"versionKey":{"version":"2"},"isDefault":true,"publishedAt":"1969-01-01T00:00:00Z"}]}}"#,
+        );
+        write_cache_fixture(
+            "osv",
+            "pypi:probe:2",
+            r#"{"fetched_at":100,"value":{"vulns":[],"has_more_pages":false}}"#,
+        );
+        write_cache_fixture(
+            "ecosystems-package",
+            "pypi.org:probe",
+            r#"{"fetched_at":100,"value":{"maintainers":[{"login":"one"},{"login":"two"}]}}"#,
+        );
+        check_capture();
+
+        let (fresh, complete) = capture_cached_enrichment(
+            input,
+            None,
+            ShellType::Posix,
+            &config,
+            chrono::DateTime::from_timestamp(100, 0).unwrap(),
+        );
+        assert!(complete && fresh.is_empty(), "{fresh:?}");
+        assert_eq!(action_from_findings(&fresh), Action::Allow);
+    }
+
+    #[test]
+    fn expired_capture_discloses_each_skipped_lookup_in_both_runtime_modes() {
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        for key in ["pypi:first:1", "pypi:second:1"] {
+            write_cache_fixture(
+                "osv",
+                key,
+                r#"{"fetched_at":100,"value":{"vulns":[],"has_more_pages":false}}"#,
+            );
+        }
+        let config = package_config(true, false);
+        for mode in [RuntimeThreatMode::Inline, RuntimeThreatMode::Daemon] {
+            let enrich = |timeout| {
+                enrich_command_with_cache(
+                    &["pip install first==1 second==1"],
+                    ShellType::Posix,
+                    &config,
+                    RuntimeThreatNetwork::CacheOnly,
+                    CacheReadContext::new(100, timeout),
+                )
+            };
+            assert!(enrich(mode.timeout()).is_empty());
+            let expired = enrich(Duration::ZERO);
+            assert_eq!(expired.len(), 2, "{mode:?}: {expired:?}");
+            for name in ["first", "second"] {
+                assert!(expired.iter().any(|f| {
+                    f.rule_id == RuleId::PackageLookupIncomplete && f.description.contains(name)
+                }));
+            }
+            assert_eq!(
+                crate::verdict::action_from_findings(&expired),
+                crate::verdict::Action::Warn
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_reading_shares_the_package_limit_and_discloses_url_gaps() {
+        use std::fmt::Write as _;
+
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let mut config = package_config(true, false);
+        config.google_safe_browsing_key = Some("offline-only".into());
+        write_cache_fixture(
+            "osv",
+            "pypi:edgehit:1",
+            r#"{"fetched_at":100,"value":{"vulns":[{"id":"OSV-EDGE"}],"has_more_pages":false}}"#,
+        );
+        write_cache_fixture("kev", "active", r#"{"fetched_at":100,"value":[]}"#);
+
+        // The second reading repeats the entire prefix. Only its final
+        // package is new, putting the union just below, at and above the cap.
+        for (prefix, omitted) in [
+            (MAX_ENRICH_PACKAGES - 2, false),
+            (MAX_ENRICH_PACKAGES - 1, false),
+            (MAX_ENRICH_PACKAGES, true),
+        ] {
+            let mut typed = String::from("pip install");
+            for i in 0..prefix {
+                write!(typed, " probe{i}==1").unwrap();
+            }
+            typed.push_str("; echo hi #; pip install edgehit==1; curl https://probe.example/");
+            let reading = crate::engine::interactive_comments_reading(
+                &typed,
+                ShellType::Posix,
+                crate::extract::ScanContext::Exec,
+                true,
+                false,
+            )
+            .unwrap();
+            let capture = |alternate| {
+                capture_cached_enrichment(
+                    &typed,
+                    alternate,
+                    ShellType::Posix,
+                    &config,
+                    chrono::DateTime::from_timestamp(100, 0).unwrap(),
+                )
+            };
+            let (original, complete) = capture(None);
+            assert!(!complete);
+            assert_eq!(original.len(), prefix);
+            assert!(original
+                .iter()
+                .all(|f| f.rule_id == RuleId::PackageLookupIncomplete));
+
+            let (both, complete) = capture(Some(&reading));
+            assert!(!complete);
+            let summary = &both[0];
+            assert_eq!(summary.rule_id, RuleId::AnalysisIncomplete);
+            assert!(summary
+                .description
+                .contains("offline mode forbids DNS and HTTP"));
+            assert_eq!(
+                summary.description.contains("distinct package/version"),
+                omitted
+            );
+            assert_eq!(
+                serde_json::to_value(&both[1..=prefix]).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
+            if omitted {
+                assert_eq!(both.len(), prefix + 1);
+            } else {
+                let [hit] = &both[prefix + 1..] else {
+                    panic!("expected one alternate-only advisory: {both:?}");
+                };
+                assert_eq!(hit.rule_id, RuleId::ThreatOsvVulnerable);
+                assert!(hit.description.contains("OSV-EDGE"));
+            }
+        }
+    }
+
+    #[test]
     fn frozen_cached_threat_uses_candidate_policy_and_never_rereads_changed_cache() {
         let guard = tirith_test_support::GlobalStateGuard::new().unwrap();
         let name = "tirith-frozen-cache-regression";
@@ -2109,6 +3078,8 @@ mod tests {
             "osv",
             &key,
             &OsvQueryResponse {
+                truncated: Some(false),
+                has_more_pages: Some(false),
                 vulns: vec![OsvVuln {
                     id: "OSV-FROZEN-FIXTURE".into(),
                     aliases: Vec::new(),
@@ -2207,6 +3178,8 @@ mod tests {
             "osv",
             &format!("pypi:{name}:1"),
             &OsvQueryResponse {
+                truncated: Some(false),
+                has_more_pages: Some(false),
                 vulns: vec![OsvVuln {
                     id: "OSV-HIDDEN-FIXTURE".into(),
                     aliases: Vec::new(),
@@ -2358,29 +3331,42 @@ mod tests {
     }
 
     impl PackageThreatBackend for FakePackageBackend {
-        fn resolve_default_version(
+        fn cache(&self) -> Option<&CacheReadContext> {
+            None
+        }
+
+        fn deps_package(
             &self,
             _ecosystem: Ecosystem,
             name: &str,
             _deadline: Instant,
-        ) -> LookupOutcome<Option<String>> {
+        ) -> LookupOutcome<DepsSummary> {
             self.calls
                 .lock()
                 .expect("calls lock")
                 .push(format!("resolve:{name}"));
-            self.resolutions
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| LookupOutcome::Complete(Some("1.0.0".to_string())))
+            let default_version = match self.resolutions.get(name) {
+                Some(LookupOutcome::Unsupported) => return LookupOutcome::Unsupported,
+                Some(LookupOutcome::Incomplete(failure)) => {
+                    return LookupOutcome::Incomplete(*failure);
+                }
+                Some(LookupOutcome::Complete(version)) => version.clone(),
+                None => Some("1.0.0".into()),
+            };
+            LookupOutcome::Complete(DepsSummary {
+                default_version,
+                first_published_at_secs: None,
+            })
         }
 
         fn query_osv(
             &self,
             _ecosystem: Ecosystem,
             name: &str,
-            version: &str,
+            version: OsvRelease<'_>,
             deadline: Instant,
-        ) -> LookupOutcome<Vec<OsvVuln>> {
+        ) -> LookupOutcome<OsvQueryResponse> {
+            let version = version.wire;
             self.calls
                 .lock()
                 .expect("calls lock")
@@ -2395,34 +3381,39 @@ mod tests {
             if self.failed_osv.contains(name) {
                 return LookupOutcome::Incomplete(LookupFailure::Transport);
             }
-            if self
+            let vulns = if self
                 .vulnerable
                 .contains(&(name.to_string(), version.to_string()))
             {
-                LookupOutcome::Complete(vec![OsvVuln {
+                vec![OsvVuln {
                     id: "OSV-TEST-1".to_string(),
                     aliases: Vec::new(),
                     summary: Some("fixture advisory".to_string()),
                     references: Vec::new(),
-                }])
+                }]
             } else {
-                LookupOutcome::Complete(Vec::new())
-            }
+                Vec::new()
+            };
+            LookupOutcome::Complete(OsvQueryResponse {
+                vulns,
+                truncated: Some(false),
+                has_more_pages: Some(false),
+            })
         }
 
         fn find_kev_alias(
             &self,
             _advisories: &[OsvVuln],
             _deadline: Instant,
-        ) -> LookupOutcome<Option<String>> {
-            LookupOutcome::Complete(None)
+        ) -> KevEvidence<Option<String>> {
+            KevEvidence::default()
         }
 
         fn collect_package_metadata(
             &self,
             _ecosystem: Ecosystem,
             _name: &str,
-            _version: Option<&str>,
+            _deps: &LookupOutcome<DepsSummary>,
             _deadline: Instant,
         ) -> MetadataLookup {
             MetadataLookup {
@@ -2432,7 +3423,7 @@ mod tests {
         }
     }
 
-    fn package_config(osv_enabled: bool, deps_dev_enabled: bool) -> ThreatIntelConfig {
+    pub(super) fn package_config(osv_enabled: bool, deps_dev_enabled: bool) -> ThreatIntelConfig {
         ThreatIntelConfig {
             osv_enabled,
             deps_dev_enabled,
@@ -2451,6 +3442,25 @@ mod tests {
         crate::network::DnsRequestBudget::new(Instant::now() + Duration::from_secs(1), 64, 64)
     }
 
+    fn safe_browsing_candidate_url(
+        parsed: &UrlLike,
+        raw: &str,
+        resolver: Option<&dyn crate::network::DnsResolver>,
+        budget: &mut crate::network::DnsRequestBudget,
+    ) -> Option<BrowsingCandidate> {
+        browsing_origin(parsed, raw)?.classify(resolver, budget)
+    }
+
+    fn privacy_scrub_url(
+        raw: &str,
+        resolver: Option<&dyn crate::network::DnsResolver>,
+        budget: &mut crate::network::DnsRequestBudget,
+    ) -> Option<BrowsingCandidate> {
+        let parsed = Url::parse(raw).ok()?;
+        privacy_scrub_authority(parsed.scheme(), parsed.host()?, parsed.port())?
+            .classify(resolver, budget)
+    }
+
     #[test]
     fn safe_browsing_filter_only_accepts_http_urls() {
         let resolver = FakeDns::public_for(&["example.com", "phish.example"]);
@@ -2466,7 +3476,7 @@ mod tests {
                 Some(&resolver),
                 &mut budget,
             ),
-            Some("https://example.com/".to_string())
+            Some(BrowsingCandidate::Public("https://example.com/".into()))
         );
 
         let unparsed = UrlLike::Unparsed {
@@ -2483,7 +3493,7 @@ mod tests {
             ),
             // The scrubber parses and re-serializes; an empty path normalizes
             // to `/`.
-            Some("http://phish.example/".to_string())
+            Some(BrowsingCandidate::Public("http://phish.example/".into()))
         );
 
         let docker = UrlLike::DockerRef {
@@ -2530,7 +3540,7 @@ mod tests {
                 Some(&resolver),
                 &mut budget,
             ),
-            Some("https://example.com/".to_string())
+            Some(BrowsingCandidate::Public("https://example.com/".into()))
         );
         assert_eq!(
             privacy_scrub_url(
@@ -2538,7 +3548,7 @@ mod tests {
                 Some(&resolver),
                 &mut budget,
             ),
-            Some("https://storage.example/".to_string())
+            Some(BrowsingCandidate::Public("https://storage.example/".into()))
         );
         // Private / loopback / link-local literals and intranet names never leave.
         for raw in [
@@ -2564,7 +3574,9 @@ mod tests {
                 Some(&resolver),
                 &mut budget,
             ),
-            Some("https://downloads.example.com/".to_string())
+            Some(BrowsingCandidate::Public(
+                "https://downloads.example.com/".into()
+            ))
         );
     }
 
@@ -2595,15 +3607,13 @@ mod tests {
                 None,
                 &mut budget,
             ),
-            None,
+            Some(BrowsingCandidate::Unverified(
+                "https://unclassified.example.com/".into()
+            )),
             "a dotted hostname must not be disclosed when DNS classification is unavailable"
         );
 
-        for host in [
-            "private.example.com",
-            "mixed.example.com",
-            "missing.example.com",
-        ] {
+        for host in ["private.example.com", "mixed.example.com"] {
             let raw = format!("https://{host}/internal/reset-token");
             assert_eq!(
                 privacy_scrub_url(&raw, Some(&resolver), &mut budget),
@@ -2617,11 +3627,23 @@ mod tests {
                 Some(&resolver),
                 &mut budget,
             ),
-            Some("https://public.example.com/".to_string())
+            Some(BrowsingCandidate::Public(
+                "https://public.example.com/".into()
+            ))
+        );
+        let missing = privacy_scrub_url(
+            "https://missing.example.com/reset?secret=hidden",
+            Some(&resolver),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            missing,
+            BrowsingCandidate::Unverified("https://missing.example.com/".into())
         );
         assert_eq!(
             privacy_scrub_url("https://93.184.216.34/private/path", None, &mut budget),
-            Some("https://93.184.216.34/".to_string())
+            Some(BrowsingCandidate::Public("https://93.184.216.34/".into()))
         );
     }
 
@@ -2640,7 +3662,8 @@ mod tests {
             }],
         };
 
-        let out = cache_successful_safe_browsing_batch(&[clean, matched], parsed);
+        let mut out = Vec::new();
+        cache_successful_safe_browsing_batch(&[clean, matched], parsed, &mut out).unwrap();
         assert_eq!(out, vec![(matched.to_string(), "MALWARE".to_string())]);
 
         let clean_cache: SafeBrowsingResponse =
@@ -2659,7 +3682,12 @@ mod tests {
                 },
             }],
         };
-        assert!(cache_successful_safe_browsing_batch(&[ambiguous_clean], malformed).is_empty());
+        out.clear();
+        assert_eq!(
+            cache_successful_safe_browsing_batch(&[ambiguous_clean], malformed, &mut out),
+            Err(LookupFailure::Response)
+        );
+        assert!(out.is_empty());
         assert!(load_cache::<SafeBrowsingResponse>(
             "safe-browsing",
             ambiguous_clean,
@@ -2703,7 +3731,7 @@ mod tests {
             let (findings, truncated) = enrich_packages_with_backend(
                 extracted_packages(command),
                 &package_config(true, false),
-                Duration::from_millis(50),
+                EnrichmentBudget::new(Duration::from_millis(50)),
                 &backend,
             );
             assert!(!truncated);
@@ -2723,7 +3751,7 @@ mod tests {
         let (findings, truncated) = enrich_packages_with_backend(
             extracted_packages("pip install demo_pkg==1.0.0 && pip install demo-pkg==1.0.0"),
             &package_config(true, false),
-            Duration::from_millis(50),
+            EnrichmentBudget::new(Duration::from_millis(50)),
             &backend,
         );
         assert!(!truncated);
@@ -2750,7 +3778,7 @@ mod tests {
             let (findings, _) = enrich_packages_with_backend(
                 extracted_packages(command),
                 &package_config(true, false),
-                Duration::from_millis(30),
+                EnrichmentBudget::new(Duration::from_millis(30)),
                 &backend,
             );
             assert!(
@@ -2776,7 +3804,7 @@ mod tests {
         let (findings, _) = enrich_packages_with_backend(
             extracted_packages("pip install demo-pkg==1.0.0"),
             &package_config(true, false),
-            Duration::from_millis(50),
+            EnrichmentBudget::new(Duration::from_millis(50)),
             &failed,
         );
         assert!(findings.iter().any(|finding| {
@@ -2795,7 +3823,7 @@ mod tests {
         let (findings, _) = enrich_packages_with_backend(
             extracted_packages("pip install 'demo-pkg>=2.0.0'"),
             &package_config(true, true),
-            Duration::from_millis(50),
+            EnrichmentBudget::new(Duration::from_millis(50)),
             &unsatisfied,
         );
         assert!(findings.iter().any(|finding| {
@@ -2818,7 +3846,7 @@ mod tests {
         let (findings, _) = enrich_packages_with_backend(
             extracted_packages("pip install 'demo-pkg>=2.0.0'"),
             &package_config(true, true),
-            Duration::from_millis(50),
+            EnrichmentBudget::new(Duration::from_millis(50)),
             &backend,
         );
         assert!(findings.iter().any(|finding| {
@@ -2839,6 +3867,8 @@ mod tests {
             "osv",
             &cached_key,
             &OsvQueryResponse {
+                truncated: Some(false),
+                has_more_pages: Some(false),
                 vulns: vec![OsvVuln {
                     id: "OSV-OFFLINE-CACHED".to_string(),
                     aliases: Vec::new(),
@@ -2848,25 +3878,26 @@ mod tests {
             },
         );
 
+        let backend = LivePackageThreatBackend::new(
+            RuntimeThreatNetwork::CacheOnly,
+            CacheReadContext::new(unix_now(), Duration::from_secs(5)),
+        );
         let deadline = Instant::now() + Duration::from_secs(1);
-        let cached = query_osv(
+        let cached = backend.query_osv(
             Ecosystem::PyPI,
             cached_name,
-            "1.0.0",
+            OsvRelease::new(Ecosystem::PyPI, "1.0.0", "1", None),
             deadline,
-            RuntimeThreatNetwork::CacheOnly,
-            &CacheReadContext::new(unix_now(), Duration::from_secs(5)),
         );
-        assert!(matches!(cached, LookupOutcome::Complete(vulns) if vulns.len() == 1));
+        assert!(matches!(cached, LookupOutcome::Complete(response) if response.vulns.len() == 1));
 
-        let missing = query_osv(
+        let missing = backend.query_osv(
             Ecosystem::PyPI,
             "tirith-offline-never-cached-fixture",
-            "9.9.9",
+            OsvRelease::new(Ecosystem::PyPI, "9.9.9", "9.9.9", None),
             deadline,
-            RuntimeThreatNetwork::CacheOnly,
-            &CacheReadContext::new(unix_now(), Duration::from_secs(5)),
         );
+        assert!(backend.client.get().is_none());
         assert!(
             matches!(missing, LookupOutcome::Incomplete(LookupFailure::Offline)),
             "a cache miss must stop before HTTP client construction"
@@ -3012,26 +4043,24 @@ mod tests {
     /// it had only partly looked at. The static rule path already discloses its
     /// cap through `RuleId::AnalysisIncomplete`; this is the runtime twin.
     ///
-    /// The network paths are not reachable from a unit test, so this pins the
-    /// decision function itself across all eight flag combinations.
+    /// Independent cuts must also survive when combined with an offline gap.
     #[test]
     fn every_enrichment_cap_is_disclosed_and_a_complete_run_is_not() {
         assert!(
-            incomplete_enrichment_finding(false, false, false, false).is_none(),
+            incomplete_enrichment_finding(false, false, BrowsingCoverage::default()).is_none(),
             "nothing was cut, so nothing may be disclosed"
         );
 
         for (extraction, package, url, expected) in [
             (true, false, false, "package extraction stopped at that cap"),
-            (
-                false,
-                true,
-                false,
-                "were looked up against live threat intelligence",
-            ),
-            (false, false, true, "were checked against Safe Browsing"),
+            (false, true, false, "were admitted for package lookups"),
+            (false, false, true, "were admitted for Safe Browsing"),
         ] {
-            let finding = incomplete_enrichment_finding(extraction, package, url, false)
+            let coverage = BrowsingCoverage {
+                truncated: url,
+                ..BrowsingCoverage::default()
+            };
+            let finding = incomplete_enrichment_finding(extraction, package, coverage)
                 .expect("a cut must be disclosed");
             assert_eq!(finding.rule_id, RuleId::AnalysisIncomplete);
             assert_eq!(finding.severity, Severity::High);
@@ -3043,11 +4072,16 @@ mod tests {
         }
 
         // Several at once are reported together, not collapsed to the first.
-        let all = incomplete_enrichment_finding(true, true, true, true).expect("disclosed");
+        let coverage = BrowsingCoverage {
+            truncated: true,
+            offline: true,
+            ..BrowsingCoverage::default()
+        };
+        let all = incomplete_enrichment_finding(true, true, coverage).expect("disclosed");
         for expected in [
             "package extraction stopped at that cap",
-            "were looked up against live threat intelligence",
-            "were checked against Safe Browsing",
+            "were admitted for package lookups",
+            "were admitted for Safe Browsing",
             "offline mode forbids DNS and HTTP",
         ] {
             assert!(all.description.contains(expected), "{}", all.description);
@@ -3065,7 +4099,7 @@ mod tests {
         let resolver = FakeDns::public_for(&["0x7f.0x"]);
         assert_eq!(
             safe_browsing_candidate_url(&parsed, raw, Some(&resolver), &mut dns_budget()),
-            Some("http://0x7f.0x:8080/".to_string())
+            Some(BrowsingCandidate::Public("http://0x7f.0x:8080/".into()))
         );
         assert_eq!(*resolver.calls.lock().unwrap(), vec!["0x7f.0x"]);
         let private = FakeDns::public_for(&[])
@@ -3077,7 +4111,7 @@ mod tests {
         assert_eq!(*private.calls.lock().unwrap(), vec!["0x7f.0x"]);
         assert_eq!(
             safe_browsing_candidate_url(&parsed, raw, None, &mut dns_budget()),
-            None
+            Some(BrowsingCandidate::Unverified("http://0x7f.0x:8080/".into()))
         );
     }
     #[test]
@@ -3092,10 +4126,11 @@ mod tests {
                 "127.0.0.1".parse().unwrap(),
             ]),
         ] {
+            let unresolved = answers.as_ref().is_none_or(Vec::is_empty);
             let resolver = FakeDns::public_for(&[]).with_answer("0x7f.0x", answers);
             assert_eq!(
                 safe_browsing_candidate_url(&parsed, raw, Some(&resolver), &mut dns_budget()),
-                None
+                unresolved.then(|| BrowsingCandidate::Unverified("http://0x7f.0x:8080/".into()))
             );
         }
         let contradictory = UrlLike::Unparsed {
@@ -3115,7 +4150,9 @@ mod tests {
                 None,
                 &mut dns_budget()
             ),
-            Some("https://[2606:4700:4700::1111]:8080/".to_string())
+            Some(BrowsingCandidate::Public(
+                "https://[2606:4700:4700::1111]:8080/".into()
+            ))
         );
     }
 }

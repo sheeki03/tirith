@@ -421,8 +421,8 @@ pub struct ApiProvenance {
     /// look identical to the score otherwise). Default `NotChecked` offline.
     #[serde(default)]
     pub osv_state: crate::osv_correlation::OsvLookupState,
-    /// M6 ch6 — OSV advisories matching `(eco, name, version)`. Sourced from
-    /// the shipping `threatdb_api.rs` OSV cache; no new feed.
+    /// Matching advisory summaries from the package-risk cache. A partial
+    /// positive still contributes to the score; `osv_state` records coverage.
     #[serde(default)]
     pub osv_advisories: Option<Vec<OsvAdvisorySummary>>,
     /// M6 ch6 — dependency-confusion heuristic verdict.
@@ -835,7 +835,7 @@ pub fn api_factors(p: &ApiProvenance) -> Vec<RiskFactor> {
 
     // Package age. The package-level and latest-version-level signals are
     // mutually exclusive: the smaller version-level factor is added only when
-    // the package itself is NOT very new.
+    // the package itself is not known to be very new.
     match p.package_age_days {
         Some(days) if days <= VERY_NEW_PACKAGE_DAYS => {
             factors.push(RiskFactor {
@@ -853,14 +853,19 @@ pub fn api_factors(p: &ApiProvenance) -> Vec<RiskFactor> {
         _ => {
             if let Some(days) = p.latest_version_age_days {
                 if days <= VERY_NEW_VERSION_DAYS {
+                    let package_age = if p.package_age_days.is_some() {
+                        "The package itself is established"
+                    } else {
+                        "The package's age is unknown"
+                    };
                     factors.push(RiskFactor {
                         id: "api_latest_version_very_new",
                         label: "Registry: latest version is very new".to_string(),
                         points: LATEST_VERSION_VERY_NEW_WEIGHT as i32,
                         detail: format!(
                             "The {} registry reports the latest version was published {days} \
-                             day(s) ago (within the {VERY_NEW_VERSION_DAYS}-day window). The \
-                             package itself is established, so this is a small \
+                             day(s) ago (within the {VERY_NEW_VERSION_DAYS}-day window). \
+                             {package_age}, so this is a small \
                              {LATEST_VERSION_VERY_NEW_WEIGHT}-point signal only.",
                             p.source
                         ),
@@ -1344,6 +1349,24 @@ mod tests {
             .find(|f| f.id == "api_latest_version_very_new")
             .expect("very-new latest version must add a factor");
         assert_eq!(f.points, LATEST_VERSION_VERY_NEW_WEIGHT as i32);
+        assert!(f.detail.contains("package itself is established"));
+        assert!(!factors.iter().any(|f| f.id == "api_package_very_new"));
+    }
+
+    #[test]
+    fn very_new_latest_version_keeps_unknown_package_age_explicit() {
+        let mut p = clean_provenance();
+        p.package_age_days = None;
+        p.latest_version_age_days = Some(2);
+        let factors = api_factors(&p);
+        let f = factors
+            .iter()
+            .find(|f| f.id == "api_latest_version_very_new")
+            .expect("a known release age still contributes to the score");
+        assert_eq!(f.points, LATEST_VERSION_VERY_NEW_WEIGHT as i32);
+        assert!(f.detail.contains("published 2 day(s) ago"));
+        assert!(f.detail.contains("age is unknown"));
+        assert!(!f.detail.contains("established"));
         assert!(!factors.iter().any(|f| f.id == "api_package_very_new"));
     }
 
@@ -1727,6 +1750,7 @@ mod tests {
     fn osv_advisory_active_adds_factor() {
         let p = ApiProvenance {
             source: "npm".to_string(),
+            osv_state: crate::osv_correlation::OsvLookupState::Unavailable("partial".into()),
             osv_advisories: Some(vec![OsvAdvisorySummary {
                 id: "GHSA-x".to_string(),
                 aliases: vec!["CVE-2024-x".to_string()],

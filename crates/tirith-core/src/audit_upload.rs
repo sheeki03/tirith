@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead as _, Read as _, Seek as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::PathBuf;
 
 const DEFAULT_MAX_EVENTS: usize = 1000;
@@ -43,20 +43,48 @@ fn with_spool_lock<R>(
     spool: &std::path::Path,
     f: impl FnOnce() -> std::io::Result<R>,
 ) -> std::io::Result<R> {
-    use fs2::FileExt as _;
+    use crate::audit::health::{lock_append_for, APPEND_LOCK_TIMEOUT};
     let lock_path = spool_lock_path(spool);
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut opts = fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
+    opts.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(&lock_path)?;
-    file.lock_exclusive()?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(
+            "audit spool lock is not a regular file",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(std::io::Error::other("audit spool lock is a reparse point"));
+        }
+    }
+    lock_append_for(&file, APPEND_LOCK_TIMEOUT).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            std::io::Error::new(error.kind(), "audit spool lock deadline reached")
+        } else {
+            error
+        }
+    })?;
     let result = f();
     // Call the fs2 trait method explicitly: std gained an inherent
     // File::unlock in 1.89 that would otherwise shadow it above the MSRV.
@@ -90,9 +118,6 @@ pub fn spool_event(event_json: &str) -> std::io::Result<()> {
 }
 
 fn spool_event_locked(path: &std::path::Path, event_json: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut opts = fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -128,78 +153,100 @@ fn spool_event_locked(path: &std::path::Path, event_json: &str) -> std::io::Resu
     Ok(())
 }
 
-/// Enforce bounded retention, dropping oldest events when over limits. Returns
-/// the (possibly trimmed) list of lines to process.
-fn enforce_retention(lines: Vec<String>, max_events: usize, max_bytes: u64) -> Vec<String> {
-    let mut result = lines;
-
-    if result.len() > max_events {
-        let drop_count = result.len() - max_events;
-        crate::audit::audit_diagnostic(format!(
-            "tirith: audit-spool: dropping {drop_count} oldest events (max_events={max_events})"
-        ));
-        result = result.into_iter().skip(drop_count).collect();
-    }
-
-    let total_bytes: u64 = result.iter().map(|l| l.len() as u64 + 1).sum(); // +1 per newline
-    if total_bytes > max_bytes {
-        let mut kept = Vec::new();
-        let mut running_bytes: u64 = 0;
-        // Walk newest→oldest so the drop list favors the most stale events.
-        for line in result.into_iter().rev() {
-            let line_bytes = line.len() as u64 + 1;
-            if line_bytes > max_bytes {
-                continue;
-            }
-            if running_bytes + line_bytes > max_bytes {
-                break;
-            }
-            running_bytes += line_bytes;
-            kept.push(line);
+/// Keep complete records only. One byte of lookbehind distinguishes an exact
+/// byte boundary from a partial oldest line, even inside a UTF-8 sequence.
+/// Keep the snapshot contiguous: many short records must not amplify the
+/// configured read ceiling into an allocation per line.
+fn read_spool_tail(
+    path: &std::path::Path,
+    max_events: usize,
+    max_bytes: u64,
+) -> std::io::Result<(String, bool)> {
+    let mut file = match crate::util::open_read_no_follow_capped(path, u64::MAX) {
+        Ok(file) => file,
+        Err(crate::util::OpenRegularError::NotFound) => return Ok((String::new(), false)),
+        Err(error) => {
+            return Err(std::io::Error::other(format!(
+                "cannot safely open audit spool: {error:?}"
+            )))
         }
-        kept.reverse();
-        crate::audit::audit_diagnostic(format!(
-            "tirith: audit-spool: trimmed to {} events to stay under {max_bytes} bytes",
-            kept.len()
-        ));
-        result = kept;
+    };
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok((String::new(), false));
     }
-
-    result
+    let max_bytes = max_bytes.min(ABSOLUTE_MAX_SPOOL_BYTES);
+    let start = length.saturating_sub(max_bytes + 1);
+    file.seek(std::io::SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (length - start) as usize];
+    file.read_exact(&mut bytes)?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete audit spool record",
+        ));
+    }
+    let mut first = 0;
+    if length > max_bytes {
+        first = bytes.iter().take_while(|&&b| b != b'\n').count() + 1;
+    }
+    if bytes.len() - first > max_events {
+        // The final newline terminates the newest event. The next newline
+        // beyond the retained count terminates the last discarded event.
+        if let Some((index, _)) = bytes[first..]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(max_events)
+        {
+            first += index + 1;
+        }
+    }
+    if first != 0 {
+        bytes.drain(..first);
+    }
+    let tail = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid audit spool text")
+    })?;
+    Ok((tail, first != 0))
 }
 
-/// Read only the newest bounded suffix of the spool. The returned boolean says
-/// older bytes (or a partial boundary record) were omitted.
-fn read_spool_lines_bounded(
-    path: &std::path::Path,
-    requested_max_bytes: u64,
-) -> std::io::Result<(Vec<String>, bool)> {
-    let max_bytes = requested_max_bytes.min(ABSOLUTE_MAX_SPOOL_BYTES);
-    let mut file = crate::util::open_read_no_follow_capped(path, u64::MAX)
-        .map_err(|e| std::io::Error::other(format!("cannot safely open audit spool: {e:?}")))?;
-    let length = file.metadata()?.len();
-    if max_bytes == 0 {
-        return Ok((Vec::new(), length > 0));
+/// Take the lock once for both retention and append. If the queue is full,
+/// publish the retained suffix and the new event together. A failed read or
+/// publication cannot leave an ever-growing, untrimmed queue behind.
+fn queue_with_retention(
+    event_json: &str,
+    max_events: usize,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    let event_bytes = event_json.len() as u64 + 1;
+    if max_events == 0
+        || event_bytes > max_bytes
+        || event_json.is_empty()
+        || event_json.contains(['\n', '\r'])
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "audit event does not fit the configured spool limits",
+        ));
     }
-    let start = length.saturating_sub(max_bytes);
-    let mut discard_partial = false;
-    if start > 0 {
-        file.seek(std::io::SeekFrom::Start(start - 1))?;
-        let mut previous = [0u8; 1];
-        file.read_exact(&mut previous)?;
-        discard_partial = previous[0] != b'\n';
-    }
-    file.seek(std::io::SeekFrom::Start(start))?;
-    let mut reader = std::io::BufReader::new(file.take(length.saturating_sub(start)));
-    if discard_partial {
-        let mut ignored = String::new();
-        reader.read_line(&mut ignored)?;
-    }
-    let mut lines = Vec::new();
-    for line in reader.lines() {
-        lines.push(line?);
-    }
-    Ok((lines, start > 0))
+    let path = spool_path();
+    with_spool_lock(&path, || {
+        let (mut retained, trimmed) =
+            read_spool_tail(&path, max_events - 1, max_bytes - event_bytes)?;
+        if !trimmed {
+            return spool_event_locked(&path, event_json);
+        }
+        retained.reserve_exact(event_bytes as usize);
+        retained.push_str(event_json);
+        retained.push('\n');
+        crate::util::write_file_atomic_0600(&path, retained.as_bytes())?;
+        crate::audit::audit_diagnostic(
+            "tirith: audit-spool: dropped oldest events to enforce retention",
+        );
+        Ok(())
+    })
 }
 
 /// Drain the spool by uploading events to the server (background, non-blocking).
@@ -220,11 +267,10 @@ pub fn drain_spool(server_url: &str, api_key: &str, max_events: usize, max_bytes
     // Snapshot under the spool lock (repo-0250); the network phase runs
     // unlocked so appends are not blocked behind slow sends, and the final
     // rewrite re-locks and removes only the prefix this drainer actually sent.
-    let lines = match with_spool_lock(&path, || -> std::io::Result<Vec<String>> {
-        let (current, tail_truncated) = read_spool_lines_bounded(&path, max_bytes)?;
-        let retained = enforce_retention(current.clone(), max_events, max_bytes);
-        if tail_truncated || retained != current {
-            write_spool_atomic(&path, &retained)?;
+    let lines = match with_spool_lock(&path, || {
+        let (retained, trimmed) = read_spool_tail(&path, max_events, max_bytes)?;
+        if trimmed {
+            crate::util::write_file_atomic_0600(&path, retained.as_bytes())?;
         }
         Ok(retained)
     }) {
@@ -248,7 +294,7 @@ pub fn drain_spool(server_url: &str, api_key: &str, max_events: usize, max_bytes
     let mut backoff_ms = 1000u64;
     let max_retries = 3u32;
 
-    for line in &lines {
+    for line in lines.lines() {
         let mut success = false;
         for _attempt in 0..max_retries {
             match client
@@ -287,36 +333,23 @@ pub fn drain_spool(server_url: &str, api_key: &str, max_events: usize, max_bytes
     rewrite_spool(&path, &lines, sent_count, max_bytes);
 }
 
-fn write_spool_atomic(path: &std::path::Path, lines: &[String]) -> std::io::Result<()> {
-    let mut content = lines.join("\n");
-    if !content.is_empty() {
-        content.push('\n');
-    }
-    crate::util::write_file_atomic_0600(path, content.as_bytes())
-}
-
 /// Remove exactly the sent prefix of `snapshot`, preserving its unsent suffix
 /// and every line appended after that snapshot. If another drainer or retention
 /// pass changed the prefix, leave the file untouched: at-least-once delivery is
 /// safer than guessing and deleting an event.
-fn rewrite_spool(path: &std::path::Path, snapshot: &[String], sent_count: usize, max_bytes: u64) {
+fn rewrite_spool(path: &std::path::Path, snapshot: &str, sent_count: usize, max_bytes: u64) {
+    if sent_count == 0 {
+        return;
+    }
+    let Some((last_sent, _)) = snapshot.match_indices('\n').nth(sent_count - 1) else {
+        return;
+    };
     let result = with_spool_lock(path, || {
-        // repo-0250: under the lock, re-read the CURRENT file and remove only
-        // the prefix this drainer sent. Events appended by another process
-        // while we were sending land at the end and must survive.
-        let (current_lines, tail_truncated) = read_spool_lines_bounded(path, max_bytes)?;
-        if tail_truncated {
+        let (current, trimmed) = read_spool_tail(path, usize::MAX, max_bytes)?;
+        if trimmed || !current.starts_with(snapshot) {
             return Ok(());
         }
-        if sent_count > snapshot.len()
-            || current_lines.len() < snapshot.len()
-            || current_lines[..snapshot.len()] != *snapshot
-        {
-            return Ok(());
-        }
-        let mut keep = snapshot[sent_count..].to_vec();
-        keep.extend_from_slice(&current_lines[snapshot.len()..]);
-        write_spool_atomic(path, &keep)
+        crate::util::write_file_atomic_0600(path, &current.as_bytes()[last_sent + 1..])
     });
     if let Err(error) = result {
         crate::audit::audit_diagnostic(format!(
@@ -382,21 +415,18 @@ pub fn spool_and_upload(
     let max_b = max_bytes
         .unwrap_or(DEFAULT_MAX_BYTES)
         .min(ABSOLUTE_MAX_SPOOL_BYTES);
-    if event_json.len() as u64 + 1 > max_b {
-        crate::audit::audit_diagnostic(
-            "tirith: audit-spool: event exceeds the configured spool byte limit; event not queued",
+    if let Err(error) = queue_with_retention(event_json, max_ev, max_b) {
+        // A failed sync need not mean the bytes are absent. Do not claim the
+        // upload history is complete, or misreport a failed local audit append.
+        let _ = writeln!(
+            std::io::stderr(),
+            "tirith: audit queue incomplete; uploads may be missing records."
         );
+        crate::audit::audit_diagnostic(format!(
+            "tirith: audit-spool: queue update failed: {error}"
+        ));
         return;
     }
-    if let Err(e) = spool_event(event_json) {
-        crate::audit::audit_diagnostic(format!("tirith: audit-spool: failed to write event: {e}"));
-        return;
-    }
-
-    // repo-0195: enforce retention AT APPEND TIME, before any destination
-    // validation or network state can skip it — a prolonged outage must not
-    // grow the queue past the configured bounds.
-    trim_spool_to_retention(max_ev, max_b);
 
     // Offline: the event is queued and stays queued. Checked after the append
     // and the trim so an offline run neither loses the event nor lets the
@@ -450,23 +480,6 @@ pub fn spool_and_upload(
             "tirith: audit-upload: could not start the drain worker; the spool is retained",
         );
     }
-}
-
-/// Trim the spool file to the retention bounds (event count and total bytes),
-/// dropping the oldest lines. Runs under the spool lock.
-fn trim_spool_to_retention(max_events: usize, max_bytes: u64) {
-    let path = spool_path();
-    let _ = with_spool_lock(&path, || -> std::io::Result<()> {
-        let (lines, tail_truncated) = match read_spool_lines_bounded(&path, max_bytes) {
-            Ok(c) => c,
-            Err(_) => return Ok(()),
-        };
-        let trimmed = enforce_retention(lines.clone(), max_events, max_bytes);
-        if tail_truncated || trimmed != lines {
-            write_spool_atomic(&path, &trimmed)?;
-        }
-        Ok(())
-    });
 }
 
 #[cfg(test)]
@@ -531,52 +544,104 @@ mod tests {
 
     #[test]
     fn test_enforce_retention_max_events() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let lines: Vec<String> = (0..20).map(|i| format!("{{\"n\":{i}}}")).collect();
-        let trimmed = enforce_retention(lines, 10, u64::MAX);
-        assert_eq!(trimmed.len(), 10);
-        // Should keep the newest 10 (indices 10-19).
-        assert!(trimmed[0].contains("10"));
-        assert!(trimmed[9].contains("19"));
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.set_env("TIRITH_OFFLINE", "1");
+        let path = spool_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let records = |range: std::ops::Range<usize>| {
+            range
+                .map(|n| format!("{{\"n\":{n}}}\n"))
+                .collect::<String>()
+        };
+        fs::write(&path, records(0..19)).unwrap();
+        spool_and_upload(
+            "{\"n\":19}",
+            "https://collector.invalid",
+            "test-key",
+            Some(10),
+            None,
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), records(10..20));
+        spool_and_upload(
+            "{\"n\":20}",
+            "https://collector.invalid",
+            "test-key",
+            Some(10),
+            None,
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), records(11..21));
     }
 
     #[test]
     fn test_enforce_retention_max_bytes() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        // Each line is ~10 bytes + newline = 11 bytes; 55-byte cap fits ~5 lines.
-        let lines: Vec<String> = (0..100).map(|i| format!("{{\"n\":{i:03}}}")).collect();
-        let trimmed = enforce_retention(lines, usize::MAX, 55);
-        assert!(trimmed.len() <= 5);
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.set_env("TIRITH_OFFLINE", "1");
+        // The oldest event starts with a multibyte value. The byte budget
+        // cuts inside it; no fragment may survive or hide the next event.
+        for event in ["\"é\"", "7", "8"] {
+            spool_and_upload(
+                event,
+                "https://collector.invalid",
+                "test-key",
+                None,
+                Some(7),
+            );
+        }
+        assert_eq!(fs::read_to_string(spool_path()).unwrap(), "7\n8\n");
+        queue_with_retention("99", 3, 7).unwrap();
+        assert_eq!(fs::read_to_string(spool_path()).unwrap(), "7\n8\n99\n");
+        queue_with_retention("10", 3, 7).unwrap();
+        assert_eq!(fs::read_to_string(spool_path()).unwrap(), "99\n10\n");
+        let records = (100..199)
+            .map(|n| format!("{{\"n\":{n}}}\n"))
+            .collect::<String>();
+        fs::write(spool_path(), records).unwrap();
+        queue_with_retention("{\"n\":199}", usize::MAX, 55).unwrap();
+        assert_eq!(
+            fs::read_to_string(spool_path()).unwrap(),
+            "{\"n\":195}\n{\"n\":196}\n{\"n\":197}\n{\"n\":198}\n{\"n\":199}\n"
+        );
     }
 
     #[test]
     fn test_enforce_retention_within_limits() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let lines: Vec<String> = (0..5).map(|i| format!("{{\"n\":{i}}}")).collect();
-        let trimmed = enforce_retention(lines.clone(), 100, u64::MAX);
-        assert_eq!(trimmed.len(), 5);
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        queue_with_retention("1", 2, 4).unwrap();
+        queue_with_retention("2", 2, 4).unwrap();
+        let path = spool_path();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n");
+        for (event, count, bytes) in [("3", 0, 4), ("1234", 2, 4), ("3\n4", 2, 4)] {
+            assert!(queue_with_retention(event, count, bytes).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n");
+        }
+        queue_with_retention("3", 2, 4).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "2\n3\n");
     }
 
     #[test]
     fn test_spool_event_creates_file() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tirith").join("audit-queue.jsonl");
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        spool_event("{\"test\":true}").unwrap();
+        assert_eq!(
+            fs::read_to_string(spool_path()).unwrap(),
+            "{\"test\":true}\n"
+        );
+    }
 
-        // spool_path() isn't easily overridable in unit tests, so exercise the
-        // write logic directly rather than going through spool_event().
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
+    #[test]
+    fn failed_retention_read_preserves_queue_until_repair() {
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let path = spool_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for broken in [b"1\n2".as_slice(), b"1\n\xff\n"] {
+            fs::write(&path, broken).unwrap();
+            let error = queue_with_retention("3", 3, 16).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&path).unwrap(), broken);
         }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .unwrap();
-        writeln!(file, "{{\"test\":true}}").unwrap();
-
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("\"test\":true"));
+        fs::write(&path, "1\n2\n").unwrap();
+        queue_with_retention("3", 3, 16).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n");
     }
 
     #[test]
@@ -586,8 +651,7 @@ mod tests {
         let path = dir.path().join("spool.jsonl");
         fs::write(&path, "line1\nline2\n").unwrap();
 
-        let snapshot = vec!["line1".to_string(), "line2".to_string()];
-        rewrite_spool(&path, &snapshot, snapshot.len(), u64::MAX);
+        rewrite_spool(&path, "line1\nline2\n", 2, u64::MAX);
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.is_empty());
     }
@@ -600,13 +664,7 @@ mod tests {
         // The on-disk spool holds the drainer's snapshot (sent + unsent lines).
         fs::write(&path, "line1\nline2\nline3\nline4\n").unwrap();
 
-        let snapshot = vec![
-            "line1".to_string(),
-            "line2".to_string(),
-            "line3".to_string(),
-            "line4".to_string(),
-        ];
-        rewrite_spool(&path, &snapshot, 2, u64::MAX);
+        rewrite_spool(&path, "line1\nline2\nline3\nline4\n", 2, u64::MAX);
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(content, "line3\nline4\n");
     }
@@ -621,12 +679,7 @@ mod tests {
         let path = dir.path().join("spool.jsonl");
         fs::write(&path, "line1\nline3\nline4\nline5-new\n").unwrap();
 
-        let snapshot = vec![
-            "line1".to_string(),
-            "line3".to_string(),
-            "line4".to_string(),
-        ];
-        rewrite_spool(&path, &snapshot, 1, u64::MAX);
+        rewrite_spool(&path, "line1\nline3\nline4\n", 1, u64::MAX);
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(
             content, "line3\nline4\nline5-new\n",
@@ -640,11 +693,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spool.jsonl");
         fs::write(&path, "line1\nline2\nline3-new\n").unwrap();
-        let snapshot = vec!["line1".to_string(), "line2".to_string()];
-
-        rewrite_spool(&path, &snapshot, snapshot.len(), u64::MAX);
+        rewrite_spool(&path, "line1\nline2\n", 2, u64::MAX);
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "line3-new\n");
+    }
+
+    #[test]
+    fn rewrite_spool_cannot_mistake_a_retained_suffix_for_a_sent_prefix() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.jsonl");
+        fs::write(&path, "1\n2\n3\n").unwrap();
+        rewrite_spool(&path, "2\n3\n", 2, 4);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n");
     }
 
     #[test]
@@ -653,9 +714,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spool.jsonl");
         fs::write(&path, "other\nline2\nline3-new\n").unwrap();
-        let snapshot = vec!["line1".to_string(), "line2".to_string()];
-
-        rewrite_spool(&path, &snapshot, 1, u64::MAX);
+        rewrite_spool(&path, "line1\nline2\n", 1, u64::MAX);
 
         assert_eq!(
             fs::read_to_string(&path).unwrap(),

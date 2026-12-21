@@ -1,6 +1,40 @@
 use crate::extract;
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 
+/// Keep the immutable byte view and its exclusions with the report: several
+/// evidence classes read the original bytes again, not just retained details.
+pub(crate) struct ByteScan<'a> {
+    input: &'a [u8],
+    ignore_ranges: &'a [std::ops::Range<usize>],
+    report: extract::ByteScanReport,
+}
+
+impl<'a> ByteScan<'a> {
+    pub(crate) fn new(input: &'a [u8], ignore_ranges: &'a [std::ops::Range<usize>]) -> Self {
+        Self {
+            input,
+            ignore_ranges,
+            report: extract::scan_bytes_with_ignored_ranges(input, ignore_ranges),
+        }
+    }
+
+    /// A candidate is not necessarily a finding (e.g. a legitimate joiner).
+    pub(crate) fn triggered(&self) -> bool {
+        let scan = &self.report.result;
+        scan.has_ansi_escapes
+            || scan.has_control_chars
+            || scan.has_bidi_controls
+            || scan.has_zero_width
+            || scan.has_invalid_utf8
+            || scan.has_unicode_tags
+            || scan.has_variation_selectors
+            || scan.has_invisible_math_operators
+            || scan.has_invisible_whitespace
+            || scan.has_hangul_fillers
+            || scan.has_confusable_text
+    }
+}
+
 /// Check raw bytes for terminal deception (paste-time).
 pub fn check_bytes(input: &[u8]) -> Vec<Finding> {
     check_bytes_with_ignore(input, &[])
@@ -20,7 +54,11 @@ pub fn check_command_bytes_with_ignore(
     input: &[u8],
     ignore_ranges: &[std::ops::Range<usize>],
 ) -> Vec<Finding> {
-    check_bytes_with_ignore(input, ignore_ranges)
+    command_byte_findings(ByteScan::new(input, ignore_ranges))
+}
+
+pub(crate) fn command_byte_findings(scan: ByteScan<'_>) -> Vec<Finding> {
+    byte_findings(scan)
         .into_iter()
         .filter(|finding| {
             matches!(
@@ -71,8 +109,16 @@ pub fn check_bytes_with_ignore(
     input: &[u8],
     ignore_ranges: &[std::ops::Range<usize>],
 ) -> Vec<Finding> {
+    byte_findings(ByteScan::new(input, ignore_ranges))
+}
+
+pub(crate) fn byte_findings(scan: ByteScan<'_>) -> Vec<Finding> {
+    let ByteScan {
+        input,
+        ignore_ranges,
+        report,
+    } = scan;
     let mut findings = Vec::new();
-    let report = extract::scan_bytes_with_ignored_ranges(input, ignore_ranges);
     let dropped_details = report.dropped_details;
     let scan = report.result;
 
@@ -170,10 +216,7 @@ pub fn check_bytes_with_ignore(
             .filter(|d| {
                 let is_zwj_or_zwnj =
                     d.description.contains("U+200D") || d.description.contains("U+200C");
-                if is_zwj_or_zwnj && is_joining_script_context(input, d.offset) {
-                    return false;
-                }
-                true
+                !(is_zwj_or_zwnj && is_joining_script_context(input, d.offset))
             })
             .collect();
 

@@ -530,6 +530,59 @@ impl TrustedCapsuleReceiptDetail {
     }
 }
 
+// One fault at an I/O boundary on the calling test thread only. The real
+// writer, lock, chain, failure observer and consumer all stay in the path.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppendFault {
+    Flush,
+    Sync,
+    PublishHead,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static APPEND_FAULT: std::cell::Cell<Option<AppendFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl AppendFault {
+    pub(crate) fn during<R>(self, operation: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                APPEND_FAULT.set(None);
+            }
+        }
+
+        assert!(APPEND_FAULT.replace(Some(self)).is_none());
+        let _reset = Reset;
+        let result = operation();
+        assert!(APPEND_FAULT.get().is_none(), "did not reach {self:?}");
+        result
+    }
+
+    fn check(self) -> std::io::Result<()> {
+        if APPEND_FAULT.get() == Some(self) {
+            APPEND_FAULT.set(None);
+            return Err(std::io::Error::other("injected audit I/O failure"));
+        }
+        Ok(())
+    }
+}
+
+fn flush_audit_line(writer: &mut impl Write) -> std::io::Result<()> {
+    #[cfg(test)]
+    AppendFault::Flush.check()?;
+    writer.flush()
+}
+
+fn sync_audit_log(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    AppendFault::Sync.check()?;
+    file.sync_all()
+}
+
 /// Serialize an AuditEntry and append it to the audit log (TIRITH_LOG check,
 /// path resolution, symlink guard, open/lock/write/sync/unlock). Never panics;
 /// a real write failure is reported as [`AuditWrite::Failed`].
@@ -613,13 +666,6 @@ fn append_to_audit_log_unobserved(
         }
     };
 
-    // Enforce 0600 even on pre-existing files created before this tightening.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-
     if let Err(e) = health::lock_append_for(&file, health::APPEND_LOCK_TIMEOUT) {
         let reason = format!("cannot lock {}: {e}", path.display());
         audit_diagnostic(format!("tirith: audit: {reason}"));
@@ -636,6 +682,21 @@ fn append_to_audit_log_unobserved(
             let _ = fs2::FileExt::unlock(&file);
             return AuditWrite::Failed(reason);
         }
+        // Do not change a generation held by another writer, or churn the
+        // metadata of an already-private log on every append.
+        #[cfg(unix)]
+        Ok(metadata) => {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o7777 != 0o600 {
+                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                    let reason = format!("cannot secure locked audit log: {e}");
+                    audit_diagnostic(format!("tirith: audit: {reason}"));
+                    let _ = fs2::FileExt::unlock(&file);
+                    return AuditWrite::Failed(reason);
+                }
+            }
+        }
+        #[cfg(not(unix))]
         Ok(_) => {}
         Err(e) => {
             let reason = format!("cannot stat locked audit log {}: {e}", path.display());
@@ -878,21 +939,20 @@ fn append_to_audit_log_unobserved(
     }
 
     let mut writer = std::io::BufWriter::new(&file);
-    if let Err(e) = writeln!(writer, "{line}") {
-        let reason = format!("write failed: {e}");
-        audit_diagnostic(format!("tirith: audit: {reason}"));
-        let _ = fs2::FileExt::unlock(&file);
-        return AuditWrite::Failed(reason);
-    }
-    if let Err(e) = writer.flush() {
-        let reason = format!("flush failed: {e}");
+    let written = writeln!(writer, "{line}")
+        .map_err(|e| format!("write failed: {e}"))
+        .and_then(|()| flush_audit_line(&mut writer).map_err(|e| format!("flush failed: {e}")));
+    // Drop would silently retry buffered bytes, potentially AFTER we unlock
+    // and another writer has already observed the tail.
+    let _ = writer.into_parts();
+    if let Err(reason) = written {
         audit_diagnostic(format!("tirith: audit: {reason}"));
         let _ = fs2::FileExt::unlock(&file);
         return AuditWrite::Failed(reason);
     }
     // A failed `sync_all()` means the line is not durably on disk. The
     // recorded-transaction promise is unmet, so report it as a write failure.
-    if let Err(e) = file.sync_all() {
+    if let Err(e) = sync_audit_log(&file) {
         let reason = format!("sync failed: {e}");
         audit_diagnostic(format!("tirith: audit: {reason}"));
         let _ = fs2::FileExt::unlock(&file);
@@ -1252,23 +1312,18 @@ fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Res
     let (tmp, mut f) = open_head_tmp(&hp)?;
 
     // Write + fsync the temp file so its bytes are durable before the rename.
-    f.write_all(s.as_bytes())?;
-    f.sync_all()?;
+    let staged = f.write_all(s.as_bytes()).and_then(|()| f.sync_all());
     drop(f);
-
-    // Atomic rename into place, then fsync the directory so the rename itself is
-    // durable (a rename is a directory metadata change).
-    fs::rename(&tmp, &hp)?;
-    if let Some(dir) = hp.parent() {
-        // Opening a directory as a File is best-effort: on Windows it fails, so an
-        // open error must NOT fail the write (that would break every Windows head
-        // write). But when the open SUCCEEDS (unix), a failing `sync_all()` means
-        // the rename is not durably recorded, so surface that as the write error.
-        if let Ok(d) = fs::File::open(dir) {
-            d.sync_all()?;
-        }
+    let published = staged.and_then(|()| {
+        #[cfg(test)]
+        AppendFault::PublishHead.check()?;
+        fs::rename(&tmp, &hp)
+    });
+    if let Err(error) = published {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    Ok(())
+    crate::util::fsync_parent_dir(&hp)
 }
 
 /// Open the head-receipt temp file for [`write_head`], hardened against a planted
@@ -1727,12 +1782,38 @@ pub fn log_verdict_with_raw(
     log_verdict_with_raw_inner(
         verdict,
         command,
+        &crate::session::resolve_session_id(),
         custom_dlp_patterns,
         VerdictLogOptions {
             log_path,
             event_id,
             raw_action,
             raw_rule_ids,
+            require_write: false,
+        },
+    )
+}
+
+/// Record a preflight under the same session that supplied its escalation
+/// history. An honored bypass has no separate pre-policy verdict.
+#[must_use = "a failed audit write is silently lost unless the Result is handled"]
+pub fn log_preflight_verdict(
+    verdict: &Verdict,
+    command: &str,
+    session_id: &str,
+    custom_dlp_patterns: &[String],
+    raw: Option<&Verdict>,
+) -> Result<(), String> {
+    log_verdict_with_raw_inner(
+        verdict,
+        command,
+        session_id,
+        custom_dlp_patterns,
+        VerdictLogOptions {
+            log_path: None,
+            event_id: Some(uuid::Uuid::new_v4().to_string()),
+            raw_action: raw.map(|v| format!("{:?}", v.action)),
+            raw_rule_ids: raw.map(|v| v.findings.iter().map(|f| f.rule_id.to_string()).collect()),
             require_write: false,
         },
     )
@@ -1753,6 +1834,7 @@ pub(crate) fn log_verdict_with_raw_required(
     log_verdict_with_raw_inner(
         verdict,
         command,
+        &crate::session::resolve_session_id(),
         custom_dlp_patterns,
         VerdictLogOptions {
             log_path,
@@ -1775,6 +1857,7 @@ struct VerdictLogOptions {
 fn log_verdict_with_raw_inner(
     verdict: &Verdict,
     command: &str,
+    session_id: &str,
     custom_dlp_patterns: &[String],
     options: VerdictLogOptions,
 ) -> Result<(), String> {
@@ -1792,9 +1875,7 @@ fn log_verdict_with_raw_inner(
     let safe_origin = privacy_project_audit_origin(safe_verdict.agent_origin.clone());
     let entry = AuditEntry {
         timestamp: chrono::Utc::now().to_rfc3339(),
-        session_id: crate::redact::privacy_project_durable_text(
-            &crate::session::resolve_session_id(),
-        ),
+        session_id: privacy_project_audit_text(session_id),
         action: format!("{:?}", safe_verdict.action),
         rule_ids: safe_verdict
             .findings
@@ -1854,7 +1935,8 @@ fn log_verdict_with_raw_inner(
         AuditWrite::Failed(reason) => return Err(reason),
     };
 
-    // If a policy server is configured via env, spool the entry for background upload.
+    // The required record is the synced local line AND its head. A configured
+    // upload queue reports its own failures, not a fictitious append failure.
     let server_url = std::env::var("TIRITH_SERVER_URL")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1876,9 +1958,28 @@ pub fn log_hook_event(
     elapsed_ms: Option<f64>,
     detail: Option<&str>,
 ) {
+    log_hook_event_for_session(
+        &crate::session::resolve_session_id(),
+        integration,
+        hook_type,
+        event,
+        elapsed_ms,
+        detail,
+    );
+}
+
+/// Like [`log_hook_event`], using the session already selected by the caller.
+pub fn log_hook_event_for_session(
+    session_id: &str,
+    integration: &str,
+    hook_type: &str,
+    event: &str,
+    elapsed_ms: Option<f64>,
+    detail: Option<&str>,
+) {
     let entry = AuditEntry {
         timestamp: chrono::Utc::now().to_rfc3339(),
-        session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
+        session_id: privacy_project_audit_text(session_id),
         action: "hook".to_string(),
         rule_ids: vec![],
         command_redacted: String::new(),
@@ -2502,6 +2603,13 @@ mod tests {
             .write(true)
             .open(&log)
             .unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            held.set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+            || held.metadata().unwrap().permissions().mode() & 0o777
+        };
         fs2::FileExt::lock_exclusive(&held).unwrap();
         let verdict = Verdict::allow_fast(1, crate::verdict::Timings::default());
         let start = std::time::Instant::now();
@@ -2520,9 +2628,13 @@ mod tests {
         )
         .is_err());
         assert_eq!(held.metadata().unwrap().len(), 0);
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o700, "a refused append changed the held file");
         fs2::FileExt::unlock(&held).unwrap();
         assert_eq!(std::fs::read(&log).unwrap(), Vec::<u8>::new());
         log_verdict(&verdict, "inert", Some(log.clone()), None, &[]).unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o600, "the next writer must secure the log");
         // A later success does not erase the observation of a lost record.
         assert!(health::latest_process_failure(&log).is_some());
     }

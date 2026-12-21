@@ -13,12 +13,10 @@
 //! every redirect hop — is filtered through the same public/non-public
 //! classifier the validators use ([`crate::url_validate::is_public_addr`]).
 //!
-//! Note: tirith-core does not depend on `tokio` directly, so the blocking
-//! `to_socket_addrs` lookup runs inline inside the returned future rather than
-//! on a `spawn_blocking` worker. reqwest's blocking client drives this resolver
-//! on its dedicated internal runtime, where a short synchronous DNS lookup is
-//! acceptable (it is the same call the validators already make on the blocking
-//! path).
+//! Ordinary server and user-fetch clients use the system's synchronous lookup.
+//! Runtime threat providers instead drive a cancellable DNS future inside the
+//! request itself: a libc lookup can outlive a short request deadline even if
+//! moved onto a blocking worker that the runtime must join at shutdown.
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -57,18 +55,44 @@ impl Resolve for SsrfGuardResolver {
             })?;
             let addresses: Vec<std::net::IpAddr> =
                 resolved.iter().map(std::net::SocketAddr::ip).collect();
-            let decision = validate_answer_set(&mode, &host, &addresses);
-            if let Err(reason) = decision {
-                let error = std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("ssrf_guard: {reason}"),
-                );
-                return Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
-            }
+            validate_answer_set(&mode, &host, &addresses).map_err(denied)?;
 
             Ok(Box::new(resolved.into_iter()) as Addrs)
         })
     }
+}
+
+fn denied(reason: String) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("ssrf_guard: {reason}"),
+    )
+}
+
+struct ProviderResolver(crate::network::dns::AsyncSystemResolver);
+
+impl Resolve for ProviderResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let resolver = self.0.clone();
+        Box::pin(async move {
+            let host = name.as_str();
+            let addresses = resolver.lookup_ips(host).await?;
+            validate_answer_set(&ResolverMode::PublicOnly, host, &addresses).map_err(denied)?;
+            let sockets = addresses.into_iter().map(|ip| SocketAddr::new(ip, 0));
+            Ok(Box::new(sockets) as Addrs)
+        })
+    }
+}
+
+/// These fixed HTTPS endpoints must answer directly. A redirect is not a
+/// provider result; following it could also forward credentials to a new host.
+pub(crate) fn provider_client_builder(
+    resolver: crate::network::dns::AsyncSystemResolver,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(ProviderResolver(resolver)))
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 fn validate_answer_set(
@@ -241,7 +265,7 @@ pub(crate) mod test_support {
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -336,57 +360,88 @@ pub(crate) mod test_support {
         request.len() >= header_end + content_length
     }
 
+    type ScriptResult = Result<Vec<Vec<u8>>, String>;
+
     pub(crate) struct ScriptedHttpServer {
         address: SocketAddr,
-        requests: Arc<Mutex<Vec<Vec<u8>>>>,
-        stop: Arc<AtomicBool>,
-        worker: Option<thread::JoinHandle<Result<(), String>>>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        worker: Option<thread::JoinHandle<ScriptResult>>,
+        queue: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     }
 
     impl ScriptedHttpServer {
         pub(crate) fn start(responses: Vec<Vec<u8>>) -> Self {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind HTTP fixture");
-            listener
-                .set_nonblocking(true)
-                .expect("make HTTP fixture nonblocking");
-            let address = listener.local_addr().expect("read HTTP fixture address");
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let worker_requests = Arc::clone(&requests);
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop);
+            Self::serve(responses.into_iter())
+        }
+
+        // The provider script learns the next route only as the scheduler
+        // selects it. Bind and spawn once, before the measured invocation.
+        pub(crate) fn queued() -> Self {
+            let (sender, responses) = std::sync::mpsc::channel();
+            let mut server = Self::serve(responses.into_iter());
+            server.queue = Some(sender);
+            server
+        }
+
+        pub(crate) fn queue_response(&self, response: Vec<u8>) {
+            self.queue
+                .as_ref()
+                .expect("queued HTTP fixture")
+                .send(response)
+                .expect("HTTP fixture still serving");
+        }
+
+        fn serve(responses: impl Iterator<Item = Vec<u8>> + Send + 'static) -> Self {
+            // Do not charge worker startup to the caller's first provider slice.
+            let (ready, started) = std::sync::mpsc::sync_channel(0);
+            let (stop, mut stopped) = tokio::sync::oneshot::channel();
             let worker = thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                    .map_err(|error| format!("start HTTP fixture runtime: {error}"))?;
+                let listener = runtime
+                    .block_on(tokio::net::TcpListener::bind((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    )))
+                    .map_err(|error| format!("bind HTTP fixture: {error}"))?;
+                let address = listener
+                    .local_addr()
+                    .map_err(|error| format!("read HTTP fixture address: {error}"))?;
                 let deadline = Instant::now() + FIXTURE_DEADLINE;
-                let expected = responses.len();
-                for response in responses {
-                    let mut accepted = None;
-                    while !worker_stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                accepted = Some(stream);
-                                break;
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            Err(error) => return Err(format!("accept HTTP fixture: {error}")),
+                ready
+                    .send(address)
+                    .map_err(|_| "HTTP fixture startup cancelled")?;
+                let mut requests = Vec::new();
+                for (index, response) in responses.enumerate() {
+                    // A queued reply normally precedes connect. Wait for socket
+                    // readiness, not a polling sleep inside the client's deadline.
+                    let accepted = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stopped => None,
+                            result = tokio::time::timeout_at(deadline.into(), listener.accept()) => Some(result),
                         }
-                    }
-                    let Some(mut stream) = accepted else {
-                        if worker_stop.load(Ordering::Acquire) {
-                            return Ok(());
+                    });
+                    let (stream, _) = match accepted {
+                        None => return Ok(requests),
+                        Some(Ok(result)) if Instant::now() < deadline => {
+                            result.map_err(|error| format!("accept HTTP fixture: {error}"))?
                         }
-                        return Err(format!(
-                            "HTTP fixture received fewer than {expected} requests before deadline"
-                        ));
+                        _ => {
+                            return Err(format!(
+                                "HTTP fixture did not receive request {} before deadline",
+                                index + 1
+                            ))
+                        }
                     };
-                    // `accept(2)` on BSD/Darwin creates the connected socket
-                    // with the listener's properties. The listener must be
-                    // nonblocking so the worker can observe `stop`, but request
-                    // reads must block until bytes arrive. Otherwise an inherited
-                    // `O_NONBLOCK` can yield an immediate `WouldBlock`; the old
-                    // fixture then recorded an empty request and sent a success
-                    // response, producing false wire-contract failures (and
-                    // occasionally malformed redirect exchanges).
+                    // Tokio sockets are nonblocking, including on Darwin. Read
+                    // the complete request in blocking mode with a finite timeout.
+                    let mut stream = stream
+                        .into_std()
+                        .map_err(|error| format!("detach HTTP fixture stream: {error}"))?;
                     stream.set_nonblocking(false).map_err(|error| {
                         format!("make accepted HTTP fixture stream blocking: {error}")
                     })?;
@@ -423,10 +478,7 @@ pub(crate) mod test_support {
                             Err(error) => return Err(format!("read HTTP fixture: {error}")),
                         }
                     }
-                    worker_requests
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(request);
+                    requests.push(request);
                     stream
                         .write_all(&response)
                         .map_err(|error| format!("write HTTP fixture: {error}"))?;
@@ -434,13 +486,22 @@ pub(crate) mod test_support {
                         .flush()
                         .map_err(|error| format!("flush HTTP fixture: {error}"))?;
                 }
-                Ok(())
+                Ok(requests)
             });
+            let address = match started.recv_timeout(FIXTURE_DEADLINE) {
+                Ok(address) => address,
+                Err(error) => {
+                    // Release a late rendezvous before joining the worker.
+                    drop(started);
+                    let failure = worker.join().expect("join HTTP fixture startup").err();
+                    panic!("HTTP fixture startup failed ({error}): {failure:?}");
+                }
+            };
             Self {
                 address,
-                requests,
-                stop,
+                stop: Some(stop),
                 worker: Some(worker),
+                queue: None,
             }
         }
 
@@ -449,25 +510,23 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn finish(mut self) -> Vec<Vec<u8>> {
-            let result = self
-                .worker
+            // Close the script, not the listener: every queued response must
+            // still correspond to a complete request before the join succeeds.
+            drop(self.queue.take());
+            self.worker
                 .take()
                 .expect("HTTP fixture worker")
                 .join()
-                .expect("join HTTP fixture");
-            result.expect("HTTP fixture completed");
-            let requests = self
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            requests
+                .expect("join HTTP fixture")
+                .expect("HTTP fixture completed")
         }
     }
 
     impl Drop for ScriptedHttpServer {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
+            // Wake either pending accept or the blocking response iterator.
+            drop(self.stop.take());
+            drop(self.queue.take());
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
@@ -674,6 +733,41 @@ mod tests {
             result.is_err(),
             "one private DNS answer must reject the set"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_dns_rejects_mixed_or_oversize_answers_before_connect() {
+        use crate::network::dns::AsyncSystemResolver;
+        use reqwest::dns::Resolve;
+
+        let resolver = super::ProviderResolver(AsyncSystemResolver::for_test(|host| {
+            let public = "93.184.216.34".parse().unwrap();
+            let answer = match host {
+                "public.example." => vec![public; 32],
+                "empty.example." => Vec::new(),
+                "overflow.example." => vec![public; 33],
+                "mixed.example." => vec![public, "::1".parse().unwrap()],
+                "reversed.example." => ips(&["169.254.169.254", "2607:f8b0:4004:800::200e"]),
+                _ => panic!("unexpected provider DNS name"),
+            };
+            std::future::ready(Ok(answer))
+        }));
+        let public = resolver
+            .resolve("public.example".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(public.collect::<Vec<_>>(), vec![sock("93.184.216.34"); 32]);
+        for host in [
+            "empty.example",
+            "overflow.example",
+            "mixed.example",
+            "reversed.example",
+        ] {
+            assert!(
+                resolver.resolve(host.parse().unwrap()).await.is_err(),
+                "{host}"
+            );
+        }
     }
 
     #[test]
