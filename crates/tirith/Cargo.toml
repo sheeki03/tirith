@@ -103,6 +103,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # only — tirith-core stays LSP-agnostic.
 tower-lsp = "0.20"
 
+# On Apple Silicon, enable RustCrypto's runtime-selected SHA-2 backend for
+# the CLI, including the SHA-512 work in each signed ThreatDB verification.
+# Keep the portable fallback and leave standalone core consumers unchanged.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 tirith-core = { workspace = true, features = ["test-network-seams"] }
 tirith-test-support = { workspace = true }
