@@ -480,6 +480,142 @@ fn managed_init_pairs_the_requested_script_with_the_running_image() {
     assert!(!shared.join("fish-hook.fish").try_exists().unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn missing_packaged_library_does_not_make_the_loader_private() {
+    let state = fixture();
+    let prefix = state.roots().cwd.join("prefix");
+    let binary = prefix.join("bin/tirith");
+    let share = prefix.join("share");
+    let package = share.join("tirith/shell");
+    let loader = package.join("tirith.sh");
+    let bundled = share.join("tirith/bundled/shell");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_tirith"), &binary).unwrap();
+    fs::create_dir_all(&package).unwrap();
+    fs::write(&loader, b"# packaged loader\n").unwrap();
+
+    let init = || {
+        let mut cmd = Command::new(&binary);
+        state
+            .apply_to_command(&mut cmd)
+            .env_remove("TIRITH_SHELL_DIR")
+            .env("XDG_DATA_HOME", &share)
+            .args(["--quiet", "init", "--shell", "bash"])
+            .output()
+            .unwrap()
+    };
+    let out = init();
+    assert!(out.status.success(), "{out:?}");
+    let selected = bundled.join("lib/bash-hook.bash");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains(selected.to_str().unwrap()));
+    assert_eq!(fs::read(&loader).unwrap(), b"# packaged loader\n");
+    assert!(!package.join("lib").try_exists().unwrap());
+
+    // A second installation can occupy the fallback without supplying a
+    // matching script. Neither package may be repaired by private init.
+    std::os::unix::fs::symlink(&bundled, prefix.join("shell")).unwrap();
+    fs::write(&selected, b"# other package\n").unwrap();
+    let refused = init();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(fs::read(&selected).unwrap(), b"# other package\n");
+    assert_eq!(fs::read(&loader).unwrap(), b"# packaged loader\n");
+    assert!(!package.join("lib").try_exists().unwrap());
+    assert!(!package.join(".hooks-version").try_exists().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_hook_publication_keeps_crossed_package_directories_intact() {
+    use std::os::unix::fs::symlink;
+
+    let state = fixture();
+    let prefix = state.roots().cwd.join("package");
+    let binary = prefix.join("bin/tirith");
+    let package = prefix.join("share/tirith/shell");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::create_dir_all(package.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_tirith"), &binary).unwrap();
+    for layout in ["lib-to-shell", "shell-to-lib", "both", "lib-to-data"] {
+        let home = state.roots().cwd.join(layout);
+        let data = home.join("tirith");
+        let primary = data.join("shell");
+        let fallback = data.join("bundled/shell");
+        fs::create_dir_all(&primary).unwrap();
+        let installed = if layout == "shell-to-lib" {
+            let root = primary.join("lib");
+            fs::create_dir_all(root.join("lib")).unwrap();
+            root
+        } else {
+            let root = home.join("installed");
+            fs::create_dir(&root).unwrap();
+            let target = if layout == "lib-to-data" {
+                &data
+            } else {
+                &primary
+            };
+            symlink(target, root.join("lib")).unwrap();
+            if layout == "both" {
+                fs::create_dir_all(&fallback).unwrap();
+                symlink(&root, fallback.join("lib")).unwrap();
+            }
+            root
+        };
+        symlink(&installed, &package).unwrap();
+        let stale = package.join("lib/bash-hook.bash");
+        fs::write(&stale, "# previous generation\n").unwrap();
+
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new("bash");
+            state
+                .apply_to_command(&mut cmd)
+                .env_remove("TIRITH_SHELL_DIR")
+                .env("TIRITH_OFFLINE", "1")
+                .env("XDG_DATA_HOME", &home)
+                .args(["--norc", "--noprofile", "-c", r#""$@"; exit $?"#, "fixture"])
+                .arg(&binary)
+                .args(args);
+            cmd.output().unwrap()
+        };
+        let report = || {
+            let out = run(&["doctor", "--compat", "--json"]);
+            assert!(out.status.success(), "{layout}: {out:?}");
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        assert_eq!(report()["hook_source"], "unavailable", "{layout}");
+        assert!(!fallback.join("tirith.sh").exists());
+        let out = run(&["--quiet", "init", "--shell", "bash"]);
+        if matches!(layout, "both" | "lib-to-data") {
+            assert_eq!(out.status.code(), Some(1), "{layout}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(report()["hook_source"], "unavailable");
+            assert!(!fallback.join("tirith.sh").exists());
+            assert!(!fallback.join(".hooks-version").exists());
+        } else {
+            assert!(out.status.success(), "{layout}: {out:?}");
+            let selected = fallback.join("lib/bash-hook.bash");
+            assert!(String::from_utf8(out.stdout)
+                .unwrap()
+                .contains(selected.to_str().unwrap()));
+            assert!(
+                fs::read(selected).unwrap() == include_bytes!("../assets/shell/lib/bash-hook.bash")
+            );
+            let after = report();
+            assert_eq!(after["hook_source"], "materialized");
+            assert_eq!(after["hook_dir"], fallback.to_str().unwrap());
+        }
+        assert_eq!(fs::read(&stale).unwrap(), b"# previous generation\n");
+        assert_eq!(fs::read_dir(&installed).unwrap().count(), 1, "{layout}");
+        assert!(!primary.join("tirith.sh").exists());
+        assert!(!primary.join(".hooks-version").exists());
+        assert!(!package.join("lib/lib").exists());
+        fs::remove_file(&package).unwrap();
+    }
+}
+
 #[test]
 fn native_origin_scopes_warning_history_and_audit_unless_session_is_explicit() {
     let state = fixture();

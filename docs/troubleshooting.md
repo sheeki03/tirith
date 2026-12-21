@@ -33,11 +33,13 @@ zsh, `explicit_unavailable` means the override lacks a readable regular
 script for that shell. `init` fails without printing activation code. Unset
 the override or install the missing script.
 
-If a user-local package shares the data directory's `shell` or `shell/lib`
-directory, `init` uses `bundled/shell` instead. If both locations overlap
-the package, `init` stops without replacing the scripts. Reinstall matching
-scripts or choose a separate user data directory. These reports describe
-files on disk, not the running terminal. Diagnosis never repairs files.
+If `shell` or `shell/lib` in the data directory shares either directory
+with a package, `init` uses `bundled/shell` instead. This also protects a
+packaged `tirith.sh` whose `lib` directory is missing. If neither location
+is separate, or the data root itself is a package directory, `init` stops.
+Reinstall matching scripts or choose a separate user data directory.
+These reports describe files on disk, not the running terminal.
+Diagnosis never repairs files.
 
 ## Filing a bug report: `tirith doctor --bundle`
 

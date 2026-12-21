@@ -991,37 +991,49 @@ fn installed_hook_dir() -> Option<(PathBuf, HookSource)> {
 
 // A user-local package and the default data directory can both name
 // ~/.local/share/tirith/shell. Compare existing directories, not spellings.
-fn same_directory(candidate: &Path, package: &Path) -> std::io::Result<bool> {
+fn directory_identity(path: &Path) -> std::io::Result<impl Eq> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let a = match candidate.metadata() {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        let b = package.metadata()?;
-        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+        let metadata = path.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
     {
-        Ok(candidate.try_exists()? && candidate.canonicalize()? == package.canonicalize()?)
+        path.canonicalize()
     }
 }
 
-fn private_hook_root(package: Option<&Path>) -> Option<PathBuf> {
+fn private_hook_root() -> Option<PathBuf> {
     let mut data = tirith_core::policy::data_dir()?;
-    if let Some(package) = package {
-        // A package can link just its lib directory into the data tree.
-        // Check both publication parents before preparing any destinations.
-        let overlaps = |root: &Path| -> std::io::Result<bool> {
-            let shell = root.join("shell");
-            Ok(same_directory(&shell, package)?
-                || same_directory(&shell.join("lib"), &package.join("lib"))?)
+    // A partial installation still owns its loader, even when a later
+    // package supplies the first discoverable library.
+    let mut installed = Vec::new();
+    for package in packaged_hook_dirs() {
+        for path in [&package, &package.join("lib")] {
+            match directory_identity(path) {
+                Ok(id) => installed.push(id),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return None,
+            }
+        }
+    }
+    if !installed.is_empty() {
+        let shared = |path: &Path| match directory_identity(path) {
+            Ok(id) => Some(installed.contains(&id)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
         };
-        if overlaps(&data).ok()? {
+        let overlaps = |root: &Path| {
+            let shell = root.join("shell");
+            Some(shared(&shell)? || shared(&shell.join("lib"))?)
+        };
+        if shared(&data)? {
+            return None;
+        }
+        if overlaps(&data)? {
             data.push("bundled");
-            if overlaps(&data).ok()? {
+            if shared(&data)? || overlaps(&data)? {
                 return None;
             }
         }
@@ -1030,33 +1042,28 @@ fn private_hook_root(package: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Homebrew, system package, then development layouts. Never creates anything.
+fn packaged_hook_dirs() -> impl Iterator<Item = PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .into_iter()
+        .flat_map(|mut bin_dir| {
+            bin_dir.pop();
+            [
+                "../share/tirith/shell",
+                #[cfg(unix)]
+                "/usr/share/tirith/shell",
+                "../shell",
+                "../../shell",
+                "../../crates/tirith/assets/shell",
+            ]
+            .into_iter()
+            .map(move |relative| bin_dir.join(relative))
+        })
+}
+
 fn packaged_hook_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let bin_dir = exe.parent()?;
-    let brew_dir = bin_dir.join("../share/tirith/shell");
-    if brew_dir.join("lib").exists() {
-        return Some(brew_dir.canonicalize().unwrap_or(brew_dir));
-    }
-
-    #[cfg(unix)]
-    {
-        let sys_dir = PathBuf::from("/usr/share/tirith/shell");
-        if sys_dir.join("lib").exists() {
-            return Some(sys_dir);
-        }
-    }
-
-    for relative in [
-        "../shell",
-        "../../shell",
-        "../../crates/tirith/assets/shell",
-    ] {
-        let dir = bin_dir.join(relative);
-        if dir.join("lib").exists() {
-            return Some(dir.canonicalize().unwrap_or(dir));
-        }
-    }
-    None
+    let dir = packaged_hook_dirs().find(|dir| dir.join("lib").exists())?;
+    Some(dir.canonicalize().unwrap_or(dir))
 }
 
 type HookDirectory = (HookSource, Option<PathBuf>);
@@ -1064,7 +1071,6 @@ type HookDirectory = (HookSource, Option<PathBuf>);
 // Only a deliberate override may select a script with different bytes.
 // Both callers must consult the same private location on package drift.
 fn select_hook_dir(shell: &str, private: fn(&Path) -> HookDirectory) -> HookDirectory {
-    let mut mismatched = None;
     if let Some((file, expected)) = receipt_hook(shell) {
         if let Some(dir) = std::env::var_os("TIRITH_SHELL_DIR") {
             let dir = PathBuf::from(dir);
@@ -1083,12 +1089,11 @@ fn select_hook_dir(shell: &str, private: fn(&Path) -> HookDirectory) -> HookDire
             if matches_embedded_hook(&dir.join("lib").join(file), expected) == Some(true) {
                 return (HookSource::Packaged, Some(dir));
             }
-            mismatched = Some(dir);
         }
     } else if let Some((dir, source)) = installed_hook_dir() {
         return (source, Some(dir));
     }
-    match private_hook_root(mismatched.as_deref()) {
+    match private_hook_root() {
         Some(root) => private(&root),
         None => (HookSource::Unavailable, None),
     }
