@@ -37,7 +37,7 @@ def validate_cleanup(report):
 
 
 def validate_evidence(report):
-    hook.validate_console(report['console'], report['pid'])
+    hook.validate_console(report['console'], report['pid'], conpty=True)
     validate_cleanup(report['console']['reference'])
     validate_cleanup(report)
     hook.validate_editor(report.get('results'), report.get('final_effects'), conpty=True)

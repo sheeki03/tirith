@@ -58,6 +58,7 @@ def observations(*, conpty=False):
         'pid': 42, 'terminal_bytes': 8192, 'terminal_sha256': '1' * 64,
         'console': {'pid': 42, 'host': 'ConsoleHost', 'version': '7.5.0', 'width': 48, 'height': 40,
                     'user_interactive': True, 'input_redirected': False, 'output_redirected': False,
+                    'input_code_page': 65001, 'output_code_page': 65001,
                     'psreadline': psreadline, 'edit_mode': 'Windows', 'loaded': True, 'candidate': True,
                     'integration': 'pwsh',
                     'reference': {
@@ -66,6 +67,7 @@ def observations(*, conpty=False):
                                     'output_drained': True},
                         'console': {'pid': 41, 'host': 'ConsoleHost', 'version': '7.5.0', 'width': 48, 'height': 40,
                                     'user_interactive': True, 'input_redirected': False, 'output_redirected': False,
+                                    'input_code_page': 65001, 'output_code_page': 65001,
                                     'psreadline': psreadline, 'edit_mode': 'Windows', 'loaded': None,
                                     'integration': None, 'status': None, 'enter': 'AcceptLine', 'paste': 'Paste'}},
                     'unbound_refused': True, 'relative_refused': True, 'missing_refused': True,
@@ -159,6 +161,30 @@ class EvidenceControls(unittest.TestCase):
                     console.validate_evidence(report)
                 self.assertNotIsInstance(failure.exception, editor.Unsupported)
 
+    def test_utf8_console_observations_are_required_on_both_conpty_hosts_only(self):
+        for control in (False, True):
+            for key in ('input_code_page', 'output_code_page'):
+                for value in (None, 437, '65001', 65001.0):
+                    with self.subTest(control=control, key=key, value=value):
+                        report = observations(conpty=True)
+                        host = report['console']
+                        if control:
+                            host = host['reference']['console']
+                        if value is None:
+                            del host[key]
+                        else:
+                            host[key] = value
+                        with self.assertRaisesRegex(ValueError, 'UTF-8') as failure:
+                            console.validate_evidence(report)
+                        self.assertNotIsInstance(failure.exception, editor.Unsupported)
+
+        report = observations()
+        for host in (report['console'], report['console']['reference']['console']):
+            del host['input_code_page'], host['output_code_page']
+        editor.validate_console(report['console'], report['pid'])
+        with self.assertRaisesRegex(ValueError, 'UTF-8'):
+            console.validate_evidence(report)
+
     def test_effects_must_appear_exactly_once_and_only_after_enter(self):
         console.validate_evidence(observations())
         for case, effects in (('allowed-once', []), ('allowed-once', ['typed', 'typed']),
@@ -231,6 +257,20 @@ class EvidenceControls(unittest.TestCase):
         console.validate_evidence(report)
         with self.assertRaisesRegex(ValueError, 'combining-input'):
             editor.validate_editor(report['results'], report['final_effects'])
+
+    def test_multiline_repaint_cannot_substitute_glyphs_even_if_both_hosts_agree(self):
+        # The observed lossy repaint preserved the wrap, caret and editor
+        # buffer: the two wide glyphs and two nonspacing marks balance.
+        for side in ('hook', 'control', 'both'):
+            with self.subTest(side=side):
+                report = observations(conpty=True)
+                row = next(r for r in report['results'] if r['case'] == 'multiline-paste')
+                for label, sample in (('hook', row), ('control', row['reference'])):
+                    if side in (label, 'both'):
+                        sample['screen']['lines'][1] = "Output '?e' wide ? and combining e' across a wra"
+                        sample['screen']['absolute_column'] = 9
+                with self.assertRaisesRegex(ValueError, 'multiline-paste: terminal redraw'):
+                    console.validate_evidence(report)
 
     def test_raw_conpty_rejects_drift_and_mixed_cursor_provenance(self):
         for side in ('hook', 'control', 'both'):

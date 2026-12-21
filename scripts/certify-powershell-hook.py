@@ -575,7 +575,7 @@ def matches_screen(view, lines, physical_column, reference=None):
     return reference is None or (view['row'], column) == (reference['row'], reference['column'])
 
 
-def validate_host(state, pid):
+def validate_host(state, pid, *, conpty=False):
     require(type(pid) is int and pid > 0 and type(state.get('pid')) is int and state['pid'] == pid,
             'console witness is not from the launched process')
     if state.get('input_redirected') is True or state.get('output_redirected') is True:
@@ -588,21 +588,25 @@ def validate_host(state, pid):
             and type(state.get('width')) is int and state['width'] == WIDTH
             and type(state.get('height')) is int and state['height'] == HEIGHT,
             'expected a narrow PowerShell 7 ConsoleHost')
+    if conpty:
+        require(all(type(state.get(key)) is int and state[key] == 65001
+                    for key in ('input_code_page', 'output_code_page')),
+                'expected UTF-8 console input and output')
     if state.get('psreadline') is None:
         raise Unsupported('psreadline_unavailable')
     require(isinstance(state['psreadline'], str) and state['psreadline'] and state.get('edit_mode') == 'Windows',
             'unexpected PSReadLine version or keyboard mode')
 
 
-def validate_control_host(state, pid):
-    validate_host(state, pid)
+def validate_control_host(state, pid, *, conpty=False):
+    validate_host(state, pid, conpty=conpty)
     require(state.get('enter') == 'AcceptLine' and state.get('paste') == 'Paste'
             and all(key in state and state[key] is None for key in ('loaded', 'integration', 'status')),
             'expected unhooked PSReadLine')
 
 
-def validate_console(state, pid):
-    validate_host(state, pid)
+def validate_console(state, pid, *, conpty=False):
+    validate_host(state, pid, conpty=conpty)
     require(all(state.get(key) is True for key in ('unbound_refused', 'relative_refused', 'missing_refused')),
             'hook accepted activation without a usable absolute checker')
     require(state.get('candidate') is True and state.get('loaded') is True
@@ -613,7 +617,7 @@ def validate_console(state, pid):
     require(isinstance(control, dict) and isinstance(control.get('console'), dict)
             and control.get('pid') != pid and control.get('final_effects') == [],
             'missing independent, effect-free editor control')
-    validate_control_host(control['console'], control.get('pid'))
+    validate_control_host(control['console'], control.get('pid'), conpty=conpty)
     require(all(control['console'][key] == state[key] for key in ('version', 'psreadline')),
             'editor control and hooked host versions differ')
 
@@ -749,6 +753,18 @@ try {
     if (-not $ready.user_interactive -or $ready.input_redirected -or $ready.output_redirected) { return }
     $ready.width = [Console]::BufferWidth
     $ready.height = [Console]::BufferHeight
+    if ($IsWindows) {
+        # ConPTY transports UTF-8, but a full editor repaint can still lose
+        # glyphs to the child's console code page before reaching the pipe.
+        $probeUtf8 = [Text.UTF8Encoding]::new($false)
+        [Console]::InputEncoding = $probeUtf8
+        [Console]::OutputEncoding = $probeUtf8
+        $ready.input_code_page = [Console]::InputEncoding.CodePage
+        $ready.output_code_page = [Console]::OutputEncoding.CodePage
+        if ($ready.input_code_page -ne 65001 -or $ready.output_code_page -ne 65001) {
+            throw 'Expected UTF-8 console input and output'
+        }
+    }
     Import-Module PSReadLine -ErrorAction Stop
     $ready.psreadline = (Get-Module PSReadLine).Version.ToString()
     Set-PSReadLineOption -EditMode Windows -HistorySaveStyle SaveNothing -HistorySavePath (Join-Path $PSScriptRoot 'history') -ContinuationPrompt '>> ' -PredictionSource None
@@ -1107,9 +1123,9 @@ def exercise_editor(terminal, report, pid, reference=None, *, conpty=False):
     report['console'] = observation('ready')
     if active:
         report['console']['reference'] = {k: v for k, v in reference.items() if k != 'results'}
-        validate_console(report['console'], pid)
+        validate_console(report['console'], pid, conpty=conpty)
     else:
-        validate_control_host(report['console'], pid)
+        validate_control_host(report['console'], pid, conpty=conpty)
     require(observation('prompt-1') == 1, 'missing first prompt invocation')
 
     def initial_prompt():

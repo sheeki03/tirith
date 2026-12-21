@@ -1649,6 +1649,8 @@ mod windows_host {
                         && host["reference"]["final_effects"] == json!([])
                 );
                 for run in [&report, &host["reference"]] {
+                    assert_eq!(run["console"]["input_code_page"].as_u64(), Some(65001));
+                    assert_eq!(run["console"]["output_code_page"].as_u64(), Some(65001));
                     assert_eq!(run["cleanup"].as_object().unwrap().len(), 4);
                     assert!([
                         "leader_reaped",

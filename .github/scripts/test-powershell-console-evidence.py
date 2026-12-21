@@ -170,6 +170,8 @@ class ConsoleProof(unittest.TestCase):
         self.reject_changes('interactive', {
             'different PSReadLine': lambda r: r['console']['reference']['console'].update(psreadline='2.3.6'),
             'different host geometry': lambda r: r['console']['reference']['console'].update(height=39),
+            'missing input code page': lambda r: r['console'].pop('input_code_page'),
+            'lossy reference output': lambda r: r['console']['reference']['console'].update(output_code_page=437),
             'missing native control': lambda r: combining(r)['reference'].pop('column'),
             'missing VT control': lambda r: combining(r)['reference'].pop('screen'),
             'missing cursor provenance': lambda r: combining(r)['screen'].pop('absolute_column'),
