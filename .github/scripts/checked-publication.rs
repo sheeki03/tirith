@@ -4,10 +4,13 @@
 //!
 //! Tab-separated rows, in this order, with hashes in lowercase hex:
 //!   source HEAD, then require CONTEXT for each required context
+//!   used RUN JOB (--before-write) for each receipt an earlier phase consumed
 //!   proposal PHASE PARENT CANDIDATE OBSERVED (--before-write, one phase), or
+//!   noop retire_index HEAD OBSERVED (--before-write, no index to retire), or
 //!   change PHASE PARENT CANDIDATE OBSERVED FINAL BEFORE AFTER (every phase)
 //!   check PHASE PARENT CANDIDATE CONTEXT APP RUN ATTEMPT JOB STATUS CONCLUSION
 //!   refused PHASE REASON PARENT CANDIDATE OBSERVED FINAL BEFORE AFTER WRITES
+//!   cleanup BEFORE AFTER between publish_index and rollback_manifest
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -145,7 +148,25 @@ fn verify(input: impl Read, mut args: impl Iterator<Item = OsString>) -> Option<
     }
 
     if before_write {
-        let ["proposal", phase, parent, candidate, observed] = fields::<5>(lines.next()?)? else {
+        // One run has one head commit, so it cannot vouch for two phases.
+        while let Some(line) = lines.next_if(|s| s.starts_with("used\t")) {
+            let [_, run, job] = fields::<3>(line)?;
+            if !positive_id(run) || !positive_id(job) || !checks.jobs.insert(job) {
+                return None;
+            }
+            checks.runs.insert(run);
+        }
+        let row = lines.next()?;
+        if let Some(["noop", phase, parent, observed]) = fields::<4>(row) {
+            // Without an index the publisher makes no commit, so there is
+            // nothing for a check to cover. The head must still be fresh.
+            return (phase == "retire_index"
+                && parent == source
+                && observed == parent
+                && lines.next().is_none())
+            .then_some(());
+        }
+        let ["proposal", phase, parent, candidate, observed] = fields::<5>(row)? else {
             return None;
         };
         if !PHASES.contains(&phase)
@@ -162,10 +183,16 @@ fn verify(input: impl Read, mut args: impl Iterator<Item = OsString>) -> Option<
         let mut head = source;
         let mut inventory = None;
         for expected in PHASES {
-            // Verified cleanup may run between the two transactions. Within
-            // one, any other fallback change is an unreported write.
+            // Cleanup may run only between the two transactions, and must
+            // report what it left. Any other fallback change is unreported.
             if expected == "rollback_manifest" {
-                inventory = None;
+                let ["cleanup", before, after] = fields::<3>(lines.next()?)? else {
+                    return None;
+                };
+                if inventory != Some(before) || !digest(after, 64) {
+                    return None;
+                }
+                inventory = Some(after);
             }
             let ["change", phase, parent, candidate, observed, final_head, before, after] =
                 fields::<8>(lines.next()?)?
@@ -228,6 +255,9 @@ mod tests {
             // 10-11-12 and 13-14-15, with a cleanup between transactions.
             let (before, after) = (10 + i + i / 2, 11 + i + i / 2);
             let binding = format!("{phase}\t{parent:040x}\t{candidate:040x}");
+            if only.is_none() && *phase == "rollback_manifest" {
+                writeln!(text, "cleanup\t{:064x}\t{before:064x}", before - 1).unwrap();
+            }
             if only.is_some() {
                 writeln!(text, "proposal\t{binding}\t{parent:040x}").unwrap();
             } else {
@@ -273,7 +303,7 @@ mod tests {
         let full = projection(None);
         assert!(valid(&full, &[]));
         assert!(!valid(&full, PROPOSAL));
-        // The transactions can also share an inventory, without a cleanup.
+        // A cleanup that removes nothing leaves the inventory as it was.
         assert!(valid(
             full.replace(&format!("{:064x}", 13), &format!("{:064x}", 12)),
             &[]
@@ -289,6 +319,57 @@ mod tests {
                 .filter(|s| !s.contains("Build"))
                 .collect();
             assert!(valid(one, PROPOSAL));
+        }
+    }
+
+    #[test]
+    fn a_receipt_consumed_by_an_earlier_phase_is_refused_before_the_write() {
+        let proposal = projection(Some(1));
+        let with = |rows: &str| proposal.replacen("proposal\t", &format!("{rows}proposal\t"), 1);
+        // The first phase used run 11 with jobs 101 and 102; this one has 12, 103 and 104.
+        assert!(valid(with("used\t11\t101\nused\t11\t102\n"), PROPOSAL));
+        for rows in [
+            "used\t12\t101\n",
+            "used\t11\t103\n",
+            "used\t11\t101\nused\t11\t101\n",
+            "used\t0\t101\n",
+            "used\t11\t0\n",
+            "used\t11\n",
+        ] {
+            assert!(!valid(with(rows), PROPOSAL), "{rows:?}");
+        }
+        let full = projection(None);
+        assert!(!valid(
+            full.replacen("change\t", "used\t9\t9\nchange\t", 1),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_noop_is_only_an_index_retirement_on_a_fresh_head() {
+        let head = format!("{:040x}", 1);
+        let stale = "e".repeat(40);
+        let noop = |phase: &str, parent: &str, observed: &str| {
+            format!("source\t{head}\nrequire\tBuild\nnoop\t{phase}\t{parent}\t{observed}\n")
+        };
+        let good = noop("retire_index", &head, &head);
+        assert!(valid(&good, PROPOSAL));
+        assert!(!valid(&good, &[]));
+        assert!(!valid(format!("{good}{good}"), PROPOSAL));
+        for phase in &PHASES[..3] {
+            assert!(!valid(noop(phase, &head, &head), PROPOSAL));
+        }
+        assert!(!valid(noop("retire_index", &stale, &stale), PROPOSAL));
+        assert!(!valid(noop("retire_index", &head, &stale), PROPOSAL));
+    }
+
+    #[test]
+    fn cleanup_must_connect_the_two_transactions() {
+        let full = projection(None);
+        let stale = "e".repeat(64);
+        reject_fields(&full, &[], "cleanup", &[(1, &stale), (2, &stale)]);
+        for bad in ["0".repeat(64), "A".repeat(64), "unknown".into()] {
+            assert!(!valid(full.replace(&format!("{:064x}", 13), &bad), &[]));
         }
     }
 

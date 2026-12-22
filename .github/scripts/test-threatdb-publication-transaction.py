@@ -129,19 +129,29 @@ class CheckedGit(TX.Git):
     write until the compiled verifier accepts that commit's receipts and a fresh
     head. checks() returns SYNTHETIC receipts: this is not hosted evidence, a
     live route or permission to publish. during() lets another writer interfere.
+    used holds the (run, job) pairs that earlier phases consumed.
     """
 
-    def __init__(self, repo, remote, env, *, phase, accepted, checks, log, during=lambda moment: None):
+    def __init__(self, repo, remote, env, *, phase, accepted, checks, log, used=(), during=lambda moment: None):
         super().__init__(repo, remote, env)
         self.phase, self.accepted, self.checks, self.log, self.during = phase, accepted, checks, log, during
+        self.used = list(used)
 
-    def proposal(self, receipts, observed):
+    def proposal(self, receipts, observed, used=None):
         return [["source", self.pinned], *(["require", name] for name in CONTEXTS),
+                *(["used", *pair] for pair in (self.used if used is None else used)),
                 ["proposal", self.phase, *self.binding, observed], *receipts]
 
     def candidate(self, phase, sequence, key):
         self.pinned = self.head()
         candidate = super().candidate(phase, sequence, key)
+        if candidate == self.pinned:
+            # No index to retire: no commit, no receipts and no write to hold.
+            noop = [["source", candidate], *(["require", name] for name in CONTEXTS),
+                    ["noop", self.phase, candidate, self.main()]]
+            TX.require(self.accepted(noop, "--before-write"), "unchecked publication proposal")
+            self.log.append("checked")
+            return candidate
         self.binding = self.run("rev-parse", candidate + "^").stdout.decode().strip(), candidate
         self.receipts = self.checks(*self.binding)
         self.during("checks")
@@ -1294,7 +1304,7 @@ class TransactionTests(unittest.TestCase):
         return Surfaces(self.head(), hashlib.sha256(TX.VERIFY.canonical([api.metadata, assets])).hexdigest(),
                         api.log.count("fallback") + len(updates), (files, api.rows.copy()))
 
-    def rehearse(self, tx, accepted, name, run, sequence):
+    def rehearse(self, tx, accepted, name, run, sequence, used):
         """Refuse every faulty attempt on this remote, then publish the very same commit."""
         step = {"publish_index": "index", "retire_index": "retire"}.get(name, "manifest")
         parent = self.head()
@@ -1311,7 +1321,8 @@ class TransactionTests(unittest.TestCase):
 
         def attempt(fault, **options):
             tx.git = CheckedGit(self.work, str(self.remote), self.env, phase=name, accepted=accepted,
-                                checks=lambda *binding: fault(receipts(*binding)), log=tx.api.log, **options)
+                                checks=lambda *binding: fault(receipts(*binding)), log=tx.api.log, used=used,
+                                **options)
             tx.publish(step, sequence)
 
         def intact(rows):
@@ -1359,15 +1370,25 @@ class TransactionTests(unittest.TestCase):
                 (tx.state / f"{step}-staging").rmdir()  # Fails unless nothing was staged.
             self.git(self.work, "reset", "-q", parent)
 
+        # A receipt that an earlier phase consumed is refused before any write.
+        for column, value in zip((6, 8), used[-1] if used else ()):
+            before = self.surfaces(tx.api)
+            with self.assertRaisesRegex(ValueError, "unchecked", msg=f"{name}: replayed {value}"):
+                attempt(edit(column, value, every=column == 6))
+            self.assertEqual(self.surfaces(tx.api), before)
+            self.assertTrue(accepted(tx.git.proposal(tx.git.receipts, parent, used=()), "--before-write"))
+            self.git(self.work, "reset", "-q", parent)
+
         before, start = self.surfaces(tx.api), len(tx.api.log)
         attempt(intact)
+        used += [(row[6], row[8]) for row in tx.git.receipts]
         after, events = self.surfaces(tx.api), tx.api.log[start:]
         self.assertEqual((events[0], set(events[1:-1]), events[-1]), ("checked", {"fallback"}, "main"))
         self.assertEqual(after.writes - before.writes, len(events) - 1)
         return [["change", name, *tx.git.binding, tx.git.observed, after.head, before.inventory, after.inventory],
                 *tx.git.receipts, *refused.values()]
 
-    def test_checked_publication_and_rollback_rehearsal(self):
+    def checker(self):
         verifier = self.compile_verifier()
 
         def accepted(rows, *mode):
@@ -1377,11 +1398,96 @@ class TransactionTests(unittest.TestCase):
             self.assertIn((result.returncode, result.stderr), ((0, b""), (1, b"invalid publication projection\n")))
             return result.returncode == 0
 
+        return accepted
+
+    def checked(self, tx, accepted, phase, run, **options):
+        """Hold one phase behind the verifier, with receipts that it accepts."""
+        def receipts(*binding):
+            return [["check", phase, *binding, context, "15368", str(run), "1", f"{run}0{job}", "completed", "success"]
+                    for job, context in enumerate(CONTEXTS)]
+
+        tx.git = CheckedGit(self.work, str(self.remote), self.env, phase=phase, accepted=accepted,
+                            checks=receipts, log=tx.api.log, **options)
+
+    def test_checked_v1_only_refresh_and_noop_retirement(self):
+        accepted = self.checker()
+        tx = self.workflow("false", store=CountedStore)
+        self.checked(tx, accepted, "publish_manifest", 11)
+        tx.publish("manifest", 8)
+        head, before = self.head(), self.surfaces(tx.api)
+        self.checked(tx, accepted, "retire_index", 12)
+        tx.publish("retire", 8)
+        after = self.surfaces(tx.api)
+        self.assertEqual((after.head, after.contents), (head, before.contents))
+        self.assertEqual(tx.api.log[-1], "main")  # The publisher's empty compare-and-set.
+        tx.prune(*self.cold_evidence(tx))
+        # Nothing is left that would stop the next attempt.
+        self.assertFalse([name for name in tx.api.files() if name.startswith(TX.PENDING)])
+        self.next_attempt(tx)
+
+        # The same retirement on a head that moved is refused.
+        self.source, self.new = self.head(), self.generation(9, "90-1")
+        tx = self.workflow("false", tx.api.files(), CountedStore, "90-1")
+        self.checked(tx, accepted, "publish_manifest", 13)
+        tx.publish("manifest", 9)
+        other = self.git(self.remote, "commit-tree", "main^{tree}", "-p", "main", "-m", "other").stdout.decode().strip()
+        self.checked(tx, accepted, "retire_index", 14)
+        tx.git.main = lambda: other
+        before = tx.api.view()
+        with self.assertRaises(ValueError):
+            tx.publish("retire", 9)
+        self.assertEqual(tx.api.view(), before)
+
+    def test_failures_after_the_verifier_accepts_leave_main_unpublished(self):
+        class LostUpload(CountedStore):
+            def add(self, release_id, path):
+                self.log.append("fallback")
+                self.put(path.name, path.read_bytes()[:-1])
+
+        class LostExchange(CountedStore):
+            def rename(self, ident, name):
+                if name == MANIFEST and self.rows[ident][0].startswith(TX.PENDING + "new-"):
+                    raise OSError("interrupted promotion")
+                super().rename(ident, name)
+
+        def unrelated_asset(tx):
+            tx.git.during = lambda moment: moment == "acceptance" and tx.api.put("unrelated.json", b"new asset")
+
+        def rejected_push(tx):
+            hook = self.remote / "hooks" / "pre-receive"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text("#!/bin/sh\nexit 1\n")
+            hook.chmod(0o700)
+
+        accepted = self.checker()
+        for store, interfere, error, message, promoted in (
+            (LostUpload, None, ValueError, "uploaded bytes differ", False),
+            (LostExchange, None, OSError, "interrupted promotion", False),
+            (CountedStore, unrelated_asset, ValueError, "rolling release changed", False),
+            # The signed fallback is already live here, and the marker holds the next attempt.
+            (CountedStore, rejected_push, ValueError, "hold for reconciliation", True),
+        ):
+            with self.subTest(message=message):
+                self.git(self.work, "reset", "-q", "--hard", self.source)
+                tx = self.workflow("false", store=store)
+                self.checked(tx, accepted, "publish_manifest", 11)
+                if interfere:
+                    interfere(tx)
+                with self.assertRaisesRegex(error, message):
+                    tx.publish("manifest", 8)
+                self.assertEqual(tx.api.log[0], "checked")
+                self.assertEqual(self.head(), self.source)
+                self.assertFalse((tx.state / "manifest.confirmed").exists())
+                self.assertEqual(tx.api.files()[MANIFEST], (self.new if promoted else self.old)[MANIFEST])
+                self.assertEqual(tx.api.deleted, [])
+
+    def test_checked_publication_and_rollback_rehearsal(self):
+        accepted = self.checker()
         # Each attempt recreates one identical commit, and the remote counts its own updates.
         self.env.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
         self.git(self.remote, "config", "core.logAllRefUpdates", "true")
         store, start = CountedStore(legacy(self.old)), self.head()
-        projection = [["source", start], *(["require", name] for name in CONTEXTS)]
+        projection, used = [["source", start], *(["require", name] for name in CONTEXTS)], []
         for v2, sequence, generation, phases in (
             ("true", 8, "80-1", (("publish_manifest", 11), ("publish_index", 12))),
             ("false", 9, "90-1", (("rollback_manifest", 13), ("retire_index", 14))),
@@ -1389,9 +1495,13 @@ class TransactionTests(unittest.TestCase):
             self.source, self.new = self.head(), self.generation(sequence, generation)
             tx = self.workflow(v2, store.files(), lambda _: store, generation)
             for name, run in phases:
-                projection += self.rehearse(tx, accepted, name, run, sequence)
-            # Both public surfaces, then the installed bytes, before the old records go.
+                projection += self.rehearse(tx, accepted, name, run, sequence, used)
+            # Both public surfaces, then the installed bytes, before the old
+            # records go. The cold client is simulated: no Tirith client runs.
+            published = self.surfaces(store).inventory
             tx.prune(*self.cold_evidence(tx))
+            if v2 == "true":
+                projection.append(["cleanup", published, self.surfaces(store).inventory])
         self.assertTrue(accepted(projection))
         for index in range(len(projection)):
             self.assertFalse(accepted(projection[:index] + projection[index + 1:]), projection[index])
