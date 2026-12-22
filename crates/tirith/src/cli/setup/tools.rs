@@ -844,6 +844,27 @@ pub fn setup_vscode(opts: &SetupOpts) -> Result<(), String> {
     let hook_content = render_python_shell_hook(crate::assets::VSCODE_HOOK_SH, opts)?;
     fs_helpers::write_hook_script(&hook_path, &cwd, &hook_content, opts.force, opts.dry_run)?;
 
+    // VS Code loads hooks from `.github/hooks/*.json` and runs them from the
+    // workspace root. Copilot CLI reads the same files and needs `version`.
+    let registration = json!({
+        "version": 1,
+        "hooks": {
+            "PreToolUse": [
+                {"type": "command", "command": ".vscode/hooks/tirith-hook.sh"}
+            ]
+        }
+    });
+    let registration =
+        serde_json::to_string_pretty(&registration).map_err(|e| format!("serialize: {e}"))?;
+    let registration_path = cwd.join(".github/hooks/tirith-vscode.json");
+    write_owned_config(
+        &registration_path,
+        &cwd,
+        &registration,
+        opts.force,
+        opts.dry_run,
+    )?;
+
     let gateway_path = copy_gateway_config(opts.force, opts.dry_run)?;
 
     if opts.update_configs {
@@ -853,7 +874,8 @@ pub fn setup_vscode(opts: &SetupOpts) -> Result<(), String> {
     }
 
     let settings_path = target.join("settings.json");
-    // VS Code is project-only, so the hook command is a relative path.
+    // An older registration. Current VS Code does not read hooks from its
+    // settings file; keep the entry until the VS Code forks have been checked.
     let hook_cmd = "hooks/tirith-hook.sh".to_string();
     merge::merge_vscode_settings(&settings_path, &cwd, &hook_cmd, opts.force, opts.dry_run)?;
 
@@ -891,6 +913,10 @@ pub fn setup_vscode(opts: &SetupOpts) -> Result<(), String> {
 
     eprintln!();
     eprintln!("tirith: VS Code setup complete");
+    eprintln!("  Hook registration: {}", registration_path.display());
+    eprintln!(
+        "  Ask the agent to run a command that Tirith blocks, to see that your editor loads it."
+    );
     eprintln!("  Run `tirith doctor` to verify your configuration.");
     Ok(())
 }

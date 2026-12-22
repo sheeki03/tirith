@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The VS Code adapter checks `run_in_terminal`, the tool VS Code's agent uses for shell commands, and any other call that carries a command. It knew only names such as `Bash` and `terminal`, so it let those commands through unchecked. Run `tirith setup vscode --force` again. Setup still registers the hook in `.vscode/settings.json`, which VS Code does not list as a hook location: see [the VS Code guide](mcp/clients/vscode.md#check-that-vs-code-loads-the-hook).
+- The VS Code adapter checks `run_in_terminal`, the tool VS Code's agent uses for shell commands, and any other call that carries a command. It knew only names such as `Bash` and `terminal`, so it let those commands through unchecked. Setup also registers the hook in `.github/hooks/tirith-vscode.json`. Before, it used only `.vscode/settings.json`, which VS Code does not read hooks from, so **the hook may never have run in VS Code**. Run `tirith setup vscode --force` again, then [check that your editor loads it](mcp/clients/vscode.md#check-that-vs-code-loads-the-hook).
 - The Copilot CLI adapter checks the `powershell` tool, which Copilot CLI uses on Windows. It checked only `bash`. Run setup for Copilot CLI again with `--force`.
 - License server: a revocation now suspends the API key even when the subscription's stored event time cannot be read. It used to fail with an error and leave the key working. The delivery stays queued for reconciliation, and nothing can grant access or change the row until the stored time is repaired.
 - `tirith threat-db` packages from OpenSSF records that write a Go version without its `v`, such as `6.11.2`, now match an installed `v6.11.2`.
