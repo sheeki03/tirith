@@ -29,6 +29,7 @@ use tirith_core::threatdb_feeds::{
     parse_urlhaus_csv, CuratedFileHashes, FileHashProvenance,
 };
 use tirith_core::utc;
+use tirith_core::version_intent::VersionIntent;
 
 #[path = "tirith_threatdb_compile/go_review.rs"]
 mod go_review;
@@ -2029,6 +2030,17 @@ fn collect_ossf(
             let mut explicit_versions = affected.versions.clone();
             for version in &explicit_versions {
                 validate_osv_value(version, "explicit affected version")?;
+            }
+            if ecosystem == Ecosystem::Go {
+                // OSV writes `6.11.2`. Go, and so every client lookup, needs
+                // `v6.11.2`; the bare form would never match.
+                for version in &mut explicit_versions {
+                    let bare = version.strip_prefix('v').unwrap_or(version);
+                    *version = VersionIntent::from_go_version(&format!("v{bare}"))
+                        .exact_version()
+                        .ok_or("unsupported explicit Go version")?
+                        .to_string();
+                }
             }
             explicit_versions.sort();
             explicit_versions.dedup();
@@ -7257,6 +7269,38 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn bare_go_versions_are_stored_in_the_form_clients_look_up() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let directory = tempfile::tempdir().unwrap();
+        let module = "example.invalid/spec/v6";
+        let record = |version: &str| {
+            format!(
+                r#"{{"id":"MAL-2099-0052","affected":[{{"package":{{"ecosystem":"Go","name":"{module}"}},"versions":["{version}"]}}]}}"#
+            )
+        };
+        write_mal(directory.path(), "MAL-2099-0052.json", &record("6.11.2"));
+        let mut spy = SpyRegistryVersions::default();
+        let (claims, _, _) = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap();
+        let key = SigningKey::from_bytes(&[57; 32]);
+        for (format, packages) in [
+            (ThreatDbFormat::V1, project_v1_packages(claims.clone())),
+            (ThreatDbFormat::V2, preserve_v2_package_claims(claims)),
+        ] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            add_packages(&mut writer, &packages);
+            let db = ThreatDb::from_bytes(writer.build_format(format, &key).unwrap(), 0).unwrap();
+            let hit = |version| {
+                db.check_package(Ecosystem::Go, module, Some(version))
+                    .is_some()
+            };
+            assert!(hit("v6.11.2") && !hit("v6.11.1"));
+        }
+        write_mal(directory.path(), "MAL-2099-0052.json", &record("latest"));
+        let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
+        assert!(error.contains("unsupported explicit Go version"), "{error}");
     }
 
     #[test]

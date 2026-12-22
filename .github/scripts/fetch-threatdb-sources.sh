@@ -92,8 +92,8 @@ CISA_KEV_MAX_BYTES=$((64 * 1024 * 1024))
 # Keep bounded headroom above the reviewed OpenSSF snapshot while still
 # rejecting an unexpectedly large tree. Candidate pin changes exercise these
 # limits before review and publication.
-OSSF_MAX_FILES=250000
-OSSF_MAX_BYTES=$((512 * 1024 * 1024))
+OSSF_MAX_FILES=400000
+OSSF_MAX_BYTES=$((1024 * 1024 * 1024))
 DATADOG_MANIFEST_MAX_BYTES=$((64 * 1024 * 1024))
 TYPOSQUAT_MAX_BYTES=$((4 * 1024 * 1024))
 
@@ -505,6 +505,10 @@ while pending:
                 raise SystemExit("OpenSSF sparse snapshot exceeds file/byte caps")
             if is_active and entry.name.startswith("MAL-") and entry.name.endswith(".json"):
                 active += 1
+# Raise the limits after a review, before they block a new revision.
+if files > max_files * 0.85 or size > max_bytes * 0.85:
+    print(f"::warning::OpenSSF snapshot uses {files} of {max_files} files and {size} of {max_bytes} bytes",
+          file=sys.stderr)
 if active < 100:
     checkpoint("ossf-mp", "active_records")
     raise SystemExit(f"OpenSSF active sparse snapshot has only {active} MAL records")

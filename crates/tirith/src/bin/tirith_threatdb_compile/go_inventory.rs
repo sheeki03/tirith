@@ -35,8 +35,9 @@ use crate::{
     REGISTRY_SNAPSHOT_SCHEMA_VERSION,
 };
 
-const MAX_FILES: usize = 250_000;
-const MAX_BYTES: usize = 512 << 20;
+// The same limits as fetch-threatdb-sources.sh.
+const MAX_FILES: usize = 400_000;
+const MAX_BYTES: usize = 1 << 30;
 const MAX_FILE: usize = 8 << 20;
 const MAX_DIRS: usize = 500_000;
 const MAX_DEPTH: usize = 32;
