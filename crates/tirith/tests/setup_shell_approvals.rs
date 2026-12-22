@@ -754,12 +754,29 @@ fn installed_vscode_hook_denies_a_shell_tool_call_without_a_string_command() {
     }
     assert!(!marker.exists());
 
-    // A real command is still checked.
-    Host::Vscode.assert_permission(
-        &run(&shell_call(json!({"command": CLEAN_COMMAND})), false),
-        true,
-    );
-    assert!(marker.exists());
+    // `run_in_terminal` is VS Code's own terminal tool.
+    let call = |tool: &str, tool_input: Value| json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input});
+    for (tool, input, allowed) in [
+        ("run_in_terminal", json!({"explanation": "x"}), false),
+        ("run_in_terminal", json!({"command": ""}), false),
+        ("send_to_terminal", json!({"id": "x", "command": 7}), false),
+        ("send_to_terminal", json!({"id": "x", "command": ""}), true),
+        ("get_terminal_output", json!({"id": "x"}), true),
+    ] {
+        let output = run(&call(tool, input), false);
+        assert!(output.status.success(), "{tool}: {output:?}");
+        let denied = String::from_utf8_lossy(&output.stdout).contains("\"deny\"");
+        assert_eq!(denied, !allowed, "{tool}: {output:?}");
+        assert!(!marker.exists(), "{tool}: no command to check");
+    }
+
+    // A real command is checked, whichever tool carries it.
+    for tool in ["Bash", "run_in_terminal", "send_to_terminal", "future_tool"] {
+        let payload = call(tool, json!({"command": CLEAN_COMMAND}));
+        Host::Vscode.assert_permission(&run(&payload, false), true);
+        assert!(marker.exists(), "{tool}: the checker did not run");
+        fs::remove_file(&marker).unwrap();
+    }
 }
 
 #[test]

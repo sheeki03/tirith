@@ -4,8 +4,8 @@
 
 Claude Code has two independent protection layers:
 
-1. **PreToolUse hook** — Automatically intercepts every `Bash` tool call
-   before execution. This is the primary protection and does NOT require the
+1. **PreToolUse hook** — Automatically intercepts every `Bash`, `Monitor` and
+   `PowerShell` tool call before execution. This is the primary protection and does NOT require the
    MCP server.
 
 2. **MCP server** (optional) — Provides `tirith_check_command`,
@@ -33,7 +33,8 @@ tirith setup claude-code --dry-run
 
 This creates the hook script, registers it in `settings.json`, and optionally
 adds the MCP server. Re-run is safe (idempotent). Use `--force` to update
-existing entries.
+existing entries. Setup from 0.5.0 or earlier covers only `Bash`: run it again
+with `--force` in each scope to cover the other two tools.
 
 ## Manual Setup
 
@@ -71,6 +72,15 @@ human must approve first.
        "PreToolUse": [
          {
            "matcher": "Bash",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "'/absolute/path/to/python3' \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/tirith-check.py\" || exit 2"
+             }
+           ]
+         },
+         {
+           "matcher": "Monitor|PowerShell",
            "hooks": [
              {
                "type": "command",
@@ -141,7 +151,11 @@ Expected: runs normally with no interference.
 
 ## How it works
 
-The hook intercepts the Claude Code `PreToolUse` event for `Bash` tool calls.
+The hook intercepts the Claude Code `PreToolUse` event for `Bash`, `Monitor`
+and `PowerShell` tool calls. If you route another tool to it, it checks any
+call that carries a `command`. A `Monitor` call without one passes. Tirith has
+weaker coverage of [PowerShell syntax](../../docs/compatibility.md#powershell-parity)
+than of POSIX shells.
 It extracts the command string, passes it to `tirith check --json`, and
 answers on stdout (exit 0):
 

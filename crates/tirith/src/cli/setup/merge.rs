@@ -1209,7 +1209,8 @@ fn merge_hook_settings_inner(
     Ok(())
 }
 
-/// Merge a tirith PreToolUse hook into Claude Code's settings.json.
+/// Merge a tirith PreToolUse hook into Claude Code's settings.json, once per
+/// entry in [`super::claude_config::SHELL_MATCHERS`].
 pub fn merge_claude_settings(
     path: &Path,
     scope_root: &Path,
@@ -1217,16 +1218,19 @@ pub fn merge_claude_settings(
     force: bool,
     dry_run: bool,
 ) -> Result<(), String> {
-    merge_hook_settings_inner(
-        path,
-        scope_root,
-        "PreToolUse",
-        "Bash",
-        hook_command,
-        "tirith-check.py",
-        force,
-        dry_run,
-    )
+    for matcher in super::claude_config::SHELL_MATCHERS {
+        merge_hook_settings_inner(
+            path,
+            scope_root,
+            "PreToolUse",
+            matcher,
+            hook_command,
+            "tirith-check.py",
+            force,
+            dry_run,
+        )?;
+    }
+    Ok(())
 }
 
 /// Merge a tirith BeforeTool hook into Gemini CLI's settings.json.
@@ -2384,8 +2388,9 @@ mod tests {
 
         let content: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let arr = content["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["matcher"], "Bash");
+        let matchers: Vec<_> = arr.iter().map(|entry| &entry["matcher"]).collect();
+        assert_eq!(matchers, ["Bash", "Monitor|PowerShell"]);
+        assert_eq!(arr[0]["hooks"], arr[1]["hooks"]);
     }
 
     #[test]
@@ -2403,7 +2408,8 @@ mod tests {
 
         let content: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let arr = content["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0], serde_json::json!({"matcher":"Write","hooks":[]}));
     }
 
     #[test]
@@ -3050,7 +3056,9 @@ mod tests {
 
         let content: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let arr = content["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 1, "single Bash matcher");
+        assert_eq!(arr.len(), 2, "one entry for each matcher");
+        let ours = serde_json::json!([{"type":"command","command":"python3 tirith-check.py"}]);
+        assert_eq!(arr[1]["hooks"], ours, "the other hook gains no tools");
         let inner = arr[0]["hooks"].as_array().unwrap();
         assert_eq!(inner.len(), 2, "both hooks preserved");
         assert_eq!(inner[0]["command"], "other-hook.py");

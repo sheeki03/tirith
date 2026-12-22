@@ -1,12 +1,36 @@
 {
+  "permissions": {
+    "deny": [
+      "Bash(git * --hard*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore *)",
+      "Bash(git clean *)",
+      "Bash(git stash drop*)",
+      "Bash(git stash clear*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh api *merge*)",
+      "Bash(git push *--force*)",
+      "Bash(git push *--tags*)",
+      "Bash(gh release create*)",
+      "Bash(gh release upload*)",
+      "Bash(gh release edit*)",
+      "Bash(gh release delete*)",
+      "Bash(cargo publish*)",
+      "Bash(cargo yank*)",
+      "Bash(npm publish*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/*.pem)"
+    ]
+  },
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Monitor|PowerShell",
         "hooks": [
           {
             "type": "command",
-            "command": "TIRITH_BIN=\"${HOME}/.cargo/bin/tirith\" /usr/bin/python3 \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/tirith-check.py\" || exit 2"
+            "command": "TIRITH_HOOK_PROTOCOL=claude-code /usr/bin/python3 \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/tirith-check.py\" || exit 2"
           }
         ]
       }
