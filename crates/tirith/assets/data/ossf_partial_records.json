@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "comment": "OpenSSF Go records whose version range the signed formats cannot store. Each entry covers one record's exact bytes. List every published version inside the range. Anything else in the range is not detected, and 'not_covered' says so.",
+  "records": [
+    {
+      "id": "MAL-2026-21125",
+      "sha256": "15c8680aa36a6990439e4e1f1a5879406faece3df6d104f5d8433e27c9d97a33",
+      "module": "entiergo.org/merkletree-basic",
+      "exact_versions": [
+        "v0.2.0",
+        "v0.3.0"
+      ],
+      "not_covered": "pseudo-versions and any release after v0.3.0"
+    },
+    {
+      "id": "MAL-2026-21820",
+      "sha256": "597e80403700ea205047e6aa01ed84e9f3a35d3b7c3f7f3c5805de5c4dc2c49f",
+      "module": "github.com/zannbryan-lab/go-sdk",
+      "exact_versions": [
+        "v0.0.1"
+      ],
+      "not_covered": "pseudo-versions and prereleases below v0.1.0"
+    },
+    {
+      "id": "MAL-2026-21955",
+      "sha256": "a183b5279bc8a8f8ae13f63e298310f4d7ff407cb39bc9d164e57841c1d17fa4",
+      "module": "github.com/etherdev12/go-rpc",
+      "exact_versions": [
+        "v0.1.3"
+      ],
+      "not_covered": "pseudo-versions and any release after v0.1.3"
+    }
+  ]
+}

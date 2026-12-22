@@ -656,6 +656,7 @@ struct OssfStats {
     registry_absent_whole_claims: usize,
     exact_versions_emitted: usize,
     unsupported_confirmed_shapes: usize,
+    reviewed_partial_records: usize,
     snapshot_failures: usize,
     skipped_withdrawn: usize,
     skipped_non_malicious: usize,
@@ -679,6 +680,11 @@ enum RangeProjection {
     /// Closed intervals and non-zero open tails (`introduced: X`, no close),
     /// every one of which is materialized against the registry snapshot.
     Bounded(Vec<OsvInterval>),
+    /// Valid Go intervals. Neither signed format can store them in full.
+    GoIntervals {
+        whole_package: bool,
+        intervals: Vec<OsvInterval>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1764,17 +1770,10 @@ fn parse_range_projection(
     // Gate before both the aggregate whole-package projection and the shared
     // snapshot request planner, including when explicit versions coexist.
     if ecosystem == Ecosystem::Go && !intervals.is_empty() {
-        let shape = if intervals.iter().any(|interval| interval.end.is_none()) {
-            "nonzero open"
-        } else {
-            "bounded"
-        };
-        return Err(format!(
-            "Go {shape} range is not safely representable in signed ThreatDB v1/v2: \
-             records store only exact versions or a whole-package flag, and Go proxy lists \
-             omit pseudo-versions. Keep the reviewed OpenSSF pin until a range-capable \
-             reader and writer are deployed."
-        ));
+        return Ok(RangeProjection::GoIntervals {
+            whole_package,
+            intervals,
+        });
     }
     if whole_package {
         return Ok(RangeProjection::WholePackage);
@@ -1782,8 +1781,102 @@ fn parse_range_projection(
     Ok(RangeProjection::Bounded(intervals))
 }
 
+fn go_range_refusal(intervals: &[OsvInterval]) -> String {
+    let shape = if intervals.iter().any(|interval| interval.end.is_none()) {
+        "nonzero open"
+    } else {
+        "bounded"
+    };
+    format!(
+        "Go {shape} range is not safely representable in signed ThreatDB v1/v2: \
+         records store only exact versions or a whole-package flag, and Go proxy lists \
+         omit pseudo-versions. Keep the reviewed OpenSSF pin until a range-capable \
+         reader and writer are deployed, or review this record's published versions in \
+         ossf_partial_records.json."
+    )
+}
+
+/// Go records reviewed one at a time so that a few ranges cannot hold back the
+/// whole OpenSSF source. Each entry stores the published versions inside the
+/// range and names what is missed. A record that is not listed, or whose bytes
+/// changed since the review, still stops the build.
+const OSSF_PARTIAL_RECORDS: &str = include_str!("../../assets/data/ossf_partial_records.json");
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialRecords {
+    schema_version: u32,
+    #[serde(rename = "comment")]
+    _comment: String,
+    records: Vec<PartialRecord>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialRecord {
+    id: String,
+    sha256: String,
+    module: String,
+    exact_versions: Vec<String>,
+    not_covered: String,
+}
+
+impl PartialRecords {
+    fn parse(json: &str) -> FeedResult<Self> {
+        let file: Self = serde_json::from_str(json)
+            .map_err(|error| format!("invalid reviewed OpenSSF partial records: {error}"))?;
+        let mut ids = BTreeSet::new();
+        let valid = file.schema_version == 1
+            && file.records.iter().all(|record| {
+                ids.insert(record.id.as_str())
+                    && record.id.starts_with("MAL-")
+                    && record.sha256.len() == 64
+                    && record
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && !record.module.is_empty()
+                    && !record.exact_versions.is_empty()
+                    && !record.not_covered.trim().is_empty()
+            });
+        if !valid {
+            return Err("invalid reviewed OpenSSF partial records: duplicate or incomplete".into());
+        }
+        Ok(file)
+    }
+
+    /// The reviewed versions for one affected module, or why there are none.
+    fn versions_for(
+        &self,
+        id: &str,
+        content: &str,
+        module: &str,
+        intervals: &[OsvInterval],
+    ) -> Result<&[String], &'static str> {
+        let Some(record) = self.records.iter().find(|record| record.id == id) else {
+            return Err("");
+        };
+        if format!("{:x}", Sha256::digest(content.as_bytes())) != record.sha256 {
+            return Err(" The record changed after its review. Review it again.");
+        }
+        if record.module != module {
+            return Err(" The review covers a different module.");
+        }
+        for version in &record.exact_versions {
+            let inside = intervals
+                .iter()
+                .any(|interval| interval_contains(Ecosystem::Go, interval, version) == Ok(true));
+            if !inside {
+                return Err(" The review lists a version outside the range.");
+            }
+        }
+        Ok(&record.exact_versions)
+    }
+}
+
 fn collect_ossf(
     root: &Path,
+    reviewed: &PartialRecords,
 ) -> FeedResult<(
     Vec<PackageEntry>,
     Vec<PendingOssfClaim>,
@@ -1940,22 +2033,43 @@ fn collect_ossf(
             explicit_versions.sort();
             explicit_versions.dedup();
 
-            let projection =
-                parse_range_projection(&affected.ranges, ecosystem).map_err(|error| {
-                    // Only carry a bounded MAL identifier into the diagnostic, not
-                    // an untrusted directory, module path, or arbitrary filename.
-                    let label = if file_id.len() <= 32
-                        && file_id[4..]
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || b == b'-')
-                    {
-                        file_id
-                    } else {
-                        "OpenSSF record"
-                    };
-                    format!("unsupported_confirmed_shapes=1: {label}: {error}")
-                })?;
+            // Only carry a bounded MAL identifier into the diagnostic, not
+            // an untrusted directory, module path, or arbitrary filename.
+            let label = if file_id.len() <= 32
+                && file_id[4..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-')
+            {
+                file_id
+            } else {
+                "OpenSSF record"
+            };
+            let unsupported =
+                |error: String| format!("unsupported_confirmed_shapes=1: {label}: {error}");
+            let mut projection =
+                parse_range_projection(&affected.ranges, ecosystem).map_err(unsupported)?;
+            if let RangeProjection::GoIntervals {
+                whole_package,
+                intervals,
+            } = &projection
+            {
+                // A package-wide sibling range contradicts the narrower ones.
+                let versions = if *whole_package {
+                    Err("")
+                } else {
+                    reviewed.versions_for(file_id, &content, &package.name, intervals)
+                };
+                let versions = versions
+                    .map_err(|why| unsupported(format!("{}{why}", go_range_refusal(intervals))))?;
+                explicit_versions.extend_from_slice(versions);
+                explicit_versions.sort();
+                explicit_versions.dedup();
+                stats.reviewed_partial_records += 1;
+                // From here it is an ordinary claim about exact versions.
+                projection = RangeProjection::None;
+            }
             match projection {
+                RangeProjection::GoIntervals { .. } => unreachable!("resolved above"),
                 RangeProjection::WholePackage => {
                     stats.direct_whole_package_claims += 1;
                     stats.exact_versions_emitted += explicit_versions.len();
@@ -2082,9 +2196,21 @@ fn validate_interval_order(ecosystem: Ecosystem, interval: &OsvInterval) -> Feed
 
 fn parse_ossf_with_provider(
     root: &Path,
-    mut provider: Option<&mut dyn RegistryVersionProvider>,
+    provider: Option<&mut dyn RegistryVersionProvider>,
 ) -> FeedResult<(Vec<PackageEntry>, OssfStats, OssfIndicators)> {
-    let (mut entries, pending, mut stats, indicators) = collect_ossf(root)?;
+    parse_ossf_with_reviews(
+        root,
+        provider,
+        &PartialRecords::parse(OSSF_PARTIAL_RECORDS)?,
+    )
+}
+
+fn parse_ossf_with_reviews(
+    root: &Path,
+    mut provider: Option<&mut dyn RegistryVersionProvider>,
+    reviewed: &PartialRecords,
+) -> FeedResult<(Vec<PackageEntry>, OssfStats, OssfIndicators)> {
+    let (mut entries, pending, mut stats, indicators) = collect_ossf(root, reviewed)?;
     let request_set: BTreeSet<RegistryPackageKey> =
         pending.iter().map(|claim| claim.key.clone()).collect();
     if request_set.len() > MAX_BOUNDED_PACKAGE_REQUESTS {
@@ -4477,7 +4603,8 @@ fn fetch_registry_snapshots(root: &Path, ossf_commit: &str, output: &Path) -> Fe
     {
         return Err("--ossf-commit must be an exact lowercase 40-hex revision".to_string());
     }
-    let (_, pending, _, _) = collect_ossf(root)?;
+    let reviewed = PartialRecords::parse(OSSF_PARTIAL_RECORDS)?;
+    let (_, pending, _, _) = collect_ossf(root, &reviewed)?;
     let requests: BTreeSet<RegistryPackageKey> =
         pending.into_iter().map(|claim| claim.key).collect();
     if requests.len() > MAX_BOUNDED_PACKAGE_REQUESTS {
@@ -4678,7 +4805,7 @@ fn main() {
             require_minimum("OSSF", unique_packages, MIN_OSSF_PACKAGES),
         );
         eprintln!(
-            "    {} entries scanned, {} unique packages ({} parsed claims), {} whole-package claims, {} bounded intervals, {} empty-registry intervals projected exactly, {} open-ended intervals, {} registry-404 exact claims, {} registry-unpublished exact claims, {} registry-absent whole-package claims, {} exact versions, {} withdrawn, {} non-malicious, {} unknown ecosystem, {} unsupported shapes, {} snapshot failures",
+            "    {} entries scanned, {} unique packages ({} parsed claims), {} whole-package claims, {} bounded intervals, {} empty-registry intervals projected exactly, {} open-ended intervals, {} registry-404 exact claims, {} registry-unpublished exact claims, {} registry-absent whole-package claims, {} exact versions, {} withdrawn, {} non-malicious, {} unknown ecosystem, {} unsupported shapes, {} reviewed partial Go records, {} snapshot failures",
             stats.total_entries,
             unique_packages,
             stats.parsed_packages,
@@ -4694,6 +4821,7 @@ fn main() {
             stats.skipped_non_malicious,
             stats.skipped_unknown_ecosystem,
             stats.unsupported_confirmed_shapes,
+            stats.reviewed_partial_records,
             stats.snapshot_failures,
         );
         eprintln!(
@@ -5157,6 +5285,10 @@ fn main() {
                 (
                     "unsupported_confirmed_shapes".to_string(),
                     ossf_stats.unsupported_confirmed_shapes,
+                ),
+                (
+                    "reviewed_partial_records".to_string(),
+                    ossf_stats.reviewed_partial_records,
                 ),
                 (
                     "snapshot_failures".to_string(),
@@ -7122,6 +7254,94 @@ mod tests {
                     && error.contains("v1/v2")
                     && error.contains("pseudo-versions")
                     && error.contains("reviewed OpenSSF pin"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_partial_record_reviews_are_complete() {
+        let reviewed = PartialRecords::parse(OSSF_PARTIAL_RECORDS).unwrap();
+        let ids: Vec<&str> = reviewed.records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["MAL-2026-21125", "MAL-2026-21820", "MAL-2026-21955"]);
+        for broken in [
+            OSSF_PARTIAL_RECORDS.replace("\"schema_version\": 1", "\"schema_version\": 2"),
+            OSSF_PARTIAL_RECORDS.replace("MAL-2026-21820", "MAL-2026-21125"),
+            OSSF_PARTIAL_RECORDS.replace("[\n        \"v0.0.1\"\n      ]", "[]"),
+            OSSF_PARTIAL_RECORDS.replace("\"not_covered\"", "\"note\""),
+        ] {
+            assert_ne!(broken, OSSF_PARTIAL_RECORDS, "the change must apply");
+            assert!(PartialRecords::parse(&broken).is_err());
+        }
+    }
+
+    #[test]
+    fn reviewed_go_record_stores_exact_versions_and_is_counted() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let module = "example.invalid/Module";
+        let record = format!(
+            r#"{{"id":"MAL-2099-0051","affected":[{{"package":{{"ecosystem":"Go","name":"{module}"}},"ranges":[{{"type":"SEMVER","events":[{{"introduced":"0.2.0"}}]}}]}}]}}"#
+        );
+        let review = |sha: String, module: &str, versions: &[&str]| PartialRecords {
+            schema_version: 1,
+            records: vec![PartialRecord {
+                id: "MAL-2099-0051".into(),
+                sha256: sha,
+                module: module.into(),
+                exact_versions: versions.iter().map(|v| v.to_string()).collect(),
+                not_covered: "pseudo-versions".into(),
+            }],
+            ..Default::default()
+        };
+        let sha = format!("{:x}", Sha256::digest(record.as_bytes()));
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("osv/malicious/go");
+        write_mal(&root, "MAL-2099-0051.json", &record);
+        let parse = |reviewed: &PartialRecords| {
+            let mut spy = SpyRegistryVersions::default();
+            let result = parse_ossf_with_reviews(directory.path(), Some(&mut spy), reviewed);
+            assert!(spy.calls.is_empty(), "a Go record never asks a registry");
+            result
+        };
+
+        let good = review(sha.clone(), module, &["v0.2.0", "v0.3.0"]);
+        let (claims, stats, _) = parse(&good).unwrap();
+        assert_eq!(stats.reviewed_partial_records, 1);
+        assert_eq!(stats.direct_whole_package_claims, 0);
+        let key = SigningKey::from_bytes(&[57; 32]);
+        for (format, packages) in [
+            (ThreatDbFormat::V1, project_v1_packages(claims.clone())),
+            (ThreatDbFormat::V2, preserve_v2_package_claims(claims)),
+        ] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            add_packages(&mut writer, &packages);
+            let db = ThreatDb::from_bytes(writer.build_format(format, &key).unwrap(), 0).unwrap();
+            let hit = |version| db.check_package(Ecosystem::Go, module, version).is_some();
+            assert!(hit(Some("v0.2.0")) && hit(Some("v0.3.0")));
+            // The clean release must stay clean, and the known gap stays visible.
+            assert!(!hit(Some("v0.1.0")) && !hit(None));
+            assert!(!hit(Some("v0.2.1-0.20260102030405-abcdefabcdef")));
+        }
+
+        for (reviewed, why) in [
+            (
+                review("0".repeat(64), module, &["v0.2.0"]),
+                "changed after its review",
+            ),
+            (
+                review(sha.clone(), "example.invalid/module", &["v0.2.0"]),
+                "different module",
+            ),
+            (
+                review(sha.clone(), module, &["v0.2.0", "v0.1.0"]),
+                "outside the range",
+            ),
+            (review(sha, module, &["latest"]), "outside the range"),
+            (PartialRecords::default(), "pseudo-versions"),
+        ] {
+            let error = parse(&reviewed).unwrap_err();
+            assert!(
+                error.contains("unsupported_confirmed_shapes=1") && error.contains(why),
                 "{error}"
             );
         }

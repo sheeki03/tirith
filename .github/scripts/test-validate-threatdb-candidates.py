@@ -242,7 +242,7 @@ def contract_artifacts(args, sequence):
         "registry_snapshot_sha256": sha(Path(args["--registry-snapshots"]).read_bytes()),
         "sources": {
             OSSF: counts(ossf, input_records=ossf, withdrawn=0, non_malicious=0, unknown_ecosystem=0,
-                         unsupported_confirmed_shapes=0, snapshot_failures=0, direct_whole_package_claims=ossf),
+                         unsupported_confirmed_shapes=0, reviewed_partial_records=0, snapshot_failures=0, direct_whole_package_claims=ossf),
             DD: counts(dd, files_read=2, files_rejected=0),
             TYPO: counts(len(accepted), 1, unsupported_ecosystem=0, pseudo_package=1, deduplicated=1),
             FEODO: counts(ips), CISA: counts(kev), POPULAR: counts(50),

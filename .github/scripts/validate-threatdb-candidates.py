@@ -302,7 +302,7 @@ def parser_evidence(sources, report):
             all(counts[key]["rejected"] == 0 for key in (FEODO, CISA, POPULAR)),
             "parser_coverage_mismatch")
     report["parser_details"] = {
-        OSSF: {k: ossf[k] for k in ("input_records", *excluded)},
+        OSSF: {k: ossf[k] for k in ("input_records", "reviewed_partial_records", *excluded)},
         DD: {"files_read": dd["files_read"]},
         TYPO: {k: typo[k] for k in ("unsupported_ecosystem", "pseudo_package", "deduplicated")},
     }
