@@ -1339,7 +1339,9 @@ impl SourceTransactionBinding {
         validate_git_source(
             &document.ossf_malicious_packages,
             "https://github.com/ossf/malicious-packages.git",
-            "CC-BY-4.0",
+            // The repository is Apache-2.0. Its `ghsa-malware` feed republishes
+            // GitHub Advisory Database records, which are CC-BY-4.0.
+            "Apache-2.0 AND CC-BY-4.0",
             "OpenSSF",
         )?;
         validate_git_source(
@@ -7918,7 +7920,7 @@ mod tests {
                 "commit": "1ea2762d5fb415aef003a244d5aa83c5fc48cc6e",
                 "commit_timestamp": "2026-08-08T00:00:00Z",
                 "pin_selected_at": "2026-08-08T00:00:01Z",
-                "spdx": "CC-BY-4.0", "files": 1, "bytes": 1,
+                "spdx": "Apache-2.0 AND CC-BY-4.0", "files": 1, "bytes": 1,
                 "content_sha256": "11".repeat(32)
             },
             "datadog_malicious_software_packages": {
@@ -8066,7 +8068,7 @@ mod tests {
             "compiler_version": env!("CARGO_PKG_VERSION"),
             "ossf_malicious_packages": {
                 "source_url": "https://github.com/ossf/malicious-packages.git",
-                "ref": "11".repeat(20), "commit": "11".repeat(20), "spdx": "CC-BY-4.0",
+                "ref": "11".repeat(20), "commit": "11".repeat(20), "spdx": "Apache-2.0 AND CC-BY-4.0",
                 "files": ossf_summary.files, "bytes": ossf_summary.bytes,
                 "content_sha256": ossf_summary.content_sha256
             },

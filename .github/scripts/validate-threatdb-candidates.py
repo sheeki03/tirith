@@ -42,7 +42,7 @@ BUILD_INPUTS = (
     ROOT / "crates/tirith/assets/data/web3_package_anchors.csv",
 )
 GIT_SOURCES = {
-    "ossf_malicious_packages": ("ossf-mp", "CC-BY-4.0"),
+    "ossf_malicious_packages": ("ossf-mp", "Apache-2.0 AND CC-BY-4.0"),
     "datadog_malicious_software_packages": ("dd-mp", "Apache-2.0"),
     "ecosystems_typosquatting_dataset": ("typosquats", "CC0-1.0"),
 }

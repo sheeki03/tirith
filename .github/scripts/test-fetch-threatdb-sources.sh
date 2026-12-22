@@ -746,7 +746,7 @@ grep -Eq '"compiler_version"[[:space:]]*:[[:space:]]*"0.3.3"' \
   "$published/source-provenance.json"
 grep -Eq '"schema_version"[[:space:]]*:[[:space:]]*2' \
   "$published/source-provenance.json"
-grep -Eq '"spdx"[[:space:]]*:[[:space:]]*"CC-BY-4.0"' \
+grep -Eq '"spdx"[[:space:]]*:[[:space:]]*"Apache-2.0 AND CC-BY-4.0"' \
   "$published/source-provenance.json"
 grep -Eq '"spdx"[[:space:]]*:[[:space:]]*"Apache-2.0"' \
   "$published/source-provenance.json"

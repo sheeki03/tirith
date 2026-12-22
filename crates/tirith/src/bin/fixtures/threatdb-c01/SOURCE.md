@@ -3,7 +3,7 @@
 Synthetic fixture shapes derived from these pinned source schemas:
 
 - OpenSSF malicious-packages at `1ea2762d5fb415aef003a244d5aa83c5fc48cc6e`
-  (`CC-BY-4.0`), source: https://github.com/ossf/malicious-packages
+  (`Apache-2.0 AND CC-BY-4.0`), source: https://github.com/ossf/malicious-packages
 - Datadog malicious-software-packages-dataset at
   `ef4a781d476cd6eb89c8517ff9adbb54a5cfa8cc` (`Apache-2.0`), source:
   https://github.com/DataDog/malicious-software-packages-dataset

@@ -675,7 +675,7 @@ jq -cS -n \
     compiler_version: $compiler_version,
     ossf_malicious_packages: ({
       source_url: "https://github.com/ossf/malicious-packages.git",
-      ref: $ossf_ref, commit: $ossf_commit, spdx: "CC-BY-4.0",
+      ref: $ossf_ref, commit: $ossf_commit, spdx: "Apache-2.0 AND CC-BY-4.0",
       files: $ossf_files, bytes: $ossf_bytes, content_sha256: $ossf_content_sha
     } + {commit_timestamp: $ossf_commit_timestamp, pin_selected_at: $ossf_pin_selected_at}),
     datadog_malicious_software_packages: ({

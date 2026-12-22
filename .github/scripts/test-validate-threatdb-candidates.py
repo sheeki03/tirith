@@ -24,7 +24,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parents[1]
 OSSF, DD, TYPO = pins.SOURCE_ORDER
 UPSTREAM = {
-    OSSF: ("ossf-mp", "CC-BY-4.0"), DD: ("dd-mp", "Apache-2.0"), TYPO: ("typosquats", "CC0-1.0")
+    OSSF: ("ossf-mp", "Apache-2.0 AND CC-BY-4.0"), DD: ("dd-mp", "Apache-2.0"), TYPO: ("typosquats", "CC0-1.0")
 }
 FEODO = "feodo_tracker_ipblocklist"
 CISA = "cisa_known_exploited_vulnerabilities"
