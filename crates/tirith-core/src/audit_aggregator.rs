@@ -396,16 +396,8 @@ fn entry_type_matches(record_type: &str, filter_type: &str) -> bool {
     normalized == filter_type
 }
 
-/// Filter records, reporting an invalid query to stderr and returning no rows.
-/// Use [`try_filter_records`] to distinguish an unavailable result from an empty one.
-pub fn filter_records(records: &[AuditRecord], filter: &AuditFilter) -> Vec<AuditRecord> {
-    try_filter_records(records, filter).unwrap_or_else(|e| {
-        eprintln!("tirith: audit filtering failed: {e}");
-        Vec::new()
-    })
-}
-
-/// Validate both bounds before filtering. Date-only queries retain the original
+/// Validate both bounds before filtering. A query that cannot be evaluated is
+/// an error, never an empty result. Date-only queries retain the original
 /// label cutoffs; an instant comparison requires two representable instants.
 pub fn try_filter_records(
     records: &[AuditRecord],
@@ -1147,7 +1139,7 @@ mod tests {
             session_id: Some("sess-001".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 2);
     }
 
@@ -1158,7 +1150,7 @@ mod tests {
             action: Some("Block".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].action, "Block");
     }
@@ -1170,7 +1162,7 @@ mod tests {
             since: Some("2026-01-16T00:00:00Z".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].session_id, "sess-002");
     }
@@ -1188,7 +1180,7 @@ mod tests {
             until: Some("2026-01-15T23:30:00.1Z".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(
             compute_stats(&filtered).time_range,
             Some((first.into(), last.into()))
@@ -1326,7 +1318,7 @@ mod tests {
             rule_ids: vec!["curl_pipe_shell".into()],
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 1);
     }
 

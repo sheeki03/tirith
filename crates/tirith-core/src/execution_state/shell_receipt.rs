@@ -1348,6 +1348,8 @@ fn open_capability_anchor_for(
         .open(path)
         .map_err(|error| format!("open shell hook capability anchor: {error}"))?;
     secure_regular_identity(&file, "shell hook capability anchor")?;
+    #[cfg(test)]
+    test_io::boundary("capability-anchor-opened");
     lock_capability_file_for(&file, timeout)?;
     let file = ReceiptLock(file);
     let named = path_identity(path, "shell hook capability anchor")?;
@@ -2436,6 +2438,8 @@ fn validate_shell_hook_instance_inner(
                 "registered shell process changed during capability validation".to_string(),
             );
         }
+        #[cfg(test)]
+        test_io::boundary("capability-final-check");
         if path_identity(&anchor_path, "shell hook capability anchor")? != anchor.identity
             || path_identity(&capability_path, "shell hook capability")? != capability_file_identity
         {
@@ -7084,8 +7088,8 @@ mod tests {
             changed.push(b' ');
             fs::write(&path, &changed).unwrap();
             assert!(locked.read().unwrap_err().contains("changed length"));
-            // The unlocked status query reports a registration that finishes
-            // while it reads, not an invalid hook.
+            // The shared parser reports the new length instead of failing, so
+            // an unlocked caller can tell a longer record from a damaged one.
             let stale = original.len() as u64;
             let (current, read) = read_capability_anchor(&locked.file, stale).unwrap();
             assert!(matches!(
@@ -7103,6 +7107,80 @@ mod tests {
                 open_capability_anchor(&path).unwrap().read().unwrap(),
                 issued
             );
+        });
+    }
+
+    // A new inode with the same bytes, as a competing writer would leave it.
+    fn replace_anchor() {
+        let (_, path) = active_capability_paths();
+        let copy = path.with_extension("replacement");
+        fs::copy(&path, &copy).unwrap();
+        fs::rename(&copy, &path).unwrap();
+    }
+
+    #[test]
+    fn capability_anchor_replaced_before_the_lock_is_refused() {
+        isolated_state(|_, _| {
+            let (_, path) = active_capability_paths();
+            let opened = test_io::scoped(
+                &test_io::BOUNDARY,
+                |name| {
+                    if name == "capability-anchor-opened" {
+                        replace_anchor();
+                    }
+                },
+                || open_capability_anchor(&path).map(|_| ()),
+            );
+            assert!(opened.unwrap_err().contains("changed while locked"));
+            open_capability_anchor(&path).expect("the settled anchor opens");
+        });
+    }
+
+    #[test]
+    fn capability_anchor_length_is_taken_after_the_lock() {
+        isolated_state(|_, _| {
+            let (_, path) = active_capability_paths();
+            let before = fs::metadata(&path).unwrap().len();
+            let locked = test_io::scoped(
+                &test_io::BOUNDARY,
+                |name| {
+                    if name == "capability-anchor-opened" {
+                        // A registration that finishes while this opener waits.
+                        let (_, path) = active_capability_paths();
+                        let mut longer = fs::read(&path).unwrap();
+                        longer.push(b' ');
+                        fs::write(&path, longer).unwrap();
+                    }
+                },
+                || open_capability_anchor(&path).unwrap(),
+            );
+            assert_eq!(locked.length, before + 1);
+            locked.read().expect("the longer anchor is valid");
+        });
+    }
+
+    #[test]
+    fn capability_anchor_replaced_during_validation_is_refused() {
+        isolated_state(|_, session_id| {
+            let secret = std::env::var("_TIRITH_RECEIPT_INSTANCE").unwrap();
+            let shell_pid = std::env::var("_TIRITH_RECEIPT_SHELL_PID")
+                .unwrap()
+                .parse::<u32>()
+                .unwrap();
+            let validate = || {
+                validate_shell_hook_instance(&secret, shell_pid, ShellHookFamily::Zsh, session_id)
+            };
+            validate().expect("the registered anchor validates");
+            let refused = test_io::scoped(
+                &test_io::BOUNDARY,
+                |name| {
+                    if name == "capability-final-check" {
+                        replace_anchor();
+                    }
+                },
+                validate,
+            );
+            assert!(refused.unwrap_err().contains("changed during validation"));
         });
     }
 

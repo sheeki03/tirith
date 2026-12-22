@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-#[cfg(any(unix, target_os = "windows", test))]
+#[cfg(any(all(unix, not(target_os = "android")), target_os = "windows", test))]
 use hickory_resolver::{config::ResolveHosts, net::runtime::TokioRuntimeProvider, ResolverBuilder};
 use hickory_resolver::{
     lookup::Lookup,
@@ -75,8 +75,7 @@ fn complete_answer(mut ips: impl Iterator<Item = IpAddr>) -> io::Result<Vec<IpAd
 fn family_answer(result: Result<Lookup, NetError>) -> io::Result<Option<LookupIp>> {
     match result {
         Err(NetError::Dns(DnsError::NoRecordsFound(missing)))
-            if missing.response_code == ResponseCode::NoError
-                && (missing.ns.is_none() || missing.soa.is_some()) =>
+            if missing.response_code == ResponseCode::NoError && missing.soa.is_some() =>
         {
             Ok(None)
         }
@@ -181,19 +180,21 @@ struct SystemLookup {
 }
 
 impl SystemLookup {
-    #[cfg(any(unix, target_os = "windows"))]
+    // On Android, Hickory reads DNS settings through a Java context that a
+    // command-line process never has, and panics without one.
+    #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
     fn from_system(dual_stack: bool) -> Result<Self, String> {
         let builder = TokioResolver::builder_tokio()
             .map_err(|error| format!("failed to load system DNS config: {error}"))?;
         Self::build(builder, dual_stack)
     }
 
-    #[cfg(not(any(unix, target_os = "windows")))]
+    #[cfg(not(any(all(unix, not(target_os = "android")), target_os = "windows")))]
     fn from_system(_dual_stack: bool) -> Result<Self, String> {
         Err("system DNS configuration is unsupported on this platform".to_string())
     }
 
-    #[cfg(any(unix, target_os = "windows", test))]
+    #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows", test))]
     fn build(
         mut builder: ResolverBuilder<TokioRuntimeProvider>,
         dual_stack: bool,
@@ -971,17 +972,50 @@ mod tests {
 
     #[test]
     fn classification_accepts_nodata_but_not_incomplete_family_errors() {
-        use hickory_resolver::net::NoRecords;
+        use hickory_resolver::net::{ForwardNSData, NoRecords};
+        use hickory_resolver::proto::rr::{
+            rdata::{NS, SOA},
+            RData, Record,
+        };
 
-        let nodata = NoRecords::new(Query::new(), ResponseCode::NoError);
-        assert!(family_answer(Err(nodata.into())).unwrap().is_none());
+        let name = Name::from_ascii("provider.test.").unwrap();
+        let empty = |code, soa: bool, ns: bool| -> NetError {
+            let mut missing = NoRecords::new(Query::query(name.clone(), RecordType::AAAA), code);
+            missing.soa = soa.then(|| {
+                let soa = SOA::new(name.clone(), name.clone(), 1, 60, 60, 60, 60);
+                Box::new(Record::from_rdata(name.clone(), 60, soa))
+            });
+            missing.ns = ns.then(|| {
+                Arc::from([ForwardNSData {
+                    ns: Record::from_rdata(name.clone(), 60, RData::NS(NS(name.clone()))),
+                    glue: Arc::from([]),
+                }])
+            });
+            missing.into()
+        };
+        for ns in [false, true] {
+            let nodata = empty(ResponseCode::NoError, true, ns);
+            assert!(family_answer(Err(nodata)).unwrap().is_none());
+        }
+        // An empty answer without an SOA proves nothing: a forwarder may have
+        // dropped the records, and a referral only names another server.
         for error in [
+            empty(ResponseCode::NoError, false, false),
+            empty(ResponseCode::NoError, false, true),
+            empty(ResponseCode::NXDomain, true, false),
+            empty(ResponseCode::Refused, false, false),
             NetError::Truncated,
             NetError::Timeout,
-            NoRecords::new(Query::new(), ResponseCode::NXDomain).into(),
         ] {
-            assert!(family_answer(Err(error)).is_err());
+            let shown = error.to_string();
+            assert!(family_answer(Err(error)).is_err(), "{shown}");
         }
+        // A reply that holds only another record type is not an address answer.
+        let other = Lookup::from_rdata(
+            Query::query(name.clone(), RecordType::AAAA),
+            RData::NS(NS(name.clone())),
+        );
+        assert!(family_answer(Ok(other)).is_err());
     }
 
     #[tokio::test]

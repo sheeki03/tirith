@@ -125,19 +125,17 @@ pub fn stats(session: Option<&str>, json: bool, entry_type: &str) -> i32 {
     }
     let records = result.records;
 
-    let filtered = if let Some(sid) = session {
-        let filter = AuditFilter {
-            session_id: Some(sid.to_string()),
-            entry_type: Some(entry_type.to_string()),
-            ..Default::default()
-        };
-        audit_aggregator::filter_records(&records, &filter)
-    } else {
-        let filter = AuditFilter {
-            entry_type: Some(entry_type.to_string()),
-            ..Default::default()
-        };
-        audit_aggregator::filter_records(&records, &filter)
+    let filter = AuditFilter {
+        session_id: session.map(str::to_string),
+        entry_type: Some(entry_type.to_string()),
+        ..Default::default()
+    };
+    let filtered = match audit_aggregator::try_filter_records(&records, &filter) {
+        Ok(filtered) => filtered,
+        Err(e) => {
+            eprintln!("tirith: audit stats: {e}");
+            return 1;
+        }
     };
 
     if entry_type == "hook_telemetry" {
