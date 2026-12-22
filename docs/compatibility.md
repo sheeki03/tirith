@@ -16,6 +16,15 @@ the 0.5 enum and requires the next minor release, not a 0.5.x patch. Handle
 `field` identifies the declaration and `expected` describes the required
 shape. This is distinct from an invalid or unsupported schema version.
 
+`audit_aggregator::filter_records` is removed. Call `try_filter_records` and
+handle its error: an unreadable bound or stored timestamp means the answer is
+unknown, not that there are no records.
+
+`ThreatDbWriter::build`, `build_format` and `write_to` take a
+`SigningKey` from `ed25519-dalek` 3, not 2. The key and signature bytes are the
+same, so databases signed before the change still verify. Convert a key with
+`SigningKey::from_bytes(&old_key.to_bytes())`.
+
 **Policy authors:** the schema stays at 2. An absent `schema_version` still
 means v1. In v1, top-level `internal_package_names` must be a list of
 nonblank strings. Tirith merges them into `package_policy.internal_package_names`
