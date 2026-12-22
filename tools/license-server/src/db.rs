@@ -107,6 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_sub ON api_keys(subscription_id);
 enum EventTimestampError {
     Missing,
     InvalidIncoming,
+    UnreadableStored,
     Stale,
 }
 
@@ -187,8 +188,9 @@ pub(crate) fn parse_event_timestamp(value: &str) -> Option<Timestamp> {
 }
 
 /// An unreadable row is a migration hold, not an incoming event failure.
-/// Check it first so even a missing or unsupported delivery cannot change
-/// access or consume the provider's event ID before an explicit repair.
+/// Until an explicit repair no delivery can grant access, change the row or
+/// consume the provider's event ID. A revoking delivery still closes access:
+/// it suspends the key and stays queued for reconciliation.
 pub(crate) fn stored_event_timestamp(value: Option<&str>) -> Result<Option<Timestamp>, AppError> {
     value
         .map(|value| {
@@ -200,7 +202,7 @@ pub(crate) fn stored_event_timestamp(value: Option<&str>) -> Result<Option<Times
 }
 
 struct SubscriptionOrder {
-    last_event_at: Option<Timestamp>,
+    stored_clock: Option<String>,
     status: Option<String>,
     revision: i64,
     reconciled: bool,
@@ -229,7 +231,7 @@ fn subscription_order(conn: &Connection, sub_id: &str) -> Result<SubscriptionOrd
         )
         .map_err(|e| AppError::Internal(format!("db read subscription order: {e}")))?;
     Ok(SubscriptionOrder {
-        last_event_at: stored_event_timestamp(stored.as_deref())?,
+        stored_clock: stored,
         status,
         revision,
         reconciled,
@@ -284,6 +286,18 @@ fn cancellation_entitled(conn: &Connection, sub_id: &str) -> Result<bool, AppErr
 }
 
 impl SubscriptionOrder {
+    fn last_event_at(&self) -> Result<Option<Timestamp>, AppError> {
+        stored_event_timestamp(self.stored_clock.as_deref())
+    }
+
+    /// Order a delivery that takes access away.
+    fn order_revocation(&self, incoming: Option<&str>) -> Result<String, EventTimestampError> {
+        match self.last_event_at() {
+            Ok(previous) => ordered_event_timestamp(incoming, previous, true),
+            Err(_) => Err(EventTimestampError::UnreadableStored),
+        }
+    }
+
     fn needs_confirmation(
         &self,
         conn: &Connection,
@@ -583,7 +597,7 @@ impl Db {
             let order = subscription_order(&tx, &data.subscription_id)?;
             let occurred_at = match ordered_event_timestamp(
                 data.occurred_at.as_deref(),
-                order.last_event_at,
+                order.last_event_at()?,
                 false,
             ) {
                 Ok(timestamp) => timestamp,
@@ -786,11 +800,7 @@ impl Db {
                     ),
                 )
             };
-            let occurred_at = match ordered_event_timestamp(
-                data.occurred_at.as_deref(),
-                order.last_event_at,
-                true,
-            ) {
+            let occurred_at = match order.order_revocation(data.occurred_at.as_deref()) {
                 Ok(timestamp) if order.reconciled && order.status.as_deref() != Some("revoked") => {
                     defer(SNAPSHOT_RECHECK, Some(&timestamp))?;
                     tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
@@ -927,11 +937,12 @@ impl Db {
             // This check runs before the terminal-state branch so every update
             // has one ordering contract, including events targeting a revoked
             // row and `revoked` updates routed through this generic seam.
-            let occurred_at = match ordered_event_timestamp(
-                data.occurred_at.as_deref(),
-                order.last_event_at,
-                status_revokes(&data.new_status),
-            ) {
+            let ordered = if status_revokes(&data.new_status) {
+                order.order_revocation(data.occurred_at.as_deref())
+            } else {
+                ordered_event_timestamp(data.occurred_at.as_deref(), order.last_event_at()?, false)
+            };
+            let occurred_at = match ordered {
                 Ok(occurred_at) => occurred_at,
                 Err(reason) => {
                     tracing::warn!(
@@ -1355,7 +1366,7 @@ impl Db {
                 .unchecked_transaction()
                 .map_err(|e| AppError::Internal(format!("db dead letter tx: {e}")))?;
             if let Some(sid) = dl.subscription_id.as_deref() {
-                subscription_order(&tx, sid)?;
+                subscription_order(&tx, sid)?.last_event_at()?;
             }
             let written = tx
                 .execute(
@@ -1754,7 +1765,7 @@ impl RetryableDeadLetter {
     fn claim(&self, conn: &Connection, keep_product_retry: bool) -> Result<bool, AppError> {
         let order = subscription_order(conn, &self.subscription_id)?;
         if order.revision != self.revision
-            || order.last_event_at != stored_event_timestamp(self.last_event_at.as_deref())?
+            || order.last_event_at()? != stored_event_timestamp(self.last_event_at.as_deref())?
         {
             return Ok(false);
         }
@@ -2431,7 +2442,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stored_clock_migration_hold_precedes_all_lifecycle_writes() {
+    async fn unreadable_stored_clock_holds_grants_but_never_a_revocation() {
         let db = test_db();
         db.process_subscription_created(make_created("seed", "sub_1", "team"))
             .await
@@ -2451,18 +2462,8 @@ mod tests {
                     .unwrap_err(),
             ),
             (
-                "due",
-                db.process_subscription_updated(due).await.unwrap_err(),
-            ),
-            (
-                "revoked",
-                db.process_subscription_revoked(make_revoked("revoked", "sub_1"))
-                    .await
-                    .unwrap_err(),
-            ),
-            (
-                "unsupported",
-                db.process_subscription_revoked(unsupported)
+                "active",
+                db.process_subscription_updated(make_updated("active", "sub_1", "active"))
                     .await
                     .unwrap_err(),
             ),
@@ -2470,13 +2471,39 @@ mod tests {
             assert!(matches!(error, AppError::Internal(message) if message.contains("migration")));
             assert!(!db.event_exists(id).await.unwrap());
         }
-        assert_eq!(read_stored_clock(&db), legacy);
         assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(false)));
+        assert!(dead_letter_rows(&db).is_empty());
+
+        // Every revoking delivery closes access and stays queued, whichever
+        // comes first. Reset the key each time to observe each one alone.
+        let reopen = || {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE api_keys SET revoked=0", []).unwrap();
+        };
+        assert_eq!(
+            db.process_subscription_updated(due).await.unwrap(),
+            UpdatedOutcome::ReconciliationPending
+        );
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(true)));
+        for data in [make_revoked("revoked", "sub_1"), unsupported] {
+            reopen();
+            assert!(!db.process_subscription_revoked(data).await.unwrap());
+            assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(true)));
+        }
+        for id in ["due", "revoked", "unsupported"] {
+            assert_eq!(
+                db.dead_letter_reason_for_event(id).as_deref(),
+                Some("unorderable_revocation:UnreadableStored"),
+                "{id}"
+            );
+            assert!(!db.event_exists(id).await.unwrap());
+        }
+        // The row itself still waits for an explicit repair.
+        assert_eq!(read_stored_clock(&db), legacy);
         assert_eq!(
             db.get_subscription("sub_1").await.unwrap().unwrap().tier,
             "team"
         );
-        assert!(dead_letter_rows(&db).is_empty());
     }
 
     #[tokio::test]
