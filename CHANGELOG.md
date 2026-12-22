@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - RustSec advisories published after 0.5.0 are triaged in `deny.toml` and `.cargo/audit.toml`: `hickory-proto` (RUSTSEC-2026-0487, -0489, -0490, -0491), `libsqlite3-sys` (RUSTSEC-2026-0459) and `pin-utils` (RUSTSEC-2026-0441). None has a fixed release that builds on Rust 1.83. One is reachable: a malicious resolver, or a spoofed response to one of Tirith's own DNS lookups, can make the decoder reserve about 18 MB for the length of that lookup (RUSTSEC-2026-0491). The others are in code paths Tirith does not use, or in the optional servers' own database files.
+- `serde_json` 1.0.157 and `url` 2.5.9 replace versions affected by RUSTSEC-2026-0649, -0650, -0659 and -0592. The released CLI does not compile the raw JSON value support behind the first two, and no Tirith type uses the boolean map keys behind the third. `Url::origin` (-0592) only sees webhook, team server and deployment URLs that the operator configured. The optional policy and license servers do compile raw value support: rebuild them from the updated lockfile.
 
 ### Maintenance
 
