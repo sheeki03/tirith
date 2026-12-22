@@ -865,6 +865,9 @@ jobs:
       # spelling breaks on the other version, and the step above installs
       # whatever cargo-deny is newest.
       - run: cargo deny --manifest-path fuzz/Cargo.toml check
+      # The evidence verifier is detached too. CI builds it and it parses
+      # retained evidence, so its own lock needs the same check.
+      - run: cargo deny --manifest-path tools/qualification/rust/Cargo.toml check
 
   install-script:
     name: Install script (${{ matrix.name }})
