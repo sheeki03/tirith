@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ SPEC = importlib.util.spec_from_file_location(
 TX = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TX)
 MANIFEST, INDEX, BASELINE = TX.MANIFEST, TX.INDEX, TX.BASELINE
+CONTEXTS = ("Build", "Rust CI")
 
 
 def legacy(files):
@@ -98,6 +100,69 @@ class ReleaseStore(TX.GitHub):
     def remove(self, ident):
         name, _ = self.rows.pop(ident)
         self.deleted.append(name)
+
+
+class CountedStore(ReleaseStore):
+    """Log every fallback mutation request, even one that then fails."""
+
+    def __init__(self, files):
+        self.log = []
+        super().__init__(files)
+
+    def add(self, release_id, path):
+        self.log.append("fallback")
+        super().add(release_id, path)
+
+    def rename(self, ident, name):
+        self.log.append("fallback")
+        super().rename(ident, name)
+
+    def remove(self, ident):
+        self.log.append("fallback")
+        super().remove(ident)
+
+
+class CheckedGit(TX.Git):
+    """The owner-side caller, for disposable file remotes only.
+
+    Hold the publisher between creating the exact commit and its first fallback
+    write until the compiled verifier accepts that commit's receipts and a fresh
+    head. checks() returns SYNTHETIC receipts: this is not hosted evidence, a
+    live route or permission to publish. during() lets another writer interfere.
+    """
+
+    def __init__(self, repo, remote, env, *, phase, accepted, checks, log, during=lambda moment: None):
+        super().__init__(repo, remote, env)
+        self.phase, self.accepted, self.checks, self.log, self.during = phase, accepted, checks, log, during
+
+    def proposal(self, receipts, observed):
+        return [["source", self.pinned], *(["require", name] for name in CONTEXTS),
+                ["proposal", self.phase, *self.binding, observed], *receipts]
+
+    def candidate(self, phase, sequence, key):
+        self.pinned = self.head()
+        candidate = super().candidate(phase, sequence, key)
+        self.binding = self.run("rev-parse", candidate + "^").stdout.decode().strip(), candidate
+        self.receipts = self.checks(*self.binding)
+        self.during("checks")
+        self.observed = self.main()
+        TX.require(self.accepted(self.proposal(self.receipts, self.observed), "--before-write"),
+                   "unchecked publication proposal")
+        self.log.append("checked")
+        self.during("acceptance")
+        return candidate
+
+    def submit(self, change):
+        self.log.append("main")
+        return super().submit(change)
+
+
+class Surfaces(NamedTuple):
+    """Both sides as read back, never as planned."""
+    head: str
+    inventory: str
+    writes: int
+    contents: tuple
 
 
 class TransactionTests(unittest.TestCase):
@@ -410,12 +475,12 @@ class TransactionTests(unittest.TestCase):
             self.prepare(self.proposal(candidate))
 
 
-    def workflow(self, v2, prior=None, store=ReleaseStore):
+    def workflow(self, v2, prior=None, store=ReleaseStore, run="80-1"):
         api = store(legacy(self.old) if prior is None else prior)
         api.head = self.head
         state = Path(tempfile.mkdtemp(dir=self.root))
         tx = TX.Publication(TX.Git(self.work, str(self.remote), self.env), api, state,
-                            self.key, self.source, "80-1", v2)
+                            self.key, self.source, run, v2)
         tx.capture()
         for name, data in (self.new if v2 == "true" else legacy(self.new)).items():
             (self.work / name).write_bytes(data)
@@ -424,7 +489,7 @@ class TransactionTests(unittest.TestCase):
         source = {"schema_version": 2, "retrieved_at": "2026-01-01T00:00:00Z"}
         compiler = {"schema_version": 1, "sources": {}}
         metadata = TX.VERIFY.canonical({**source, "compiler_parse": compiler, "integrity_bindings": {}})
-        (self.work / "threatdb-source-provenance-80-1.json").write_bytes(metadata)
+        (self.work / f"threatdb-source-provenance-{run}.json").write_bytes(metadata)
         if v2 == "true":
             sidecar = {"manifest_version": 1, "sequence": 8, "registry_snapshot_sha256": "0" * 64,
                        "source_transaction_sha256": hashlib.sha256(TX.VERIFY.canonical(source) + b"\n").hexdigest(),
@@ -432,7 +497,7 @@ class TransactionTests(unittest.TestCase):
             for asset in json.loads(self.new[INDEX])["assets"]:
                 for key in ("filename", "sha256"):
                     sidecar[f"v{asset['format']}_{key}"] = asset[key]
-            (self.work / "threatdb-source-integrity-80-1.json").write_bytes(self.signed(sidecar))
+            (self.work / f"threatdb-source-integrity-{run}.json").write_bytes(self.signed(sidecar))
         return tx
 
     def cold_evidence(self, tx, *, fallback=False):
@@ -1212,6 +1277,131 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs from the checked commit"):
             TX.VERIFY.verify_publication(8, False, self.key, lambda url, cap: other[MANIFEST],
                                          expected_directory=self.snapshot(self.new), probe=self.fail)
+
+    def compile_verifier(self, *flags):
+        verifier = self.root / "checked-publication"
+        subprocess.run(["rustc", "--edition=2021", *flags, Path(__file__).with_name("checked-publication.rs"),
+                        "-o", verifier], timeout=60, check=True)
+        return verifier
+
+    def test_compiled_publication_verifier_controls(self):
+        subprocess.run([self.compile_verifier("--test")], timeout=10, check=True)
+
+    def surfaces(self, api):
+        assets = [(ident, name, hashlib.sha256(data).hexdigest()) for ident, (name, data) in api.rows.items()]
+        files = {path: path.read_bytes() for path in self.remote.rglob("*") if path.is_file()}
+        updates = self.git(self.remote, "reflog", "show", "--format=%H", TX.REF).stdout.splitlines()
+        return Surfaces(self.head(), hashlib.sha256(TX.VERIFY.canonical([api.metadata, assets])).hexdigest(),
+                        api.log.count("fallback") + len(updates), (files, api.rows.copy()))
+
+    def rehearse(self, tx, accepted, name, run, sequence):
+        """Refuse every faulty attempt on this remote, then publish the very same commit."""
+        step = {"publish_index": "index", "retire_index": "retire"}.get(name, "manifest")
+        parent = self.head()
+        # Another writer's commit, prepared now so that moving the head adds no objects.
+        other = self.git(self.remote, "commit-tree", "main^{tree}", "-p", "main", "-m", "other").stdout.decode().strip()
+
+        def receipts(*binding):
+            return [["check", name, *binding, context, "15368", str(run), "1", f"{run}0{job}", "completed", "success"]
+                    for job, context in enumerate(CONTEXTS)]
+
+        def edit(column, value, *, every=False):
+            return lambda rows: [[*row[:column], value, *row[column + 1:]] if every or row is rows[-1] else row
+                                 for row in rows]
+
+        def attempt(fault, **options):
+            tx.git = CheckedGit(self.work, str(self.remote), self.env, phase=name, accepted=accepted,
+                                checks=lambda *binding: fault(receipts(*binding)), log=tx.api.log, **options)
+            tx.publish(step, sequence)
+
+        def intact(rows):
+            return rows
+
+        refused = {}
+        for reason, case, fault in (
+            ("missing_checks", "one", lambda rows: rows[:-1]),
+            ("missing_checks", "all", lambda rows: []),
+            ("failed_checks", "failure", edit(10, "failure")),
+            ("failed_checks", "incomplete", edit(9, "in_progress")),
+            ("mixed_checks", "run", edit(6, "999")),
+            ("mixed_checks", "attempt", edit(7, "2")),
+            ("ambiguous_checks", "duplicate", lambda rows: rows + rows[-1:]),
+            ("ambiguous_checks", "two runs", lambda rows: rows + edit(8, "9990")(edit(6, "999")(rows[-1:]))),
+            ("ambiguous_checks", "two jobs", edit(4, CONTEXTS[0])),
+            ("stale_checks", "parent", edit(2, other, every=True)),
+            ("stale_checks", "candidate", edit(3, other, every=True)),
+            ("moved_head", "checks", intact),
+            ("moved_head", "acceptance", intact),
+        ):
+            # Stop at the first wrong answer: later attempts would only fail because of it.
+            label = f"{name}: {reason} ({case})"
+            before = self.surfaces(tx.api)
+
+            def during(moment):
+                nonlocal before
+                if (reason, case) == ("moved_head", moment):
+                    self.git(self.remote, "update-ref", TX.REF, other, parent)
+                    before = self.surfaces(tx.api)
+
+            # Once accepted, only the publisher's own guard can still see the movement.
+            stopped = "main moved" if case == "acceptance" else "unchecked"
+            with self.assertRaisesRegex(ValueError, stopped, msg=label):
+                attempt(fault, during=during)
+            after = self.surfaces(tx.api)
+            self.assertEqual(after, before, label)
+            refused[reason] = ["refused", name, reason, *tx.git.binding, before.head, after.head,
+                               before.inventory, after.inventory, str(after.writes - before.writes)]
+            # The same commit without this one fault is accepted.
+            self.assertTrue(accepted(tx.git.proposal(receipts(*tx.git.binding), parent), "--before-write"), label)
+            if reason == "moved_head":
+                self.git(self.remote, "update-ref", TX.REF, parent, other)
+            if case == "acceptance":
+                (tx.state / f"{step}-staging").rmdir()  # Fails unless nothing was staged.
+            self.git(self.work, "reset", "-q", parent)
+
+        before, start = self.surfaces(tx.api), len(tx.api.log)
+        attempt(intact)
+        after, events = self.surfaces(tx.api), tx.api.log[start:]
+        self.assertEqual((events[0], set(events[1:-1]), events[-1]), ("checked", {"fallback"}, "main"))
+        self.assertEqual(after.writes - before.writes, len(events) - 1)
+        return [["change", name, *tx.git.binding, tx.git.observed, after.head, before.inventory, after.inventory],
+                *tx.git.receipts, *refused.values()]
+
+    def test_checked_publication_and_rollback_rehearsal(self):
+        verifier = self.compile_verifier()
+
+        def accepted(rows, *mode):
+            result = subprocess.run([verifier, *mode], input="".join("\t".join(row) + "\n" for row in rows).encode(),
+                                    env=self.env, capture_output=True, timeout=10)
+            # A crash is not a refusal.
+            self.assertIn((result.returncode, result.stderr), ((0, b""), (1, b"invalid publication projection\n")))
+            return result.returncode == 0
+
+        # Each attempt recreates one identical commit, and the remote counts its own updates.
+        self.env.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+        self.git(self.remote, "config", "core.logAllRefUpdates", "true")
+        store, start = CountedStore(legacy(self.old)), self.head()
+        projection = [["source", start], *(["require", name] for name in CONTEXTS)]
+        for v2, sequence, generation, phases in (
+            ("true", 8, "80-1", (("publish_manifest", 11), ("publish_index", 12))),
+            ("false", 9, "90-1", (("rollback_manifest", 13), ("retire_index", 14))),
+        ):
+            self.source, self.new = self.head(), self.generation(sequence, generation)
+            tx = self.workflow(v2, store.files(), lambda _: store, generation)
+            for name, run in phases:
+                projection += self.rehearse(tx, accepted, name, run, sequence)
+            # Both public surfaces, then the installed bytes, before the old records go.
+            tx.prune(*self.cold_evidence(tx))
+        self.assertTrue(accepted(projection))
+        for index in range(len(projection)):
+            self.assertFalse(accepted(projection[:index] + projection[index + 1:]), projection[index])
+        self.assertEqual(self.git(self.remote, "rev-list", "--reverse", f"{start}..main").stdout.decode().split(),
+                         [row[3] for row in projection if row[0] == "change"])
+        self.assertEqual(self.git(self.remote, "show", "main:" + MANIFEST).stdout, self.new[MANIFEST])
+        self.assertEqual(store.files()[MANIFEST], self.new[MANIFEST])
+        self.assertFalse(self.git(self.remote, "ls-tree", "main", INDEX).stdout)
+        self.assertNotIn(INDEX, store.files())
+        self.assertEqual(json.loads(store.files()[BASELINE])["sequence"], 8)
 
 
 if __name__ == "__main__":
