@@ -1205,11 +1205,10 @@ fn lock_capability_file(file: &File) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn read_capability_anchor(file: &File) -> Result<ShellHookCapabilityAnchor, String> {
-    let length = file
-        .metadata()
-        .map_err(|error| format!("inspect shell hook capability anchor: {error}"))?
-        .len();
+fn read_capability_anchor(
+    file: &File,
+    length: u64,
+) -> Result<(ShellHookCapabilityAnchor, u64), String> {
     if length == 0 || length > HOOK_CAPABILITY_ANCHOR_FILE_CAP {
         return Err("shell hook capability anchor is empty or oversized".to_string());
     }
@@ -1225,8 +1224,24 @@ fn read_capability_anchor(file: &File) -> Result<ShellHookCapabilityAnchor, Stri
     if bytes.len() as u64 > HOOK_CAPABILITY_ANCHOR_FILE_CAP {
         return Err("shell hook capability anchor grew beyond its size limit".to_string());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|error| private_json_error("shell hook capability anchor", error))
+    let anchor = serde_json::from_slice(&bytes)
+        .map_err(|error| private_json_error("shell hook capability anchor", error))?;
+    Ok((anchor, bytes.len() as u64))
+}
+
+/// Requires the anchor lock. No cooperating writer can change the length
+/// between the observation and this read. The unlocked status query must not
+/// use this check: a registration can legitimately finish while it reads.
+#[cfg(unix)]
+fn read_locked_capability_anchor(
+    file: &ReceiptLock,
+    length: u64,
+) -> Result<ShellHookCapabilityAnchor, String> {
+    let (anchor, read) = read_capability_anchor(file, length)?;
+    if read != length {
+        return Err("shell hook capability anchor changed length during read".to_string());
+    }
+    Ok(anchor)
 }
 
 #[cfg(unix)]
@@ -1299,12 +1314,31 @@ fn create_capability_anchor(
 }
 
 #[cfg(unix)]
-fn open_capability_anchor(path: &Path) -> Result<ReceiptLock, String> {
+struct LockedCapabilityAnchor {
+    file: ReceiptLock,
+    identity: FileIdentity,
+    length: u64,
+}
+
+#[cfg(unix)]
+impl LockedCapabilityAnchor {
+    // The post-lock length is for this first read only. Registration extracts
+    // the file and takes a fresh observation after publishing the Issued state.
+    fn read(&self) -> Result<ShellHookCapabilityAnchor, String> {
+        read_locked_capability_anchor(&self.file, self.length)
+    }
+}
+
+#[cfg(unix)]
+fn open_capability_anchor(path: &Path) -> Result<LockedCapabilityAnchor, String> {
     open_capability_anchor_for(path, RECEIPT_LOCK_TIMEOUT)
 }
 
 #[cfg(unix)]
-fn open_capability_anchor_for(path: &Path, timeout: Duration) -> Result<ReceiptLock, String> {
+fn open_capability_anchor_for(
+    path: &Path,
+    timeout: Duration,
+) -> Result<LockedCapabilityAnchor, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let file = OpenOptions::new()
@@ -1316,12 +1350,17 @@ fn open_capability_anchor_for(path: &Path, timeout: Duration) -> Result<ReceiptL
     secure_regular_identity(&file, "shell hook capability anchor")?;
     lock_capability_file_for(&file, timeout)?;
     let file = ReceiptLock(file);
-    if path_identity(path, "shell hook capability anchor")?
-        != secure_regular_identity(&file, "shell hook capability anchor")?
-    {
+    let named = path_identity(path, "shell hook capability anchor")?;
+    let (identity, length) =
+        secure_regular_identity_and_length(&file, "shell hook capability anchor")?;
+    if named != identity {
         return Err("shell hook capability anchor changed while locked".to_string());
     }
-    Ok(file)
+    Ok(LockedCapabilityAnchor {
+        file,
+        identity,
+        length,
+    })
 }
 
 #[cfg(unix)]
@@ -1336,15 +1375,15 @@ fn open_or_create_capability_anchor(
             // branch. A surviving Prepared marker is therefore a registration
             // that failed before returning a bearer and can be resumed under
             // the same inode lock. Issued and malformed markers stay terminal.
-            let file = open_capability_anchor(path)?;
-            let anchor = read_capability_anchor(&file)?;
+            let locked = open_capability_anchor(path)?;
+            let anchor = locked.read()?;
             validate_capability_anchor_process(
                 &anchor,
                 prepared.effective_uid,
                 prepared.shell_pid,
                 &prepared.shell_start_fingerprint,
             )?;
-            Ok((file, anchor))
+            Ok((locked.file, anchor))
         }
         Err(error) => Err(error),
     }
@@ -1686,7 +1725,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
         let Ok(anchor) = open_capability_anchor_for(&anchor_path, Duration::from_millis(1)) else {
             continue;
         };
-        let Ok(anchor_record) = read_capability_anchor(&anchor) else {
+        let Ok(anchor_record) = anchor.read() else {
             continue;
         };
         if !capability_key_matches_anchor(key, &anchor_record) {
@@ -1730,7 +1769,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
             }
         };
         if remove {
-            remove_capability_pair_locked(&path, current_identity, &anchor_path, &anchor)?;
+            remove_capability_pair_locked(&path, current_identity, &anchor_path, &anchor.file)?;
         }
         drop(anchor);
     }
@@ -1762,7 +1801,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
         if fs::symlink_metadata(&capability_path).is_ok() {
             continue;
         }
-        let Ok(anchor_record) = read_capability_anchor(&anchor) else {
+        let Ok(anchor_record) = anchor.read() else {
             continue;
         };
         if !capability_key_matches_anchor(key, &anchor_record) {
@@ -1770,7 +1809,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
         }
         let removable = capability_anchor_process_is_stale(&anchor_record);
         if removable {
-            remove_orphan_capability_anchor(&anchor_path, &anchor)?;
+            remove_orphan_capability_anchor(&anchor_path, &anchor.file)?;
         }
         drop(anchor);
     }
@@ -2023,7 +2062,9 @@ where
             capability_file_identity,
         )?;
         publish_capability_anchor(&anchor_path, &_anchor, anchor_identity, &issued_anchor)?;
-        let durable_anchor = read_capability_anchor(&_anchor)?;
+        let (_, length) =
+            secure_regular_identity_and_length(&_anchor, "shell hook capability anchor")?;
+        let durable_anchor = read_locked_capability_anchor(&_anchor, length)?;
         let (completed_capability, completed_capability_identity) =
             read_capability(&capability_path)?;
         if completed_capability_identity != capability_file_identity {
@@ -2180,11 +2221,13 @@ fn registered_hook(
         }
         Err(_) => return RegisteredHook::Invalid,
     };
-    if secure_regular_identity(&anchor, "shell hook capability anchor").is_err() {
+    let Ok((_, length)) =
+        secure_regular_identity_and_length(&anchor, "shell hook capability anchor")
+    else {
         return RegisteredHook::Invalid;
-    }
-    match read_capability_anchor(&anchor) {
-        Ok(anchor)
+    };
+    match read_capability_anchor(&anchor, length) {
+        Ok((anchor, _))
             if matches!(anchor.state, ShellHookCapabilityAnchorState::Issued { .. })
                 && validate_capability_anchor_process(
                     &anchor,
@@ -2366,9 +2409,8 @@ fn validate_shell_hook_instance_inner(
         let executable_identity = current_tirith_executable_identity()?;
         let (capability_path, anchor_path) =
             existing_capability_paths(effective_uid, shell_pid, &shell_identity.start_fingerprint)?;
-        let _anchor = open_capability_anchor(&anchor_path)?;
-        let anchor_identity = secure_regular_identity(&_anchor, "shell hook capability anchor")?;
-        let anchor_record = read_capability_anchor(&_anchor)?;
+        let anchor = open_capability_anchor(&anchor_path)?;
+        let anchor_record = anchor.read()?;
         let (capability, capability_file_identity) = read_capability(&capability_path)?;
         if path_identity(&capability_path, "shell hook capability")? != capability_file_identity {
             return Err("shell hook capability path changed while locked".to_string());
@@ -2394,7 +2436,7 @@ fn validate_shell_hook_instance_inner(
                 "registered shell process changed during capability validation".to_string(),
             );
         }
-        if path_identity(&anchor_path, "shell hook capability anchor")? != anchor_identity
+        if path_identity(&anchor_path, "shell hook capability anchor")? != anchor.identity
             || path_identity(&capability_path, "shell hook capability")? != capability_file_identity
         {
             return Err("shell hook capability changed during validation".to_string());
@@ -3466,7 +3508,7 @@ fn receipt_hook_owners(directory: &Path) -> std::collections::HashMap<String, Ac
             let Ok(anchor) = open_capability_anchor_for(&anchor_path, Duration::ZERO) else {
                 continue;
             };
-            let Ok(marker) = read_capability_anchor(&anchor) else {
+            let Ok(marker) = anchor.read() else {
                 continue;
             };
             if validate_issued_capability_anchor(&marker, &capability, identity).is_err()
@@ -3817,6 +3859,7 @@ pub(super) mod test_io {
     pub(super) struct Work {
         pub(super) stats: [usize; 2],
         pub(super) reads: [usize; 2],
+        pub(super) anchor_stats: usize,
         pub(super) digests: usize,
         pub(super) retirements: usize,
         pub(super) first_clock: Option<u64>,
@@ -3843,6 +3886,7 @@ pub(super) mod test_io {
         let reader = match label {
             "shell receipt" => Reader::Receipt,
             "shell hook capability" => Reader::Capability,
+            "shell hook capability anchor" => return count(|work| work.anchor_stats += 1),
             _ => return,
         };
         count(|work| work.stats[reader as usize] += 1);
@@ -7031,6 +7075,38 @@ mod tests {
     }
 
     #[test]
+    fn locked_capability_anchor_refuses_length_drift_even_for_valid_json() {
+        isolated_state(|_, _| {
+            let (_, path) = active_capability_paths();
+            let locked = open_capability_anchor(&path).unwrap();
+            let original = fs::read(&path).unwrap();
+            let mut changed = original.clone();
+            changed.push(b' ');
+            fs::write(&path, &changed).unwrap();
+            assert!(locked.read().unwrap_err().contains("changed length"));
+            // The unlocked status query reports a registration that finishes
+            // while it reads, not an invalid hook.
+            let stale = original.len() as u64;
+            let (current, read) = read_capability_anchor(&locked.file, stale).unwrap();
+            assert!(matches!(
+                current.state,
+                ShellHookCapabilityAnchorState::Issued { .. }
+            ));
+            assert_eq!(read, stale + 1);
+            drop(locked);
+            let longer = open_capability_anchor(&path).unwrap();
+            let issued = longer.read().unwrap();
+            fs::write(&path, original).unwrap();
+            assert!(longer.read().unwrap_err().contains("changed length"));
+            drop(longer);
+            assert_eq!(
+                open_capability_anchor(&path).unwrap().read().unwrap(),
+                issued
+            );
+        });
+    }
+
+    #[test]
     fn capability_anchor_lock_release_covers_error_and_retained_descriptor() {
         isolated_unregistered_state(|_, _| {
             let shell_pid = unsafe { libc::getppid() } as u32;
@@ -7057,7 +7133,7 @@ mod tests {
             assert!(refused.is_err());
             let next = open_capability_anchor_for(&path, Duration::ZERO)
                 .expect("failed validation releases before duplicate descriptors close");
-            let retained_next = next.try_clone().unwrap();
+            let retained_next = next.file.try_clone().unwrap();
             assert!(open_capability_anchor_for(&path, Duration::ZERO).is_err());
             drop(retained);
             assert!(open_capability_anchor_for(&path, Duration::ZERO).is_err());
@@ -7067,7 +7143,7 @@ mod tests {
             drop(retained_next);
             assert!(open_capability_anchor_for(&path, Duration::ZERO).is_err());
             assert!(matches!(
-                read_capability_anchor(&final_owner).unwrap().state,
+                final_owner.read().unwrap().state,
                 ShellHookCapabilityAnchorState::Prepared { .. }
             ));
             drop(final_owner);
@@ -7140,7 +7216,7 @@ mod tests {
             let recovered =
                 open_capability_anchor(&anchor_path).expect("open recovered registration anchor");
             assert_eq!(
-                secure_regular_identity(&recovered, "recovered registration anchor")
+                secure_regular_identity(&recovered.file, "recovered registration anchor")
                     .expect("inspect recovered registration anchor"),
                 incomplete_identity,
                 "incomplete registration must resume under the same anchor inode"
@@ -7191,7 +7267,7 @@ mod tests {
 
             let anchor = open_capability_anchor(&anchor_path)
                 .expect("issued tombstone must remain while its process is live");
-            let marker = read_capability_anchor(&anchor).expect("read issued tombstone");
+            let marker = anchor.read().expect("read issued tombstone");
             assert!(matches!(
                 marker.state,
                 ShellHookCapabilityAnchorState::Issued { .. }

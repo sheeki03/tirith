@@ -2842,6 +2842,8 @@ fn checked_descriptor_work_tracks_real_readers_at_zero_and_full_load() {
             let (token, work) = measure_work(|| {
                 let token = issue(session);
                 arm_allow(&token);
+                let context = shell_execution_receipt_context(&token, CHANNEL).unwrap();
+                assert_eq!(context.session_id(), session);
                 assert_eq!(consume(&token, session).unwrap(), PromotionOutcome::Committed { generation: 1 });
                 if load == MAX_RECEIPTS - 1 {
                     let (result, over_cap) = measure_work(|| {
@@ -2850,13 +2852,17 @@ fn checked_descriptor_work_tracks_real_readers_at_zero_and_full_load() {
                     assert_eq!(result.unwrap_err(), "live shell receipt capacity is exhausted");
                     assert_eq!(over_cap.reads, [MAX_RECEIPTS, 1]);
                     assert_eq!(over_cap.stats, over_cap.reads);
+                    assert_eq!(over_cap.anchor_stats, 2);
                     assert_eq!(strict_generation(session), 1);
                 }
                 acknowledge_shell_execution_receipt(&token, CHANNEL).unwrap();
                 token
             });
-            assert_eq!(work.reads, [load + 3, 4]);
+            // Issue, arm, context, consume and ACK each require a fresh
+            // capability and both sides of the anchor lock acquisition.
+            assert_eq!(work.reads, [load + 4, 5]);
             assert_eq!(work.stats, work.reads);
+            assert_eq!(work.anchor_stats, 2 * work.reads[1]);
             assert_eq!(work.retirements, 1);
             let retired = test_receipt_ledger(session);
             assert_eq!(retired.generation, 2);
@@ -2866,6 +2872,7 @@ fn checked_descriptor_work_tracks_real_readers_at_zero_and_full_load() {
             let (_, sweep_work) = measure_work(|| issue(session));
             assert_eq!(sweep_work.reads, [load + 2, 1]);
             assert_eq!(sweep_work.stats, sweep_work.reads);
+            assert_eq!(sweep_work.anchor_stats, 2);
             assert_eq!(receipt_artifact_count(&directory), load + 1);
             assert!(!receipt_path(&token).exists());
             for live in retained {
