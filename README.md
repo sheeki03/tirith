@@ -470,10 +470,11 @@ blocking contract. Coverage depends on which layer the host actually loads.
 
 ### Shell hooks, passive command interception
 
-When an AI agent executes through a hooked interactive shell (Claude Code,
-Codex, Cursor, etc.), tirith's shell hook checks that interactive command before
-the shell accepts it. This does not cover a non-interactive shell, a direct
-`exec`, or an agent process that never loaded the hook:
+When an AI agent executes through a hooked interactive shell, tirith's shell
+hook checks that interactive command before the shell accepts it. This does not
+cover a non-interactive shell, a direct `exec`, or an agent process that never
+loaded the hook. Many agents run their own tool calls that way, including
+[Codex](mcp/clients/codex.md), so check how yours launches commands:
 
 - **Blocks dangerous commands**: homograph URLs, pipe-to-shell, insecure downloads
 - **Blocks malicious paste**: ANSI injection, bidi attacks, hidden multiline in pasted content.
