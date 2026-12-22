@@ -773,8 +773,10 @@ jobs:
           --test shell_session_identity
 
   msrv:
-    name: MSRV (1.83)
+    name: MSRV (1.89.0)
     runs-on: ubuntu-latest
+    # The locked Linux floor. dependency-health separately requires
+    # fresh consumers here and checks 1.83.0 only on the historical graph.
     # Match the main test job: treat prolonged runner hangs as failures.
     timeout-minutes: 45
     steps:
@@ -784,12 +786,15 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
-          toolchain: "1.83"
+          toolchain: "1.89.0"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo +1.89.0 test --workspace --locked --no-fail-fast
       - name: Test the standalone qualification workspace at its Rust floor
         if: github.event_name != 'workflow_dispatch'
-        run: cargo test --locked --manifest-path tools/qualification/rust/Cargo.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.83.0 --profile minimal --no-self-update
+          cargo +1.83.0 test --locked --manifest-path tools/qualification/rust/Cargo.toml
 
   android:
     # Issue #261: Android/Termux support lives behind cfg(target_os = "android")

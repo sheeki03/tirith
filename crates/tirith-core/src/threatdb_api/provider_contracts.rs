@@ -5,7 +5,7 @@
 
 use super::tests::package_config;
 use super::*;
-use crate::network::dns::AsyncSystemResolver;
+use crate::network::dns::{require_online, AsyncSystemResolver};
 use crate::ssrf_guard::test_support::{http_response, ScriptedHttpServer};
 use crate::verdict::{action_from_findings, Action};
 use serde_json::{json, Value};
@@ -127,6 +127,7 @@ pub(super) fn method(name: &'static str, deadline: Instant) {
 
 pub(super) fn unresolved_dns(deadline: Instant) -> bool {
     if TRACE.with_borrow(Option::is_some) {
+        require_online().expect("candidate DNS denied by the resolver");
         method("dns", deadline);
         return true;
     }
@@ -152,6 +153,7 @@ impl Drop for PendingDns {
 }
 
 pub(super) fn local_client() -> AsyncSystemResolver {
+    require_online().expect("provider DNS denied by the resolver");
     TRACE.with_borrow_mut(|trace| {
         trace.as_mut().expect("unscripted provider client").clients += 1;
     });
@@ -453,7 +455,8 @@ fn package_wire_identity_and_budget_follow_distinct_readings() {
 #[test]
 fn partly_spent_package_window() {
     for input in [PAIR, "pip install second==2 first==1"] {
-        let _guard = GlobalStateGuard::new().unwrap();
+        let mut state = GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH_OFFLINE");
         let mut end = None;
         let sample = measure_invocation(Inline, Online, clean, || {
             let mut cache = CacheReadContext::new(unix_now(), Inline.timeout());
@@ -854,7 +857,7 @@ fn resolved_release_keeps_legacy_cache_hits_and_distinct_local_builds() {
             reading.as_deref(),
             ShellType::Posix,
             &config,
-            chrono::Utc::now(),
+            Timestamp::now(),
         );
         assert!(
             complete && frozen[0].description.contains("LEGACY"),
@@ -1282,7 +1285,8 @@ fn absent_osv_aliases_do_not_spend_the_browsing_cache_read() {
 
 #[test]
 fn expired_package_slice_cannot_read_ahead_into_browsing() {
-    let _guard = GlobalStateGuard::new().unwrap();
+    let mut state = GlobalStateGuard::new().unwrap();
+    state.remove_env("TIRITH_OFFLINE");
     seed_default("probe");
     store_cache(
         "osv",
@@ -1372,6 +1376,40 @@ fn public_enrichment_obeys_ambient_and_nested_offline_before_dns_or_http() {
     assert!(daemon.findings[0]
         .description
         .contains("DNS classification failed"));
+}
+
+#[test]
+fn default_enrichment_inherits_online_client_only_until_its_scope_ends() {
+    let mut state = GlobalStateGuard::new().unwrap();
+    state.set_env("TIRITH_OFFLINE", "1");
+    let config = package_config(true, false);
+    let default_request = |input, network| {
+        measure_invocation(Daemon, network, clean, || {
+            enrich_command(input, ShellType::Posix, &config, Daemon)
+        })
+    };
+    let offline_miss = |sample: Sample| {
+        sample.assert_no_http();
+        assert_eq!(sample.rules(), [PackageLookupIncomplete]);
+        assert!(sample.findings[0].description.contains("offline mode"));
+    };
+
+    policy::with_check_offline(false, || {
+        let first = "pip install first==1";
+        offline_miss(measure(first, &config, Daemon, CacheOnly, clean));
+        let client = default_request(first, Online);
+        client.assert_requests(&["osv"]);
+        assert!(client.findings.is_empty());
+    });
+
+    // Only the first package is warm. The process default must again guard
+    // the second until the operator changes it.
+    offline_miss(default_request(PAIR, CacheOnly));
+    state.remove_env("TIRITH_OFFLINE");
+    let ordinary = default_request(PAIR, Online);
+    ordinary.assert_requests(&["osv"]);
+    assert_eq!(body(&ordinary.requests[0].1)["package"]["name"], "second");
+    assert!(ordinary.findings.is_empty());
 }
 
 #[test]
@@ -1554,7 +1592,7 @@ fn url_only_policy_does_not_require_a_package_version() {
             None,
             ShellType::Posix,
             config,
-            chrono::DateTime::from_timestamp(100, 0).unwrap(),
+            Timestamp::constant(100, 0),
         )
     };
     let input = "pip install probe";
@@ -1844,7 +1882,7 @@ fn offline_dns_name_retains_cached_positive_and_frozen_gap_without_disclosure() 
     );
     assert!(offline.findings[1].description.contains(origin));
     let (captured, complete) =
-        capture_cached_enrichment(input, None, ShellType::Posix, &config, chrono::Utc::now());
+        capture_cached_enrichment(input, None, ShellType::Posix, &config, Timestamp::now());
     assert!(!complete);
     let encoded = serde_json::to_string(&captured).unwrap();
     assert_eq!(encoded, serde_json::to_string(&offline.findings).unwrap());
@@ -1909,7 +1947,7 @@ fn paginated_osv_retains_hits_and_gaps_across_intents_and_replays() {
         assert_eq!(serde_json::to_string(&warm.findings).unwrap(), expected);
     }
     let (frozen, complete) =
-        capture_cached_enrichment(input, None, ShellType::Posix, &config, chrono::Utc::now());
+        capture_cached_enrichment(input, None, ShellType::Posix, &config, Timestamp::now());
     assert!(!complete);
     assert_eq!(serde_json::to_string(&frozen).unwrap(), expected);
 }
@@ -2000,13 +2038,8 @@ fn cached_osv_limit_distinguishes_legacy_uncertainty_from_proven_truncation() {
             store_cache("osv", key, &value);
             let sample = measure(input, &config, Daemon, Online, clean);
             sample.assert_no_http();
-            let (frozen, complete) = capture_cached_enrichment(
-                input,
-                None,
-                ShellType::Posix,
-                &config,
-                chrono::Utc::now(),
-            );
+            let (frozen, complete) =
+                capture_cached_enrichment(input, None, ShellType::Posix, &config, Timestamp::now());
             assert_eq!(
                 complete,
                 reason.is_none() && more == Some(false),
@@ -2304,7 +2337,7 @@ mod coverage {
                 |provider, n| match provider {
                     "deps" => Reply::Json(json!({"versions":[{
                         "versionKey":{"version":"1"}, "isDefault":true,
-                        "publishedAt":chrono::Utc::now().to_rfc3339()
+                        "publishedAt":crate::utc::rfc3339(Timestamp::now())
                     }]})),
                     _ => positive(provider, n),
                 },
@@ -2740,7 +2773,7 @@ mod coverage {
             fetched_at + 1,
         );
         let capture = |age: u64, complete| {
-            let at = chrono::DateTime::from_timestamp((fetched_at + age) as i64, 0).unwrap();
+            let at = Timestamp::from_second((fetched_at + age) as i64).unwrap();
             let sample = measure_invocation(Inline, CacheOnly, clean, || {
                 let (findings, covered) = capture_cached_enrichment(
                     "pip install probe",

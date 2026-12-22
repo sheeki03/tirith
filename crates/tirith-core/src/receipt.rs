@@ -148,7 +148,7 @@ impl Receipt {
             analysis_method: text(&self.analysis_method),
             // `privilege` and `timestamp` are program-generated, never derived
             // from analysed input: privilege is one of "normal"/"elevated"/"user"
-            // and timestamp is `Utc::now().to_rfc3339()`. Running operator DLP
+            // and timestamp is a UTC RFC 3339 string. Running operator DLP
             // over them could only ever corrupt them -- a custom pattern as
             // ordinary as `\d{4}` rewrites the year and breaks the receipt for
             // the downstream verifier that parses it. There is nothing to redact.
@@ -737,7 +737,7 @@ mod tests {
             "a closed-vocabulary privilege must survive operator DLP verbatim"
         );
         assert!(
-            chrono::DateTime::parse_from_rfc3339(&projected.timestamp).is_ok(),
+            crate::utc::parse_rfc3339(&projected.timestamp).is_ok(),
             "the projected timestamp must still parse as RFC 3339"
         );
 
@@ -1179,7 +1179,7 @@ mod tests {
             },
             publication_state: ReceiptPublicationState::PrivateVerified,
             private_receipt_id: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::utc::rfc3339(jiff::Timestamp::now()),
         };
         receipt.receipt_id = receipt.compute_content_hash();
         receipt
@@ -1202,7 +1202,7 @@ mod tests {
         let mut committed = private.clone();
         committed.publication_state = ReceiptPublicationState::Committed;
         committed.private_receipt_id = Some(private.receipt_id.clone());
-        committed.timestamp = chrono::Utc::now().to_rfc3339();
+        committed.timestamp = crate::utc::rfc3339(jiff::Timestamp::now());
         committed.receipt_id.clear();
         committed.receipt_id = committed.compute_content_hash();
         Ok(committed)

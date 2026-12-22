@@ -270,6 +270,23 @@ jobs:
             def probe($lane; $names):
               exact(["run_attempt","cases","upload"]) and current and
               (.cases | type == "array" and sort == ([$names[] | $lane + "/" + .] | sort));
+            # Pin the comparator independently of the producer. Its exclusions
+            # describe unsupported scopes, never additional successful cases.
+            def historical:
+              . == {
+                source_sha:"3a1a806ce4f20f824f6dccdb0898b8f8345ad39c",
+                locks:{
+                  "Cargo.lock":{path:"historical.workspace.Cargo.lock",
+                    sha256:"c530f7189a5c690b843121961fe4c56707854d877a9b8f621b7162422468bdb4"},
+                  "fuzz/Cargo.lock":{path:"historical.fuzz.Cargo.lock",
+                    sha256:"923a25c73afdc18c67106a7d2fda7bc325db744c48a9364fa85cd78aa1ac9032"}
+                },
+                exclusions:[
+                  {case_id:"candidate-locked", status:"unsupported", reason:"candidate requires Rust 1.89.0"},
+                  (["published-fresh","historical-packaged-fresh","candidate-packaged-fresh"][] |
+                    {case_id:., status:"unsupported", reason:"fresh resolution can require edition2024"})
+                ]
+              };
             def console($host; $scope):
               exact(["platform","scope","source_sha","workflow_sha","run_id","run_attempt","binary_sha256","reports","upload"]) and
               .platform == $host and .scope == $scope and current and .run_id == env.GITHUB_RUN_ID and
@@ -351,12 +368,13 @@ jobs:
                     (.native.macOS | native("macOS"; $reports + ["unix_inventory","coordination"]; $uploads + ["keep_unix"])) and
                     (.native.Windows | native("Windows"; $reports + ["windows_workspace"]; $uploads + ["keep_windows"]));
                     "incomplete native shell, agent adapter, offline, workspace or retention proof") |
-            ["workspace-default","workspace-all","published","packaged","lock-integrity"] as $msrv |
+            ["workspace-default","workspace-all","lock-integrity"] as $locked |
             require(.dependency_jobs == {observe:"success"} and
                     (.probes | exact(["policy","deny","msrv_183","msrv_189","development","release","fuzz"]) and
                       (.policy | probe("policy"; ["parity","reviews"])) and
                       (.deny | probe("deny-1.97.0"; ["workspace","fuzz","lock-integrity"])) and
-                      (.msrv_183 | probe("msrv-1.83.0"; $msrv)) and (.msrv_189 | probe("msrv-1.89.0"; $msrv)) and
+                      (.msrv_183 | (.historical | historical) and (del(.historical) | probe("historical-1.83.0"; $locked))) and
+                      (.msrv_189 | probe("msrv-1.89.0"; $locked + ["published","packaged"])) and
                       (.development | probe("development-stable"; ["clippy","lock-integrity"])) and
                       (.release | probe("release-1.97.0"; ["cli","core-package","lock-integrity"])) and
                       (.fuzz | probe("fuzz-nightly-2026-06-01"; ["compile-bins","lock-integrity"])));

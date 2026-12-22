@@ -208,14 +208,14 @@ impl RotationPlan {
                 "schema_version":1,"kind":"audit-segment-checkpoint","operation_id":operation_id,
                 "log_sha256":sha256,"log_bytes":bytes,"head_sha256":head.as_ref().map(|value| sha256_hex(value)),
                 "tail_hash":tail,"lines":report.total_lines,"signing_expected":original_signed,
-                "verification":"verified-before-rotation","created_at":chrono::Utc::now().to_rfc3339()
+                "verification":"verified-before-rotation","created_at":crate::utc::rfc3339(jiff::Timestamp::now())
             }),
             original_signed || super::audit_signing_configured(),
         )?;
         let mut genesis = signed_json(
             serde_json::json!({
                 "schema_version":1,"entry_type":"audit_rotation","event":"segment_rotated",
-                "timestamp":chrono::Utc::now().to_rfc3339(),"session_id":"retention",
+                "timestamp":crate::utc::rfc3339(jiff::Timestamp::now()),"session_id":"retention",
                 "action":"recorded","command_redacted":"","rule_ids":[],
                 "prev_hash":null,"checkpoint_id":operation_id,"checkpoint_sha256":sha256_hex(&checkpoint),
                 "archived_log_sha256":sha256,"archived_lines":report.total_lines
@@ -523,7 +523,7 @@ fn signed_json(mut value: serde_json::Value, signed: bool) -> Result<Vec<u8>, St
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&signature)
             .map_err(err)?;
-        let parsed = ed25519_dalek::Signature::from_slice(&bytes).map_err(err)?;
+        let parsed = ed25519_dalek::Signature::try_from(bytes.as_slice()).map_err(err)?;
         let verifier = super::audit_verify_key()
             .ok_or("audit verifying key unavailable for signed retention")?;
         verifier

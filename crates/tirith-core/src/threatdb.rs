@@ -29,6 +29,7 @@
 //!
 //! Signature covers bytes `[0..108)` (header before sig) ++ bytes `[172..)` (all section data).
 
+pub mod go_review;
 pub mod operations;
 
 use std::net::Ipv4Addr;
@@ -1594,7 +1595,7 @@ impl ThreatDb {
             .map_err(|e| format!("invalid embedded public key: {e}"))?;
 
         let sig_bytes = &self.data[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes)
+        let signature = Signature::try_from(sig_bytes)
             .map_err(|e| format!("invalid signature in header: {e}"))?;
         Ok((verify_key, signature))
     }
@@ -4296,10 +4297,16 @@ impl ThreatDbWriter {
 }
 
 #[cfg(test)]
+pub(crate) fn test_signing_key() -> ed25519_dalek::SigningKey {
+    let mut seed = ed25519_dalek::SecretKey::default();
+    getrandom::fill(&mut seed).expect("obtain OS randomness for a test signing key");
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
     use tirith_test_support::GlobalStateGuard;
 
     fn invalidate_global_test_caches() {
@@ -4453,7 +4460,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_round_trip_all_sections() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let stats = db.stats();
@@ -4469,7 +4476,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_version_in_list() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4483,7 +4490,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_version_not_in_list() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db
@@ -4493,7 +4500,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_no_version_all_malicious() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4505,7 +4512,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_no_version_not_all_malicious() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(
@@ -4517,7 +4524,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_all_malicious_with_version() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4528,7 +4535,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_missing() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db
@@ -4538,7 +4545,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_wrong_ecosystem() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db
@@ -4548,7 +4555,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_package_medium_confidence() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4559,7 +4566,7 @@ pub(crate) mod tests {
 
     #[test]
     fn package_indices_share_registry_canonical_names() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 43);
         writer.add_package(
             Ecosystem::PyPI,
@@ -4662,7 +4669,7 @@ pub(crate) mod tests {
 
     #[test]
     fn canonical_package_merge_keeps_all_version_claim_metadata_in_both_orders() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         for all_versions_first in [false, true] {
             let mut writer = ThreatDbWriter::new(1700000000, 44);
             let add_specific = |writer: &mut ThreatDbWriter| {
@@ -5161,7 +5168,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_ip_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -5172,7 +5179,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_ip_not_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_ip(Ipv4Addr::new(8, 8, 8, 8)).is_none());
@@ -5180,7 +5187,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_ip_first_element() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_ip(Ipv4Addr::new(10, 0, 0, 1)).is_some());
@@ -5188,7 +5195,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_ip_last_element() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_ip(Ipv4Addr::new(203, 0, 113, 50)).is_some());
@@ -5196,7 +5203,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_typosquat_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -5207,7 +5214,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_typosquat_not_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_typosquat(Ecosystem::Npm, "react").is_none());
@@ -5215,7 +5222,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_typosquat_wrong_ecosystem() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_typosquat(Ecosystem::PyPI, "reacct").is_none());
@@ -5267,7 +5274,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_popular_distance_1() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let result = db.check_popular_distance(Ecosystem::PyPI, "reqests");
@@ -5279,7 +5286,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_popular_exact_match_skipped() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_popular_distance(Ecosystem::Npm, "react").is_none());
@@ -5287,7 +5294,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_popular_distance_too_far() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_popular_distance(Ecosystem::Npm, "xyz").is_none());
@@ -5295,7 +5302,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_is_popular_package_exact_match() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         // Exact, in the right ecosystem → true.
@@ -5311,7 +5318,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_is_popular_package_finds_supplemental_overlay() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let primary =
             ThreatDb::from_bytes(ThreatDbWriter::new(1700000000, 1).build(&key).unwrap(), 0)
                 .unwrap();
@@ -5327,7 +5334,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_hostname_empty_section() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_hostname("evil.example.com").is_none());
@@ -5335,7 +5342,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hostname_ioc_matches_dns_case_root_dot_and_idna_aliases() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         writer.add_hostname("BÜCHER.Example.", ThreatSource::Urlhaus);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
@@ -5357,7 +5364,7 @@ pub(crate) mod tests {
 
     #[test]
     fn overlapping_network_ioc_source_is_independent_of_insertion_order() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let build = |reverse: bool| {
             let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
             if reverse {
@@ -5390,7 +5397,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_signature_valid() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
 
@@ -5406,7 +5413,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_signature_corrupt_byte() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
 
@@ -5427,14 +5434,14 @@ pub(crate) mod tests {
     fn test_signature_with_matching_key() {
         // Verification works when checked against the key that actually signed
         // (simulating the real key replacing the placeholder).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
 
         let bytes = writer.build(&key).expect("build");
 
         let sig_bytes = &bytes[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes).expect("parse sig");
+        let signature = Signature::try_from(sig_bytes).expect("parse sig");
 
         let mut signed_data = Vec::new();
         signed_data.extend_from_slice(&bytes[..SIG_OFFSET]);
@@ -5525,7 +5532,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_rollback_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 5);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer.build(&key).expect("build");
@@ -5542,7 +5549,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_rollback_equal_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 10);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer.build(&key).expect("build");
@@ -5553,7 +5560,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_rollback_newer_accepted() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 20);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer.build(&key).expect("build");
@@ -5593,7 +5600,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_single_entry_db() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_package(
             Ecosystem::Crates,
@@ -5617,7 +5624,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_empty_db() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         let bytes = writer.build(&key).expect("build");
         let db = ThreatDb::from_bytes(bytes, 0).expect("load");
@@ -5646,7 +5653,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_writer_deduplicates() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
 
         // Same package twice.
@@ -5686,7 +5693,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_supplemental_overlay_lookup_and_stats() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
 
         let mut primary_writer = ThreatDbWriter::new(1700000000, 1);
         primary_writer.add_package(
@@ -5748,7 +5755,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_supplemental_overlay_falls_through_on_primary_version_mismatch() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
 
         let mut primary_writer = ThreatDbWriter::new(1700000000, 1);
         primary_writer.add_package(
@@ -6244,7 +6251,7 @@ pub(crate) mod tests {
         let fixture = signed_fixture_db_path();
         let primary = guard.roots().threatdb.clone();
         let supplemental = guard.roots().threatdb_supplemental.clone();
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = test_signing_key();
 
         std::fs::copy(&fixture, &primary).expect("install primary fixture in isolated root");
         ThreatDb::refresh_cache();
@@ -6316,7 +6323,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_reference_url_round_trip() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_package(
             Ecosystem::Npm,
@@ -6420,7 +6427,7 @@ pub(crate) mod tests {
         // verify key is never touched), carrying one DigitalSide-sourced hostname
         // and one IP, then confirm the lookups attribute the match to DigitalSide.
         // Synthetic RFC-2606 / RFC-5737 indicators only, never real IoCs.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_hostname("malware.example", ThreatSource::DigitalSide);
         writer.add_ip(Ipv4Addr::new(192, 0, 2, 66), ThreatSource::DigitalSide);
@@ -6444,7 +6451,7 @@ pub(crate) mod tests {
 
     #[test]
     fn source_breakdown_counts_records_per_source() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_package(
             Ecosystem::Npm,
@@ -6502,7 +6509,7 @@ pub(crate) mod tests {
 
     #[test]
     fn v2_stats_and_source_breakdown_include_every_indicator_section() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_artifact_sha256(
             [0x11; 32],
@@ -6560,7 +6567,7 @@ pub(crate) mod tests {
 
     #[test]
     fn source_breakdown_folds_in_supplemental_overlay() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
 
         let mut primary_writer = ThreatDbWriter::new(1700000000, 1);
         primary_writer.add_ip(Ipv4Addr::new(203, 0, 113, 1), ThreatSource::FeodoTracker);
@@ -6583,7 +6590,7 @@ pub(crate) mod tests {
 
     #[test]
     fn source_breakdown_empty_db_is_all_zero() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
         let bd = db.source_breakdown();
@@ -6627,7 +6634,7 @@ pub(crate) mod tests {
     /// empty without panicking on a populated DB.
     #[test]
     fn test_new_ecosystem_lookups_are_empty_no_panic() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         for eco in [
             Ecosystem::Apt,
@@ -6676,7 +6683,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_exact_version_in_list_is_exact_match() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(
             Ecosystem::Npm,
@@ -6698,7 +6705,7 @@ pub(crate) mod tests {
         // The record lists `1.4.0`; a pin of `==1.4` must still hit it. The
         // literal string compare alone would miss (`"1.4" != "1.4.0"`), so the
         // numeric-equality fallback is what makes this an ExactMatch.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 11);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6725,7 +6732,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_pep440_spelling_and_local_direction_respect_intent_provenance() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 12);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6789,7 +6796,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_ecosystem_version_identity_preserves_literal_and_resolver_semantics() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 14);
         for (eco, name, version) in [
             (Ecosystem::Packagist, "vendor/evil", "1.2.3-RC1"),
@@ -6866,7 +6873,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unsupported_exact_equivalence_is_unresolved_not_clean() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 13);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6896,7 +6903,7 @@ pub(crate) mod tests {
 
     #[test]
     fn digit_leading_npm_selector_stays_unresolved_against_malicious_versions() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let intent = VersionIntent::from_npm_version("1stable");
         assert!(matches!(
@@ -6914,7 +6921,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_exact_version_not_in_list_is_no_record() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(
             Ecosystem::Npm,
@@ -6926,7 +6933,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_unspecified_against_version_specific_is_unresolved() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(Ecosystem::Npm, "evil-package", &VersionIntent::Unspecified);
         match a {
@@ -6944,7 +6951,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_unspecified_against_all_versions_is_exact_match() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(Ecosystem::PyPI, "malware-pkg", &VersionIntent::Unspecified);
         match a {
@@ -6958,7 +6965,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_no_record_for_unknown_package() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(
             Ecosystem::Npm,
@@ -6970,7 +6977,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_constraint_excludes_affected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_constraint_db(&key);
         // affected 1.4.2 / 1.4.3; >=1.4.4 excludes both.
         let a = db.assess_package(Ecosystem::PyPI, "vuln-pkg", &constraint_intent(">=1.4.4"));
@@ -6979,7 +6986,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_constraint_intersects_affected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_constraint_db(&key);
         // >=1.4.2,<1.4.4 overlaps both affected versions.
         let a = db.assess_package(
@@ -6999,7 +7006,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assess_unparsed_constraint_is_unresolved_not_excludes() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_constraint_db(&key);
         // `===1.4.4` (arbitrary equality) and a marker must never claim exclusion.
         for raw in ["===1.4.4", ">=1.0 ; python_version < \"3.9\"", "==1.4.*"] {
@@ -7021,7 +7028,7 @@ pub(crate) mod tests {
     fn assess_affected_version_unparsed_is_unresolved() {
         // A record whose affected version is not a plain release version cannot
         // be proven excluded, so a constraint over it stays Unresolved.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 9);
         writer.add_package(
             Ecosystem::PyPI,
@@ -7048,7 +7055,7 @@ pub(crate) mod tests {
         // Primary excludes (>=1.4.4 over 1.4.2/1.4.3) but a supplemental overlay
         // is unresolved for the same name; the merge must surface Unresolved
         // (never the primary's exclusion) with deduplicated affected versions.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let primary_bytes = {
             let mut w = ThreatDbWriter::new(1700000000, 11);
             w.add_package(
@@ -7108,7 +7115,7 @@ pub(crate) mod tests {
     #[test]
     fn check_package_shim_still_matches() {
         // Regression: the kept `check_package` shim behaves exactly as before.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         assert!(db
             .check_package(Ecosystem::Npm, "evil-package", Some("1.0.0"))
@@ -7168,7 +7175,7 @@ pub(crate) mod tests {
 
     #[test]
     fn v2_roundtrip_artifact_file_url_hits() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let bytes = build_v2_db(&key);
         let db = ThreatDb::from_bytes(bytes, 0).expect("v2 load");
 
@@ -7211,10 +7218,10 @@ pub(crate) mod tests {
         // Freshly-signed v2 verifies against the key that signed it (the
         // embedded production key is a placeholder in tests, so we verify
         // against the signer directly, like test_signature_with_matching_key).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let bytes = build_v2_db(&key);
         let sig_bytes = &bytes[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes).expect("parse sig");
+        let signature = Signature::try_from(sig_bytes).expect("parse sig");
         let mut signed_data = Vec::new();
         signed_data.extend_from_slice(&bytes[..SIG_OFFSET]);
         signed_data.extend_from_slice(&bytes[HEADER_SIZE..]);
@@ -7229,13 +7236,13 @@ pub(crate) mod tests {
     fn v2_corrupt_section_byte_fails_signature() {
         // A byte flipped inside the appended v2 region must break the signature,
         // proving the v2 sections + trailer + footer are inside the signed range.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut bytes = build_v2_db(&key);
         // Flip a byte well after the v1 header (in the v2 area / trailer / footer).
         let idx = bytes.len() - 10;
         bytes[idx] ^= 0xFF;
         let sig_bytes = &bytes[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes).expect("parse sig");
+        let signature = Signature::try_from(sig_bytes).expect("parse sig");
         let mut signed_data = Vec::new();
         signed_data.extend_from_slice(&bytes[..SIG_OFFSET]);
         signed_data.extend_from_slice(&bytes[HEADER_SIZE..]);
@@ -7251,7 +7258,7 @@ pub(crate) mod tests {
     #[test]
     fn v2_rollback_still_enforced() {
         // The rollback build_sequence check is preserved verbatim for v2.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let bytes = build_v2_db(&key); // sequence 100
         let err = ThreatDb::from_bytes(bytes, 200).expect_err("v2 rollback must reject");
         assert!(matches!(err, ThreatDbError::RollbackDetected { .. }));
@@ -7261,7 +7268,7 @@ pub(crate) mod tests {
     fn v2_empty_sections_roundtrip() {
         // A v2 DB with no v2 records at all still loads and every v2 lookup
         // returns None (empty sections are valid).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer
@@ -7277,7 +7284,7 @@ pub(crate) mod tests {
     #[test]
     fn v2_supplemental_overlay_resolves_v2_lookups() {
         // A v2 lookup that misses the primary defers to a v2 supplemental.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let primary = ThreatDb::from_bytes(
             ThreatDbWriter::new(1, 1)
                 .build_format(ThreatDbFormat::V2, &key)
@@ -7310,7 +7317,7 @@ pub(crate) mod tests {
     /// Take a valid v2 DB and overwrite the fixed footer fields via a closure,
     /// returning the mutated bytes (for rejection tests).
     fn v2_with_footer_mut(mutate: impl FnOnce(&mut [u8])) -> Vec<u8> {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut bytes = build_v2_db(&key);
         let foot = bytes.len() - FOOTER_SIZE;
         mutate(&mut bytes[foot..]);
@@ -7377,7 +7384,7 @@ pub(crate) mod tests {
     /// Build a v2 DB and rewrite a chosen descriptor field in the trailer, given
     /// a mutator over the descriptor index and a mutable slice of its 32 bytes.
     fn v2_with_descriptor_mut(which: usize, mutate: impl FnOnce(&mut [u8])) -> Vec<u8> {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut bytes = build_v2_db(&key);
         let foot = bytes.len() - FOOTER_SIZE;
         let trailer_offset =
@@ -7450,7 +7457,7 @@ pub(crate) mod tests {
     fn v2_full_32_byte_hash_no_short_prefix_collision() {
         // Two hashes sharing a long common prefix but differing in the LAST byte
         // must be distinguished (the index keys on the full 32 bytes).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut a = [0x11u8; 32];
         let mut b = [0x11u8; 32];
         a[31] = 0x01;
@@ -7493,7 +7500,7 @@ pub(crate) mod tests {
         // supplemental discipline), so a self-signed v2 can be exercised. The
         // signed-primary discipline is covered by
         // `resolve_primary_requires_valid_signature` below.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let tmp = tempfile::tempdir().unwrap();
         let v1_path = tmp.path().join("v1.dat");
         let v2_path = tmp.path().join("v2.dat");
@@ -7528,7 +7535,7 @@ pub(crate) mod tests {
         // structurally-valid v2 that fails signature verification against the
         // embedded key (a self-signed DB does), so a planted unsigned v2 cannot
         // shadow a good v1 and fail-open the DB.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let tmp = tempfile::tempdir().unwrap();
         let v1_path = tmp.path().join("v1.dat");
         let v2_path = tmp.path().join("v2.dat");
@@ -7551,7 +7558,7 @@ pub(crate) mod tests {
         // End-to-end through resolve_primary_path (which requires a valid
         // signature): a self-signed v2 beside a v1 resolves to v1.
         let guard = isolated_global_state();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let v1_path = guard.roots().threatdb.clone();
         let v2_path = v2_sibling(&v1_path);
         ThreatDbWriter::new(1, 1)

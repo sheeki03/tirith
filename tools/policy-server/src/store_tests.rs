@@ -307,6 +307,8 @@ fn assert_error<T>(result: Result<T>, expected: ErrorCode) {
 fn native_initialize_reopen_and_private_credential() {
     let fixture = Fixture::new();
     let original = fixture.store.identity().unwrap();
+    // Release the registered handle so open must verify and reconnect the file.
+    drop(fixture.store);
     let reopened = Store::open(&fixture.path).unwrap();
     assert_eq!(
         reopened.identity().unwrap().authority_id,
@@ -337,7 +339,7 @@ fn native_initialize_reopen_and_private_credential() {
             & 0o777,
         0o600
     );
-    let connection = fixture.store.inner.connection.lock().unwrap();
+    let connection = reopened.inner.connection.lock().unwrap();
     let stored: Vec<u8> = connection
         .query_row(
             "SELECT token_hash FROM credentials WHERE id=?1",
@@ -515,12 +517,14 @@ fn concurrent_distinct_publishers_compare_one_real_sqlite_generation() {
 }
 #[test]
 fn rollback_restores_exact_yaml_as_new_revision_and_preserves_later_update() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let old = fixture.store.current(&fixture.token).unwrap();
     let published = fixture
         .store
         .publish(&fixture.token, fixture.request())
         .unwrap();
+    drop(fixture.store);
+    fixture.store = Store::open(&fixture.path).unwrap();
     let identity = fixture.store.identity().unwrap();
     let request = RollbackRequest {
         schema_version: SCHEMA_VERSION,
@@ -535,6 +539,31 @@ fn rollback_restores_exact_yaml_as_new_revision_and_preserves_later_update() {
         .rollback(&fixture.token, request.clone())
         .unwrap();
     assert_eq!(rolled.outcome, OperationOutcome::Committed);
+    drop(fixture.store);
+
+    // A server rollback must still find a v1 authority and its current YAML
+    // without running initialization or a migration.
+    let reader = Connection::open_with_flags(
+        fixture.path.join(DB),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let version: u32 = reader
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let (revision, yaml): (String, String) = reader
+        .query_row(
+            "SELECT r.id, r.yaml FROM meta m JOIN revisions r ON r.id=m.current WHERE m.singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(revision, rolled.current_revision.as_str());
+    assert_eq!(yaml, old.yaml);
+    drop(reader);
+
+    fixture.store = Store::open(&fixture.path).unwrap();
     let current = fixture.store.current(&fixture.token).unwrap();
     assert_eq!(current.yaml, old.yaml);
     assert_ne!(current.revision, old.revision);
@@ -628,6 +657,7 @@ fn native_sqlite_full_cannot_partially_publish_or_reserve_an_operation() {
         fixture.store.operation_status(&fixture.token, &operation),
         ErrorCode::OperationNotFound,
     );
+    drop(fixture.store);
     assert_eq!(
         Store::open(&fixture.path)
             .unwrap()

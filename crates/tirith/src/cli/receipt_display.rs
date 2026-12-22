@@ -127,7 +127,7 @@ mod tests {
         );
         object.insert(
             "timestamp".into(),
-            serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            Value::String(tirith_core::utc::rfc3339(jiff::Timestamp::now())),
         );
         if let Some(serde_json::Value::Array(hashes)) = object.get_mut("artifact_sha256") {
             hashes.sort_by(|a, b| a.as_str().cmp(&b.as_str()));

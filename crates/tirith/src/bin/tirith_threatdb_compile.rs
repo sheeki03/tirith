@@ -13,8 +13,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 
+use tirith_core::threatdb::go_review::{
+    compare_versions as compare_go_versions, EndKind as RangeEndKind, Interval as OsvInterval,
+};
 use tirith_core::threatdb::{
     canonical_package_name, canonical_threat_hostname, Confidence, Ecosystem, SourceRecordCounts,
     ThreatDb, ThreatDbFormat, ThreatDbWriter, ThreatSource,
@@ -24,6 +28,10 @@ use tirith_core::threatdb_feeds::{
     parse_exfil_endpoint_list, parse_phishtank_csv, parse_threatfox_zip, parse_tor_exit_list,
     parse_urlhaus_csv, CuratedFileHashes, FileHashProvenance,
 };
+use tirith_core::utc;
+
+#[path = "tirith_threatdb_compile/go_review.rs"]
+mod go_review;
 
 #[derive(Parser)]
 #[command(
@@ -212,6 +220,7 @@ const MAX_BOUNDED_PACKAGE_REQUESTS: usize = 2_000;
 // sequentially, against the 420 s registry ceiling in
 // fetch-threatdb-sources.sh.
 const REGISTRY_FETCH_CONCURRENCY: usize = 8;
+const REGISTRY_REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 // npm's abbreviated metadata keeps every `versions` key while dropping READMEs
 // and per-version manifests (@solana/web3.js: 11,975,695 -> 4,688,592 bytes).
 // PyPI has no abbreviated representation. The served media type is recorded
@@ -254,6 +263,23 @@ fn feed_error<T>(feed: &str, path: &Path, result: FeedResult<T>) -> T {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Build a standalone, test-key-only Go range review from explicit local records.
+    BuildGoReview(go_review::Build),
+
+    /// Verify and query a local Go review. Does not consult or update the live database.
+    #[command(disable_version_flag = true)]
+    QueryGoReview(go_review::Query),
+
+    /// Inventory a pinned local OpenSSF snapshot and exercise Go ranges in memory.
+    /// No network, signing credentials, database assets or publication. An incomplete
+    /// trial reports its stage and reason on stdout and exits nonzero.
+    #[command(disable_version_flag = true)]
+    InventoryGoReview(go_review::Inventory),
+
+    /// Fetch only npm/PyPI metadata required by a pinned Go review. Writes a new
+    /// local snapshot, never a database, source approval or publication.
+    FetchGoReviewRegistry(go_review::FetchRegistry),
+
     /// Sign a payload string and output base64 signature
     SignPayload {
         /// Payload string to sign
@@ -373,23 +399,27 @@ fn normalize_name(eco: Ecosystem, name: &str) -> String {
 /// `affected[].database_specific`. The affected-level `database_specific`
 /// carries provenance (`source` URL) and `cwes`.
 #[derive(Debug, serde::Deserialize)]
-struct OsvEntry {
+struct OsvEntry<
+    Withdrawal = Option<String>,
+    Metadata = Option<OsvDatabaseSpecific>,
+    Affected = OsvAffected,
+> {
     #[serde(default)]
     id: String,
     #[serde(default)]
-    withdrawn: Option<String>,
+    withdrawn: Withdrawal,
     #[serde(default)]
-    affected: Vec<OsvAffected>,
+    affected: Vec<Affected>,
     #[serde(default)]
-    database_specific: Option<OsvDatabaseSpecific>,
+    database_specific: Metadata,
     #[serde(default)]
     references: Vec<OsvReference>,
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct OsvAffected {
+#[derive(Debug, Default, serde::Deserialize)]
+struct OsvAffected<Package = Option<OsvPackage>> {
     #[serde(default)]
-    package: Option<OsvPackage>,
+    package: Package,
     #[serde(default)]
     versions: Vec<String>,
     #[serde(default)]
@@ -437,10 +467,10 @@ enum OsvEvent {
 /// Entry-level `database_specific`. Legacy OSV exports carried a `type`
 /// (MALWARE/POTENTIALLY_UNWANTED); current OpenSSF malicious-packages records
 /// instead carry `iocs` and `malicious-packages-origins`.
-#[derive(Debug, serde::Deserialize)]
-struct OsvDatabaseSpecific {
+#[derive(Debug, Default, serde::Deserialize)]
+struct OsvDatabaseSpecific<Kind = Option<String>> {
     #[serde(default, rename = "type")]
-    entry_type: Option<String>,
+    entry_type: Kind,
     #[serde(default)]
     iocs: Option<OsvIocs>,
     #[serde(default, rename = "malicious-packages-origins")]
@@ -642,19 +672,6 @@ struct RegistryPackageKey {
     name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeEndKind {
-    Fixed,
-    LastAffected,
-    Limit,
-}
-
-#[derive(Debug, Clone)]
-struct OsvInterval {
-    introduced: String,
-    end: Option<(RangeEndKind, String)>,
-}
-
 #[derive(Debug, Clone)]
 enum RangeProjection {
     None,
@@ -690,6 +707,7 @@ struct RegistrySnapshotDocument {
     schema_version: u32,
     ossf_commit: String,
     retrieved_at: String,
+    #[serde(deserialize_with = "bounded_snapshot_array::<_, _, MAX_BOUNDED_PACKAGE_REQUESTS>")]
     packages: Vec<RegistrySnapshotPackage>,
 }
 
@@ -706,7 +724,43 @@ struct RegistrySnapshotPackage {
     resolution: RegistrySnapshotResolution,
     response_sha256: String,
     response_bytes: usize,
+    #[serde(
+        deserialize_with = "bounded_snapshot_array::<_, _, MAX_REGISTRY_VERSIONS_PER_PACKAGE>"
+    )]
     versions: Vec<String>,
+}
+
+// Reject the first excess element while decoding, before a small JSON array of
+// many tiny strings can expand into an unbounded vector of String headers.
+fn bounded_snapshot_array<'de, D, T, const LIMIT: usize>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Items<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de>
+        for Items<T, LIMIT>
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {LIMIT} snapshot entries")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if items.len() == LIMIT {
+                    return Err(serde::de::Error::custom(
+                        "registry snapshot array outside caps",
+                    ));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+    de.deserialize_seq(Items::<T, LIMIT>(std::marker::PhantomData))
 }
 
 fn registry_http_ok() -> u16 {
@@ -856,19 +910,15 @@ fn validate_commit(value: &str, label: &str) -> FeedResult<()> {
     validate_lower_hex(value, 20, label)
 }
 
-fn validate_utc_timestamp(value: &str, label: &str) -> FeedResult<()> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
-        .map_err(|error| format!("{label} is not RFC3339: {error}"))?;
-    if parsed
-        .with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        != value
-    {
+fn validate_utc_timestamp(value: &str, label: &str) -> FeedResult<Timestamp> {
+    let parsed =
+        utc::parse_rfc3339(value).map_err(|error| format!("{label} is not RFC3339: {error}"))?;
+    if utc::seconds(parsed) != value {
         return Err(format!(
             "{label} must be canonical UTC whole-second RFC3339"
         ));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 fn validate_pin_timestamps(
@@ -886,15 +936,11 @@ fn validate_pin_timestamps(
             "{label} commit_timestamp and pin_selected_at must appear together"
         ));
     };
-    validate_utc_timestamp(
+    let committed = validate_utc_timestamp(
         commit_timestamp,
         &format!("{label} source commit timestamp"),
     )?;
-    validate_utc_timestamp(pin_selected_at, &format!("{label} pin selection time"))?;
-    let committed =
-        chrono::DateTime::parse_from_rfc3339(commit_timestamp).expect("timestamp validated above");
-    let selected =
-        chrono::DateTime::parse_from_rfc3339(pin_selected_at).expect("timestamp validated above");
+    let selected = validate_utc_timestamp(pin_selected_at, &format!("{label} pin selection time"))?;
     if committed > selected {
         return Err(format!(
             "{label} pin was selected before its commit existed"
@@ -928,6 +974,15 @@ fn validate_git_source(
         &format!("{label} content SHA-256"),
     )?;
     Ok(())
+}
+
+// Each sorted source name and its content digest are NUL-terminated. Hash the
+// bytes actually parsed, not a second read of a possibly replaced file.
+fn hash_source_file(digest: &mut Sha256, name: &str, bytes: &[u8]) {
+    digest.update(name.as_bytes());
+    digest.update([0]);
+    digest.update(sha256_hex(bytes).as_bytes());
+    digest.update([0]);
 }
 
 fn canonical_source_summary(
@@ -985,10 +1040,7 @@ fn canonical_source_summary(
         total_bytes = total_bytes
             .checked_add(bytes.len())
             .ok_or_else(|| "source byte count overflow".to_string())?;
-        digest.update(normalized.as_bytes());
-        digest.update([0]);
-        digest.update(sha256_hex(&bytes).as_bytes());
-        digest.update([0]);
+        hash_source_file(&mut digest, normalized, &bytes);
     }
     Ok(CanonicalSourceSummary {
         files: entries.len(),
@@ -1050,14 +1102,12 @@ fn verify_git_commit_timestamp(
     expected_timestamp: &str,
     label: &str,
 ) -> FeedResult<()> {
-    validate_utc_timestamp(
+    let expected = validate_utc_timestamp(
         expected_timestamp,
         &format!("{label} source commit timestamp"),
     )?;
-    let actual = chrono::DateTime::parse_from_rfc3339(timestamp)
+    let actual = utc::parse_rfc3339(timestamp)
         .map_err(|error| format!("{label} Git commit time is not RFC3339: {error}"))?;
-    let expected = chrono::DateTime::parse_from_rfc3339(expected_timestamp)
-        .expect("timestamp validated above");
     // Git preserves the committer's offset; provenance records UTC. Compare
     // instants rather than their spellings, without discarding subsecond data.
     if actual != expected {
@@ -1284,9 +1334,8 @@ impl SourceTransactionBinding {
         if let Some(inputs) = inputs {
             verify_source_inputs(&document, inputs)?;
         }
-        validate_utc_timestamp(&document.retrieved_at, "source retrieval time")?;
-        let source_retrieved_at = chrono::DateTime::parse_from_rfc3339(&document.retrieved_at)
-            .expect("timestamp validated above");
+        let source_retrieved_at =
+            validate_utc_timestamp(&document.retrieved_at, "source retrieval time")?;
         validate_git_source(
             &document.ossf_malicious_packages,
             "https://github.com/ossf/malicious-packages.git",
@@ -1353,12 +1402,12 @@ impl SourceTransactionBinding {
         validate_lower_hex(&anchors.content_sha256, 32, "Web3 anchor content SHA-256")?;
         let registry = &document.registry_version_snapshot;
         validate_commit(&registry.ossf_commit, "registry snapshot OpenSSF commit")?;
-        validate_utc_timestamp(&registry.retrieved_at, "registry snapshot retrieval time")?;
-        let registry_retrieved_at = chrono::DateTime::parse_from_rfc3339(&registry.retrieved_at)
-            .expect("timestamp validated above");
+        let registry_retrieved_at =
+            validate_utc_timestamp(&registry.retrieved_at, "registry snapshot retrieval time")?;
         if registry.ossf_commit != document.ossf_malicious_packages.commit
             || registry_retrieved_at > source_retrieved_at
-            || source_retrieved_at - registry_retrieved_at > chrono::Duration::hours(1)
+            || source_retrieved_at.duration_since(registry_retrieved_at)
+                > SignedDuration::from_hours(1)
             || registry.source_urls
                 != [
                     "https://registry.npmjs.org/".to_string(),
@@ -1373,12 +1422,11 @@ impl SourceTransactionBinding {
         }
         validate_lower_hex(&registry.sha256, 32, "registry snapshot SHA-256")?;
 
-        let snapshot_bytes = std::fs::read(snapshot_path).map_err(|error| {
-            format!(
-                "cannot read registry snapshot {}: {error}",
-                snapshot_path.display()
-            )
-        })?;
+        let snapshot_bytes = tirith_core::util::read_regular_capped(
+            snapshot_path,
+            MAX_REGISTRY_AGGREGATE_BYTES as u64,
+        )
+        .map_err(|error| format!("cannot read registry snapshot within byte cap: {error:?}"))?;
         let actual_snapshot_sha256 = sha256_hex(&snapshot_bytes);
         if registry.bytes != snapshot_bytes.len() || registry.sha256 != actual_snapshot_sha256 {
             return Err(
@@ -1416,45 +1464,64 @@ impl SourceTransactionBinding {
 
 impl RegistrySnapshotStore {
     fn load(path: &Path, binding: &SourceTransactionBinding) -> FeedResult<Self> {
-        let bytes = std::fs::read(path).map_err(|error| {
-            format!("cannot read registry snapshot {}: {error}", path.display())
-        })?;
-        if bytes.len() > MAX_REGISTRY_AGGREGATE_BYTES {
-            return Err(format!(
-                "registry snapshot is {} bytes, above the {} byte aggregate cap",
-                bytes.len(),
-                MAX_REGISTRY_AGGREGATE_BYTES
-            ));
-        }
+        let bytes =
+            tirith_core::util::read_regular_capped(path, MAX_REGISTRY_AGGREGATE_BYTES as u64)
+                .map_err(|error| {
+                    format!("cannot read registry snapshot within byte cap: {error:?}")
+                })?;
         if sha256_hex(&bytes) != binding.registry_snapshot_sha256 {
             return Err("registry snapshot digest changed after provenance validation".to_string());
         }
         let document: RegistrySnapshotDocument = serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid registry snapshot JSON: {error}"))?;
+        Self::from_document(
+            document,
+            &binding.ossf_commit,
+            Some(&binding.registry_retrieved_at),
+            binding.registry_packages,
+            RegistryEndpoints::Production,
+        )
+        .map(|(store, _)| store)
+    }
+
+    fn from_document(
+        document: RegistrySnapshotDocument,
+        expected_commit: &str,
+        expected_time: Option<&str>,
+        expected_packages: usize,
+        endpoints: RegistryEndpoints,
+    ) -> FeedResult<(Self, usize)> {
         if document.schema_version != REGISTRY_SNAPSHOT_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported registry snapshot schema {}",
                 document.schema_version
             ));
         }
-        if document.ossf_commit != binding.ossf_commit {
+        if document.ossf_commit != expected_commit {
             return Err(format!(
                 "registry snapshot OpenSSF commit {} does not match expected {}",
-                document.ossf_commit, binding.ossf_commit
+                document.ossf_commit, expected_commit
             ));
         }
-        if document.retrieved_at != binding.registry_retrieved_at {
+        if expected_time.is_some_and(|time| document.retrieved_at != time) {
             return Err("registry snapshot retrieval time does not match provenance".to_string());
         }
         validate_utc_timestamp(&document.retrieved_at, "registry snapshot retrieval time")?;
         if document.packages.len() > MAX_BOUNDED_PACKAGE_REQUESTS {
             return Err("registry snapshot exceeds bounded-package cap".to_string());
         }
-        if document.packages.len() != binding.registry_packages {
+        if document.packages.len() != expected_packages {
             return Err("registry snapshot package count does not match provenance".to_string());
         }
+        // Serialized version lists can be much smaller than the metadata
+        // responses they represent. Enforce both budgets independently.
+        let mut response_bytes = 0usize;
         let mut packages = BTreeMap::new();
         for package in document.packages {
+            response_bytes = response_bytes
+                .checked_add(package.response_bytes)
+                .filter(|&total| total <= MAX_REGISTRY_AGGREGATE_BYTES)
+                .ok_or("registry responses exceed aggregate byte cap")?;
             let ecosystem = Ecosystem::from_name(&package.ecosystem).ok_or_else(|| {
                 format!(
                     "registry snapshot has unsupported ecosystem {:?}",
@@ -1471,7 +1538,7 @@ impl RegistrySnapshotStore {
                     package.name
                 ));
             }
-            let expected_url = registry_metadata_url(&key)?;
+            let expected_url = registry_metadata_url(&key, endpoints)?;
             if package.source_url != expected_url.as_str() {
                 return Err(format!(
                     "registry snapshot entry for {} has unexpected source URL",
@@ -1502,6 +1569,15 @@ impl RegistrySnapshotStore {
                 ));
             }
             let versions = package.versions;
+            for version in &versions {
+                validate_osv_value(version, "registry version")?;
+            }
+            if versions.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!(
+                    "registry snapshot versions for {} are not strictly sorted and unique",
+                    key.name
+                ));
+            }
             let version_set = match package.resolution {
                 RegistrySnapshotResolution::RegistryVersions => {
                     if package.http_status != 200
@@ -1513,7 +1589,7 @@ impl RegistrySnapshotStore {
                             key.name
                         ));
                     }
-                    RegistryVersionSet::Versions(versions.clone())
+                    RegistryVersionSet::Versions(versions)
                 }
                 RegistrySnapshotResolution::PackageNotFound => {
                     if package.http_status != 404
@@ -1541,23 +1617,19 @@ impl RegistrySnapshotStore {
                     RegistryVersionSet::PackageUnpublished
                 }
             };
-            for version in &versions {
-                validate_osv_value(version, "registry version")?;
-            }
-            if versions.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(format!(
-                    "registry snapshot versions for {} are not strictly sorted and unique",
-                    key.name
-                ));
-            }
-            if packages.insert(key.clone(), version_set).is_some() {
-                return Err(format!(
-                    "duplicate registry snapshot entry for {}",
-                    key.name
-                ));
+            match packages.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(version_set);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(format!(
+                        "duplicate registry snapshot entry for {}",
+                        slot.key().name
+                    ));
+                }
             }
         }
-        Ok(Self { packages })
+        Ok((Self { packages }, response_bytes))
     }
 
     fn ensure_fully_consumed(&self) -> FeedResult<()> {
@@ -1942,29 +2014,6 @@ fn collect_ossf(
     Ok((entries, pending, stats, all_indicators))
 }
 
-// OSV SEMVER events are bare; concrete Go module versions have a lowercase
-// `v`. Normalize only the comparison operands, never a module path or an
-// existing exact-version claim. Leave prerelease text (including pseudo-
-// versions) intact for core's bounded, case-sensitive SemVer comparator.
-fn compare_go_versions(left: &str, right: &str) -> Option<Ordering> {
-    fn body(version: &str) -> Option<&str> {
-        let body = version.strip_prefix('v').unwrap_or(version);
-        // Core also accepts npm spellings. Exclude uppercase/doubled prefixes,
-        // whitespace and noncanonical Go metadata; reserve space for `v`.
-        if body.len() >= MAX_OSV_VALUE_BYTES
-            || !body.as_bytes().first()?.is_ascii_digit()
-            || body.trim_end() != body
-            || body
-                .split_once('+')
-                .is_some_and(|(_, build)| build != "incompatible")
-        {
-            return None;
-        }
-        Some(body)
-    }
-    tirith_core::version_intent::compare_semver_public_versions(body(left)?, body(right)?)
-}
-
 fn compare_versions(ecosystem: Ecosystem, left: &str, right: &str) -> FeedResult<Ordering> {
     match ecosystem {
         Ecosystem::Npm => tirith_core::version_intent::compare_semver_public_versions(left, right)
@@ -2071,94 +2120,7 @@ fn parse_ossf_with_provider(
                 claim.key.name
             )
         })?;
-        stats.open_ended_intervals += claim
-            .intervals
-            .iter()
-            .filter(|interval| interval.end.is_none())
-            .count();
-        // The source names these versions as affected regardless of what the
-        // registry currently lists: an `introduced` boundary and a
-        // `last_affected` close are affected by OSV semantics, and a registry
-        // that unpublished them (npm does after an incident) must not make the
-        // claim forget them. `fixed`/`limit` closes are never affected.
-        let mut affected = claim.explicit_versions;
-        for interval in &claim.intervals {
-            validate_interval_order(claim.key.ecosystem, interval)?;
-            if interval.introduced != "0" {
-                affected.push(interval.introduced.clone());
-            }
-            if let Some((RangeEndKind::LastAffected, end)) = &interval.end {
-                affected.push(end.clone());
-            }
-        }
-        let versions = match version_set {
-            RegistryVersionSet::Versions(versions) => versions,
-            RegistryVersionSet::PackageNotFound | RegistryVersionSet::PackageUnpublished => {
-                // The exact registry endpoint returned an authenticated 404, or
-                // npm's stub for a fully unpublished package. There is no
-                // universe to enumerate, so the claim stays exactly what the
-                // source names. It is deliberately NOT broadened to the whole
-                // name: dependency-confusion targets are names that legitimately
-                // exist in private registries, and a version-bounded record
-                // says nothing about those versions. Only when the record names
-                // no exact version at all (for example `[0, fixed X)`) is the
-                // absent public package claimed as a whole, since every version
-                // the source can mean is below X and nothing is installable.
-                affected.sort();
-                affected.dedup();
-                let whole_package = affected.is_empty();
-                if whole_package {
-                    stats.registry_absent_whole_claims += 1;
-                } else if matches!(version_set, RegistryVersionSet::PackageNotFound) {
-                    stats.registry_not_found_exact_claims += 1;
-                } else {
-                    stats.registry_unpublished_exact_claims += 1;
-                }
-                stats.exact_versions_emitted += affected.len();
-                entries.push(PackageEntry {
-                    ecosystem: claim.key.ecosystem,
-                    name: claim.key.name,
-                    affected_versions: affected,
-                    all_versions_malicious: whole_package,
-                    source: ThreatSource::OssfMalicious,
-                    confidence: claim.confidence,
-                    reference: claim.reference,
-                });
-                continue;
-            }
-        };
-        for interval in &claim.intervals {
-            let mut interval_matches = 0usize;
-            for version in versions {
-                if interval_contains(claim.key.ecosystem, interval, version)? {
-                    affected.push(version.clone());
-                    interval_matches += 1;
-                }
-            }
-            if interval_matches == 0 {
-                stats.empty_registry_intervals_projected += 1;
-            } else {
-                stats.bounded_intervals_materialized += 1;
-            }
-        }
-        affected.sort();
-        affected.dedup();
-        if affected.is_empty() {
-            return Err(format!(
-                "bounded confirmed claim for {}:{} materialized to no versions",
-                claim.key.ecosystem, claim.key.name
-            ));
-        }
-        stats.exact_versions_emitted += affected.len();
-        entries.push(PackageEntry {
-            ecosystem: claim.key.ecosystem,
-            name: claim.key.name,
-            affected_versions: affected,
-            all_versions_malicious: false,
-            source: ThreatSource::OssfMalicious,
-            confidence: claim.confidence,
-            reference: claim.reference,
-        });
+        entries.push(materialize_ossf_claim(claim, version_set, &mut stats)?);
     }
     stats.parsed_packages = entries.len();
     if entries.is_empty() {
@@ -2168,6 +2130,100 @@ fn parse_ossf_with_provider(
         ));
     }
     Ok((entries, stats, indicators))
+}
+
+fn materialize_ossf_claim(
+    claim: PendingOssfClaim,
+    version_set: &RegistryVersionSet,
+    stats: &mut OssfStats,
+) -> FeedResult<PackageEntry> {
+    stats.open_ended_intervals += claim
+        .intervals
+        .iter()
+        .filter(|interval| interval.end.is_none())
+        .count();
+    // The source names these versions as affected regardless of what the
+    // registry currently lists: an `introduced` boundary and a
+    // `last_affected` close are affected by OSV semantics, and a registry
+    // that unpublished them (npm does after an incident) must not make the
+    // claim forget them. `fixed`/`limit` closes are never affected.
+    let mut affected = claim.explicit_versions;
+    for interval in &claim.intervals {
+        validate_interval_order(claim.key.ecosystem, interval)?;
+        if interval.introduced != "0" {
+            affected.push(interval.introduced.clone());
+        }
+        if let Some((RangeEndKind::LastAffected, end)) = &interval.end {
+            affected.push(end.clone());
+        }
+    }
+    let versions = match version_set {
+        RegistryVersionSet::Versions(versions) => versions,
+        RegistryVersionSet::PackageNotFound | RegistryVersionSet::PackageUnpublished => {
+            // The exact registry endpoint returned an authenticated 404, or
+            // npm's stub for a fully unpublished package. There is no
+            // universe to enumerate, so the claim stays exactly what the
+            // source names. It is deliberately NOT broadened to the whole
+            // name: dependency-confusion targets are names that legitimately
+            // exist in private registries, and a version-bounded record
+            // says nothing about those versions. Only when the record names
+            // no exact version at all (for example `[0, fixed X)`) is the
+            // absent public package claimed as a whole, since every version
+            // the source can mean is below X and nothing is installable.
+            affected.sort();
+            affected.dedup();
+            let whole_package = affected.is_empty();
+            if whole_package {
+                stats.registry_absent_whole_claims += 1;
+            } else if matches!(version_set, RegistryVersionSet::PackageNotFound) {
+                stats.registry_not_found_exact_claims += 1;
+            } else {
+                stats.registry_unpublished_exact_claims += 1;
+            }
+            stats.exact_versions_emitted += affected.len();
+            return Ok(PackageEntry {
+                ecosystem: claim.key.ecosystem,
+                name: claim.key.name,
+                affected_versions: affected,
+                all_versions_malicious: whole_package,
+                source: ThreatSource::OssfMalicious,
+                confidence: claim.confidence,
+                reference: claim.reference,
+            });
+        }
+    };
+    for interval in &claim.intervals {
+        let mut interval_matches = 0usize;
+        for version in versions {
+            if interval_contains(claim.key.ecosystem, interval, version)? {
+                affected.push(version.clone());
+                interval_matches += 1;
+            }
+        }
+        if interval_matches == 0 {
+            stats.empty_registry_intervals_projected += 1;
+        } else {
+            stats.bounded_intervals_materialized += 1;
+        }
+    }
+    affected.sort();
+    affected.dedup();
+    if affected.is_empty() {
+        return Err(format!(
+            "bounded confirmed claim for {}:{} materialized to no versions",
+            claim.key.ecosystem, claim.key.name
+        ));
+    }
+    stats.exact_versions_emitted += affected.len();
+    Ok(PackageEntry {
+        ecosystem: claim.key.ecosystem,
+        name: claim.key.name,
+        affected_versions: affected,
+        all_versions_malicious: false,
+        source: ThreatSource::OssfMalicious,
+        confidence: claim.confidence,
+        reference: claim.reference,
+    })
 }
 
 #[cfg(test)]
@@ -2418,49 +2474,9 @@ fn parse_urlhaus_file(path: &Path) -> FeedResult<Vec<String>> {
 }
 
 fn parse_threatfox_file(path: &Path) -> FeedResult<(Vec<String>, Vec<Ipv4Addr>)> {
-    const MAX_DECOMPRESSED: u64 = 512 * 1024 * 1024;
+    // Keep one compressed snapshot even for non-seekable input paths. The
+    // shared reader selects, validates and parses the first CSV in one pass.
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))
-        .map_err(|e| format!("invalid ThreatFox ZIP: {e}"))?;
-    let mut found_csv = false;
-    for index in 0..archive.len() {
-        let mut member = archive
-            .by_index(index)
-            .map_err(|e| format!("cannot read ThreatFox ZIP member {index}: {e}"))?;
-        if !member.name().ends_with(".csv") {
-            continue;
-        }
-        found_csv = true;
-        let mut csv_bytes = Vec::new();
-        member
-            .by_ref()
-            .take(MAX_DECOMPRESSED + 1)
-            .read_to_end(&mut csv_bytes)
-            .map_err(|e| format!("cannot extract ThreatFox CSV: {e}"))?;
-        if csv_bytes.len() as u64 > MAX_DECOMPRESSED {
-            return Err("ThreatFox CSV exceeds 512 MiB decompressed limit".to_string());
-        }
-        let mut validator = csv::ReaderBuilder::new()
-            .has_headers(true)
-            .flexible(true)
-            .from_reader(csv_bytes.as_slice());
-        let headers = validator
-            .headers()
-            .map_err(|e| format!("invalid ThreatFox CSV headers: {e}"))?
-            .clone();
-        if !headers.iter().any(|header| header == "ioc") {
-            return Err("ThreatFox CSV has no ioc column".to_string());
-        }
-        for (record_index, record) in validator.records().enumerate() {
-            record
-                .map_err(|e| format!("invalid ThreatFox CSV record {}: {e}", record_index + 2))?;
-        }
-        break;
-    }
-    if !found_csv {
-        return Err("ThreatFox ZIP did not contain a CSV payload".to_string());
-    }
-    drop(archive);
     let entries = parse_threatfox_zip(std::io::Cursor::new(bytes))
         .map_err(|e| format!("invalid ThreatFox ZIP: {e}"))?;
     if entries.hostnames.is_empty() && entries.ips.is_empty() {
@@ -2971,6 +2987,33 @@ fn insert_ip_indicator(
         .or_insert(source);
 }
 
+// The offline commands use only explicit, bounded, non-symlink key files.
+// Preserve the existing release compiler's file and environment behavior.
+fn load_key_file(path: &Path, cap: Option<u64>) -> FeedResult<[u8; 32]> {
+    let content = match cap {
+        Some(limit) => {
+            let bytes = tirith_core::util::read_text_no_follow_capped(path, limit)
+                .map_err(|error| format!("cannot read review key file: {error:?}"))?;
+            String::from_utf8(bytes).map_err(|_| "invalid review key encoding")?
+        }
+        None => std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read signing key file {}: {e}", path.display()))?,
+    };
+    let bytes = BASE64.decode(content.trim()).map_err(|e| {
+        format!(
+            "cannot decode base64 signing key from {}: {e}",
+            path.display()
+        )
+    })?;
+    bytes.try_into().map_err(|bytes: Vec<u8>| {
+        format!(
+            "signing key file {} has wrong length (expected 32, got {})",
+            path.display(),
+            bytes.len()
+        )
+    })
+}
+
 fn load_signing_key(env_var: Option<&str>, key_file: Option<&Path>) -> Option<SigningKey> {
     // Try env var first, then key file.
     if let Some(var_name) = env_var {
@@ -2998,36 +3041,9 @@ fn load_signing_key(env_var: Option<&str>, key_file: Option<&Path>) -> Option<Si
     }
 
     if let Some(path) = key_file {
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                let b64_trimmed = content.trim();
-                match BASE64.decode(b64_trimmed) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        let mut key_bytes = [0u8; 32];
-                        key_bytes.copy_from_slice(&bytes);
-                        return Some(SigningKey::from_bytes(&key_bytes));
-                    }
-                    Ok(bytes) => {
-                        eprintln!(
-                            "warning: signing key file {} has wrong length (expected 32, got {})",
-                            path.display(),
-                            bytes.len()
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "warning: cannot decode base64 signing key from {}: {e}",
-                            path.display()
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot read signing key file {}: {e}",
-                    path.display()
-                );
-            }
+        match load_key_file(path, None) {
+            Ok(bytes) => return Some(SigningKey::from_bytes(&bytes)),
+            Err(error) => eprintln!("warning: {error}"),
         }
     }
 
@@ -3130,7 +3146,7 @@ fn verify_compiler_signature(data: &[u8], signing_key: &SigningKey) -> FeedResul
         return Err("staged database signer fingerprint does not match this run's key".to_string());
     }
     let signature =
-        Signature::from_slice(&data[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LENGTH])
+        Signature::try_from(&data[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LENGTH])
             .map_err(|e| format!("staged database has an invalid signature encoding: {e}"))?;
     let mut signed_data = Vec::with_capacity(SIGNATURE_OFFSET + data.len() - HEADER_SIZE);
     signed_data.extend_from_slice(&data[..SIGNATURE_OFFSET]);
@@ -3215,10 +3231,9 @@ fn load_upstream_observations(
         serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid upstream observations: {error}"))?;
     observations.validate()?;
-    if chrono::DateTime::parse_from_rfc3339(&observations.checked_at)
-        .map_err(|_| "invalid upstream observation time")?
-        > chrono::Utc::now()
-    {
+    let checked_at = utc::parse_rfc3339(&observations.checked_at)
+        .map_err(|_| "invalid upstream observation time")?;
+    if checked_at > Timestamp::now() {
         return Err("upstream observation time is in the future".into());
     }
     let provenance: serde_json::Value = serde_json::from_slice(
@@ -3236,9 +3251,9 @@ fn load_upstream_observations(
             let published = provenance[source]["commit_timestamp"]
                 .as_str()
                 .ok_or("observed source is missing its commit timestamp")?;
-            let published = chrono::DateTime::parse_from_rfc3339(published)
-                .map_err(|_| "invalid observed source commit time")?;
-            let candidate = chrono::DateTime::parse_from_rfc3339(&observation.candidate_timestamp)
+            let published =
+                utc::parse_rfc3339(published).map_err(|_| "invalid observed source commit time")?;
+            let candidate = utc::parse_rfc3339(&observation.candidate_timestamp)
                 .map_err(|_| "invalid observed candidate commit time")?;
             if published != candidate {
                 return Err("unchanged observed source has a different commit timestamp".into());
@@ -3437,7 +3452,7 @@ fn verify_source_integrity_manifest(
     let signature_bytes = BASE64
         .decode(signature_b64)
         .map_err(|error| format!("invalid source-integrity signature base64: {error}"))?;
-    let signature = Signature::from_slice(&signature_bytes)
+    let signature = Signature::try_from(signature_bytes.as_slice())
         .map_err(|error| format!("invalid source-integrity signature encoding: {error}"))?;
     signing_key
         .verifying_key()
@@ -3477,7 +3492,7 @@ fn verify_generation_manifest(
     let signature_bytes = BASE64
         .decode(signature_b64)
         .map_err(|error| format!("invalid generation signature base64: {error}"))?;
-    let signature = Signature::from_slice(&signature_bytes)
+    let signature = Signature::try_from(signature_bytes.as_slice())
         .map_err(|error| format!("invalid generation signature encoding: {error}"))?;
     signing_key
         .verifying_key()
@@ -4014,11 +4029,24 @@ where
     Ok(())
 }
 
-fn registry_metadata_url(key: &RegistryPackageKey) -> FeedResult<url::Url> {
-    let base = match key.ecosystem {
-        Ecosystem::Npm => "https://registry.npmjs.org/",
-        Ecosystem::PyPI => "https://pypi.org/pypi/",
-        ecosystem => {
+#[derive(Clone, Copy)]
+enum RegistryEndpoints {
+    Production,
+    GoReview,
+}
+
+fn registry_metadata_url(
+    key: &RegistryPackageKey,
+    endpoints: RegistryEndpoints,
+) -> FeedResult<url::Url> {
+    let base = match (key.ecosystem, endpoints) {
+        (Ecosystem::Npm, _) => "https://registry.npmjs.org/",
+        // A trailing slash adds an empty path segment before the package.
+        // Keep the release provenance contract unchanged; the independent
+        // review requests and verifies exactly /pypi/<canonical-name>/json.
+        (Ecosystem::PyPI, RegistryEndpoints::Production) => "https://pypi.org/pypi/",
+        (Ecosystem::PyPI, RegistryEndpoints::GoReview) => "https://pypi.org/pypi",
+        (ecosystem, _) => {
             return Err(format!(
                 "bounded registry snapshots are unsupported for {ecosystem}:{}",
                 key.name
@@ -4077,7 +4105,7 @@ fn npm_unpublished_stub_is_authentic(
     }
     let registry_timestamp = |value: &serde_json::Value| {
         value.as_str().is_some_and(|timestamp| {
-            timestamp.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+            timestamp.ends_with('Z') && utc::parse_rfc3339(timestamp).is_ok()
         })
     };
 
@@ -4242,6 +4270,19 @@ fn registry_media_type_is_allowed(
     }
 }
 
+type RegistryResponse = (u16, String, Vec<u8>);
+
+fn registry_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!(
+            "tirith-threatdb-compile/",
+            env!("CARGO_PKG_VERSION")
+        ))
+}
+
 /// One raw registry request: exact URL, exact `Accept`, no redirects, HTTP 200
 /// or 404 only, per-response byte cap. Returns the status, the Content-Type
 /// essence (lowercased, parameters stripped) and the body bytes.
@@ -4250,12 +4291,13 @@ fn fetch_registry_document(
     url: &url::Url,
     accept: &str,
     label: &str,
-) -> FeedResult<(u16, String, Vec<u8>)> {
+    budget: std::time::Duration,
+) -> FeedResult<RegistryResponse> {
     let response = tirith_core::threatdb::operations::send_with_retry(
         client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, accept),
-        std::time::Duration::from_secs(60),
+        budget.min(REGISTRY_REQUEST_BUDGET),
     )
     .map_err(|error| format!("registry snapshot request for {label}: {error}"))?;
     let http_status = response.status().as_u16();
@@ -4295,18 +4337,19 @@ fn fetch_registry_document(
 /// One bounded metadata request classified into a snapshot entry. The
 /// aggregate byte cap is enforced across workers by [`fetch_all_bounded`].
 fn fetch_registry_snapshot_package(
-    client: &reqwest::blocking::Client,
     key: &RegistryPackageKey,
+    endpoints: RegistryEndpoints,
+    fetch: impl FnOnce(&url::Url, &str) -> FeedResult<RegistryResponse>,
 ) -> FeedResult<RegistrySnapshotPackage> {
-    let url = registry_metadata_url(key)?;
+    let url = registry_metadata_url(key, endpoints)?;
     let accept = registry_media_type(key.ecosystem)?;
-    let (http_status, media_type, bytes) =
-        fetch_registry_document(client, &url, accept, &key.name)?;
-    registry_snapshot_package_from_response(key, http_status, media_type, &bytes)
+    let (http_status, media_type, bytes) = fetch(&url, accept)?;
+    registry_snapshot_package_from_response(key, url, http_status, media_type, &bytes)
 }
 
 fn registry_snapshot_package_from_response(
     key: &RegistryPackageKey,
+    url: url::Url,
     http_status: u16,
     media_type: String,
     bytes: &[u8],
@@ -4338,7 +4381,7 @@ fn registry_snapshot_package_from_response(
     Ok(RegistrySnapshotPackage {
         ecosystem: key.ecosystem.to_string(),
         name: key.name.clone(),
-        source_url: registry_metadata_url(key)?.to_string(),
+        source_url: url.into(),
         media_type,
         http_status,
         resolution,
@@ -4353,12 +4396,13 @@ fn registry_snapshot_package_from_response(
 /// across every worker, and the first failure stops all workers before they
 /// take another request. Errors are reported lowest input index first, so the
 /// outcome for a given request set does not depend on scheduling.
-fn fetch_all_bounded<F>(
-    requests: Vec<RegistryPackageKey>,
+fn fetch_all_bounded<K, F>(
+    requests: Vec<K>,
     concurrency: usize,
     fetch_one: F,
 ) -> FeedResult<Vec<RegistrySnapshotPackage>>
 where
+    K: std::borrow::Borrow<RegistryPackageKey> + Sync,
     F: Fn(&RegistryPackageKey) -> FeedResult<RegistrySnapshotPackage> + Sync,
 {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
@@ -4390,7 +4434,7 @@ where
                 if index >= requests.len() {
                     break;
                 }
-                let result = fetch_one(&requests[index]).and_then(|package| {
+                let result = fetch_one(requests[index].borrow()).and_then(|package| {
                     let total = aggregate_bytes
                         .fetch_add(package.response_bytes, AtomicOrdering::SeqCst)
                         .checked_add(package.response_bytes)
@@ -4415,7 +4459,7 @@ where
             None => {
                 return Err(format!(
                     "registry snapshot request for {} was not completed",
-                    requests[index].name
+                    requests[index].borrow().name
                 ))
             }
         }
@@ -4442,25 +4486,22 @@ fn fetch_registry_snapshots(root: &Path, ossf_commit: &str, output: &Path) -> Fe
         ));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!(
-            "tirith-threatdb-compile/",
-            env!("CARGO_PKG_VERSION")
-        ))
+    let client = registry_client_builder()
         .build()
         .map_err(|error| format!("cannot build bounded registry client: {error}"))?;
     let packages = fetch_all_bounded(
         requests.into_iter().collect(),
         REGISTRY_FETCH_CONCURRENCY,
-        |key| fetch_registry_snapshot_package(&client, key),
+        |key| {
+            fetch_registry_snapshot_package(key, RegistryEndpoints::Production, |url, accept| {
+                fetch_registry_document(&client, url, accept, &key.name, REGISTRY_REQUEST_BUDGET)
+            })
+        },
     )?;
     let document = RegistrySnapshotDocument {
         schema_version: REGISTRY_SNAPSHOT_SCHEMA_VERSION,
         ossf_commit: ossf_commit.to_string(),
-        retrieved_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        retrieved_at: utc::seconds(Timestamp::now()),
         packages,
     };
     let bytes = serde_json::to_vec_pretty(&document)
@@ -4489,26 +4530,52 @@ fn fetch_registry_snapshots(root: &Path, ossf_commit: &str, output: &Path) -> Fe
 fn main() {
     let cli = Cli::parse();
 
-    // Handle sign-payload subcommand.
-    if let Some(Commands::SignPayload { payload, key_env }) = &cli.command {
-        let key = load_signing_key(Some(key_env), None).unwrap_or_else(|| {
-            eprintln!("error: could not load signing key from env var {key_env}");
+    // Only an invocation without a subcommand can enter database generation.
+    if let Some(command) = cli.command {
+        let result = match command {
+            Commands::SignPayload { payload, key_env } => {
+                let key = load_signing_key(Some(&key_env), None).unwrap_or_else(|| {
+                    eprintln!("error: could not load signing key from env var {key_env}");
+                    std::process::exit(1);
+                });
+                println!("{}", sign_payload(&payload, &key));
+                return;
+            }
+            Commands::FetchRegistrySnapshots {
+                ossf,
+                ossf_commit,
+                output,
+            } => {
+                fetch_registry_snapshots(&ossf, &ossf_commit, &output).unwrap_or_else(|error| {
+                    eprintln!("error: cannot fetch registry snapshots: {error}");
+                    std::process::exit(1);
+                });
+                eprintln!("registry snapshots written to {}", output.display());
+                return;
+            }
+            Commands::InventoryGoReview(inventory) => {
+                let (report, complete) = inventory.run();
+                println!("{report}");
+                if !complete {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Commands::FetchGoReviewRegistry(fetch) => {
+                if cli.sign_key_env.is_some() || cli.sign_key_file.is_some() {
+                    eprintln!("error: review registry fetch does not accept signing credentials");
+                    std::process::exit(2);
+                }
+                fetch.run()
+            }
+            Commands::BuildGoReview(build) => build.run(),
+            Commands::QueryGoReview(query) => query.run(),
+        };
+        let report = result.unwrap_or_else(|error| {
+            eprintln!("error: Go review: {error}");
             std::process::exit(1);
         });
-        println!("{}", sign_payload(payload, &key));
-        return;
-    }
-    if let Some(Commands::FetchRegistrySnapshots {
-        ossf,
-        ossf_commit,
-        output,
-    }) = &cli.command
-    {
-        fetch_registry_snapshots(ossf, ossf_commit, output).unwrap_or_else(|error| {
-            eprintln!("error: cannot fetch registry snapshots: {error}");
-            std::process::exit(1);
-        });
-        eprintln!("registry snapshots written to {}", output.display());
+        println!("{report}");
         return;
     }
 
@@ -5014,7 +5081,8 @@ fn main() {
         std::process::exit(1);
     }
 
-    let timestamp = chrono::Utc::now().timestamp() as u64;
+    let parsed_at = Timestamp::now();
+    let timestamp = utc::unix_seconds(parsed_at) as u64;
     let sequence = cli.sequence.unwrap_or(timestamp);
 
     // Load signing key
@@ -5155,9 +5223,7 @@ fn main() {
     let compiler_metadata = CompilerParseMetadata {
         schema_version: 1,
         compiler_version: env!("CARGO_PKG_VERSION").to_string(),
-        parsed_at: chrono::DateTime::from_timestamp(timestamp as i64, 0)
-            .expect("current timestamp is representable")
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        parsed_at: utc::seconds(parsed_at),
         source_transaction_sha256: source_binding
             .as_ref()
             .map(|binding| binding.provenance_sha256.clone()),
@@ -6002,7 +6068,9 @@ mod tests {
         RegistrySnapshotPackage {
             ecosystem: key.ecosystem.to_string(),
             name: key.name.clone(),
-            source_url: registry_metadata_url(key).unwrap().to_string(),
+            source_url: registry_metadata_url(key, RegistryEndpoints::Production)
+                .unwrap()
+                .into(),
             media_type: registry_media_type(key.ecosystem).unwrap().to_string(),
             http_status: 200,
             resolution: RegistrySnapshotResolution::RegistryVersions,
@@ -6081,21 +6149,56 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
         let snapshot_path = directory.path().join("registry-versions.json");
-        let mut document: serde_json::Value = serde_json::from_str(C01_REGISTRY_VERSIONS).unwrap();
-        let template = document["packages"][0].clone();
-        let mut packages = Vec::with_capacity(MAX_BOUNDED_PACKAGE_REQUESTS + 1);
-        for index in 0..=MAX_BOUNDED_PACKAGE_REQUESTS {
-            let mut package = template.clone();
-            let name = format!("pkg-{index:04}");
-            package["name"] = serde_json::json!(name);
-            package["source_url"] = serde_json::json!(format!("https://registry.npmjs.org/{name}"));
-            packages.push(package);
-        }
-        document["packages"] = serde_json::Value::Array(packages);
-        std::fs::write(&snapshot_path, serde_json::to_vec(&document).unwrap()).unwrap();
-        let binding = fixture_snapshot_binding(&snapshot_path);
+        let mut document: RegistrySnapshotDocument =
+            serde_json::from_str(C01_REGISTRY_VERSIONS).unwrap();
+        document.packages = synthetic_request_keys(MAX_BOUNDED_PACKAGE_REQUESTS + 1)
+            .iter()
+            .map(|key| synthetic_snapshot_package(key, 1))
+            .collect();
+        let extra = document.packages.pop().unwrap();
+
+        // Bind the bytes we write without asking the capped decoder to read them first.
+        let write_snapshot = |document: &RegistrySnapshotDocument| {
+            let bytes = serde_json::to_vec(document).unwrap();
+            std::fs::write(&snapshot_path, &bytes).unwrap();
+            SourceTransactionBinding {
+                provenance_sha256: "11".repeat(32),
+                registry_snapshot_sha256: sha256_hex(&bytes),
+                ossf_commit: document.ossf_commit.clone(),
+                registry_retrieved_at: document.retrieved_at.clone(),
+                registry_packages: document.packages.len(),
+            }
+        };
+
+        let binding = write_snapshot(&document);
+        assert_eq!(
+            RegistrySnapshotStore::load(&snapshot_path, &binding)
+                .unwrap()
+                .packages
+                .len(),
+            MAX_BOUNDED_PACKAGE_REQUESTS
+        );
+
+        document.packages.push(extra);
+        let binding = write_snapshot(&document);
         let error = RegistrySnapshotStore::load(&snapshot_path, &binding).unwrap_err();
-        assert!(error.contains("bounded-package cap"), "{error}");
+        assert!(
+            error.starts_with(
+                "invalid registry snapshot JSON: registry snapshot array outside caps"
+            ),
+            "{error}"
+        );
+
+        // Preconstructed documents bypass the decoder but must obey the same limit.
+        let error = RegistrySnapshotStore::from_document(
+            document,
+            &binding.ossf_commit,
+            Some(&binding.registry_retrieved_at),
+            binding.registry_packages,
+            RegistryEndpoints::Production,
+        )
+        .unwrap_err();
+        assert_eq!(error, "registry snapshot exceeds bounded-package cap");
     }
 
     #[test]
@@ -6119,8 +6222,10 @@ mod tests {
 
     #[test]
     fn parallel_bounded_fetch_handles_an_empty_request_set() {
-        let packages =
-            fetch_all_bounded(Vec::new(), 8, |key| Ok(synthetic_snapshot_package(key, 1))).unwrap();
+        let packages = fetch_all_bounded(Vec::<RegistryPackageKey>::new(), 8, |key| {
+            Ok(synthetic_snapshot_package(key, 1))
+        })
+        .unwrap();
         assert!(packages.is_empty());
     }
 
@@ -6507,6 +6612,7 @@ mod tests {
             br#"{"name":"ab-test-wordpress","error":"internal error"}"#,
             br#"{"name":"ab-test-wordpress","modified":"2025-10-10T10:44:23.849Z","error":"internal error"}"#,
             br#"{"name":"ab-test-wordpress","modified":"not-a-timestamp"}"#,
+            br#"{"name":"ab-test-wordpress","modified":"2025-10-10T10:44Z"}"#,
             br#"{"name":"some-other-package","modified":"2025-10-10T10:44:23.849Z"}"#,
             br#"{"name":"some-other-package","versions":{"1.0.0":{}}}"#,
             br#"{"versions":{"1.0.0":{}}}"#,
@@ -6661,8 +6767,14 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse(&format!("{}/lodash", server.url())).unwrap();
-        let (status, media_type, bytes) =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, "lodash").unwrap();
+        let (status, media_type, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            "lodash",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         served.assert();
         assert_eq!(status, 200);
         assert_eq!(media_type, NPM_REGISTRY_MEDIA_TYPE);
@@ -6675,8 +6787,14 @@ mod tests {
             .with_body(r#"{"error":"Not found"}"#)
             .create();
         let url = url::Url::parse(&format!("{}/gone", server.url())).unwrap();
-        let (status, media_type, bytes) =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, "gone").unwrap();
+        let (status, media_type, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            "gone",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         assert_eq!((status, media_type.as_str()), (404, JSON_MEDIA_TYPE));
         assert!(registry_not_found_body_is_authentic(Ecosystem::Npm, &bytes));
 
@@ -6686,8 +6804,14 @@ mod tests {
             .with_body("try later")
             .create();
         let url = url::Url::parse(&format!("{}/broken", server.url())).unwrap();
-        let error =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, "broken").unwrap_err();
+        let error = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            "broken",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap_err();
         assert!(error.contains("returned 503"), "{error}");
     }
 
@@ -6714,8 +6838,14 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse(&format!("{}/retry", server.url())).unwrap();
-        let (status, _, _) =
-            fetch_registry_document(&client, &url, JSON_MEDIA_TYPE, "example").unwrap();
+        let (status, _, _) = fetch_registry_document(
+            &client,
+            &url,
+            JSON_MEDIA_TYPE,
+            "example",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         assert_eq!(status, 200);
         limited.assert();
         success.assert();
@@ -6728,13 +6858,19 @@ mod tests {
             .expect(1)
             .create();
         let url = url::Url::parse(&format!("{}/invalid", server.url())).unwrap();
-        let (status, media, bytes) =
-            fetch_registry_document(&client, &url, JSON_MEDIA_TYPE, "example").unwrap();
+        let (status, media, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            JSON_MEDIA_TYPE,
+            "example",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         let key = RegistryPackageKey {
             ecosystem: Ecosystem::Npm,
             name: "example".into(),
         };
-        assert!(registry_snapshot_package_from_response(&key, status, media, &bytes).is_err());
+        assert!(registry_snapshot_package_from_response(&key, url, status, media, &bytes).is_err());
         invalid.assert();
 
         let deferred = server
@@ -6744,7 +6880,14 @@ mod tests {
             .expect(1)
             .create();
         let url = url::Url::parse(&format!("{}/defer", server.url())).unwrap();
-        assert!(fetch_registry_document(&client, &url, JSON_MEDIA_TYPE, "example").is_err());
+        assert!(fetch_registry_document(
+            &client,
+            &url,
+            JSON_MEDIA_TYPE,
+            "example",
+            REGISTRY_REQUEST_BUDGET
+        )
+        .is_err());
         deferred.assert();
     }
 
@@ -6769,11 +6912,18 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse(&format!("{}/{}", server.url(), key.name)).unwrap();
-        let (status, media_type, bytes) =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, &key.name).unwrap();
+        let (status, media_type, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            &key.name,
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         served.assert();
         let snapshot =
-            registry_snapshot_package_from_response(&key, status, media_type, &bytes).unwrap();
+            registry_snapshot_package_from_response(&key, url.clone(), status, media_type, &bytes)
+                .unwrap();
         assert_eq!(snapshot.media_type, NPM_REGISTRY_BINARY_MEDIA_TYPE);
         assert_eq!(snapshot.response_sha256, sha256_hex(body));
         assert_eq!(snapshot.response_bytes, body.len());
@@ -6795,6 +6945,7 @@ mod tests {
             assert!(
                 registry_snapshot_package_from_response(
                     &key,
+                    url.clone(),
                     200,
                     NPM_REGISTRY_BINARY_MEDIA_TYPE.to_string(),
                     body,
@@ -6806,6 +6957,7 @@ mod tests {
         }
         assert!(registry_snapshot_package_from_response(
             &key,
+            url,
             404,
             NPM_REGISTRY_BINARY_MEDIA_TYPE.to_string(),
             br#"{"error":"Not found"}"#,
@@ -6819,8 +6971,14 @@ mod tests {
             .with_body(vec![b' '; MAX_REGISTRY_RESPONSE_BYTES + 1])
             .create();
         let url = url::Url::parse(&format!("{}/oversized", server.url())).unwrap();
-        let error =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, &key.name).unwrap_err();
+        let error = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            &key.name,
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap_err();
         assert!(error.contains("exceeds byte cap"), "{error}");
     }
 
@@ -7996,6 +8154,7 @@ mod tests {
         for timestamp in [
             "not-a-timestamp",
             "2026-09-11T10:15:54",
+            "2026-09-11T08:15:54+00",
             "2026-09-11T10:15:54+24:00",
             "2026-09-11T10:15:54+02:60",
         ] {
@@ -8056,12 +8215,9 @@ mod tests {
             .args(["show", "-s", "--format=%cI", "HEAD"])
             .output()
             .unwrap();
-        let timestamp = chrono::DateTime::parse_from_rfc3339(
-            std::str::from_utf8(&output.stdout).unwrap().trim(),
-        )
-        .unwrap()
-        .with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let timestamp = utc::seconds(
+            utc::parse_rfc3339(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap(),
+        );
         assert_eq!(timestamp, "2026-09-11T08:15:54Z");
         verify_git_checkout(directory.path(), commit, Some(&timestamp), "fixture").unwrap();
         assert!(verify_git_checkout(
@@ -8540,6 +8696,100 @@ mod tests {
         assert!(parse_datadog(dir.path()).is_err());
     }
 
+    fn threatfox_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for &(name, body) in members {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn compile_threatfox_fixture(archive: &[u8]) -> FeedResult<(Vec<String>, Vec<Ipv4Addr>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.zip");
+        std::fs::write(&path, archive).unwrap();
+        parse_threatfox_file(&path)
+    }
+
+    #[test]
+    fn threatfox_file_selects_first_csv_after_non_csv_members() {
+        let archive = threatfox_archive(&[
+            ("notes.txt", b"not a feed"),
+            (
+                "nested/feed.csv",
+                b"ioc,ioc_type\nexample.test,domain\n192.0.2.1:443,ip:port\n",
+            ),
+            ("later.csv", b"ioc\n203.0.113.1\n"),
+        ]);
+        let (hosts, ips) = compile_threatfox_fixture(&archive).unwrap();
+        assert_eq!(hosts, ["example.test"]);
+        assert_eq!(ips, [Ipv4Addr::new(192, 0, 2, 1)]);
+    }
+
+    #[test]
+    fn threatfox_file_rejects_malformed_first_csv_without_fallback() {
+        for malformed in [
+            b"ioc,ioc_type\nexample.test,domain\n192.0.2.1\n".as_slice(),
+            b"ioc,ioc_type\nexample.test,domain\n\xff,domain\n",
+        ] {
+            let archive = threatfox_archive(&[
+                ("first.csv", malformed),
+                ("second.csv", b"ioc\n203.0.113.1\n"),
+            ]);
+            let err = compile_threatfox_fixture(&archive).unwrap_err();
+            assert!(err.contains("ThreatFox record error"), "{err}");
+        }
+    }
+
+    #[test]
+    fn threatfox_file_rejects_missing_csv_or_ioc_column() {
+        let archive = threatfox_archive(&[("feed.txt", b"ioc\nexample.test\n")]);
+        let err = compile_threatfox_fixture(&archive).unwrap_err();
+        assert!(err.contains("did not contain a CSV"), "{err}");
+
+        let archive = threatfox_archive(&[("feed.csv", b"value,ioc_type\nexample.test,domain\n")]);
+        let err = compile_threatfox_fixture(&archive).unwrap_err();
+        assert!(err.contains("no 'ioc' column"), "{err}");
+    }
+
+    #[test]
+    fn threatfox_file_rejects_bad_crc_and_mismatched_sizes() {
+        let body = b"ioc\nexample.test\n";
+        let mut archive = threatfox_archive(&[("feed.csv", body)]);
+        assert_eq!(
+            compile_threatfox_fixture(&archive).unwrap().0,
+            ["example.test"]
+        );
+
+        // Change only the central-directory CRC; the CSV is still well formed.
+        let central = archive
+            .windows(4)
+            .rposition(|w| w == b"PK\x01\x02")
+            .unwrap();
+        archive[central + 16] ^= 1;
+        assert!(compile_threatfox_fixture(&archive).is_err());
+        archive[central + 16] ^= 1;
+
+        let actual = body.len() as u32;
+        for declared in [actual - 1, actual + 1] {
+            archive[central + 24..central + 28].copy_from_slice(&declared.to_le_bytes());
+            assert!(
+                compile_threatfox_fixture(&archive).is_err(),
+                "declared {declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn threatfox_file_rejects_valid_csv_without_indicators() {
+        let archive = threatfox_archive(&[("feed.csv", b"ioc,ioc_type\n,domain\n")]);
+        let err = compile_threatfox_fixture(&archive).unwrap_err();
+        assert!(err.contains("no valid indicators"), "{err}");
+    }
+
     #[test]
     fn explicitly_supplied_supplemental_feeds_do_not_fallback_or_publish_empty() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
@@ -9000,7 +9250,8 @@ mod tests {
             ])
         );
         let base_reader_payload = serde_json::to_string(&document).unwrap();
-        let signature = Signature::from_slice(&BASE64.decode(signature_b64).unwrap()).unwrap();
+        let signature = BASE64.decode(signature_b64).unwrap();
+        let signature = Signature::try_from(signature.as_slice()).unwrap();
         key.verifying_key()
             .verify(base_reader_payload.as_bytes(), &signature)
             .expect("base schema-v2 reader must reconstruct the exact signed bytes");

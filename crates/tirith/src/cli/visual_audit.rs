@@ -349,7 +349,7 @@ fn tally(term: &str, results: Vec<PairResult>) -> VisualAuditResult {
         .filter(|r| r.verdict == Verdict::Skipped)
         .count();
     VisualAuditResult {
-        audited_at: chrono::Utc::now().to_rfc3339(),
+        audited_at: tirith_core::utc::rfc3339(jiff::Timestamp::now()),
         terminal: term.to_string(),
         pairs_total: results.len(),
         distinguishable,

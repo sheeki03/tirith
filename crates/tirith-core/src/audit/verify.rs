@@ -267,7 +267,7 @@ pub(super) fn verify_open_audit_log(
             let verified = base64::engine::general_purpose::STANDARD
                 .decode(sig_b64)
                 .ok()
-                .and_then(|b| ed25519_dalek::Signature::from_slice(&b).ok())
+                .and_then(|b| ed25519_dalek::Signature::try_from(b.as_slice()).ok())
                 .map(|sig| {
                     use ed25519_dalek::Verifier;
                     vk.verify(canon.as_bytes(), &sig).is_ok()
@@ -326,7 +326,7 @@ pub(super) fn verify_open_audit_log(
                 (Some(sig_b64), Some(canon)) => base64::engine::general_purpose::STANDARD
                     .decode(sig_b64)
                     .ok()
-                    .and_then(|b| ed25519_dalek::Signature::from_slice(&b).ok())
+                    .and_then(|b| ed25519_dalek::Signature::try_from(b.as_slice()).ok())
                     .map(|sig| {
                         use ed25519_dalek::Verifier;
                         vk.verify(canon.as_bytes(), &sig).is_ok()

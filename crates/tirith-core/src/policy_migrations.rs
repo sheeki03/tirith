@@ -1,14 +1,14 @@
 //! Policy schema migration registry (M5.5 F3).
 //!
 //! Policies carry a `schema_version: u32`; absent = `v1` (pre-M5.5 files).
-//! Migrations operate on the raw `serde_yaml::Value` BEFORE typed
-//! deserialization — typed deser discards unknown fields, so a post-deser
-//! migration couldn't see (let alone rename) them.
+//! Migrations operate on the raw `yaml_serde::Value` (imported here under
+//! the `serde_yaml` alias) before typed deserialization discards unknown fields.
 //!
-//! One entry today: `v1 → v2` moves top-level `internal_package_names: [String]`
-//! under `package_policy.internal_package_names: [{name}]`. Loaders accept any
-//! version ≤ [`CURRENT_SCHEMA_VERSION`]; a higher version fails with an
-//! upgrade-tirith message rather than silently dropping unknown fields.
+//! `v1 → v2` merges top-level `internal_package_names: [String]` into
+//! `package_policy.internal_package_names: [{name}]`. [`migrate_forward`] rejects
+//! blank legacy names and missing or blank nested names before mutation. Nested
+//! names are checked even on v2 documents. A version above [`CURRENT_SCHEMA_VERSION`]
+//! requires a newer reader.
 
 use serde_yaml::{Mapping, Value};
 use std::collections::HashSet;

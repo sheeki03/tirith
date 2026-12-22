@@ -67,12 +67,20 @@ impl TokenSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
+    use rand_core::{OsRng, RngCore};
+
+    fn test_signing_key() -> SigningKey {
+        let mut seed = ed25519_dalek::SecretKey::default();
+        OsRng
+            .try_fill_bytes(&mut seed)
+            .expect("obtain OS randomness for a test signing key");
+        SigningKey::from_bytes(&seed)
+    }
 
     #[test]
     fn test_sign_and_verify_roundtrip() {
-        let sk = SigningKey::generate(&mut OsRng);
-        let seed_hex: String = hex::encode(sk.to_bytes());
+        let sk = test_signing_key();
+        let seed_hex = hex::encode(sk.as_bytes());
 
         let signer = TokenSigner::from_hex_seed(&seed_hex, "k2".into()).unwrap();
         let token = signer.sign_token("pro", 4070908800);
@@ -81,7 +89,7 @@ mod tests {
         let p_bytes = B64URL.decode(p_b64).unwrap();
         let s_bytes = B64URL.decode(s_b64).unwrap();
 
-        let sig = ed25519_dalek::Signature::from_slice(&s_bytes).unwrap();
+        let sig = ed25519_dalek::Signature::try_from(s_bytes.as_slice()).unwrap();
         let vk = sk.verifying_key();
         assert!(vk.verify_strict(&p_bytes, &sig).is_ok());
 
@@ -95,8 +103,8 @@ mod tests {
 
     #[test]
     fn test_sign_token_full() {
-        let sk = SigningKey::generate(&mut OsRng);
-        let seed_hex: String = hex::encode(sk.to_bytes());
+        let sk = test_signing_key();
+        let seed_hex = hex::encode(sk.as_bytes());
 
         let signer = TokenSigner::from_hex_seed(&seed_hex, "k2".into()).unwrap();
         let token =

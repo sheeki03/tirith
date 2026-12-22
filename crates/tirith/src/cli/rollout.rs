@@ -3,7 +3,7 @@
 use super::managed_policy::ProfileScope;
 use super::profile_service::PreparedProfile;
 use super::setup::change_plan::MutationService;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,6 +17,7 @@ use tirith_core::protection_profiles::ProtectionProfile;
 use tirith_core::redact::CompiledCustomPatterns;
 use tirith_core::tokenize::ShellType;
 use tirith_core::trust_grants::{ProjectIdentity, TrustGrant, TrustGrantStore};
+use tirith_core::utc;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,7 +140,7 @@ impl RolloutService {
                 project: project.as_ref(),
             })
             .collect();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let clients = [ClientObservation::local_runtime(
             RecordId::new(),
             &prepared.snapshot,
@@ -204,12 +205,11 @@ impl RolloutService {
         let review = writer
             .impact_review(id)?
             .ok_or("operation is not a reviewed profile rollout")?;
-        if !undo
-            && (review.evaluated_at > Utc::now()
-                || (Utc::now() - review.evaluated_at).num_seconds()
-                    >= policy_rollout::EVIDENCE_MAX_AGE_SECONDS)
-        {
-            return Err("rollout review is stale or has an invalid clock; prepare a new operation before activation".into());
+        if !undo {
+            let age = Timestamp::now().duration_since(review.evaluated_at);
+            if age.is_negative() || age.as_secs() >= policy_rollout::EVIDENCE_MAX_AGE_SECONDS {
+                return Err("rollout review is stale or has an invalid clock; prepare a new operation before activation".into());
+            }
         }
         let _capture = PolicyDiagnosticCapture::start();
         let snapshot = EffectivePolicySnapshot::resolve(Some(&self.cwd), ResolutionMode::Runtime);
@@ -278,11 +278,11 @@ fn project_output(
         .requested_profile
         .as_ref()
         .map(|selection| json!({"name":selection.name,"version":selection.version}));
-    let now = Utc::now();
+    let now = Timestamp::now();
     let history = report.historical_evidence_status(now)?;
     let freshness = history.review_freshness.as_str();
     let mut output = json!({"schema_version":1,"kind":"policy_rollout","operation":operation,"impact":report,
-        "live":{"observed_at":now,"impact_freshness":freshness,"impact_observation":history,"historical_client_observations":true,"policy_identity":snapshot.identity,"selected_profile":selected,"personal_target_effective":snapshot.operator_targets.iter().find(|target|target.scope=="user").is_some_and(|target|target.effective),
+        "live":{"observed_at":utc::rfc3339_z(now),"impact_freshness":freshness,"impact_observation":history,"historical_client_observations":true,"policy_identity":snapshot.identity,"selected_profile":selected,"personal_target_effective":snapshot.operator_targets.iter().find(|target|target.scope=="user").is_some_and(|target|target.effective),
             "organization_target_effective":snapshot.operator_targets.iter().find(|target|target.scope=="org").is_some_and(|target|target.effective),
             "selection_is_not_adoption_proof":true,"remote_publication":"unavailable","fleet_adoption":"unavailable"},
         "diagnostics":diagnostics.iter().take(32).map(|value|{let redacted=tirith_core::redact::redact_sanitize_redact_with_compiled(value,compiled);if redacted.len()>1024 {"[withheld: diagnostic exceeds display limit]".into()}else{redacted}}).collect::<Vec<String>>(),"omitted_diagnostics":diagnostics.len().saturating_sub(32)});
@@ -492,7 +492,7 @@ mod tests {
         let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
         let snapshot = EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime);
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let owner = RecordId::new();
         let grants: Vec<_> = (0..400)
             .map(|_| TrustGrant {
@@ -500,7 +500,7 @@ mod tests {
                 pattern: "example.com".into(),
                 rule_id: None,
                 scope: tirith_core::trust_grants::GrantScope::User,
-                created_at: now.to_rfc3339(),
+                created_at: utc::rfc3339(now),
                 expires_at: None,
                 revoked_at: None,
                 reason: None,

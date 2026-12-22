@@ -26,7 +26,7 @@ fn deadlines() {
     );
     let before = utc::parse_rfc3339("2024-03-01T00:00:00.119999999Z").unwrap();
     let after = utc::parse_rfc3339("2024-03-01T00:00:00.120000001Z").unwrap();
-    assert_eq!(expiry(stored, before), Expiry::Active(deadline));
+    assert_eq!(expiry(stored, before), Expiry::Active(deadline.into()));
     assert_eq!(expiry(stored, deadline), Expiry::Expired);
     assert_eq!(expiry(stored, after), Expiry::Expired);
     assert_eq!(expiry(None, now), Expiry::Permanent);
@@ -57,7 +57,9 @@ fn deadlines() {
     );
     for original in LEGACY_ONLY {
         assert!(utc::parse_rfc3339(original).is_err());
-        assert_eq!(expiry(Some(original), early), Expiry::Invalid);
+        let at = original.parse::<utc::GrantDeadline>().unwrap();
+        assert_eq!(expiry(Some(original), early), Expiry::Active(at));
+        assert_eq!(expiry(Some(original), at), Expiry::Expired);
     }
 }
 
@@ -166,9 +168,9 @@ fn typed_rollout() {
         client["observed_at"] = json!(text);
         let grant: ExceptionImpact = serde_json::from_value(row.clone()).unwrap();
         let observation: ClientImpact = serde_json::from_value(client.clone()).unwrap();
-        let at: Timestamp = grant.expires_at.unwrap();
+        let at: utc::GrantDeadline = grant.expires_at.unwrap();
         let observed: Option<Timestamp> = observation.observed_at;
-        assert_eq!(observed, Some(at));
+        assert_eq!(observed.map(utc::GrantDeadline::from), Some(at));
         assert_eq!(
             serde_json::to_value(grant).unwrap()["expires_at"],
             canonical
@@ -180,11 +182,18 @@ fn typed_rollout() {
     }
     // The relaxed grammar is for old Serde fields, not newly supplied grants.
     assert!(utc::parse_rfc3339("2024-2-29 19:0:0-0500").is_err());
+    for text in LEGACY_ONLY {
+        row["expires_at"] = json!(text);
+        client["observed_at"] = json!(text);
+        let grant: ExceptionImpact = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(grant.expires_at, Some(text.parse().unwrap()));
+        assert_eq!(serde_json::to_value(grant).unwrap(), row);
+        assert!(serde_json::from_value::<ClientImpact>(client.clone()).is_err());
+    }
     for bad in [
         json!(false),
         json!("2024-03-01T00:00:00"),
-        json!(LEGACY_ONLY[0]),
-        json!(LEGACY_ONLY[1]),
+        json!("2016-12-31T23:59:61Z"),
         json!(format!("{}2024-03-01T00:00:00Z", " ".repeat(109))),
     ] {
         row["expires_at"] = bad.clone();
@@ -246,5 +255,5 @@ fn main() {
     calendar();
     typed_rollout();
     migration();
-    println!("TIRITH_CONSUMER graph=proposed clock=jiff yaml=yaml_serde legacy_deadlines=0");
+    println!("TIRITH_CONSUMER graph=proposed clock=jiff yaml=yaml_serde legacy_deadlines=2");
 }

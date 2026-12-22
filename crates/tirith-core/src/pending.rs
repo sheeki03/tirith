@@ -257,7 +257,7 @@ fn generate_id() -> String {
 
 /// Current RFC3339 timestamp.
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    crate::utc::rfc3339(jiff::Timestamp::now())
 }
 
 /// Register a pending decision, returning its id.
@@ -350,7 +350,9 @@ pub fn resolve(
 /// Returns the number of entries transitioned. Entries with an unparseable
 /// `created_at` are left untouched.
 pub fn expire_older_than(secs: i64) -> Result<usize, String> {
-    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(secs);
+    // Compare signed ages so even extreme windows need no out-of-range cutoff.
+    let now = jiff::Timestamp::now();
+    let max_age = jiff::SignedDuration::from_secs(secs);
 
     // Sweep + save under the cross-process lock so the load/modify/save cannot be
     // clobbered by a concurrent register/resolve.
@@ -360,11 +362,10 @@ pub fn expire_older_than(secs: i64) -> Result<usize, String> {
             if entry.status.is_resolved() {
                 continue;
             }
-            let created = match chrono::DateTime::parse_from_rfc3339(&entry.created_at) {
-                Ok(t) => t.with_timezone(&chrono::Utc),
-                Err(_) => continue,
+            let Ok(created) = crate::utc::parse_rfc3339(&entry.created_at) else {
+                continue;
             };
-            if created < cutoff {
+            if now.duration_since(created) > max_age {
                 entry.status = PendingStatus::Expired;
                 entry.resolved_at = Some(now_rfc3339());
                 entry.resolved_by = Some("expiry".to_string());
@@ -542,6 +543,25 @@ mod tests {
 
         // Re-running expiry does not double-count the now-terminal entry.
         assert_eq!(expire_older_than(-1).unwrap(), 0);
+    }
+
+    #[test]
+    fn expiry_handles_extreme_windows_and_preserves_creation_timestamps() {
+        let (_environment, _tmp) = isolated_state();
+        let mut entry = sample(PendingSource::Finding, "low");
+        let created = "2024-03-01T00:00:00.123456000+05:30";
+        entry.created_at = created.into();
+        let valid_id = register(entry).unwrap();
+        let mut entry = sample(PendingSource::Finding, "low");
+        entry.created_at = "2024-03-01T00:00:00.123456000".into();
+        let invalid_id = register(entry).unwrap();
+
+        assert_eq!(expire_older_than(i64::MAX).unwrap(), 0);
+        assert_eq!(expire_older_than(i64::MIN).unwrap(), 1);
+        let entries = load_map().unwrap();
+        assert_eq!(entries[&valid_id].status, PendingStatus::Expired);
+        assert_eq!(entries[&valid_id].created_at, created);
+        assert_eq!(entries[&invalid_id].status, PendingStatus::Pending);
     }
 
     #[test]

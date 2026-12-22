@@ -118,7 +118,7 @@ pub fn write_last_trigger(
                 .unwrap_or_default(),
             command_redacted: redact_command(cmd, custom_patterns),
             findings,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: tirith_core::utc::rfc3339(jiff::Timestamp::now()),
             extra: serde_json::Map::new(),
         };
 

@@ -652,7 +652,6 @@ fn test_aifile_fixtures() {
 fn test_threatintel_fixtures() {
     let global = isolate_fixture_state();
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
     use tirith_core::threatdb::{Confidence, Ecosystem, ThreatDbWriter, ThreatSource};
 
     // Install only the committed primary so a preferred v2 sibling in the
@@ -668,7 +667,9 @@ fn test_threatintel_fixtures() {
     // The committed primary fixture's signing key is intentionally unavailable.
     // Add the Maven regression record through the supported unsigned local
     // supplemental layer instead of rotating the embedded production trust key.
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut seed = ed25519_dalek::SecretKey::default();
+    getrandom::fill(&mut seed).expect("obtain OS randomness for the fixture signing key");
+    let signing_key = SigningKey::from_bytes(&seed);
     let mut supplemental = ThreatDbWriter::new(1_700_000_001, 1);
     supplemental.add_package(
         Ecosystem::Maven,

@@ -547,7 +547,7 @@ fn task_provenance_fixtures_hold_end_to_end() {
         let trusted_keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         let verification = ReceiptVerification {
             trusted_keys: &trusted_keys,
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             policy_identity: None,
         };
         let provenance = envelope
@@ -1046,7 +1046,7 @@ fn run_chain(chain: &LaunderingChain, relabel: bool) -> tirith_core::task::TaskD
         };
         let verification = ReceiptVerification {
             trusted_keys: &trusted_keys,
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             policy_identity: None,
         };
         provenance.push(assign_provenance(

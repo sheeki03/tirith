@@ -66,7 +66,7 @@ impl<B: tirith_core::task_boundary::BoundaryMarker> RetainedSelfAuthorization<B>
 
     fn authorize_effect(&self) -> Result<(), String> {
         self.lease
-            .authorize_effect_at(&self.operation(), chrono::Utc::now())
+            .authorize_effect_at(&self.operation(), jiff::Timestamp::now())
             .map_err(|error| format!("task authorization is no longer valid: {error}"))
     }
 }
@@ -196,10 +196,10 @@ fn prepare_self_authorization_with_policy_and_audit<
     }
     let permit = pending
         .map_err(|error| format!("task gate refused before any self-integrity effect: {error}"))?
-        .consume_default_for_operation(&operation, chrono::Utc::now())
+        .consume_default_for_operation(&operation, jiff::Timestamp::now())
         .map_err(|error| format!("task authorization could not be consumed: {error}"))?;
     let lease = permit
-        .into_effect_lease_at(&operation, chrono::Utc::now())
+        .into_effect_lease_at(&operation, jiff::Timestamp::now())
         .map_err(|error| format!("task authorization is no longer valid: {error}"))?;
     Ok(RetainedSelfAuthorization {
         envelope,

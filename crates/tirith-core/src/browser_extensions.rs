@@ -3262,7 +3262,7 @@ impl BrowserBaseline {
             schema: BROWSER_AUDIT_SCHEMA,
             receipt_type: BROWSER_BASELINE_TYPE.to_string(),
             receipt_id: String::new(),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: crate::utc::rfc3339(jiff::Timestamp::now()),
             tirith_version: env!("CARGO_PKG_VERSION").to_string(),
             format_version: BROWSER_BASELINE_FORMAT_VERSION,
             platform: report.platform,
@@ -3327,7 +3327,7 @@ impl BrowserBaseline {
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
             return false;
         };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&bytes) else {
+        let Ok(signature) = ed25519_dalek::Signature::try_from(bytes.as_slice()) else {
             return false;
         };
         let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(public_key) else {

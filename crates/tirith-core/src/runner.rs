@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+use jiff::Timestamp;
+
 use crate::receipt::Receipt;
 use crate::script_analysis;
 use crate::verdict::{Action, Verdict};
@@ -447,7 +449,7 @@ fn confirm_linux_kernel_exec(
             let operation = remote_launch_authorization._binding.operation();
             remote_launch_authorization
                 ._permit
-                .authorize_effect_at(&operation, chrono::Utc::now())
+                .authorize_effect_at(&operation, Timestamp::now())
                 .map_err(|error| {
                     format!("remote-script authorization expired before kernel ACK: {error}")
                 })?;
@@ -1113,7 +1115,7 @@ impl AuthorizedRemoteRunTransaction {
             crate::task_boundary::RemoteScriptRunBoundary,
         >,
         binding: RemoteRunBoundaryBinding,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> Result<Self, String> {
         let operation = binding.operation();
         let lease = permit
@@ -1124,7 +1126,7 @@ impl AuthorizedRemoteRunTransaction {
         Ok(Self { binding, lease })
     }
 
-    fn authorize_effect_at(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
+    fn authorize_effect_at(&self, now: Timestamp) -> Result<(), String> {
         let operation = self.binding.operation();
         self.lease
             .authorize_effect_at(&operation, now)
@@ -1464,7 +1466,7 @@ fn download_bounded_authorized(
     purpose: DownloadPurpose,
     authorization: &AuthorizedRemoteRunTransaction,
 ) -> Result<DownloadedBytes, String> {
-    authorization.authorize_effect_at(chrono::Utc::now())?;
+    authorization.authorize_effect_at(Timestamp::now())?;
     download_bounded_validated(request, purpose)
 }
 
@@ -2024,7 +2026,7 @@ fn persist_cache_entry_authorized(
     content: &[u8],
     authorization: &AuthorizedRemoteRunTransaction,
 ) -> Result<(), String> {
-    authorization.authorize_effect_at(chrono::Utc::now())?;
+    authorization.authorize_effect_at(Timestamp::now())?;
     persist_cache_entry(cache_dir, cached_path, content)
 }
 
@@ -2040,7 +2042,7 @@ fn save_remote_receipt_authorized(
     receipt: &Receipt,
     authorization: &AuthorizedRemoteRunTransaction,
 ) -> Result<(), String> {
-    authorization.authorize_effect_at(chrono::Utc::now())?;
+    authorization.authorize_effect_at(Timestamp::now())?;
     receipt
         .save()
         .map(|_| ())
@@ -2160,7 +2162,7 @@ where
         );
     }
     let transaction =
-        AuthorizedRemoteRunTransaction::begin(permit, runner_binding, chrono::Utc::now())?;
+        AuthorizedRemoteRunTransaction::begin(permit, runner_binding, Timestamp::now())?;
     // First DNS lookup. The guarded reqwest resolver independently repeats the
     // destination policy at connect time and for every redirect hop.
     let request = validate_download_destination(request)?;
@@ -2281,7 +2283,7 @@ fn prepare_remote_launch_authorization(
 
 fn consume_remote_launch_authorization(
     prepared: PreparedRemoteLaunchAuthorization,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> Result<AuthorizedRemoteLaunch, String> {
     let PreparedRemoteLaunchAuthorization {
         binding,
@@ -2384,7 +2386,7 @@ fn run_impl<'operation, 'envelope>(
             requested_pipe_invocation.as_ref(),
             pending,
             operation,
-            |pending| pending.consume_default(chrono::Utc::now()),
+            |pending| pending.consume_default(Timestamp::now()),
         )?;
         let downloaded = download_bounded_authorized(request, purpose, &transaction)?;
         (downloaded, Some(transaction))
@@ -2401,7 +2403,7 @@ fn run_impl<'operation, 'envelope>(
         .join("cache");
     if let Some(transaction) = remote_transaction.as_ref() {
         create_cache_dir_after_authorization(&cache_dir, || {
-            transaction.authorize_effect_at(chrono::Utc::now())
+            transaction.authorize_effect_at(Timestamp::now())
         })?;
     } else {
         fs::create_dir_all(&cache_dir).map_err(|e| format!("create cache: {e}"))?;
@@ -2512,7 +2514,7 @@ fn run_impl<'operation, 'envelope>(
         } else {
             "normal".to_string()
         },
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: crate::utc::rfc3339(Timestamp::now()),
         cwd: cwd.as_ref().map(|p| p.display().to_string()),
         // Receipt collection must not execute ambient PATH helpers. Git metadata
         // stays absent until it can be derived without spawning an unbound tool.
@@ -2735,7 +2737,7 @@ fn run_impl<'operation, 'envelope>(
     // and semantic effect result. Consume it only after every local launch
     // preparation succeeded and retain it across the sole executor call.
     let launch_permit =
-        consume_remote_launch_authorization(launch_authorization, chrono::Utc::now())?;
+        consume_remote_launch_authorization(launch_authorization, Timestamp::now())?;
     let gate = crate::execution_state::ExecutionGate::acquire(
         draft,
         crate::execution_state::DEFAULT_GATE_LOCK_TIMEOUT,
@@ -2777,7 +2779,7 @@ fn execute_verified_remote_script(
     // `None` exists only for the explicitly compatible library entry points;
     // their boundary ownership remains outside the CLI contract.
     if let Some(authorization) = download_authorization {
-        authorization.authorize_effect_at(chrono::Utc::now())?;
+        authorization.authorize_effect_at(Timestamp::now())?;
     }
     executor(invocation, reviewed_script, authorizer)
 }
@@ -2840,7 +2842,7 @@ pub fn download_to_path_and_mark_tainted_authorized<'operation, 'envelope>(
         );
     }
     let permit = pending
-        .consume_default(chrono::Utc::now())
+        .consume_default(Timestamp::now())
         .map_err(|error| format!("fetch-save authorization failed before download: {error}"))?;
     if !permit.binds_operation(operation) || !permit.binds_operation(&reconstructed) {
         return Err(
@@ -2848,10 +2850,10 @@ pub fn download_to_path_and_mark_tainted_authorized<'operation, 'envelope>(
                 .to_string(),
         );
     }
-    let transaction = AuthorizedRemoteRunTransaction::begin(permit, binding, chrono::Utc::now())?;
+    let transaction = AuthorizedRemoteRunTransaction::begin(permit, binding, Timestamp::now())?;
     let request = validate_download_destination(request)?;
     let downloaded = download_bounded_authorized(request, DownloadPurpose::SaveOnly, &transaction)?;
-    transaction.authorize_effect_at(chrono::Utc::now())?;
+    transaction.authorize_effect_at(Timestamp::now())?;
     // Provenance is made durable before publication. A later destination-write
     // failure can leave a conservative stale mark, but a taint-store failure
     // can never leave downloaded bytes published as apparently clean.
@@ -2867,13 +2869,13 @@ pub fn download_to_path_and_mark_tainted_authorized<'operation, 'envelope>(
             absolute_dest.display()
         )
     })?;
-    transaction.authorize_effect_at(chrono::Utc::now())?;
+    transaction.authorize_effect_at(Timestamp::now())?;
     let destination = transaction
         .binding
         .destination()
         .ok_or_else(|| "fetch authorization lost its retained destination".to_string())?;
     let result = destination.with_materialized(
-        || transaction.authorize_effect_at(chrono::Utc::now()),
+        || transaction.authorize_effect_at(Timestamp::now()),
         |destination| {
             persist_download_to_contained(downloaded, &absolute_dest, destination, &transaction)
         },
@@ -2905,7 +2907,7 @@ pub fn download_and_cache_command_card_authorized<'operation, 'envelope>(
         );
     }
     let permit = pending
-        .consume_default(chrono::Utc::now())
+        .consume_default(Timestamp::now())
         .map_err(|error| format!("command-card fetch authorization failed: {error}"))?;
     if !permit.binds_operation(operation) || !permit.binds_operation(&reconstructed) {
         return Err(
@@ -2913,7 +2915,7 @@ pub fn download_and_cache_command_card_authorized<'operation, 'envelope>(
                 .to_string(),
         );
     }
-    let transaction = AuthorizedRemoteRunTransaction::begin(permit, binding, chrono::Utc::now())?;
+    let transaction = AuthorizedRemoteRunTransaction::begin(permit, binding, Timestamp::now())?;
     let request = validate_download_destination(request)?;
     let downloaded = download_bounded_authorized(request, DownloadPurpose::SaveOnly, &transaction)?;
     if downloaded.content.len() as u64 > card_read_cap {
@@ -2935,16 +2937,16 @@ pub fn download_and_cache_command_card_authorized<'operation, 'envelope>(
         .file_name()
         .ok_or_else(|| "content-addressed command-card path has no filename".to_string())?;
     cache_root.with_materialized(
-        || transaction.authorize_effect_at(chrono::Utc::now()),
+        || transaction.authorize_effect_at(Timestamp::now()),
         |cache_root| {
-            transaction.authorize_effect_at(chrono::Utc::now())?;
+            transaction.authorize_effect_at(Timestamp::now())?;
             let cache_file = cache_root
                 .prepare_child(file_name, true)
                 .map_err(|error| format!("bind command-card cache destination: {error}"))?;
             cache_file
                 .write_atomic_checked(&downloaded.content, true, || {
                     transaction
-                        .authorize_effect_at(chrono::Utc::now())
+                        .authorize_effect_at(Timestamp::now())
                         .map_err(std::io::Error::other)
                 })
                 .map_err(|error| format!("persist command card {}: {error}", destination.display()))
@@ -3014,7 +3016,7 @@ fn persist_download_to_contained(
     destination
         .write_atomic_checked(&downloaded.content, true, || {
             authorization
-                .authorize_effect_at(chrono::Utc::now())
+                .authorize_effect_at(Timestamp::now())
                 .map_err(std::io::Error::other)
         })
         .map_err(|error| format!("persist download: {error}"))?;

@@ -672,7 +672,7 @@ fn write_mcp_task_boundary_audit(
 /// has no `command` to log here.
 fn write_filter_audit(log: &mut impl Write, outcome: &output_filter::FilterOutcome) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": crate::utc::millis(jiff::Timestamp::now()),
         "kind": "mcp_output_filter",
         "decision": match outcome.action {
             crate::verdict::Action::Block => "block",

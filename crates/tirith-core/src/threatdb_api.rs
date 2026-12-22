@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use jiff::Timestamp;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use crate::policy::{self, ThreatIntelConfig};
 use crate::rules::threatintel;
 use crate::threatdb::{Confidence, Ecosystem};
 use crate::tokenize::ShellType;
+use crate::utc;
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 
 const CACHE_TTL_SECS: u64 = 3600;
@@ -156,6 +158,14 @@ pub enum RuntimeThreatNetwork {
 }
 
 impl RuntimeThreatNetwork {
+    fn from_offline(offline: bool) -> Self {
+        if offline {
+            Self::CacheOnly
+        } else {
+            Self::Online
+        }
+    }
+
     fn allows_network(self) -> bool {
         self == Self::Online
     }
@@ -812,17 +822,15 @@ fn enrich_packages_with_backend(
     (findings, budget_truncated)
 }
 
+/// Inherit the current check's network mode, or the process default outside a check.
 pub fn enrich_command(
     input: &str,
     shell: ShellType,
     config: &ThreatIntelConfig,
     mode: RuntimeThreatMode,
 ) -> Vec<Finding> {
-    let network = if crate::network::offline_env_active() {
-        RuntimeThreatNetwork::CacheOnly
-    } else {
-        RuntimeThreatNetwork::Online
-    };
+    let offline = policy::scoped_check_offline().unwrap_or_else(crate::network::offline_env_active);
+    let network = RuntimeThreatNetwork::from_offline(offline);
     enrich_command_with_network(input, shell, config, mode, network)
 }
 
@@ -853,13 +861,17 @@ pub fn enrich_command_readings_with_network(
     mode: RuntimeThreatMode,
     network: RuntimeThreatNetwork,
 ) -> Vec<Finding> {
-    enrich_command_with_cache(
-        &readings(input, interactive_comments_reading),
-        shell,
-        config,
-        network,
-        CacheReadContext::new(unix_now(), mode.timeout()),
-    )
+    // Resolver construction must see the client's explicit mode, not the
+    // daemon's environment. An enclosing offline check still wins.
+    policy::with_check_offline(!network.allows_network(), || {
+        enrich_command_with_cache(
+            &readings(input, interactive_comments_reading),
+            shell,
+            config,
+            RuntimeThreatNetwork::from_offline(policy::check_offline()),
+            CacheReadContext::new(unix_now(), mode.timeout()),
+        )
+    })
 }
 
 /// The input as typed, then the interactive-comments reading when there is
@@ -877,7 +889,7 @@ pub(crate) fn capture_cached_enrichment(
     interactive_comments_reading: Option<&str>,
     shell: ShellType,
     config: &ThreatIntelConfig,
-    captured_at: chrono::DateTime<chrono::Utc>,
+    captured_at: Timestamp,
 ) -> (Vec<Finding>, bool) {
     let findings = enrich_command_with_cache(
         &readings(input, interactive_comments_reading),
@@ -885,7 +897,7 @@ pub(crate) fn capture_cached_enrichment(
         config,
         RuntimeThreatNetwork::CacheOnly,
         CacheReadContext::new(
-            captured_at.timestamp().max(0) as u64,
+            utc::unix_seconds(captured_at).max(0) as u64,
             RuntimeThreatMode::Inline.timeout(),
         ),
     );
@@ -948,13 +960,6 @@ fn enrich_command_with_cache(
         }
     }
 
-    // Explicit requests (notably daemon clients) already resolved their
-    // environment. An enclosing offline scope can only tighten that choice.
-    let network = if policy::check_offline() {
-        RuntimeThreatNetwork::CacheOnly
-    } else {
-        network
-    };
     // A private origin excluded locally is not a skipped network check.
     // Peek once without DNS, retaining the first eligible origin for the batch.
     let mut origins = urls
@@ -1539,9 +1544,13 @@ struct DepsPackageResponse {
     versions: Vec<DepsPackageVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_version: Option<String>,
-    // A legacy `first_published_at_secs` could be a partial minimum. Only
-    // carry forward a date computed from the complete, untruncated history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // An older reader's complete minimum may include dates this reader cannot
+    // represent. Version only that projection, not the default or raw prefix.
+    #[serde(
+        default,
+        rename = "utc_v1_complete_first_published_at_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
     complete_first_published_at_secs: Option<i64>,
 }
 
@@ -2245,9 +2254,7 @@ fn build_suspicious_package_finding(
 }
 
 fn parse_rfc3339_secs(raw: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.timestamp())
+    utc::parse_rfc3339(raw).ok().map(utc::unix_seconds)
 }
 
 #[derive(Default)]
@@ -2567,16 +2574,16 @@ mod tests {
         let cap = MAX_DECODED_ITEMS;
         let old = Some("2000-01-01T00:00:00Z");
         let recent = Some("2026-01-01T00:00:00Z");
-        let invalid = Some("2025-02-30T00:00:00Z");
         let leap = Some("2016-12-31T23:59:60Z");
+        let unsupported = Some("9999-12-31T23:59:59Z");
         for (name, count, index, date, first) in [
             ("oldest-boundary", cap + 17, cap - 1, old, old),
             ("oldest-beyond-prefix", cap + 17, cap + 8, old, old),
             ("exact-cap", cap, 0, recent, recent),
-            ("leap-second", 2, 0, leap, leap),
-            ("unreadable-short", 2, 0, invalid, None),
-            ("unreadable-boundary", cap + 17, cap - 1, invalid, None),
-            ("unreadable-beyond", cap + 17, cap + 8, invalid, None),
+            ("unreadable-short", 2, 0, leap, None),
+            ("unreadable-boundary", cap + 17, cap - 1, leap, None),
+            ("unreadable-beyond", cap + 17, cap + 8, leap, None),
+            ("supported-tail", cap + 1, cap, unsupported, None),
             ("missing-beyond", cap + 17, cap + 8, None, None),
         ] {
             let mut response = DepsPackageResponse {
@@ -2594,11 +2601,13 @@ mod tests {
             };
             response.bound_versions();
             let key = format!("npm:{}", utf8_percent_encode(name, NON_ALPHANUMERIC));
-            write_cache_fixture(
-                "deps-package",
-                &key,
-                &serde_json::json!({"fetched_at": now, "value": response}).to_string(),
-            );
+            let mut envelope = serde_json::json!({"fetched_at": now, "value": response});
+            if date == unsupported {
+                // The supported writer accepted the discarded default's date,
+                // so recorded the prefix's January 1 minimum as complete.
+                envelope["value"]["complete_first_published_at_secs"] = 1_767_225_600.into();
+            }
+            write_cache_fixture("deps-package", &key, &envelope.to_string());
             let live = response.summary();
             let expected = first.map(|date| parse_rfc3339_secs(date).unwrap());
             assert_eq!(live.first_published_at_secs, expected, "{name}");
@@ -2637,8 +2646,8 @@ mod tests {
 
     #[test]
     fn legacy_bounded_cache_does_not_assert_a_partial_minimum() {
-        // The discarded tail may have had unreadable dates even when all
-        // dates in the retained prefix are valid.
+        // A previous writer discarded the unreadable release beyond this
+        // prefix and stored the minimum of the remaining readable dates.
         let mut response: DepsPackageResponse = serde_json::from_str(
             r#"{
                 "versions": [{
@@ -2682,6 +2691,40 @@ mod tests {
         assert!(load(&cache, "missing").is_none());
         let fresh = CacheReadContext::new(100, Duration::from_secs(5));
         assert_eq!(load(&fresh, "known").unwrap(), ["changed"]);
+    }
+
+    #[test]
+    fn frozen_capture_uses_the_full_first_and_last_cache_seconds() {
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        write_cache_fixture(
+            "osv",
+            "pypi:probe:1",
+            r#"{"fetched_at":100,"value":{"vulns":[],"has_more_pages":false}}"#,
+        );
+        let config = package_config(true, false);
+        let last = 100 + CACHE_TTL_SECS as i64;
+        for (at, fresh) in [
+            (Timestamp::constant(99, 999_999_999), false),
+            (Timestamp::constant(100, 0), true),
+            (Timestamp::constant(last, 999_999_999), true),
+            (Timestamp::constant(last + 1, 0), false),
+        ] {
+            let (findings, complete) = capture_cached_enrichment(
+                "pip install probe==1",
+                None,
+                ShellType::Posix,
+                &config,
+                at,
+            );
+            assert_eq!(complete, fresh, "{at}: {findings:?}");
+            if fresh {
+                assert!(findings.is_empty(), "{at}: {findings:?}");
+            } else {
+                assert!(findings
+                    .iter()
+                    .any(|f| f.rule_id == RuleId::PackageLookupIncomplete));
+            }
+        }
     }
 
     #[test]
@@ -2828,7 +2871,7 @@ mod tests {
             None,
             ShellType::Posix,
             &config,
-            chrono::Utc::now(),
+            Timestamp::now(),
         );
         assert!(findings.is_empty() && complete);
         assert!(!directory.exists());
@@ -2863,7 +2906,7 @@ mod tests {
                         None,
                         ShellType::Posix,
                         &config,
-                        chrono::DateTime::from_timestamp(100, 0).unwrap(),
+                        Timestamp::constant(100, 0),
                     );
                     let package_gap = package && (osv || metadata);
                     let url_gap = url && browsing;
@@ -2987,7 +3030,7 @@ mod tests {
             None,
             ShellType::Posix,
             &config,
-            chrono::DateTime::from_timestamp(100, 0).unwrap(),
+            Timestamp::constant(100, 0),
         );
         assert!(complete && fresh.is_empty(), "{fresh:?}");
         assert_eq!(action_from_findings(&fresh), Action::Allow);
@@ -3073,7 +3116,7 @@ mod tests {
                     alternate,
                     ShellType::Posix,
                     &config,
-                    chrono::DateTime::from_timestamp(100, 0).unwrap(),
+                    Timestamp::constant(100, 0),
                 )
             };
             let (original, complete) = capture(None);
@@ -3293,7 +3336,7 @@ mod tests {
             Some(&reading),
             ShellType::Posix,
             &config,
-            chrono::Utc::now(),
+            Timestamp::now(),
         );
         assert!(osv(&captured), "{captured:?}");
     }
@@ -4037,7 +4080,7 @@ mod tests {
                 None,
                 crate::tokenize::ShellType::Posix,
                 &config,
-                chrono::Utc::now(),
+                Timestamp::now(),
             );
             assert!(!complete, "{input}");
         }

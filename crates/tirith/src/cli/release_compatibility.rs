@@ -241,7 +241,7 @@ impl VerifiedCandidate {
         }
         let key = ed25519_dalek::VerifyingKey::from_bytes(&KEY)
             .map_err(|_| "fixed fixture public key is invalid")?;
-        let signature = ed25519_dalek::Signature::from_slice(signature)
+        let signature = ed25519_dalek::Signature::try_from(signature)
             .map_err(|_| "fixture signature must contain exactly 64 bytes")?;
         key.verify_strict(release.checksums_txt.as_bytes(), &signature)
             .map_err(|_| "fixture checksum signature failed")?;

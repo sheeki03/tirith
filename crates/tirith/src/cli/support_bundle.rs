@@ -149,7 +149,7 @@ fn preview_with_snapshot(
         tirith_core::policy::drain_captured_policy_diagnostics_for_output(&compiled);
     let mut report = json!({
         "schema_version":1, "kind":"support_bundle", "version":env!("CARGO_PKG_VERSION"),
-        "generated_at":chrono::Utc::now().to_rfc3339(), "shared":false,
+        "generated_at":tirith_core::utc::rfc3339(jiff::Timestamp::now()), "shared":false,
         "notice":"Review this local display copy before sharing. Selected records are not execution evidence or a verified audit chain.",
         "diagnostic_text":if text_omitted {"[diagnostic text withheld: exceeds 64 KiB]"} else {&text},
         "diagnostic_text_omitted":text_omitted,

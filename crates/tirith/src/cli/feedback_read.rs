@@ -67,9 +67,7 @@ pub(crate) fn read_for_history(history: &HistoryQueryResult) -> Value {
             omitted += 1;
             continue;
         }
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&event.record.timestamp)
-            .ok()
-            .map(|value| value.to_rfc3339());
+        let timestamp = tirith_core::utc::normalize_rfc3339(&event.record.timestamp).ok();
         let read = (|| -> Result<Option<Expectation>, ()> {
             let root = root.as_ref().ok_or(())?;
             let snapshot = crate::cli::setup::fs_helpers::read_snapshot_scoped_capped(
@@ -110,6 +108,62 @@ pub(crate) fn read_for_history(history: &HistoryQueryResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_annotation_labels_match_history_and_update_previews() {
+        use crate::cli::feedback::{prepare, FeedbackRequest};
+        use crate::cli::setup::fs_helpers::atomic_write;
+        use tirith_core::history::HistoryReader;
+
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        for key in ["SUDO_USER", "SUDO_UID", "TIRITH_POLICY_ROOT"] {
+            state.remove_env(key);
+        }
+        state.set_env("TIRITH_OFFLINE", "1");
+        state.set_env("TIRITH_LOG", "1");
+        let log = tirith_core::audit::audit_log_path().unwrap();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let scope = tirith_core::policy::state_dir().unwrap();
+        let directory = scope.join("feedback");
+        std::fs::create_dir_all(&directory).unwrap();
+        let reader = HistoryReader::new(log.clone());
+        for (source, stored) in [
+            ("2026-12-20T08:00:00.1Z", "2026-12-20T08:00:00.100+00:00"),
+            (
+                "2026-12-20T13:30:00.1+05:30",
+                "2026-12-20T13:30:00.100+05:30",
+            ),
+        ] {
+            let event_id = uuid::Uuid::new_v4().to_string();
+            let row = json!({"timestamp":source,"action":"Warn","event_id":event_id});
+            std::fs::write(&log, format!("{row}\n")).unwrap();
+            let prior = json!({
+                "schema_version":1, "event_id":event_id, "expectation":"expected",
+                "recorded_check_timestamp":stored, "source":"operator_annotation",
+                "safety_validated":false, "execution_established":false, "policy_changed":false
+            });
+            let file = directory.join(format!("{event_id}.json"));
+            atomic_write(&file, &scope, &prior.to_string(), 0o600).unwrap();
+            let history = reader.recent(Default::default(), 10, true).unwrap();
+            let annotations = read_for_history(&history);
+            assert_eq!(annotations["entries"][0]["expectation"], "expected");
+            let preview = prepare(
+                &uuid::Uuid::new_v4().to_string(),
+                FeedbackRequest {
+                    event_id,
+                    expectation: Expectation::Unexpected,
+                },
+                None,
+                true,
+            )
+            .unwrap();
+            assert_eq!(preview["record"]["recorded_check_timestamp"], stored);
+            assert_eq!(preview["record"]["expectation"], "unexpected");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), prior.to_string());
+        }
+    }
+
     #[test]
     fn annotation_contract_rejects_duplicate_fields_and_invented_authority() {
         let raw = r#"{"schema_version":1,"event_id":"id","expectation":"expected","recorded_check_timestamp":"time","source":"operator_annotation","safety_validated":false,"execution_established":false,"policy_changed":false}"#;

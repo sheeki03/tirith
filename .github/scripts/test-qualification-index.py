@@ -60,6 +60,14 @@ def cargo_command(words):
     return dict(argv=words.split(), exit_code=0, output='')
 
 
+def workspace_checks(compiler):
+    check = f'cargo +{compiler} check --locked --workspace'
+    return {
+        'workspace-default': dict(commands=[cargo_command(check)]),
+        'workspace-all': dict(commands=[cargo_command(check + ' --all-targets --all-features')]),
+    }
+
+
 def consumer_lock(local, version, source, checksum):
     return b'version = 4\n\n' + local + (
         f'[[package]]\nname = "tirith-core"\nversion = "{version}"\n'
@@ -132,8 +140,12 @@ def api_fixture(graph, compiler, core, source_sha):
                          target=dict(name=binary, kind=['bin'], src_path='<temp>/consumer/src/main.rs'),
                          executable='<temp>/target/debug/' + binary, features=features[binary]))
     messages.append(dict(reason='build-finished', success=True))
-    marker = f'TIRITH_CONSUMER graph={graph} clock={clock} yaml={yaml} legacy_deadlines={0 if proposed else 2}'
-    commands = [dict(argv=argv, exit_code=0, output='') for argv in CHECK.HEALTH.api_commands(graph, compiler)]
+    marker = f'TIRITH_CONSUMER graph={graph} clock={clock} yaml={yaml} legacy_deadlines=2'
+    # Construct inert observations independently, including wrong-floor and
+    # wrong-graph controls which the producer must not be able to launch.
+    flags = ' --features published' if graph == 'published' else ''
+    commands = [cargo_command(f'cargo +{compiler} tree --depth 0 --quiet{flags}'),
+                cargo_command(f'cargo +{compiler} run --locked --offline --bin {binary} --message-format=json --quiet{flags}')]
     commands[-1]['output'] = ''.join(json.dumps(row) + '\n' for row in messages) + marker + '\n'
     api = dict(graph=graph, source_sha256=source_sha, commands=commands, core=core, features=features, marker=marker)
     tail = dependencies.encode()
@@ -1090,31 +1102,62 @@ class ProducerIndexes(Admission):
         self.replace(0, doc)
         self.refused()
 
-    def stage_cargo_lane(self, lane, details, *, directory=None, **pins):
+    def historical_fixture(self, root):
+        # A shallow checkout need not contain the old Git objects. Check the
+        # reviewed digests before using inert bytes for just these two pins.
+        history = CHECK.HEALTH.HISTORICAL
+        self.assertEqual({name: lock['sha256'] for name, lock in history['locks'].items()}, {
+            'Cargo.lock': 'c530f7189a5c690b843121961fe4c56707854d877a9b8f621b7162422468bdb4',
+            'fuzz/Cargo.lock': '923a25c73afdc18c67106a7d2fda7bc325db744c48a9364fa85cd78aa1ac9032'})
+        trusted = deepcopy(history)
+        locks = {}
+        for name, path in (('Cargo.lock', 'historical.workspace.Cargo.lock'),
+                           ('fuzz/Cargo.lock', 'historical.fuzz.Cargo.lock')):
+            data = f'# historical {name}\nversion = 4\n'.encode()
+            trusted['locks'][name]['sha256'] = sha(data)
+            locks[name] = dict(path=path, sha256=save(root / path, data))
+        self.addCleanup(setattr, CHECK.HEALTH, 'HISTORICAL', history)
+        CHECK.HEALTH.HISTORICAL = trusted
+        exclusions = [dict(case_id='candidate-locked', status='unsupported', reason='candidate requires Rust 1.89.0')]
+        exclusions.extend(dict(case_id=name, status='unsupported', reason='fresh resolution can require edition2024')
+                          for name in ('published-fresh', 'historical-packaged-fresh', 'candidate-packaged-fresh'))
+        return dict(source_sha='3a1a806ce4f20f824f6dccdb0898b8f8345ad39c', locks=locks, exclusions=exclusions)
+
+    def stage_cargo_lane(self, lane, details, *, directory=None, arch='x86_64', run_id='31', **pins):
         mode, _, compiler = lane.partition('-')
         directory = directory or mode
         root = self.root / directory
+        target = arch + '-unknown-linux-gnu'
+        platform = 'Linux-' + arch
         toolchain = f'rustc {compiler} (fixture)'
         pins.update(workflow_sha256=sha(b'dependency workflow'), fuzz_lock_sha256=sha(b'fuzz fixture'))
-        workspace = workspace_lock(pins.get('api_graph', 'supported'))
+        # Even the historical lane retains the dispatch graph independently
+        # of the two older locks used by the 1.83 workspace checks.
+        workspace = workspace_lock(pins.get('api_graph', 'proposed'))
         self.inventory['lock_sha256'] = self.receipts['lock_sha256'] = sha(workspace)
         locks = {name: dict(path=path, sha256=save(root / path, data)) for name, path, data in (
             ('Cargo.lock', 'workspace.Cargo.lock', workspace),
             ('fuzz/Cargo.lock', 'fuzz.Cargo.lock', b'fuzz fixture'))}
+        tools = dict(rustc=toolchain + '\nhost: ' + target, target=target, cargo=f'cargo {compiler} (fixture)')
         doc = dict(schema_version=1, harness_sha256=HARNESS, workflow_sha256=pins['workflow_sha256'],
-                   python='3.12.3', tools=dict(rustc=toolchain + '\nhost: ' + TARGET, target=TARGET, cargo='cargo ' + compiler),
-                   records=[], locks=locks)
+                   python='3.12.3', tools=tools, records=[], locks=locks)
+        if mode == 'historical':
+            history = doc['historical'] = self.historical_fixture(root)
+            pins.update(historical_source_sha=history['source_sha'],
+                        historical_lock_sha256=history['locks']['Cargo.lock']['sha256'],
+                        historical_fuzz_lock_sha256=history['locks']['fuzz/Cargo.lock']['sha256'])
         records = []
-        for name, detail in {'lock-integrity': locks, **details}.items():
+        for name, detail in {**details, 'lock-integrity': locks}.items():
             path = name + '.json'
             spec = case('22', lane + '/' + name, lane, path)
             records.append(spec)
-            doc['records'].append(dict(spec, source_sha=SOURCE, platform='Linux-x86_64', run_id='31', run_attempt='2',
+            doc['records'].append(dict(spec, source_sha=SOURCE, platform=platform, run_id=run_id, run_attempt='2',
                                        status='passed', evidence_digest=save(root / path, detail),
                                        reason='repository locks unchanged' if name == 'lock-integrity'
                                        else 'completed recorded Cargo commands'))
         save(root / 'index.json', doc)
-        self.add(directory + '/index.json', 'dependency/' + lane, records, pins, platform='Linux-x86_64', toolchain=toolchain)
+        self.add(directory + '/index.json', 'dependency/' + lane, records, pins, platform=platform,
+                 target=target, toolchain=toolchain, run_id=run_id)
         return doc
 
     def stage_release(self, package=STAGED_CORE):
@@ -1161,16 +1204,151 @@ class ProducerIndexes(Admission):
                 self.refused()
                 row['evidence_digest'] = save(path, details[name])
 
-    def stage_msrv(self, compiler='1.83.0', directory='msrv', package=STAGED_CORE, archive_mtime=0,
-                   graph='supported', supported_source=sha(b'reviewed supported API caller')):
+    def stage_historical(self, compiler='1.83.0'):
+        return self.stage_cargo_lane('historical-' + compiler, workspace_checks(compiler))
+
+    def refuse_floor(self, doc, i=0, **changes):
+        # Rebind both controls: even matching receipts and an amended selection
+        # cannot turn a different contract into an admissible compiler lane.
+        plan = deepcopy(self.inventory)
+        entry = plan['artifacts'][i]
+        entry.update(changes, records=[{k: row[k] for k in CHECK.CHECK} for row in doc['records']])
+        receipt = deepcopy(self.receipts)
+        receipt['inventory_sha256'] = sha(json.dumps(plan).encode())
+        receipt['artifacts'][i].update(changes, index_sha256=save(self.root / entry['index'], doc))
+        self.refused(plan=plan, receipt=receipt)
+
+    def test_historical_comparator_and_current_consumers_are_distinct_complete_lanes(self):
+        history = self.stage_historical()
+        candidate, _ = self.stage_msrv()
+        code, report = self.invoke()
+        self.assertEqual((code, report['status'], report['checks']), (0, 'passed', 8))
+        for i, doc in enumerate((history, candidate)):
+            for j, row in enumerate(doc['records']):
+                with self.subTest(case=row['case_id']):
+                    changed = deepcopy(doc)
+                    changed['records'][j]['status'] = 'unsupported'
+                    self.replace(i, changed)
+                    self.refused()
+                    changed['records'].pop(j)
+                    plan = deepcopy(self.inventory)
+                    plan['artifacts'][i]['records'].pop(j)
+                    self.replace(i, changed)
+                    self.refused(plan=plan)
+            self.replace(i, doc)
+        self.replace(1, dict(candidate, historical=history['historical']))
+        self.refused()
+
+    def test_historical_and_candidate_consumer_evidence_cannot_cross_lanes(self):
+        history = self.stage_historical()
+        candidate, details = self.stage_msrv()
+        self.assertEqual(self.invoke()[0], 0)
+        for i, doc in enumerate((history, candidate)):
+            own = self.inventory['artifacts'][i]['inputs']
+            other = self.inventory['artifacts'][1 - i]['inputs']
+            for key in other.keys() - own.keys():
+                with self.subTest(lane=i, pin=key):
+                    self.refuse_floor(doc, i, inputs={**own, key: other[key]})
+        locked = workspace_checks('1.83.0')['workspace-default']
+        for name in ('published', 'packaged'):
+            for probe in ('cli', 'api'):
+                with self.subTest(consumer=name, probe=probe):
+                    self.repin_witness(history, 'workspace-default', {**locked, probe: details[name][probe]})
+                    self.refused()
+                    self.repin_witness(history, 'workspace-default', locked)
+                    # Historical workspace success cannot replace a candidate probe.
+                    self.repin_witness(candidate, name, {k: v for k, v in details[name].items() if k != probe}, i=1)
+                    self.refused()
+                    self.repin_witness(candidate, name, details[name], i=1)
+        self.assertEqual(self.invoke()[0], 0)
+
+    def test_historical_scope_cannot_relabel_exclusions_as_observations(self):
+        doc = self.stage_historical()
+        history = doc['historical']
+        exclusions = history['exclusions']
+        self.refuse_floor({k: v for k, v in doc.items() if k != 'historical'})
+        for i, excluded in enumerate(exclusions):
+            with self.subTest(case=excluded['case_id']):
+                self.refuse_floor(dict(doc, historical=dict(history, exclusions=exclusions[:i] + exclusions[i+1:])))
+                for changes in (dict(status='passed'), dict(reason='not run'), dict(case_id='published')):
+                    wrong = deepcopy(exclusions)
+                    wrong[i].update(changes)
+                    self.refuse_floor(dict(doc, historical=dict(history, exclusions=wrong)))
+                row = doc['records'][0]
+                extra = dict(row, case_id=row['mode'] + '/' + excluded['case_id'])
+                self.refuse_floor(dict(doc, records=[*doc['records'], extra]))
+        self.refuse_floor(dict(doc, historical=dict(history, exclusions=exclusions[::-1])))
+        self.refuse_floor(dict(doc, historical=dict(history, exclusions=exclusions + exclusions[:1])))
+
+    def test_historical_requires_separate_reviewed_inputs_and_both_retained_graphs(self):
+        doc = self.stage_historical()
+        history = doc['historical']
+        root = self.root / 'historical'
+        pins = self.inventory['artifacts'][0]['inputs']
+        for key in pins:
+            with self.subTest(omitted=key):
+                self.refuse_floor(doc, inputs={k: v for k, v in pins.items() if k != key})
+        self.refuse_floor(doc, inputs=dict(pins, package_toolchain='1.97.0'))
+        self.refuse_floor(doc, inputs=dict(pins, historical_source_sha=SOURCE))
+        self.refuse_floor(dict(doc, historical=dict(history, source_sha=SOURCE)),
+                          inputs=dict(pins, historical_source_sha=SOURCE))
+        for name, key in (('Cargo.lock', 'historical_lock_sha256'), ('fuzz/Cargo.lock', 'historical_fuzz_lock_sha256')):
+            with self.subTest(lock=name):
+                candidate = doc['locks'][name]
+                substituted = dict(pins, **{key: candidate['sha256']})
+                self.refuse_floor(doc, inputs=substituted)
+                locks = deepcopy(history['locks'])
+                del locks[name]
+                self.refuse_floor(dict(doc, historical=dict(history, locks=locks)))
+                locks[name] = candidate
+                self.refuse_floor(dict(doc, historical=dict(history, locks=locks)), inputs=substituted)
+                for graphs in (history['locks'], doc['locks']):
+                    path = root / graphs[name]['path']
+                    original = path.read_bytes()
+                    path.unlink()
+                    self.refuse_floor(doc)
+                    save(path, b'substituted graph')
+                    self.refuse_floor(doc)
+                    save(path, original)
+        row = next(row for row in doc['records'] if row['evidence_location'] == 'lock-integrity.json')
+        row['evidence_digest'] = save(root / 'lock-integrity.json', history['locks'])
+        self.refuse_floor(doc)
+
+    def test_historical_requires_locked_workspace_commands_and_actual_floor(self):
+        doc = self.stage_historical()
+        tools = doc['tools']
+        self.refuse_floor(dict(doc, tools=dict(tools, cargo='cargo 1.89.0 (fixture)')))
+        rustc = 'rustc 1.89.0 (fixture)'
+        self.refuse_floor(dict(doc, tools=dict(tools, rustc=rustc + '\nhost: ' + TARGET)), toolchain=rustc)
+        for row in doc['records'][:2]:
+            path = self.root / 'historical' / row['evidence_location']
+            original = path.read_bytes()
+            for wrong in (original.replace(b'+1.83.0', b'+1.89.0'), original.replace(b'--locked', b'--offline')):
+                row['evidence_digest'] = save(path, wrong)
+                self.refuse_floor(doc)
+            row['evidence_digest'] = save(path, original)
+
+    def test_historical_cannot_run_on_the_candidate_floor(self):
+        self.stage_historical('1.89.0')
+        self.refused()
+
+    def test_candidate_cannot_use_the_historical_floor(self):
+        self.stage_msrv('1.83.0')
+        self.refused()
+
+    def test_candidate_cannot_replay_the_supported_graph_on_the_proposed_floor(self):
+        self.stage_msrv(graph='supported')
+        self.refused()
+
+    def stage_msrv(self, compiler='1.89.0', *, directory='msrv', package=STAGED_CORE, archive_mtime=0,
+                   arch='x86_64', run_id='31', graph='proposed', supported_source=sha(b'reviewed supported API caller')):
         root = self.root / directory
         health = CHECK.HEALTH
         public = 'registry+' + health.CRATES_IO
-        pins = dict(package_toolchain='1.91.0', package_sha256=package, api_graph=graph,
+        pins = dict(package_toolchain='1.97.0', package_sha256=package, api_graph=graph,
                     published_api_source_sha256=supported_source,
                     packaged_api_source_sha256=sha(b'reviewed Jiff API caller') if graph == 'proposed' else supported_source)
-        details = {name: dict(commands=[cargo_command(f'cargo +{compiler} {args}')])
-                   for name, args in health.COMMANDS['msrv'].items()}
+        details = workspace_checks(compiler)
 
         def retain(path, lock):
             return dict(path=path, sha256=save(root / path, lock))
@@ -1183,7 +1361,7 @@ class ProducerIndexes(Admission):
             core = dict(source=source, version=version, checksum=checksum)
             commands = []
             if packaged:
-                commands.append(cargo_command('cargo +1.91.0 package --locked --no-verify --package tirith-core'))
+                commands.append(cargo_command('cargo +1.97.0 package --locked --no-verify --package tirith-core'))
             commands.extend([cargo_command(f'cargo +{compiler} generate-lockfile'),
                              cargo_command(f'cargo +{compiler} check --locked --lib --message-format=json --quiet')])
             commands[-1]['output'] = library_artifacts(version, source)
@@ -1212,34 +1390,52 @@ class ProducerIndexes(Admission):
             details[name] = dict(commands=commands, features={'downstream': [], 'tirith-core': ['default']},
                                  core_version=version, core=core, cli=cli, api=api,
                                  package_sha256=package if packaged else None, resolved_lock=retain(name + '.Cargo.lock', lock))
-        doc = self.stage_cargo_lane('msrv-' + compiler, details, directory=directory, **pins)
+        doc = self.stage_cargo_lane('msrv-' + compiler, details, directory=directory, arch=arch, run_id=run_id, **pins)
         return doc, details
 
-    def repin_consumer(self, doc, name, detail):
+    def repin_witness(self, doc, name, detail, i=0):
         row = next(r for r in doc['records'] if r['evidence_location'] == name + '.json')
-        row['evidence_digest'] = save(self.root / 'msrv' / row['evidence_location'], detail)
-        self.replace(0, doc)
+        root = (self.root / self.receipts['artifacts'][i]['index']).parent
+        row['evidence_digest'] = save(root / row['evidence_location'], detail)
+        self.replace(i, doc)
 
     def test_msrv_consumer_requires_the_pinned_packager_and_complete_command_sequence(self):
         doc, details = self.stage_msrv()
         self.assertEqual(self.invoke()[0], 0)
+        pins = self.inventory['artifacts'][0]['inputs']
+        self.refuse_floor(doc, inputs={k: v for k, v in pins.items() if k != 'package_toolchain'})
         for name in ('published', 'packaged'):
             detail = details[name]
+            commands = detail['commands']
+            for wrong in (commands[1:], commands[:-1], commands + commands[-1:]):
+                self.repin_witness(doc, name, dict(detail, commands=wrong))
+                self.refused()
+            changed = deepcopy(detail)
+            for command in changed['commands']:
+                if command['argv'][1] == '+1.89.0':
+                    command['argv'][1] = '+1.83.0'
+            self.repin_witness(doc, name, changed)
+            self.refused()
+            if name == 'packaged':
+                for compiler in ('1.83.0', '1.89.0'):
+                    changed = deepcopy(detail)
+                    changed['commands'][0]['argv'][1] = '+' + compiler
+                    self.repin_witness(doc, name, changed)
+                    self.refused()
+                    changed['cli']['commands'][0]['argv'][1] = '+' + compiler
+                    self.repin_witness(doc, name, changed)
+                    self.refuse_floor(doc, inputs=dict(pins, package_toolchain=compiler))
             path = self.root / 'msrv' / detail['resolved_lock']['path']
             valid = path.read_bytes()
             for invalid in (valid.replace(DOWNSTREAM, b''), valid.replace(b'["tirith-core"]', b'[]'),
                             valid.replace(detail['core']['checksum'].encode(), sha(b'other core').encode())):
                 with self.subTest(consumer=name, lock=invalid):
                     lock = dict(detail['resolved_lock'], sha256=save(path, invalid))
-                    self.repin_consumer(doc, name, dict(detail, resolved_lock=lock))
+                    self.repin_witness(doc, name, dict(detail, resolved_lock=lock))
                     self.refused()
             save(path, valid)
-            self.repin_consumer(doc, name, detail)
-        commands = details['packaged']['commands']
-        for wrong in (commands[1:], commands[:-1], commands + commands[-1:],
-                      [cargo_command('cargo +1.83.0 package --locked --no-verify --package tirith-core'), *commands[1:]]):
-            self.repin_consumer(doc, 'packaged', dict(details['packaged'], commands=wrong))
-            self.refused()
+            self.repin_witness(doc, name, detail)
+        self.assertEqual(self.invoke()[0], 0)
 
     def test_msrv_fresh_library_requires_its_own_complete_compiler_output(self):
         doc, details = self.stage_msrv()
@@ -1249,7 +1445,7 @@ class ProducerIndexes(Admission):
             core, root, end = check['output'].splitlines(keepends=True)
             mixed = core + 'warning: fixture diagnostic\n{"reason":"compiler-message"}\n' + root + end
             commands = [*detail['commands'][:-1], dict(check, output=mixed)]
-            self.repin_consumer(doc, name, dict(detail, commands=commands))
+            self.repin_witness(doc, name, dict(detail, commands=commands))
             self.assertEqual(self.invoke()[0], 0)
             other = details['packaged' if name == 'published' else 'published']
             unlocked = dict(reason='compiler-artifact', package_id=f'registry+{CHECK.HEALTH.CRATES_IO}#other@1.0.0',
@@ -1269,11 +1465,11 @@ class ProducerIndexes(Admission):
                     ('duplicate field', core.replace('"features":', '"features": [], "features":') + root + end)):
                 with self.subTest(case=name, change=label):
                     commands = [*detail['commands'][:-1], dict(check, output=output)]
-                    self.repin_consumer(doc, name, dict(detail, commands=commands))
+                    self.repin_witness(doc, name, dict(detail, commands=commands))
                     self.refused()
-            self.repin_consumer(doc, name, dict(detail, features={'downstream': [], 'tirith-core': []}))
+            self.repin_witness(doc, name, dict(detail, features={'downstream': [], 'tirith-core': []}))
             self.refused()
-            self.repin_consumer(doc, name, detail)
+            self.repin_witness(doc, name, detail)
             self.assertEqual(self.invoke()[0], 0)
 
     def test_msrv_api_requires_independent_source_selection_and_real_execution(self):
@@ -1282,10 +1478,12 @@ class ProducerIndexes(Admission):
         for name in ('published', 'packaged'):
             detail = details[name]
             api = detail['api']
-            self.repin_consumer(doc, name, {key: value for key, value in detail.items() if key != 'api'})
+            self.repin_witness(doc, name, {key: value for key, value in detail.items() if key != 'api'})
             self.refused()
             resolve, run = api['commands']
             other = details['packaged' if name == 'published' else 'published']['api']
+            clock, yaml = api_types(api['graph'])
+            other_clock, other_yaml = api_types(other['graph'])
             for change, altered in (
                     ('same version, other core', dict(api, core=other['core'])),
                     ('other graph', dict(api, graph=other['graph'])),
@@ -1296,7 +1494,7 @@ class ProducerIndexes(Admission):
                     ('library check', dict(api, commands=detail['commands'])),
                     ('other feature flags', dict(api, commands=[resolve, dict(run, argv=other['commands'][-1]['argv'])]))):
                 with self.subTest(consumer=name, change=change):
-                    self.repin_consumer(doc, name, dict(detail, api=altered))
+                    self.repin_witness(doc, name, dict(detail, api=altered))
                     self.refused()
             output = run['output']
             for change, execution in (
@@ -1306,13 +1504,13 @@ class ProducerIndexes(Admission):
                     ('no marker', dict(run, output=output.replace(api['marker'], ''))),
                     ('other graph output', dict(run, output=output.replace(api['marker'], other['marker']))),
                     ('wrong binary', dict(run, output=output.replace('debug/tirith-graph-consumer', 'debug/tirith'))),
-                    ('wrong clock', dict(run, output=output.replace('#chrono@', '#jiff@'))),
-                    ('wrong YAML', dict(run, output=output.replace('#serde_yaml@', '#yaml_serde@')))):
+                    ('wrong clock', dict(run, output=output.replace(f'#{clock}@', f'#{other_clock}@'))),
+                    ('wrong YAML', dict(run, output=output.replace(f'#{yaml}@', f'#{other_yaml}@')))):
                 with self.subTest(consumer=name, change=change):
                     altered = dict(api, commands=[resolve, execution])
-                    self.repin_consumer(doc, name, dict(detail, api=altered))
+                    self.repin_witness(doc, name, dict(detail, api=altered))
                     self.refused()
-            self.repin_consumer(doc, name, detail)
+            self.repin_witness(doc, name, detail)
 
     def test_msrv_api_locks_require_reviewed_bytes_and_seeded_direct_edges(self):
         doc, details = self.stage_msrv()
@@ -1323,16 +1521,18 @@ class ProducerIndexes(Admission):
             api = detail['api']
             path = self.root / 'msrv' / api['resolved_lock']['path']
             valid = path.read_bytes()
+            clock, yaml = api_types(api['graph'])
+            other_clock, other_yaml = api_types('proposed' if name == 'published' else 'published')
             for change, data in (
                     ('same graph, unreviewed bytes', valid + b'\n'),
                     ('no direct core', valid.replace(b'"tirith-core"]', b'"other"]', 1)),
-                    ('wrong clock', valid.replace(b'"chrono"', b'"jiff"', 1)),
-                    ('wrong YAML', valid.replace(b'"serde_yaml"', b'"yaml_serde"', 1)),
+                    ('wrong clock', valid.replace(f'"{clock}"'.encode(), f'"{other_clock}"'.encode(), 1)),
+                    ('wrong YAML', valid.replace(f'"{yaml}"'.encode(), f'"{other_yaml}"'.encode(), 1)),
                     ('unseeded package', valid.replace(b'3.24.0', b'3.25.0')),
                     ('same version, other archive', valid.replace(api['core']['checksum'].encode(), sha(b'other').encode()))):
                 with self.subTest(consumer=name, change=change):
                     lock = dict(api['resolved_lock'], sha256=save(path, data))
-                    self.repin_consumer(doc, name, dict(detail, api=dict(api, resolved_lock=lock)))
+                    self.repin_witness(doc, name, dict(detail, api=dict(api, resolved_lock=lock)))
                     pins = original.copy()
                     # Even a consistent resolution pin cannot override the reviewed archive or its seed.
                     if change != 'same graph, unreviewed bytes':
@@ -1340,7 +1540,7 @@ class ProducerIndexes(Admission):
                     self.inventory['artifacts'][0]['inputs'] = self.receipts['artifacts'][0]['inputs'] = pins
                     self.refused()
             save(path, valid)
-            self.repin_consumer(doc, name, detail)
+            self.repin_witness(doc, name, detail)
             self.inventory['artifacts'][0]['inputs'] = self.receipts['artifacts'][0]['inputs'] = original
         self.assertEqual(self.invoke()[0], 0)
 
@@ -1362,15 +1562,15 @@ class ProducerIndexes(Admission):
         resolve, run = api['commands']
         for before, after in (('#jiff@', '#chrono@'), ('#yaml_serde@', '#serde_yaml@')):
             altered = dict(api, commands=[resolve, dict(run, output=run['output'].replace(before, after))])
-            self.repin_consumer(doc, 'packaged', dict(detail, api=altered))
+            self.repin_witness(doc, 'packaged', dict(detail, api=altered))
             self.refused()
-        self.repin_consumer(doc, 'packaged', detail)
+        self.repin_witness(doc, 'packaged', detail)
         # A consistent receipt and reviewed lock digest for the supported graph
         # still cannot identify a Jiff package on the same compiler and version.
         digest = save(self.root / 'msrv/workspace.Cargo.lock', workspace_lock('supported'))
         self.inventory['lock_sha256'] = self.receipts['lock_sha256'] = digest
         doc['locks']['Cargo.lock']['sha256'] = digest
-        self.repin_consumer(doc, 'lock-integrity', doc['locks'])
+        self.repin_witness(doc, 'lock-integrity', doc['locks'])
         self.refused()
 
     def test_msrv_workflow_replays_both_programs_against_separate_inputs(self):
@@ -1381,11 +1581,11 @@ class ProducerIndexes(Admission):
         checkout = self.work / 'subject'
         self.enterContext(patch.object(CHECK.HEALTH, 'ROOT', checkout))
         save(checkout / 'Cargo.toml', b'[workspace.package]\nversion = "0.5.0"\n')
-        save(checkout / 'Cargo.lock', workspace_lock('supported'))
+        save(checkout / 'Cargo.lock', workspace_lock('proposed'))
         save(archives / 'tirith-core-0.5.0.crate', b'release core archive')
         save(archives / 'tirith-0.5.0.crate', (root / 'packaged-cli.crate').read_bytes())
-        options = dict(evidence=root, archives=archives, toolchain='1.83.0', packager='1.91.0',
-                       api_graph='supported', published_api_source_sha256=pins['published_api_source_sha256'],
+        options = dict(evidence=root, archives=archives, toolchain='1.89.0', packager='1.97.0',
+                       api_graph='proposed', published_api_source_sha256=pins['published_api_source_sha256'],
                        packaged_api_source_sha256=pins['packaged_api_source_sha256'])
 
         def replay(**changes):
@@ -1397,13 +1597,27 @@ class ProducerIndexes(Admission):
             return code
 
         self.assertEqual(replay(), 0)
-        self.assertEqual(replay(api_graph='proposed'), 1)
+        self.assertEqual(replay(api_graph='supported'), 1)
+        self.assertEqual(replay(toolchain='1.83.0'), 1)
+        self.assertEqual(replay(packager='1.89.0'), 1)
+        self.assertEqual(replay(published_api_source_sha256=sha(b'stale comparator')), 1)
         self.assertEqual(replay(packaged_api_source_sha256=sha(b'stale caller')), 1)
+        self.replace(0, dict(doc, historical=CHECK.HEALTH.HISTORICAL))
+        self.assertEqual(replay(), 1)
+        self.replace(0, doc)
         for name in ('published', 'packaged'):
             detail = details[name]
-            self.repin_consumer(doc, name, {key: value for key, value in detail.items() if key != 'api'})
+            for probe in ('library', 'cli', 'api'):
+                with self.subTest(consumer=name, probe=probe):
+                    changed = deepcopy(detail)
+                    commands = (changed if probe == 'library' else changed[probe])['commands']
+                    commands[-1]['argv'][1] = '+1.83.0'
+                    self.repin_witness(doc, name, changed)
+                    self.refused()
+                    self.assertEqual(replay(), 1)
+            self.repin_witness(doc, name, {key: value for key, value in detail.items() if key != 'api'})
             self.assertEqual(replay(), 1)
-            self.repin_consumer(doc, name, detail)
+            self.repin_witness(doc, name, detail)
         self.assertEqual(replay(), 0)
         save(archives / 'tirith-core-0.5.0.crate', b'another 0.5.0 package')
         self.assertEqual(replay(), 1)
@@ -1414,14 +1628,16 @@ class ProducerIndexes(Admission):
         for name in ('published', 'packaged'):
             detail = details[name]
             cli = detail['cli']
-            self.repin_consumer(doc, name, {key: value for key, value in detail.items() if key != 'cli'})
+            self.repin_witness(doc, name, {key: value for key, value in detail.items() if key != 'cli'})
             self.refused()
             prepare, resolve, check = cli['commands']
             wrong_tool = dict(prepare, argv=['cargo', '+1.82.0', *prepare['argv'][2:]])
+            historical = dict(check, argv=['cargo', '+1.83.0', *check['argv'][2:]])
             not_bins = dict(check, argv=[arg for arg in check['argv'] if arg != '--bins'])
             for change, commands in (
                     ('no prepare', [resolve, check]), ('no resolve', [prepare, check]), ('no check', [prepare, resolve]),
                     ('other toolchain', [wrong_tool, resolve, check]), ('wrong targets', [prepare, resolve, not_bins]),
+                    ('historical compiler', [prepare, resolve, historical]),
                     ('boolean exit', [prepare, dict(resolve, exit_code=False), check]),
                     ('failed check', [prepare, resolve, dict(check, exit_code=101)]),
                     ('success alone', [prepare, resolve, dict(check, output='{"reason":"build-finished","success":true}')]),
@@ -1429,9 +1645,9 @@ class ProducerIndexes(Admission):
                     ('failed build', [prepare, resolve, dict(check, output=check['output'] +
                                                             '{"reason":"build-finished","success":false}\n')])):
                 with self.subTest(consumer=name, change=change):
-                    self.repin_consumer(doc, name, dict(detail, cli=dict(cli, commands=commands)))
+                    self.repin_witness(doc, name, dict(detail, cli=dict(cli, commands=commands)))
                     self.refused()
-            self.repin_consumer(doc, name, detail)
+            self.repin_witness(doc, name, detail)
 
     def test_msrv_cli_rejects_rehashed_stale_embedded_and_resolved_locks(self):
         doc, details = self.stage_msrv()
@@ -1447,10 +1663,10 @@ class ProducerIndexes(Admission):
                     # A semantically identical retained lock still must match the exact embedded bytes.
                     altered = original + b'\n' if field == 'packaged_lock' else original.replace(b'["tirith-core"]', b'[]')
                     lock = dict(cli[field], sha256=save(path, altered))
-                    self.repin_consumer(doc, name, dict(detail, cli={**cli, field: lock}))
+                    self.repin_witness(doc, name, dict(detail, cli={**cli, field: lock}))
                     self.refused()
                     save(path, original)
-            self.repin_consumer(doc, name, detail)
+            self.repin_witness(doc, name, detail)
 
         # Even a newly pinned archive cannot bind its embedded lock to the old public core.
         cli = details['packaged']['cli']
@@ -1460,7 +1676,7 @@ class ProducerIndexes(Admission):
         cli['package_sha256'] = save(root / 'packaged-cli.crate', cli_archive(cli['version'], stale))
         for index in (self.inventory, self.receipts):
             index['artifacts'][0]['inputs']['cli_package_sha256'] = cli['package_sha256']
-        self.repin_consumer(doc, 'packaged', details['packaged'])
+        self.repin_witness(doc, 'packaged', details['packaged'])
         self.refused()
 
     def test_msrv_standalone_requires_independent_core_and_cli_archive_pins(self):
@@ -1485,11 +1701,12 @@ class ProducerIndexes(Admission):
         other = save(root / 'packaged-cli.crate', cli_archive(cli['version'], embedded, mtime=1))
         self.refused()
         cli['package_sha256'] = other
-        self.repin_consumer(doc, 'packaged', details['packaged'])
+        self.repin_witness(doc, 'packaged', details['packaged'])
         self.refused()
 
     def test_msrv_archive_pins_agree_across_consumer_and_release_lanes(self):
-        other = dict(compiler='1.89.0', directory='other-msrv')
+        # Use distinct native hosts and runs, not a duplicate lane or an unapproved compiler.
+        other = dict(directory='other-msrv', arch='aarch64', run_id='45')
         for stage, options in ((self.stage_msrv, dict(other, archive_mtime=1)),
                                (self.stage_msrv, dict(other, supported_source=sha(b'other reviewed caller'))),
                                (self.stage_msrv, dict(other, package=sha(b'other staged core'))),

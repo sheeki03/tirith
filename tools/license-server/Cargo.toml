@@ -14,7 +14,7 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 
 # Database
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { workspace = true }
 
 # Crypto
 ed25519-dalek = { workspace = true }
@@ -31,7 +31,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 # Logging
 tracing = "0.1"
@@ -41,3 +41,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # response stack pins vulnerable quick-xml/rustls lines, while this service only
 # needs a presigned PUT URL and already owns the reqwest transport.
 rusty-s3 = { version = "0.8.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

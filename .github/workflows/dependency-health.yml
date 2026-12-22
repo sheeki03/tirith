@@ -20,6 +20,9 @@ jobs:
     name: ${{ matrix.mode }} (${{ matrix.rust }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: candidate
     outputs:
       policy: ${{ steps.witness.outputs.policy }}
       deny: ${{ steps.witness.outputs.deny }}
@@ -34,7 +37,8 @@ jobs:
         include:
           - { mode: policy, rust: "1.97.0" } # offline registry fixture only
           - { mode: deny, rust: "1.97.0" }
-          - { mode: msrv, rust: "1.83.0", slot: msrv_183 }
+          # A required historical comparator, never candidate compatibility.
+          - { mode: historical, rust: "1.83.0", slot: msrv_183, base: "3a1a806ce4f20f824f6dccdb0898b8f8345ad39c" }
           - { mode: msrv, rust: "1.89.0", slot: msrv_189 }
           - { mode: development, rust: stable }
           - { mode: release, rust: "1.97.0" }
@@ -43,6 +47,7 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_DENY_VERSION: "0.20.2"
       PACKAGE_TOOLCHAIN: "1.97.0"
+      HISTORICAL_SHA: ${{ matrix.base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -50,6 +55,17 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          path: candidate
+
+      # Keep the two trees siblings: neither inherits Cargo configuration from
+      # the other. Always run the candidate's probe, not a script from the base.
+      - name: Check out the immutable pre-migration workspace
+        if: matrix.mode == 'historical'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: "3a1a806ce4f20f824f6dccdb0898b8f8345ad39c"
+          persist-credentials: false
+          path: historical
 
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         id: rust
@@ -58,7 +74,7 @@ jobs:
           toolchain: ${{ matrix.rust }}
           components: ${{ matrix.mode == 'development' && 'clippy' || '' }}
 
-      - name: Install the same packaging Cargo for both consumer probes
+      - name: Install the release Cargo for packaging the proposed library
         if: matrix.mode == 'msrv'
         id: packager
         timeout-minutes: 4
@@ -86,6 +102,7 @@ jobs:
           RUST_STATUS: ${{ steps.rust.outcome }}
           DENY_STATUS: ${{ steps.deny.outcome }}
           PACKAGER_STATUS: ${{ steps.packager.outcome }}
+          HISTORICAL_ROOT: ${{ github.workspace }}/historical
         run: >-
           python3 -B .github/scripts/dependency-health.py "$MODE"
           --toolchain "$TOOLCHAIN" --output "$RUNNER_TEMP/dependency-health"
@@ -102,8 +119,8 @@ jobs:
         env:
           CHECKOUT_SHA: ${{ steps.checkout.outputs.commit }}
           TOOLCHAIN: ${{ matrix.rust }}
-          # Both compilers exercise the supported source on this branch.
-          API_GRAPH: supported
+          # Only the published comparator uses the Chrono/serde_yaml caller.
+          API_GRAPH: proposed
         run: |
           set -euo pipefail
           test "$CHECKOUT_SHA" = "$GITHUB_SHA"
@@ -130,6 +147,11 @@ jobs:
         run: |
           git ls-files --error-unmatch Cargo.lock fuzz/Cargo.lock
           git diff --exit-code "$GITHUB_SHA" -- Cargo.lock fuzz/Cargo.lock
+          if [[ -n "$HISTORICAL_SHA" ]]; then
+            test "$(git -C ../historical rev-parse HEAD)" = "$HISTORICAL_SHA"
+            git -C ../historical ls-files --error-unmatch Cargo.lock fuzz/Cargo.lock
+            git -C ../historical diff --exit-code "$HISTORICAL_SHA" -- Cargo.lock fuzz/Cargo.lock
+          fi
 
       - name: Retain this lane's evidence, including partial results
         id: keep
@@ -155,14 +177,56 @@ jobs:
           set -euo pipefail
           test "$PROBE" = success
           if [[ "$MODE" == msrv ]]; then test "$REPLAY" = success; fi
+          candidate=$PWD
           cd "$RUNNER_TEMP/dependency-health"
+          if [[ "$SLOT" == msrv_183 ]]; then
+            # The comparator compiles the base, but lock-integrity attests the dispatch.
+            # Require independent regular files, not links back into either checkout.
+            files=("$candidate/Cargo.lock" "$candidate/fuzz/Cargo.lock" lock-integrity.json
+                   workspace.Cargo.lock fuzz.Cargo.lock historical.workspace.Cargo.lock historical.fuzz.Cargo.lock)
+            invalid=$(find "${files[@]}" -prune ! \( -type f -links 1 -size +0c \) -print)
+            test -z "$invalid"
+            cmp "$candidate/Cargo.lock" workspace.Cargo.lock
+            cmp "$candidate/fuzz/Cargo.lock" fuzz.Cargo.lock
+            jq -es --slurpfile integrity lock-integrity.json '
+              length == 1 and $integrity == [.[0].locks]' index.json > /dev/null
+          fi
           jq -e '
+            def lane($mode; $checks):
+              all(.records[]; .mode == $mode) and
+              ([.records[].case_id] | sort) == ([$checks[] | $mode + "/" + .] | sort);
+            def lock_pair($prefix):
+              type == "object" and keys == ["Cargo.lock","fuzz/Cargo.lock"] and
+              all(.[]; type == "object" and keys == ["path","sha256"] and
+                (.sha256 | type == "string" and test("\\A[0-9a-f]{64}\\z"))) and
+              .["Cargo.lock"].path == ($prefix + "workspace.Cargo.lock") and
+              .["fuzz/Cargo.lock"].path == ($prefix + "fuzz.Cargo.lock");
+            ["workspace-default","workspace-all","lock-integrity"] as $locked |
+            (if env.SLOT == "msrv_183" then
+               lane("historical-1.83.0"; $locked) and
+               all(.records[]; .evidence_location == ((.case_id | split("/")[1]) + ".json")) and
+               .historical.source_sha == env.HISTORICAL_SHA and .historical.source_sha != env.GITHUB_SHA and
+               (.locks | lock_pair("")) and (.historical.locks | lock_pair("historical.")) and
+               (.historical.exclusions |
+                map(.case_id) == ["candidate-locked","published-fresh","historical-packaged-fresh","candidate-packaged-fresh"]
+                and all(.[]; .status == "unsupported" and (.reason | type == "string" and length > 0)))
+             elif env.SLOT == "msrv_189" then
+               lane("msrv-1.89.0"; $locked + ["published","packaged"]) and (has("historical") | not)
+             else has("historical") | not end) and
             (.records | length > 0) and all(.records[];
               .status == "passed" and .source_sha == env.GITHUB_SHA and
               .run_id == env.GITHUB_RUN_ID and .run_attempt == env.GITHUB_RUN_ATTEMPT and
               .platform == "Linux-x86_64" and (.evidence_location | test("^[a-z-]+\\.json$")) and
               (.evidence_digest | test("^[0-9a-f]{64}$")))' index.json > /dev/null
-          jq -r '.records[] | "\(.evidence_digest)  \(.evidence_location)"' index.json | sha256sum --check --strict
+          jq -r '
+            (.records[] | "\(.evidence_digest)  \(.evidence_location)"),
+            (select(env.SLOT == "msrv_183") | (.locks[], .historical.locks[]) | "\(.sha256)  \(.path)")' \
+            index.json | sha256sum --check --strict
+          if [[ "$SLOT" == msrv_183 ]]; then
+            jq -r '.historical | "Historical locked workspace only: `\(.source_sha)`",
+              (.exclusions[] | "- `\(.case_id)`: **\(.status)** (\(.reason))")' index.json >> "$GITHUB_STEP_SUMMARY"
+          fi
           jq -er --argjson upload "$UPLOAD" '
-            {run_attempt:env.GITHUB_RUN_ATTEMPT, cases:[.records[].case_id], upload:$upload}
+            {run_attempt:env.GITHUB_RUN_ATTEMPT, cases:[.records[].case_id], upload:$upload} +
+            (if env.SLOT == "msrv_183" then {historical} else {} end)
             | "\(env.SLOT)=\(tojson)"' index.json >> "$GITHUB_OUTPUT"

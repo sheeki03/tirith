@@ -1,6 +1,7 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tracing::error;
 
@@ -63,7 +64,7 @@ pub async fn refresh(
     // unthrottled loop could exhaust disk and contend on the DB mutex. 60s is
     // far below any legitimate CLI refresh cadence.
     const MIN_REFRESH_INTERVAL_SECS: i64 = 60;
-    let exp_ts = chrono::Utc::now().timestamp() + (state.config.token_ttl_days * 86400);
+    let exp_ts = crate::token_expiration(Timestamp::now(), state.config.token_ttl_days)?;
     let token = state.signer.sign_token(&sub.tier, exp_ts);
 
     // The throttle check and token publication are one atomic database
@@ -207,15 +208,15 @@ mod tests {
             let (payload, signature) = token.split_once('.').unwrap();
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
             let payload = b64.decode(payload).unwrap();
-            let signature =
-                ed25519_dalek::Signature::from_slice(&b64.decode(signature).unwrap()).unwrap();
+            let signature = b64.decode(signature).unwrap();
+            let signature = ed25519_dalek::Signature::try_from(signature.as_slice()).unwrap();
             ed25519_dalek::SigningKey::from_bytes(&[0x11; 32])
                 .verifying_key()
                 .verify_strict(&payload, &signature)
                 .unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(payload["tier"], "team");
-            assert!(payload["exp"].as_i64().unwrap() > chrono::Utc::now().timestamp());
+            assert!(payload["exp"].as_i64().unwrap() > crate::unix_seconds(Timestamp::now()));
 
             // The route must have persisted the issuance through the atomic
             // authorization/throttle check, not merely returned a signed token.

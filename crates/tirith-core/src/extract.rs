@@ -12899,8 +12899,10 @@ fn decode_powershell_encoded_command(raw: &str, shell: ShellType) -> Option<Stri
         return None;
     }
     let wide: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     String::from_utf16(&wide).ok()
 }
@@ -15141,7 +15143,7 @@ fn lexical_executable_substitutions_bounded(
                 // Fail closed, except for a plain `$${NAME}` outside `${...}`
                 // (one word either way; inside `${...}` its `}` may close the
                 // outer one).
-                if dollar_run % 2 == 0
+                if dollar_run.is_multiple_of(2)
                     && (parameter_braces > 0 || !posix_plain_braced_name(&bytes[i + 2..]))
                 {
                     gap.get_or_insert(ShellExecutionGap::AmbiguousExecutableBody);
@@ -15152,7 +15154,7 @@ fn lexical_executable_substitutions_bounded(
             } else if byte == b'$' && bytes.get(i + 1) == Some(&b'(') {
                 // Inside `${...}`, bash reads `$$(` as `$` and `$(`, dash as
                 // `$$` and a plain `(`.
-                if parameter_braces > 0 && dollar_run % 2 == 0 {
+                if parameter_braces > 0 && dollar_run.is_multiple_of(2) {
                     gap.get_or_insert(ShellExecutionGap::AmbiguousExecutableBody);
                 }
             } else if byte == b'}' && parameter_braces > 0 {

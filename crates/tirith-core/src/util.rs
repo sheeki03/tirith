@@ -769,7 +769,9 @@ pub fn is_uuid(value: &str) -> bool {
 /// Milliseconds since the Unix epoch, or `None` when the local clock reads
 /// before the epoch.
 pub fn now_ms() -> Option<u64> {
-    chrono::Utc::now().timestamp_millis().try_into().ok()
+    crate::utc::unix_millis(jiff::Timestamp::now())
+        .try_into()
+        .ok()
 }
 
 /// CPU time the calling thread has used so far.

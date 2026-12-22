@@ -11,6 +11,7 @@ use crate::escalation::CallerContext;
 use crate::policy::Policy;
 use crate::session_warnings::SessionWarnings;
 use crate::verdict::{Action, Evidence, Finding, RuleId, Severity, Verdict};
+use jiff::Timestamp;
 use serde::Serialize;
 
 /// Session state must be supplied explicitly; missing evidence is never an
@@ -26,7 +27,7 @@ pub enum SessionEvidence {
 #[derive(Clone)]
 pub struct FrozenEvaluation {
     pub identity: String,
-    pub captured_at: chrono::DateTime<chrono::Utc>,
+    pub captured_at: Timestamp,
     context: AnalysisContext,
     policy: Policy,
     observed: ObservedAnalysis,
@@ -123,7 +124,7 @@ impl FrozenEvaluation {
             caller,
             origin,
             session,
-            chrono::Utc::now(),
+            Timestamp::now(),
             crate::engine::capture_observed,
         )
     }
@@ -136,7 +137,7 @@ impl FrozenEvaluation {
         caller: CallerContext,
         origin: Option<AgentOrigin>,
         session: SessionEvidence,
-        captured_at: chrono::DateTime<chrono::Utc>,
+        captured_at: Timestamp,
         observe: impl FnOnce(&AnalysisContext, &Policy) -> ObservedAnalysis,
     ) -> Self {
         let observed = observe(&context, policy);
@@ -225,7 +226,7 @@ impl FrozenEvaluation {
                         crate::event_buffer::correlate_with_history(
                             session.typed_events.iter(),
                             provisional_events,
-                            &self.captured_at.to_rfc3339(),
+                            self.captured_at,
                         )
                     },
                 );
@@ -411,6 +412,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::extract::ScanContext;
     use crate::tokenize::ShellType;
+    use crate::utc;
     use tirith_test_support::GlobalStateGuard;
 
     fn capture(command: &str, policy: &Policy) -> FrozenEvaluation {
@@ -487,7 +489,7 @@ pub(crate) mod tests {
         ctx: &AnalysisContext,
         policy: &Policy,
         session: &SessionWarnings,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> (FrozenEvaluation, EvaluationResult) {
         let capture = |observe: fn(&AnalysisContext, &Policy) -> ObservedAnalysis| {
             FrozenEvaluation::capture_at(
@@ -601,8 +603,8 @@ pub(crate) mod tests {
         }
 
         const HOST: &str = "example.test";
-        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let overlay_key = SigningKey::generate(&mut rand_core::OsRng);
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        let overlay_key = crate::threatdb::test_signing_key();
         let (mut total, mut equivalent, mut fresh_required, mut changed_input_refused) =
             (0, 0, 0, 0);
         for change in [
@@ -641,7 +643,7 @@ pub(crate) mod tests {
                 ..Policy::default()
             };
             let mut session = SessionWarnings::new("preview-reuse");
-            session.session_start = (now - chrono::Duration::minutes(1)).to_rfc3339();
+            session.session_start = utc::rfc3339(now - jiff::SignedDuration::from_secs(60));
             let mut manifest_stamp = None;
             let command = match change {
                 Change::Identical => {
@@ -746,7 +748,7 @@ pub(crate) mod tests {
                 }
                 Change::Session => {
                     let mut event = TypedEvent::new(
-                        &(now - chrono::Duration::seconds(5)).to_rfc3339(),
+                        &utc::rfc3339(now - jiff::SignedDuration::from_secs(5)),
                         EventKind::SecretWrite,
                         "history",
                     );
@@ -891,14 +893,14 @@ pub(crate) mod tests {
     fn session_history_alone_does_not_correlate_a_command_without_events() {
         use crate::event_buffer::{EventKind, TypedEvent};
         let state = tirith_test_support::GlobalStateGuard::new().unwrap();
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let mut session = SessionWarnings::new("preview-history");
         for (sequence, (offset, kind)) in [(-5, EventKind::SecretWrite), (-2, EventKind::Network)]
             .into_iter()
             .enumerate()
         {
             let mut event = TypedEvent::new(
-                &(now + chrono::Duration::seconds(offset)).to_rfc3339(),
+                &utc::rfc3339(now + jiff::SignedDuration::from_secs(offset)),
                 kind,
                 "history",
             );
@@ -917,7 +919,7 @@ pub(crate) mod tests {
         ] {
             let mut frozen = capture_in(&state, command, &policy);
             frozen.session = SessionEvidence::Captured(Box::new(session.clone()));
-            frozen.captured_at = now + chrono::Duration::seconds(clock_offset);
+            frozen.captured_at = now + jiff::SignedDuration::from_secs(clock_offset);
             let verdict = frozen.evaluate_current().verdict;
             assert_eq!(
                 verdict

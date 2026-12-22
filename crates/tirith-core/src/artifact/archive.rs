@@ -3,7 +3,7 @@
 //! This is the one place in tirith that opens a HOSTILE archive. A malicious
 //! wheel is attacker-controlled bytes, so the reader treats every field as
 //! adversarial: it streams each member through `decompressor -> real byte budget
-//! -> SHA-256 -> bounded analyzer`, never trusts a declared (header) size, never
+//! -> CRC-32 + SHA-256 -> bounded analyzer`, never trusts a declared size, never
 //! follows a member path out of the archive. Nested ZIP members are detected by
 //! bytes and surfaced as explicit coverage gaps; the reader never claims they
 //! were inspected while deliberately avoiding unbounded recursive dispatch.
@@ -64,6 +64,7 @@ use crate::artifact::{
     ArtifactFile, ArtifactFileKind, ArtifactIdentity, ArtifactInspection, GenericArchiveIdentity,
     InspectionSubject,
 };
+use crate::content_kind::{zip64_locator_record, ZIP64_LOCATOR_BYTES, ZIP64_RECORD_BASE_BYTES};
 use crate::location::SubjectLocation;
 use crate::scan::{CoverageGap, CoverageGapKind};
 use crate::threatdb::Ecosystem;
@@ -116,10 +117,9 @@ pub const NATIVE_HEADER_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 /// map a violation set to user-facing findings later; A4 introduces no RuleId.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveViolation {
-    /// A member path is absolute, contains a `..` traversal segment, or is not
-    /// valid UTF-8 (anything [`zip::read::ZipFile::enclosed_name`] fail-closes,
-    /// plus an explicit raw `..`-segment check so a path that NORMALIZES away a
-    /// `..` is still caught).
+    /// A member path is absolute, contains a `..` traversal segment, is not
+    /// valid UTF-8, or fails [`zip::read::ZipFile::enclosed_name`]. Check the
+    /// original spelling as well as the normalized path.
     PathTraversal {
         /// The offending member name as stored in the archive (raw, debug-escaped
         /// by the caller for display).
@@ -348,12 +348,10 @@ struct CountingReader<R> {
 
 const ZIP_EOCD_BYTES: usize = 22;
 const ZIP_MAX_COMMENT_BYTES: usize = u16::MAX as usize;
-const ZIP64_LOCATOR_BYTES: usize = 20;
-const ZIP64_RECORD_BASE_BYTES: usize = 56;
 /// `zip` retains the EOCD64 extensible-data sector in a boxed allocation. Cap it
 /// before invoking the dependency so an attacker cannot choose that allocation.
 const MAX_ZIP64_EXTENSIBLE_DATA_BYTES: usize = 1024 * 1024;
-/// Bound the locator-to-record search performed before `ZipArchive::new`. The
+/// Bound the locator-to-record search performed before opening the archive. The
 /// extra 64 KiB permits an ordinary self-extracting prefix without making work
 /// proportional to an attacker-selected archive size.
 const MAX_ZIP64_PREFLIGHT_SEARCH_BYTES: usize =
@@ -370,7 +368,7 @@ const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ArchivePreflight {
-    Proceed,
+    Proceed(crate::content_kind::ZipEocdLayout),
     CoverageLimited {
         kind: CoverageGapKind,
         total_entries: Option<usize>,
@@ -402,10 +400,86 @@ fn preflight_coverage_limit(kind: CoverageGapKind, total_entries: Option<u64>) -
     }
 }
 
+fn preflight_classic(
+    eocd: u64,
+    legacy: crate::content_kind::ClassicEocdFields,
+    limits: &ArchiveLimits,
+) -> ArchivePreflight {
+    // Apply ceilings before layout arithmetic: inconsistent declarations
+    // must not bypass a cap.
+    let entries = u64::from(legacy.total_entries);
+    if entries > limits.max_entries as u64 {
+        return preflight_coverage_limit(CoverageGapKind::EntryCountCapped, Some(entries));
+    }
+    if entries != 0 && u64::from(legacy.central_size) > MAX_CENTRAL_DIRECTORY_BYTES {
+        return preflight_coverage_limit(CoverageGapKind::Truncated, Some(entries));
+    }
+    match crate::content_kind::validate_zip_eocd_layout(
+        eocd,
+        u64::from(legacy.disk),
+        u64::from(legacy.central_disk),
+        u64::from(legacy.disk_entries),
+        entries,
+        u64::from(legacy.central_size),
+        u64::from(legacy.central_offset),
+    ) {
+        Ok(layout) => ArchivePreflight::Proceed(layout),
+        Err(error) => ArchivePreflight::Malformed(format!("invalid classic EOCD layout: {error}")),
+    }
+}
+
+/// A final file comment can contain the exact bytes of a ZIP64 locator.
+/// Only a complete, already capped classic directory ending at the EOCD
+/// can claim those bytes. Skip variable data rather than buffering it.
+fn locator_in_classic_comment<R: Read + Seek>(
+    reader: &mut R,
+    before_eocd: &[u8],
+    layout: crate::content_kind::ZipEocdLayout,
+    headers_left: &mut usize,
+) -> Result<bool, ArchivePreflight> {
+    const HEADER: usize = 46;
+    let mut remaining = layout.central_size;
+    let mut position = layout.physical_central;
+    for index in 0..layout.total_entries {
+        if remaining < (layout.total_entries - index) * HEADER as u64 + ZIP64_LOCATOR_BYTES as u64 {
+            return Ok(false);
+        }
+        if *headers_left == 0 {
+            return Err(preflight_coverage_limit(CoverageGapKind::Truncated, None));
+        }
+        *headers_left -= 1;
+        let mut fixed = [0u8; HEADER];
+        let header = if remaining <= before_eocd.len() as u64 {
+            &before_eocd[before_eocd.len() - remaining as usize..][..HEADER]
+        } else {
+            reader
+                .seek(std::io::SeekFrom::Start(position))
+                .and_then(|_| reader.read_exact(&mut fixed))
+                .map_err(|error| ArchivePreflight::Malformed(error.to_string()))?;
+            &fixed[..]
+        };
+        if !header.starts_with(b"PK\x01\x02") {
+            return Ok(false);
+        }
+        let length = |at: usize| u64::from(u16::from_le_bytes([header[at], header[at + 1]]));
+        let comment = length(32);
+        let size = HEADER as u64 + length(28) + length(30) + comment;
+        if index + 1 == layout.total_entries {
+            return Ok(size == remaining && comment >= ZIP64_LOCATOR_BYTES as u64);
+        }
+        if size > remaining {
+            return Ok(false);
+        }
+        remaining -= size;
+        position += size;
+    }
+    Ok(false)
+}
+
 /// Read only bounded metadata needed to constrain `zip`'s eager allocations.
 ///
 /// The dependency eagerly allocates its central-entry vector and copies the
-/// EOCD64 extensible-data sector in `ZipArchive::new`, before our ordinary member
+/// EOCD64 extensible-data sector when opening, before our ordinary member
 /// loop can enforce `ArchiveLimits`. This preflight accepts only an EOCD ending
 /// at EOF, caps entry/central-directory work, and locates an EOCD64 fixed header
 /// inside a bounded window. Coverage ceilings return a typed incomplete outcome;
@@ -419,7 +493,9 @@ fn preflight_archive<R: Read + Seek>(reader: &mut R, limits: &ArchiveLimits) -> 
         return ArchivePreflight::Malformed("archive is shorter than an EOCD".to_string());
     }
 
-    let tail_len = file_len.min((ZIP_EOCD_BYTES + ZIP_MAX_COMMENT_BYTES) as u64) as usize;
+    // Even a maximum-length comment must leave the preceding locator visible.
+    let tail_bound = ZIP64_LOCATOR_BYTES + ZIP_EOCD_BYTES + ZIP_MAX_COMMENT_BYTES;
+    let tail_len = file_len.min(tail_bound as u64) as usize;
     let tail_start = file_len.saturating_sub(tail_len as u64);
     if let Err(error) = reader.seek(std::io::SeekFrom::Start(tail_start)) {
         return ArchivePreflight::Malformed(error.to_string());
@@ -430,6 +506,8 @@ fn preflight_archive<R: Read + Seek>(reader: &mut R, limits: &ArchiveLimits) -> 
     }
 
     let mut last_error = "could not find a bounded EOCD ending at EOF".to_string();
+    // Share one framing budget across all possible EOCDs in the comment.
+    let mut comment_headers_left = limits.max_entries.min(usize::from(u16::MAX));
     for local_eocd in (0..=tail_len - ZIP_EOCD_BYTES).rev() {
         if tail.get(local_eocd..local_eocd + 4) != Some(b"PK\x05\x06") {
             continue;
@@ -469,74 +547,45 @@ fn preflight_archive<R: Read + Seek>(reader: &mut R, limits: &ArchiveLimits) -> 
             central_size,
             central_offset,
         };
+        let locator_record = zip64_locator_record(&tail, local_eocd, tail_start);
         if !legacy.requires_zip64() {
-            let declared_total_entries = u64::from(total_entries);
-            // `zip` 2.4.2 locates a non-empty classic directory from the first
-            // CDFH plus the declared relative offset; it does not use the EOCD
-            // central-size field for that lookup. Apply our resource ceilings
-            // before the stricter shared layout arithmetic so an oversized
-            // attacker-controlled declaration cannot bypass the cap merely by
-            // also being inconsistent with the physical directory.
-            if declared_total_entries != 0 {
-                if declared_total_entries > limits.max_entries as u64 {
-                    return preflight_coverage_limit(
-                        CoverageGapKind::EntryCountCapped,
-                        Some(declared_total_entries),
-                    );
-                }
-                if u64::from(central_size) > MAX_CENTRAL_DIRECTORY_BYTES {
-                    return preflight_coverage_limit(
-                        CoverageGapKind::Truncated,
-                        Some(declared_total_entries),
-                    );
-                }
-            }
-            let layout = match crate::content_kind::validate_zip_eocd_layout(
-                eocd,
-                u64::from(disk),
-                u64::from(central_disk),
-                u64::from(disk_entries),
-                u64::from(total_entries),
-                u64::from(central_size),
-                u64::from(central_offset),
-            ) {
-                Ok(layout) => layout,
-                Err(error) => {
-                    last_error = format!("invalid classic EOCD layout: {error}");
+            let classic = preflight_classic(eocd, legacy, limits);
+            if matches!(locator_record, Ok(None)) {
+                if let ArchivePreflight::Malformed(detail) = classic {
+                    last_error = detail;
                     continue;
                 }
-            };
-            if layout.total_entries == 0 {
-                return ArchivePreflight::Proceed;
+                return classic;
             }
-            return ArchivePreflight::Proceed;
+            // Even malformed locator fields are ordinary data if they
+            // demonstrably belong to the last classic entry's comment.
+            if let ArchivePreflight::Proceed(layout) = classic {
+                match locator_in_classic_comment(
+                    reader,
+                    &tail[..local_eocd],
+                    layout,
+                    &mut comment_headers_left,
+                ) {
+                    Ok(true) => return ArchivePreflight::Proceed(layout),
+                    Ok(false) => {}
+                    Err(outcome) => return outcome,
+                }
+            }
         }
+        let declared_record = match locator_record {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                last_error = "ZIP64 sentinel EOCD has no locator".to_string();
+                continue;
+            }
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
 
-        let Some(local_locator) = local_eocd.checked_sub(ZIP64_LOCATOR_BYTES) else {
-            last_error = "ZIP64 locator does not fit before EOCD".to_string();
-            continue;
-        };
-        if tail.get(local_locator..local_locator + 4) != Some(b"PK\x06\x07") {
-            last_error = "ZIP64 sentinel EOCD has no locator".to_string();
-            continue;
-        }
-        let (Some(locator_disk), Some(declared_record), Some(locator_disks)) = (
-            preflight_u32(&tail, local_locator + 4),
-            preflight_u64(&tail, local_locator + 8),
-            preflight_u32(&tail, local_locator + 16),
-        ) else {
-            continue;
-        };
-        if locator_disk != 0 || locator_disks != 1 {
-            last_error = "multi-disk ZIP64 locator is unsupported".to_string();
-            continue;
-        }
-        let locator = tail_start.saturating_add(local_locator as u64);
-        if declared_record >= locator {
-            last_error = "ZIP64 locator record offset is inconsistent".to_string();
-            continue;
-        }
-        let search_len = locator.saturating_sub(declared_record);
+        let locator = eocd - ZIP64_LOCATOR_BYTES as u64;
+        let search_len = locator - declared_record;
         if search_len > MAX_ZIP64_PREFLIGHT_SEARCH_BYTES as u64 {
             // Searching farther would make work proportional to attacker input;
             // importantly, return before `zip` can allocate the sector itself.
@@ -553,7 +602,7 @@ fn preflight_archive<R: Read + Seek>(reader: &mut R, limits: &ArchiveLimits) -> 
             return ArchivePreflight::Malformed(error.to_string());
         }
 
-        let mut bounded_candidate_valid = false;
+        let mut bounded_layout = None;
         let mut exact_end_candidates = 0usize;
         let mut aggregate_extensible_bytes = 0u64;
         for local_record in (0..search_len_usize.saturating_sub(4)).rev() {
@@ -644,17 +693,25 @@ fn preflight_archive<R: Read + Seek>(reader: &mut R, limits: &ArchiveLimits) -> 
                 Ok(layout) if legacy.matches_zip64_layout(layout) => layout,
                 Ok(_) | Err(_) => continue,
             };
-            if layout.total_entries == 0 {
-                bounded_candidate_valid = true;
+            // The directory and the locator must imply the same prefix, even
+            // for an empty directory where the decoder ignores its size.
+            if record.checked_sub(layout.archive_start) != Some(declared_record)
+                || layout.central_offset.checked_add(layout.central_size) != Some(declared_record)
+            {
                 continue;
             }
-            if record.saturating_sub(layout.archive_start) != declared_record {
-                continue;
+            if bounded_layout.replace(layout).is_some() {
+                return ArchivePreflight::Malformed("ambiguous ZIP64 record offsets".to_string());
             }
-            bounded_candidate_valid = true;
         }
-        if bounded_candidate_valid {
-            return ArchivePreflight::Proceed;
+        if let Some(mut layout) = bounded_layout {
+            if layout.total_entries == 0 && !legacy.requires_zip64() {
+                // zip 9 treats unsentinelled empty archives as classic and
+                // reports the empty directory at the classic EOCD itself.
+                layout.physical_central = eocd;
+                layout.archive_start = eocd - layout.central_offset;
+            }
+            return ArchivePreflight::Proceed(layout);
         }
         last_error = "could not validate ZIP64 record inside bounded window".to_string();
     }
@@ -683,8 +740,8 @@ pub fn read_wheel<R: Read + Seek>(
     limits: &ArchiveLimits,
     visitor: &mut dyn MemberVisitor,
 ) -> ArchiveOutcome {
-    match preflight_archive(&mut reader, limits) {
-        ArchivePreflight::Proceed => {}
+    let layout = match preflight_archive(&mut reader, limits) {
+        ArchivePreflight::Proceed(layout) => layout,
         ArchivePreflight::CoverageLimited {
             kind,
             total_entries,
@@ -706,7 +763,7 @@ pub fn read_wheel<R: Read + Seek>(
                 partial: ArtifactInspection::new(generic_subject(outer_name, outer_sha256)),
             };
         }
-    }
+    };
     if let Err(error) = reader.seek(std::io::SeekFrom::Start(0)) {
         return ArchiveOutcome::Rejected {
             violations: vec![ArchiveViolation::MalformedArchive {
@@ -716,11 +773,17 @@ pub fn read_wheel<R: Read + Seek>(
         };
     }
 
+    // Auto-detection in zip 9 indexes signatures across the entire file.
+    // Give it the bounded preflight's offset, including any SFX prefix.
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(layout.archive_start),
+    };
     let read_counter = Arc::new(AtomicU64::new(0));
-    let mut archive = match zip::ZipArchive::new(CountingReader {
+    let reader = CountingReader {
         inner: reader,
         count: Arc::clone(&read_counter),
-    }) {
+    };
+    let mut archive = match zip::ZipArchive::with_config(config, reader) {
         Ok(a) => a,
         Err(e) => {
             // A non-archive (or truncated/corrupt) input is a structural fault: it
@@ -742,6 +805,20 @@ pub fn read_wheel<R: Read + Seek>(
     // never trips an encrypted/undecodable member. We own the metadata so no live
     // borrow of `archive` survives into the content pass.
     let total_entries = archive.len();
+    // The ZIP reader indexes entries by raw name, collapsing exact duplicates
+    // before our normalized-path collision check can see them.
+    if total_entries as u64 != layout.total_entries
+        || archive.central_directory_start() != layout.physical_central
+    {
+        violations.push(ArchiveViolation::MalformedArchive {
+            detail: format!(
+                "central directory mismatch: expected {} entries at {}, found {total_entries} distinct names at {}",
+                layout.total_entries,
+                layout.physical_central,
+                archive.central_directory_start()
+            ),
+        });
+    }
     let mut metas: Vec<MemberMeta> = Vec::new();
     let mut entry_count_capped = false;
     for index in 0..total_entries {
@@ -751,30 +828,32 @@ pub fn read_wheel<R: Read + Seek>(
             entry_count_capped = true;
             break;
         }
-        let file = match archive.by_index_raw(index) {
-            Ok(f) => f,
-            Err(e) => {
-                // A member whose central-directory entry will not parse is a
-                // malformed archive (structural).
-                violations.push(ArchiveViolation::MalformedArchive {
-                    detail: format!("member {index}: {e}"),
-                });
-                continue;
-            }
-        };
-        let raw_name = file.name().to_string();
-        let enclosed = file
-            .enclosed_name()
-            .map(|p| p.to_string_lossy().replace('\\', "/"));
-        metas.push(MemberMeta {
-            index,
-            raw_name,
-            enclosed,
-            is_dir: file.is_dir(),
-            is_symlink: file.is_symlink(),
-            encrypted: file.encrypted(),
-            compression: file.compression(),
+        let meta = archive.by_index_raw(index).and_then(|file| {
+            let name = file.name()?;
+            // zip can strip a leading root in enclosed_name and transcode
+            // non-UTF-8 names from CP437. Neither makes a valid wheel path.
+            let enclosed = if name.starts_with(['/', '\\']) || name.as_bytes() != file.name_raw() {
+                None
+            } else {
+                file.enclosed_name()
+                    .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
+            };
+            Ok(MemberMeta {
+                index,
+                raw_name: name.into_owned(),
+                enclosed,
+                is_dir: file.is_dir(),
+                is_symlink: file.is_symlink(),
+                encrypted: file.encrypted(),
+                compression: file.compression(),
+            })
         });
+        match meta {
+            Ok(meta) => metas.push(meta),
+            Err(e) => violations.push(ArchiveViolation::MalformedArchive {
+                detail: format!("member {index}: {e}"),
+            }),
+        }
     }
 
     // ---- Structural checks over the collected metadata ------------------------
@@ -784,7 +863,8 @@ pub fn read_wheel<R: Read + Seek>(
 
     // ---- Pass 2: stream member content under the budgets ----------------------
     let mut inspection = ArtifactInspection::new(generic_subject(outer_name, outer_sha256));
-    inspection.coverage.members_total = total_entries;
+    // Preflight already bounded the declared count by max_entries (usize).
+    inspection.coverage.members_total = layout.total_entries as usize;
     inspection.coverage.members_enumerated = metas.len();
     if entry_count_capped {
         inspection.coverage.gaps.push(CoverageGap {
@@ -794,17 +874,12 @@ pub fn read_wheel<R: Read + Seek>(
         });
     }
 
-    let mut remaining_total = limits.max_total_uncompressed;
+    let mut total_uncompressed: u64 = 0;
+    let mut total_budget_hit = false;
     // Collected dist-info identity (name/version) for the wheel-identity check.
     let mut metadata_identity: Option<(String, Option<String>)> = None;
 
     for meta in &metas {
-        if meta.is_dir {
-            // A directory entry carries no bytes; count it as "inspected" (there is
-            // nothing to analyze) but produce no file/gap.
-            inspection.coverage.members_inspected += 1;
-            continue;
-        }
         // An encrypted or symlink member is a HARD structural violation: record it
         // and never attempt to stream its bytes (we would not decrypt, and a
         // symlink member must never be followed).
@@ -822,6 +897,12 @@ pub fn read_wheel<R: Read + Seek>(
                 member: meta.raw_name.clone(),
                 target,
             });
+            continue;
+        }
+
+        // A trailing separator must not hide an encrypted entry or a symlink.
+        if meta.is_dir {
+            inspection.coverage.members_inspected += 1;
             continue;
         }
 
@@ -845,7 +926,13 @@ pub fn read_wheel<R: Read + Seek>(
             continue;
         }
 
-        if remaining_total == 0 {
+        // Every stream outcome debits its real output, including failed probes.
+        let remaining_total = limits
+            .max_total_uncompressed
+            .saturating_sub(total_uncompressed);
+
+        // Total-uncompressed budget reached: stop decompressing further members.
+        if total_budget_hit {
             inspection.coverage.gaps.push(CoverageGap {
                 location,
                 kind: CoverageGapKind::TotalBytesCapped,
@@ -854,25 +941,46 @@ pub fn read_wheel<R: Read + Seek>(
             continue;
         }
 
-        // Never route on the declared size. A small member with an inflated
-        // size must still receive full analysis. Debit actual output once,
-        // including the probe byte and any work done before an error.
+        // Never route on the declared size: inflating it must not let a small
+        // member bypass content analysis. Only real output can trigger a cap.
         let kind = classify_member(&member_label);
-        let native = kind == ArtifactFileKind::NativeModule;
-        let (consumed, stream) = match archive.by_index(meta.index) {
-            Ok(file) => stream_member(file, limits, remaining_total, &read_counter, native),
-            Err(_) => (0, MemberStream::Stopped(CoverageGapKind::Unreadable)),
+        let native_location = (kind == ArtifactFileKind::NativeModule).then_some(&location);
+        let stream = match archive.by_index(meta.index) {
+            Ok(file) => stream_member(
+                file,
+                limits,
+                remaining_total,
+                &read_counter,
+                native_location,
+            ),
+            Err(_) => MemberStream::Stopped {
+                consumed: 0,
+                extra_gap: Some(CoverageGapKind::Unreadable),
+            },
         };
-        let over_total = consumed > remaining_total;
-        remaining_total = remaining_total.saturating_sub(consumed);
-        let over_member = consumed > limits.max_member_uncompressed;
+
+        let (consumed, verified_sha256) = match &stream {
+            MemberStream::Complete {
+                consumed, sha256, ..
+            } => (*consumed, Some(sha256)),
+            MemberStream::NativeView { consumed, handoff } => {
+                let sha256 = match handoff {
+                    NativeMemberHandoff::Streaming { sha256, .. }
+                    | NativeMemberHandoff::Buffered { sha256, .. } => sha256,
+                };
+                (*consumed, Some(sha256))
+            }
+            MemberStream::CrcFailed { consumed, .. } | MemberStream::Stopped { consumed, .. } => {
+                (*consumed, None)
+            }
+        };
+        total_uncompressed = total_uncompressed.saturating_add(consumed);
+        total_budget_hit = total_uncompressed >= limits.max_total_uncompressed;
 
         // Both views reached CRC-checked EOF. RECORD and the threat database
         // need the same whole-file identity even when deep parsing was capped.
         // Only the buffered branch below can claim complete inspection.
-        if let MemberStream::Complete { sha256, .. } | MemberStream::NativeView { sha256, .. } =
-            &stream
-        {
+        if let Some(sha256) = verified_sha256 {
             inspection.files.push(ArtifactFile {
                 location: location.clone(),
                 size: consumed,
@@ -880,8 +988,9 @@ pub fn read_wheel<R: Read + Seek>(
                 kind,
             });
         }
-        let stop = match stream {
-            MemberStream::Complete { bytes, sha256 } => {
+
+        let extra_gap = match stream {
+            MemberStream::Complete { bytes, sha256, .. } => {
                 // A member whose BYTES are themselves a ZIP is a second archive
                 // boundary, even when its suffix looks innocuous. We have fully
                 // streamed and hashed the member, but have not inspected its
@@ -925,50 +1034,47 @@ pub fn read_wheel<R: Read + Seek>(
                 }
                 continue;
             }
-            MemberStream::NativeView {
-                sha256,
-                header_window,
-                printable_strings,
-            } => {
-                visitor.on_native_member(NativeMemberHandoff::Streaming {
-                    location: location.clone(),
-                    size: consumed,
-                    sha256,
-                    header_window,
-                    printable_strings,
-                });
-                None
-            }
-            MemberStream::CrcFailed => {
+            MemberStream::CrcFailed { ratio_exceeded, .. } => {
                 violations.push(ArchiveViolation::CrcMismatch {
                     member: meta.raw_name.clone(),
                 });
+                ratio_exceeded.then_some(CoverageGapKind::CompressionRatioExceeded)
+            }
+            MemberStream::NativeView { handoff, .. } => {
+                visitor.on_native_member(handoff);
                 None
             }
-            MemberStream::Stopped(reason) => Some(reason),
-            MemberStream::ByteLimit => None,
+            MemberStream::Stopped { extra_gap, .. } => extra_gap,
         };
 
-        // One probe can cross both ceilings and the ratio bound at once.
-        // Preserve each distinct reason even when this is the last member.
-        let mut gap = |kind| {
+        // A single probe can cross either or both byte limits and trip the
+        // ratio guard before a native scan even starts. Each gap can carry a
+        // different policy action. Exact equality is not an overrun.
+        let member_capped = consumed > limits.max_member_uncompressed;
+        let total_capped = consumed > remaining_total;
+        let native_truncated = native_location.is_some() && (member_capped || total_capped);
+        let mut reasons = [
+            native_truncated.then_some(CoverageGapKind::NativeTruncated),
+            member_capped.then_some(CoverageGapKind::MemberTooLarge),
+            total_capped.then_some(CoverageGapKind::TotalBytesCapped),
+            extra_gap,
+        ]
+        .into_iter()
+        .flatten();
+        if let Some(last) = reasons.next_back() {
+            inspection
+                .coverage
+                .gaps
+                .extend(reasons.map(|kind| CoverageGap {
+                    location: location.clone(),
+                    kind,
+                    sha256: None,
+                }));
             inspection.coverage.gaps.push(CoverageGap {
-                location: location.clone(),
-                kind,
+                location,
+                kind: last,
                 sha256: None,
-            })
-        };
-        if native && (over_member || over_total) {
-            gap(CoverageGapKind::NativeTruncated);
-        }
-        if over_member {
-            gap(CoverageGapKind::MemberTooLarge);
-        }
-        if over_total {
-            gap(CoverageGapKind::TotalBytesCapped);
-        }
-        if let Some(reason) = stop {
-            gap(reason);
+            });
         }
     }
 
@@ -1016,12 +1122,8 @@ pub fn is_wheel_filename(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".whl")
 }
 
-/// The structural check for traversal / Windows-ambiguous members. `enclosed_name`
-/// fail-closes absolute / `..` / non-UTF-8 paths, so a `None` enclosed name is a
-/// traversal violation; we ALSO scan the raw name for backslash / drive-letter /
-/// UNC / Win32 alias spelling (host-OS-independent, because on Unix
-/// `enclosed_name` treats these as ordinary components) and for a literal `..`
-/// segment that normalization might erase.
+/// Check the original spelling for Windows aliases and literal `..` segments
+/// that normalization might erase, independently of the inspection host.
 fn check_member_paths(metas: &[MemberMeta], violations: &mut Vec<ArchiveViolation>) {
     for meta in metas {
         // Windows extraction aliases are checked on the RAW name regardless of host OS.
@@ -1030,8 +1132,7 @@ fn check_member_paths(metas: &[MemberMeta], violations: &mut Vec<ArchiveViolatio
                 member: meta.raw_name.clone(),
             });
         }
-        // Absolute / `..` / non-UTF-8: `enclosed_name` returns None, OR the raw
-        // name still contains a `..` path segment (one that normalized away).
+        // Enclosure alone permits normalization of an internal `..`.
         if meta.enclosed.is_none() || has_dotdot_segment(&meta.raw_name) {
             violations.push(ArchiveViolation::PathTraversal {
                 member: meta.raw_name.clone(),
@@ -1447,95 +1548,179 @@ fn is_text_member_of_interest(kind: ArtifactFileKind, member: &str) -> bool {
     }
 }
 
+/// The result of streaming one member's bytes under the budgets. EVERY variant
+/// reports `consumed`: the REAL uncompressed bytes the decompressor produced for
+/// this member before the stream finished or was aborted. The caller debits
+/// `consumed` against the shared total-uncompressed budget before dispatch, so an
+/// aborted member (ratio bomb, budget hit, CRC failure, I/O error) still counts
+/// the work it forced, and the total budget can never be bypassed by aborting.
 enum MemberStream {
+    /// The whole member was read within budget; its bytes and SHA-256. `consumed`
+    /// equals `bytes.len()`.
     Complete {
         bytes: Vec<u8>,
         sha256: String,
+        consumed: u64,
     },
+    /// The decoder rejected the stream or its completed CRC-32 did not match.
+    /// An underdeclared size can also trip the ratio guard on the EOF probe.
+    CrcFailed { consumed: u64, ratio_exceeded: bool },
+    /// Byte limits are determined from `consumed` for every outcome. Only
+    /// ratio and I/O stops have an additional gap.
+    Stopped {
+        consumed: u64,
+        extra_gap: Option<CoverageGapKind>,
+    },
+    /// An oversized native member reached verified EOF on the same decoder.
     NativeView {
-        sha256: String,
-        header_window: Vec<u8>,
-        printable_strings: Vec<String>,
+        consumed: u64,
+        handoff: NativeMemberHandoff,
     },
-    CrcFailed,
-    ByteLimit,
-    Stopped(CoverageGapKind),
 }
 
-/// Return the real decompressed byte count on every exit. An oversized native
-/// member continues on the same decoder, CRC, ratio counter and hash. Only
-/// verified EOF may produce a handoff; a bounded prefix is never a whole file.
-fn stream_member(
-    mut file: impl Read,
+/// Read a member once. A native member that outgrows its analysis buffer
+/// continues on the same decoder, CRC and SHA-256 under the remaining total
+/// budget. No prefix is ever verified or handed off as a complete member.
+fn stream_member<R: Read>(
+    mut file: zip::read::ZipFile<'_, R>,
     limits: &ArchiveLimits,
     remaining_total: u64,
     read_counter: &AtomicU64,
-    native: bool,
-) -> (u64, MemberStream) {
+    native_location: Option<&SubjectLocation>,
+) -> MemberStream {
+    let mut crc = flate2::Crc::new();
     let mut hasher = Sha256::new();
-    let mut bytes = Vec::new();
-    let mut printable = None;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut native_scan = None;
     let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
+    let mut total: u64 = 0;
+    // Snapshot the underlying-reader byte counter now that the member is open, so the delta
+    // measures the COMPRESSED bytes this member actually consumes. The central-directory
+    // `compressed_size` is attacker-controlled (inflating it would push the threshold to
+    // u64::MAX and disable the guard), so the ratio is computed against this real consumed
+    // count, incrementally, in the loop below.
     let compressed_before = read_counter.load(Ordering::Relaxed);
+    let member_cap = limits.max_member_uncompressed;
     let max_ratio = limits.max_compression_ratio.max(1);
-    let mut bound = limits.max_member_uncompressed.min(remaining_total);
-
-    loop {
-        // At a limit, distinguish exact EOF from one more byte without
-        // inflating the rest of a chunk or trusting the declared size.
-        let probe = bound.saturating_sub(total).saturating_add(1);
-        let len = probe.min(buf.len() as u64) as usize;
-        let n = match file.read(&mut buf[..len]) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                return (total, MemberStream::CrcFailed);
-            }
-            Err(_) => return (total, MemberStream::Stopped(CoverageGapKind::Unreadable)),
-        };
-        total = total.saturating_add(n as u64);
+    let exceeds_ratio = |output: u64| {
         let compressed = read_counter
             .load(Ordering::Relaxed)
             .saturating_sub(compressed_before);
-        if compressed > 0 && total > compressed.saturating_mul(max_ratio) {
-            return (
-                total,
-                MemberStream::Stopped(CoverageGapKind::CompressionRatioExceeded),
-            );
-        }
-        if total > bound {
-            if !native || total > remaining_total {
-                return (total, MemberStream::ByteLimit);
+        compressed > 0 && output > compressed.saturating_mul(max_ratio)
+    };
+    let mut byte_bound = member_cap.min(remaining_total);
+
+    let declared = file.size();
+    loop {
+        let read = if total < declared {
+            let budget_probe = byte_bound.saturating_sub(total).saturating_add(1);
+            let len = (buf.len() as u64).min(budget_probe).min(declared - total) as usize;
+            file.read(&mut buf[..len])
+        } else {
+            // Only at the declared boundary: zip 9.10's seekable member
+            // reader bounds read_to_end with take(declared - read + 1),
+            // here exactly one byte. Unlike read(), it leaves that byte in
+            // the destination on a size error. A CRC-only failure at EOF
+            // leaves it empty and must not cost another byte.
+            let mut probe = Vec::new();
+            let eof = file.read_to_end(&mut probe);
+            if !probe.is_empty() {
+                let consumed = total.saturating_add(probe.len() as u64);
+                return MemberStream::CrcFailed {
+                    consumed,
+                    ratio_exceeded: exceeds_ratio(consumed),
+                };
             }
+            eof
+        };
+        let n = match read {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                // zip reports CRC and size violations as InvalidData, but
+                // flate2 can reject malformed DEFLATE as InvalidInput before
+                // producing any bytes. Neither is an unreadable-file gap.
+                use std::io::ErrorKind;
+                let bad_deflate = file.compression() == zip::CompressionMethod::Deflated
+                    && e.kind() == ErrorKind::InvalidInput;
+                if bad_deflate
+                    || matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof)
+                {
+                    return MemberStream::CrcFailed {
+                        consumed: total,
+                        ratio_exceeded: false,
+                    };
+                }
+                return MemberStream::Stopped {
+                    consumed: total,
+                    extra_gap: Some(CoverageGapKind::Unreadable),
+                };
+            }
+        };
+        total = total.saturating_add(n as u64);
+        if exceeds_ratio(total) {
+            return MemberStream::Stopped {
+                consumed: total,
+                extra_gap: Some(CoverageGapKind::CompressionRatioExceeded),
+            };
+        }
+        if total > byte_bound {
+            let Some(location) = native_location.filter(|_| total <= remaining_total) else {
+                return MemberStream::Stopped {
+                    consumed: total,
+                    extra_gap: None,
+                };
+            };
+
+            // Switch once, on the first byte over the member cap. Reuse the
+            // buffered prefix for the header and feed it to the scanner before
+            // discarding its tail. The next binding limit is the total budget.
             let mut scanner = PrintableScanner::new();
             scanner.feed(&bytes);
             bytes.truncate(NATIVE_HEADER_WINDOW_BYTES as usize);
             bytes.shrink_to(NATIVE_HEADER_WINDOW_BYTES as usize);
-            printable = Some(scanner);
-            bound = remaining_total;
+            native_scan = Some((location, scanner));
+            byte_bound = remaining_total;
         }
         let chunk = &buf[..n];
+        crc.update(chunk);
         hasher.update(chunk);
-        if let Some(scanner) = &mut printable {
+        if let Some((_, scanner)) = &mut native_scan {
             scanner.feed(chunk);
-            let space = NATIVE_HEADER_WINDOW_BYTES as usize - bytes.len();
-            bytes.extend_from_slice(&chunk[..space.min(n)]);
+            let remaining = NATIVE_HEADER_WINDOW_BYTES as usize - bytes.len();
+            bytes.extend_from_slice(&chunk[..remaining.min(n)]);
         } else {
             bytes.extend_from_slice(chunk);
         }
     }
 
+    // Only a real EOF completes the CRC, including for an empty member. An
+    // inflated declared size is not a reason to skip this comparison, nor
+    // should a budget or ratio abort compare a prefix to the whole-file CRC.
+    if crc.sum() != file.crc32() {
+        return MemberStream::CrcFailed {
+            consumed: total,
+            ratio_exceeded: false,
+        };
+    }
     let sha256 = hex::encode(hasher.finalize());
-    let result = match printable {
-        Some(scanner) => MemberStream::NativeView {
-            sha256,
-            header_window: bytes,
-            printable_strings: scanner.finish(),
-        },
-        None => MemberStream::Complete { bytes, sha256 },
-    };
-    (total, result)
+    if let Some((location, scanner)) = native_scan {
+        return MemberStream::NativeView {
+            consumed: total,
+            handoff: NativeMemberHandoff::Streaming {
+                location: location.clone(),
+                sha256,
+                size: total,
+                header_window: bytes,
+                printable_strings: scanner.finish(),
+            },
+        };
+    }
+    MemberStream::Complete {
+        bytes,
+        sha256,
+        consumed: total,
+    }
 }
 
 /// A bounded scanner extracting printable-ASCII runs (length >= 4) from a stream,
@@ -1911,8 +2096,7 @@ mod tests {
 
     #[test]
     fn backslash_traversal_member_is_rejected_host_independent() {
-        // On a Unix host `enclosed_name` treats `..\evil` as one safe component, so
-        // the backslash check MUST be host-OS-independent.
+        // The backslash check must work on every inspection host.
         let bytes = ZipBuilder::new()
             .file("..\\windows\\system32\\evil.dll", b"MZ")
             .build();
@@ -1956,6 +2140,29 @@ mod tests {
         assert_rejected_with(&outcome, "duplicate normalized path", |v| {
             matches!(v, ArchiveViolation::DuplicatePath { .. })
         });
+    }
+
+    #[test]
+    fn raw_member_names_cannot_be_hidden_by_the_zip_index() {
+        // Rewrite both the local and central names without changing the
+        // record lengths. The writer would refuse an exact duplicate.
+        for replacement in [b"demo/a.py", b"demo/\xff.py"] {
+            let mut bytes = ZipBuilder::new()
+                .stored("demo/a.py", b"first")
+                .stored("demo/b.py", b"second")
+                .build();
+            let original = b"demo/b.py";
+            for i in 0..=bytes.len() - original.len() {
+                if bytes[i..].starts_with(original) {
+                    bytes[i..i + original.len()].copy_from_slice(replacement);
+                }
+            }
+            let outcome = read_bytes(&bytes, "demo-1.0-py3-none-any.whl");
+            assert!(
+                outcome.is_rejected(),
+                "duplicate or non-UTF-8 member {replacement:?} must not be accepted"
+            );
+        }
     }
 
     #[test]
@@ -2177,7 +2384,7 @@ mod tests {
 
     #[test]
     fn oversized_native_member_with_bad_crc_is_rejected_not_truncated() {
-        // A native module larger than the per-member cap changes to a streaming
+        // A native module LARGER than the per-member cap switches to a streaming
         // view. If its bytes fail CRC (tampered on a mirror without updating
         // the CRC), it must be REJECTED as a CrcMismatch - the same as the buffered path -
         // NOT silently Accepted with a NativeTruncated gap (a size-gated CRC escape hatch).
@@ -2224,14 +2431,9 @@ mod tests {
 
     #[test]
     fn crc_mismatch_classified_via_invalid_data_not_substring() {
-        // REGRESSION (T3.9): a corrupted member must classify as CrcMismatch via the
-        // error KIND (`ErrorKind::InvalidData` raised while finalizing the member's
-        // decompression), NOT via a fragile `message.contains("checksum")` match
-        // coupled to the zip crate's exact wording. Corrupt the COMPRESSED bytes of
-        // a DEFLATE member: the inflater surfaces this as an InvalidData error whose
-        // message is a deflate decode error (no "checksum" substring), yet the
-        // member must still be Rejected as a CrcMismatch. The old substring gate let
-        // this fall through to an Unreadable coverage gap (Accepted).
+        // REGRESSION (T3.9): corrupt COMPRESSED bytes must classify as CrcMismatch
+        // by the error kind, not by the wording. Depending on the decoder, this
+        // can be InvalidData or InvalidInput before CRC finalization.
         let body = b"deflate member body that compresses and then gets its stream smashed";
         let mut bytes = ZipBuilder::new().file("demo/blob.bin", body).build();
         corrupt_first_local_member_data(&mut bytes);
@@ -2244,9 +2446,467 @@ mod tests {
         );
     }
 
+    /// Change the central directory's CRC without damaging the compressed data.
+    fn corrupt_central_crc(bytes: &mut [u8]) {
+        let header = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        bytes[header + 16] ^= 1;
+    }
+
+    #[test]
+    fn crc_mismatch_rejected_even_when_decoder_returns_plain_eof() {
+        for body in [b"".as_slice(), b"ordinary member data"] {
+            for mut bytes in [
+                ZipBuilder::new().stored("data.bin", body).build(),
+                ZipBuilder::new().file("data.bin", body).build(),
+            ] {
+                corrupt_central_crc(&mut bytes);
+                if !body.is_empty() {
+                    set_central_dir_uncompressed_size(&mut bytes, 4096);
+                }
+
+                // Exercise the independent check with a real decoder that
+                // returns EOF rather than doing its own checksum validation.
+                let count = Arc::new(AtomicU64::new(0));
+                let mut archive = zip::ZipArchive::new(CountingReader {
+                    inner: Cursor::new(bytes),
+                    count: Arc::clone(&count),
+                })
+                .unwrap();
+                let options = zip::read::ZipReadOptions::new().ignore_crc32(true);
+                let file = archive.by_index_with_options(0, options).unwrap();
+                let actual = body.len() as u64;
+                let stream = stream_member(file, &ArchiveLimits::default(), actual, &count, None);
+                assert!(matches!(
+                    stream,
+                    MemberStream::CrcFailed { consumed, ratio_exceeded: false } if consumed == actual
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn crc_is_not_checked_on_a_budget_limited_prefix() {
+        let body = b"inert member contents";
+        for mut bytes in [
+            ZipBuilder::new().stored("data.bin", body).build(),
+            ZipBuilder::new().file("data.bin", body).build(),
+        ] {
+            corrupt_central_crc(&mut bytes);
+            let inspect = |cap| {
+                read_wheel(
+                    Cursor::new(&bytes),
+                    "demo.zip",
+                    &sha256_hex(&bytes),
+                    &ArchiveLimits {
+                        max_member_uncompressed: cap,
+                        ..ArchiveLimits::default()
+                    },
+                    &mut CollectingVisitor::default(),
+                )
+            };
+            let ArchiveOutcome::Accepted(partial) = inspect(4) else {
+                panic!("an unverified prefix must be a coverage gap");
+            };
+            assert!(partial.files.is_empty());
+            assert_eq!(partial.coverage.members_inspected, 0);
+            assert!(partial
+                .coverage
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == CoverageGapKind::MemberTooLarge));
+            assert_rejected_with(
+                &inspect(body.len() as u64),
+                "CRC mismatch at the exact member cap",
+                |v| matches!(v, ArchiveViolation::CrcMismatch { member } if member == "data.bin"),
+            );
+        }
+    }
+
+    #[test]
+    fn native_stream_late_io_preserves_oversize_and_unreadable_policy() {
+        use crate::artifact::evaluate_inspected_artifact;
+        use crate::policy::{GapAction, Policy};
+        use crate::verdict::Action;
+
+        struct FailAt<'a> {
+            source: Cursor<&'a [u8]>,
+            offset: u64,
+        }
+
+        impl Read for FailAt<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.source.position() == self.offset {
+                    return Err(std::io::Error::other("member read failed"));
+                }
+                self.source.read(buf)
+            }
+        }
+
+        impl Seek for FailAt<'_> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.source.seek(pos)
+            }
+        }
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let mut policy = Policy::default();
+        policy.scan.oversized_file_action = Some(GapAction::Fail);
+        policy.scan.unreadable_file_action = Some(GapAction::Warn);
+        let body = b"inert native member data";
+        let bytes = ZipBuilder::new().stored("demo/core.so", body).build();
+        let start = bytes.windows(body.len()).position(|w| w == body).unwrap() as u64;
+        let limits = ArchiveLimits {
+            max_member_uncompressed: 8,
+            ..ArchiveLimits::default()
+        };
+        for (after, expected) in [(0, Action::Warn), (9, Action::Block)] {
+            let mut visitor = CollectingVisitor::default();
+            let outcome = read_wheel(
+                FailAt {
+                    source: Cursor::new(&bytes),
+                    offset: start + after,
+                },
+                "demo.zip",
+                &sha256_hex(&bytes),
+                &limits,
+                &mut visitor,
+            );
+            let ArchiveOutcome::Accepted(inspection) = outcome else {
+                panic!("ordinary read failure must be a coverage gap");
+            };
+            assert!(visitor.native.is_empty());
+            assert!(inspection.files.is_empty());
+            assert_eq!(inspection.coverage.members_inspected, 0);
+            let gaps = &inspection.coverage.gaps;
+            let has = |kind| gaps.iter().any(|gap| gap.kind == kind);
+            assert!(has(CoverageGapKind::Unreadable));
+            assert_eq!(has(CoverageGapKind::MemberTooLarge), after > 8);
+            assert_eq!(has(CoverageGapKind::NativeTruncated), after > 8);
+            assert_eq!(gaps.len(), if after > 8 { 3 } else { 1 });
+            assert!(gaps.iter().all(|gap| {
+                gap.location == SubjectLocation::member("demo.zip", "demo/core.so")
+                    && gap.sha256.is_none()
+            }));
+            let verdict = evaluate_inspected_artifact(&inspection, &[], &policy, None);
+            assert_eq!(verdict.action, expected);
+        }
+    }
+
+    #[test]
+    fn native_stream_reports_both_byte_limits_without_a_prefix_handoff() {
+        for (remaining, with_next) in [(4, true), (8, true), (8, false), (12, true)] {
+            let mut zip = ZipBuilder::new()
+                .stored("first.txt", b"first")
+                .stored("demo/core.so", b"inert native member data");
+            if with_next {
+                zip = zip.stored("next.txt", b"x");
+            }
+            let bytes = zip.build();
+            let mut visitor = CollectingVisitor::default();
+            let outcome = read_wheel(
+                Cursor::new(&bytes),
+                "demo.zip",
+                &sha256_hex(&bytes),
+                &ArchiveLimits {
+                    max_member_uncompressed: 8,
+                    max_total_uncompressed: 5 + remaining,
+                    ..ArchiveLimits::default()
+                },
+                &mut visitor,
+            );
+            let ArchiveOutcome::Accepted(inspection) = outcome else {
+                panic!("a byte limit is not a structural failure");
+            };
+            assert!(visitor.native.is_empty());
+            assert_eq!(inspection.coverage.members_inspected, 1);
+            assert!(matches!(
+                inspection.files.as_slice(),
+                [file] if file.sha256 == sha256_hex(b"first")
+            ));
+            let gaps = &inspection.coverage.gaps;
+            let native_has = |kind| {
+                gaps.iter().any(|gap| {
+                    gap.location.member_path.as_deref() == Some("demo/core.so")
+                        && gap.kind == kind
+                        && gap.sha256.is_none()
+                })
+            };
+            assert!(native_has(CoverageGapKind::NativeTruncated));
+            assert!(native_has(CoverageGapKind::TotalBytesCapped));
+            let member_capped = remaining >= 8;
+            assert_eq!(native_has(CoverageGapKind::MemberTooLarge), member_capped);
+            let next_capped = gaps.iter().any(|gap| {
+                gap.location.member_path.as_deref() == Some("next.txt")
+                    && gap.kind == CoverageGapKind::TotalBytesCapped
+            });
+            assert_eq!(next_capped, with_next);
+            assert_eq!(
+                gaps.len(),
+                2 + usize::from(member_capped) + usize::from(with_next)
+            );
+        }
+    }
+
+    fn assert_limit_gaps(
+        inspection: &ArtifactInspection,
+        location: &SubjectLocation,
+        expected: &[CoverageGapKind],
+    ) {
+        let gaps = &inspection.coverage.gaps;
+        assert_eq!(gaps.len(), expected.len(), "{gaps:?}");
+        for kind in expected {
+            assert!(
+                gaps.iter().any(|gap| {
+                    gap.kind == *kind && &gap.location == location && gap.sha256.is_none()
+                }),
+                "missing {kind:?} at {location}: {gaps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_stream_late_ratio_preserves_the_member_limit() {
+        use CoverageGapKind::{
+            CompressionRatioExceeded, MemberTooLarge, NativeTruncated, TotalBytesCapped,
+        };
+
+        // The short distinct prefix fits the ratio budget. At an eight-byte
+        // cap the ratio trips after the switch; with larger caps it trips
+        // on the first read, including the one-byte budget probe.
+        let mut body: Vec<u8> = (0..=255).collect();
+        body.resize(8192, 0);
+        let bytes = ZipBuilder::new().file("demo/core.so", &body).build();
+        let location = SubjectLocation::member("demo.zip", "demo/core.so");
+        let member = &[NativeTruncated, MemberTooLarge, CompressionRatioExceeded];
+        let both = &[
+            NativeTruncated,
+            MemberTooLarge,
+            TotalBytesCapped,
+            CompressionRatioExceeded,
+        ];
+        for (cap, total, expected) in [
+            (8, 8192, member.as_slice()),
+            (8, 1024, both),
+            (1024, 1024, both),
+            (4096, 8192, member),
+            (
+                8192,
+                4096,
+                &[NativeTruncated, TotalBytesCapped, CompressionRatioExceeded],
+            ),
+            (8192, 8192, &[CompressionRatioExceeded]),
+        ] {
+            let mut visitor = CollectingVisitor::default();
+            let outcome = read_wheel(
+                Cursor::new(&bytes),
+                "demo.zip",
+                &sha256_hex(&bytes),
+                &ArchiveLimits {
+                    max_member_uncompressed: cap,
+                    max_total_uncompressed: total,
+                    max_compression_ratio: 2,
+                    ..ArchiveLimits::default()
+                },
+                &mut visitor,
+            );
+            let ArchiveOutcome::Accepted(inspection) = outcome else {
+                panic!("a ratio stop is not a structural failure");
+            };
+            assert!(visitor.native.is_empty());
+            assert!(inspection.files.is_empty());
+            assert_eq!(inspection.coverage.members_inspected, 0);
+            assert_limit_gaps(&inspection, &location, expected);
+        }
+    }
+
+    #[test]
+    fn non_native_byte_limits_are_independent_of_ratio_and_exact_eof() {
+        use CoverageGapKind::{CompressionRatioExceeded, MemberTooLarge, TotalBytesCapped};
+
+        let body = [0u8; 8192];
+        let bytes = ZipBuilder::new().file("demo/data.bin", &body).build();
+        let sha = sha256_hex(&bytes);
+        let location = SubjectLocation::member("demo.zip", "demo/data.bin");
+        for (cap, total, ratio, expected) in [
+            (
+                4096,
+                8192,
+                2,
+                [MemberTooLarge, CompressionRatioExceeded].as_slice(),
+            ),
+            (8192, 4096, 2, &[TotalBytesCapped, CompressionRatioExceeded]),
+            (
+                4096,
+                4096,
+                2,
+                &[MemberTooLarge, TotalBytesCapped, CompressionRatioExceeded],
+            ),
+            (8192, 8192, 2, &[CompressionRatioExceeded]),
+            (4096, 4096, 1024, &[MemberTooLarge, TotalBytesCapped]),
+            (4096, 8192, 1024, &[MemberTooLarge]),
+            (8192, 4096, 1024, &[TotalBytesCapped]),
+            (8192, 8192, 1024, &[]),
+            (8193, 8193, 1024, &[]),
+        ] {
+            let mut visitor = CollectingVisitor::default();
+            let limits = ArchiveLimits {
+                max_member_uncompressed: cap,
+                max_total_uncompressed: total,
+                max_compression_ratio: ratio,
+                ..ArchiveLimits::default()
+            };
+            let ArchiveOutcome::Accepted(inspection) =
+                read_wheel(Cursor::new(&bytes), "demo.zip", &sha, &limits, &mut visitor)
+            else {
+                panic!("a limit is not a structural failure")
+            };
+            assert!(visitor.native.is_empty());
+            assert_limit_gaps(&inspection, &location, expected);
+            if expected.is_empty() {
+                assert!(inspection.coverage.is_complete());
+                assert!(matches!(
+                    inspection.files.as_slice(),
+                    [file] if file.location == location && file.size == body.len() as u64
+                        && file.sha256 == sha256_hex(&body)
+                ));
+            } else {
+                assert_eq!(inspection.coverage.members_inspected, 0);
+                assert!(inspection.files.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_size_probe_preserves_joint_limits_without_an_identity() {
+        use CoverageGapKind::{
+            CompressionRatioExceeded, MemberTooLarge, NativeTruncated, TotalBytesCapped,
+        };
+
+        // The tiny deflate stream fits a single compressed read. Set the
+        // declared size exactly at 2x its size and both byte caps. Only the
+        // extra byte proving the size lie exceeds any of the three limits.
+        let mut bytes = ZipBuilder::new().file("demo/core.so", &[0; 8192]).build();
+        let header = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        let declared = 2 * preflight_u32(&bytes, header + 20).unwrap();
+        assert!(declared < 8192);
+        set_central_dir_uncompressed_size(&mut bytes, declared);
+        let limits = ArchiveLimits {
+            max_member_uncompressed: u64::from(declared),
+            max_total_uncompressed: u64::from(declared),
+            max_compression_ratio: 2,
+            ..ArchiveLimits::default()
+        };
+        let mut visitor = CollectingVisitor::default();
+        let outcome = read_wheel(
+            Cursor::new(&bytes),
+            "demo.zip",
+            &sha256_hex(&bytes),
+            &limits,
+            &mut visitor,
+        );
+        let ArchiveOutcome::Rejected {
+            violations,
+            partial,
+        } = outcome
+        else {
+            panic!("an underdeclared member must be rejected")
+        };
+        assert!(matches!(
+            violations.as_slice(),
+            [ArchiveViolation::CrcMismatch { member }] if member == "demo/core.so"
+        ));
+        assert!(visitor.native.is_empty() && partial.files.is_empty());
+        assert_eq!(partial.coverage.members_inspected, 0);
+        assert_limit_gaps(
+            &partial,
+            &SubjectLocation::member("demo.zip", "demo/core.so"),
+            &[
+                NativeTruncated,
+                MemberTooLarge,
+                TotalBytesCapped,
+                CompressionRatioExceeded,
+            ],
+        );
+    }
+
+    #[test]
+    fn native_stream_verifies_crc_with_exactly_one_members_byte_budget() {
+        let body = b"native member data crossing the buffer limit";
+        let mut bytes = ZipBuilder::new().file("demo/core.so", body).build();
+        let inspect = |bytes: &[u8], member_cap| {
+            let mut visitor = CollectingVisitor::default();
+            let outcome = read_wheel(
+                Cursor::new(bytes),
+                "demo-1.0-py3-none-any.whl",
+                &sha256_hex(bytes),
+                &ArchiveLimits {
+                    max_member_uncompressed: member_cap,
+                    max_total_uncompressed: body.len() as u64,
+                    ..ArchiveLimits::default()
+                },
+                &mut visitor,
+            );
+            (outcome, visitor.native)
+        };
+        let (outcome, views) = inspect(&bytes, body.len() as u64);
+        let ArchiveOutcome::Accepted(buffered) = outcome else {
+            panic!("a native member at both exact caps must be accepted");
+        };
+        assert!(buffered.coverage.is_complete());
+        assert!(matches!(
+            buffered.files.as_slice(),
+            [file] if file.sha256 == sha256_hex(body) && file.size == body.len() as u64
+        ));
+        assert!(matches!(
+            views.as_slice(),
+            [NativeMemberHandoff::Buffered { bytes, .. }] if bytes.as_slice() == body
+        ));
+
+        let (outcome, views) = inspect(&bytes, 8);
+        let ArchiveOutcome::Accepted(inspection) = outcome else {
+            panic!("verified native EOF at the exact total cap must be accepted");
+        };
+        assert_eq!(inspection.files, buffered.files);
+        assert_eq!(inspection.coverage.members_inspected, 0);
+        let gaps = &inspection.coverage.gaps;
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps
+            .iter()
+            .any(|g| g.kind == CoverageGapKind::NativeTruncated));
+        assert!(gaps
+            .iter()
+            .any(|g| g.kind == CoverageGapKind::MemberTooLarge));
+        assert!(matches!(
+            views.as_slice(),
+            [NativeMemberHandoff::Streaming { sha256, header_window, .. }]
+                if sha256 == &sha256_hex(body) && header_window.as_slice() == body
+        ));
+
+        corrupt_central_crc(&mut bytes);
+        let (outcome, views) = inspect(&bytes, 8);
+        assert_rejected_with(
+            &outcome,
+            "CRC mismatch after the native buffer limit",
+            |v| matches!(v, ArchiveViolation::CrcMismatch { member } if member == "demo/core.so"),
+        );
+        assert!(views.is_empty(), "never hand off a corrupt native member");
+        let ArchiveOutcome::Rejected { partial, .. } = outcome else {
+            panic!("corrupt native member was accepted");
+        };
+        assert!(partial.files.is_empty());
+        assert_eq!(partial.coverage.members_inspected, 0);
+        assert_limit_gaps(
+            &partial,
+            &SubjectLocation::member("demo-1.0-py3-none-any.whl", "demo/core.so"),
+            &[
+                CoverageGapKind::NativeTruncated,
+                CoverageGapKind::MemberTooLarge,
+            ],
+        );
+    }
+
     /// Smash the leading bytes of the FIRST local file member's COMPRESSED data,
-    /// breaking the deflate stream so the inflater raises an `InvalidData` error
-    /// (with a decode-error message, not a checksum message). Local file header:
+    /// breaking the deflate stream so the inflater fails. Local file header:
     /// `PK\x03\x04`, then fixed fields, with the file-name length at offset 26 and
     /// the extra-field length at offset 28 (both u16 little-endian); the compressed
     /// data starts at `30 + name_len + extra_len`.
@@ -2261,7 +2921,7 @@ mod tests {
         let data_start = pos + 30 + name_len + extra_len;
         // Flip the first few bytes of the deflate stream; this reliably breaks the
         // block structure so decoding fails (or, failing that, the CRC will not
-        // match the altered output). Either way the reader sees an InvalidData kind.
+        // match the altered output).
         let end = (data_start + 8).min(bytes.len());
         for b in &mut bytes[data_start..end] {
             *b ^= 0xff;
@@ -2371,7 +3031,7 @@ mod tests {
             .copy_from_slice(&((MAX_CENTRAL_DIRECTORY_BYTES + 1) as u32).to_le_bytes());
 
         let locked_reader = zip::ZipArchive::new(Cursor::new(&bytes))
-            .expect("zip 2.4.2 accepts the ignored forged central-size field");
+            .expect("the ZIP reader accepts the ignored forged central-size field");
         assert_eq!(locked_reader.len(), 1);
 
         let outcome = read_bytes(&bytes, "demo-1.0-py3-none-any.whl");
@@ -2382,6 +3042,133 @@ mod tests {
         assert_eq!(inspection.coverage.members_enumerated, 0);
         assert_eq!(inspection.coverage.gaps.len(), 1);
         assert_eq!(inspection.coverage.gaps[0].kind, CoverageGapKind::Truncated);
+    }
+
+    /// Insert an EOCD64 and locator without replacing fitting classic fields.
+    fn mirrored_zip64(mut bytes: Vec<u8>) -> Vec<u8> {
+        let record = bytes.len() - ZIP_EOCD_BYTES;
+        let entries = u64::from(preflight_u16(&bytes, record + 10).unwrap());
+        let size = u64::from(preflight_u32(&bytes, record + 12).unwrap());
+        let offset = u64::from(preflight_u32(&bytes, record + 16).unwrap());
+        let mut trailer = empty_zip64_with_extensible_sector(0);
+        let locator = ZIP64_RECORD_BASE_BYTES;
+        trailer.truncate(locator + ZIP64_LOCATOR_BYTES);
+        trailer[24..32].copy_from_slice(&entries.to_le_bytes());
+        trailer[32..40].copy_from_slice(&entries.to_le_bytes());
+        trailer[40..48].copy_from_slice(&size.to_le_bytes());
+        trailer[48..56].copy_from_slice(&offset.to_le_bytes());
+        trailer[locator + 8..locator + 16].copy_from_slice(&(record as u64).to_le_bytes());
+        bytes.splice(record..record, trailer);
+        bytes
+    }
+
+    #[test]
+    fn classic_entry_comment_can_end_in_zip64_locator_bytes() {
+        let wheel = clean_wheel_bytes();
+        let name = "demo-1.0-py3-none-any.whl";
+        let ArchiveOutcome::Accepted(clean) = read_bytes(&wheel, name) else {
+            panic!("expected a clean control wheel");
+        };
+        let mut locator = [0u8; ZIP64_LOCATOR_BYTES];
+        locator[..4].copy_from_slice(b"PK\x06\x07");
+        locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+        for (comment, archive_comment) in [
+            (*b"PK\x06\x07ordinary comment", 0),
+            (locator, ZIP_MAX_COMMENT_BYTES),
+        ] {
+            let mut bytes = wheel.clone();
+            let eocd = bytes.len() - ZIP_EOCD_BYTES;
+            let last = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+            let size = preflight_u32(&bytes, eocd + 12).unwrap() + comment.len() as u32;
+            bytes[last + 32..last + 34].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+            bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+            bytes[eocd + 20..].copy_from_slice(&(archive_comment as u16).to_le_bytes());
+            bytes.splice(eocd..eocd, comment);
+            bytes.resize(bytes.len() + archive_comment, b'c');
+
+            let ArchiveOutcome::Accepted(inspection) = read_bytes(&bytes, name) else {
+                panic!("a framed file comment is not a separate ZIP64 locator");
+            };
+            assert!(inspection.coverage.is_complete());
+            assert_eq!(inspection.files, clean.files);
+
+            // The same bytes outside a complete final entry are not a
+            // comment: the malformed or unbacked locator must still fail.
+            bytes[last + 32..last + 34].copy_from_slice(&19u16.to_le_bytes());
+            assert_rejected_with(&read_bytes(&bytes, name), "unframed locator", |v| {
+                matches!(v, ArchiveViolation::MalformedArchive { .. })
+            });
+        }
+    }
+
+    #[test]
+    fn zip64_with_mirrored_classic_fields() {
+        let body = b"inert package data";
+        let bytes = mirrored_zip64(ZipBuilder::new().stored("demo/note.txt", body).build());
+        for (prefix, comment) in [(b"".as_slice(), 0), (b"prefix", ZIP_MAX_COMMENT_BYTES)] {
+            let mut input = prefix.to_vec();
+            input.extend_from_slice(&bytes);
+            let eocd = input.len() - ZIP_EOCD_BYTES;
+            input[eocd + 20..].copy_from_slice(&(comment as u16).to_le_bytes());
+            input.resize(input.len() + comment, b'c');
+            let outcome = read_bytes(&input, "demo-1.0-py3-none-any.whl");
+            let ArchiveOutcome::Accepted(inspection) = outcome else {
+                panic!("a matching ZIP64 trailer must preserve the wheel directory");
+            };
+            assert!(inspection.coverage.is_complete());
+            assert_eq!(inspection.coverage.members_inspected, 1);
+            assert!(matches!(
+                inspection.files.as_slice(),
+                [file] if file.sha256 == sha256_hex(body)
+                    && file.location.member_path.as_deref() == Some("demo/note.txt")
+            ));
+        }
+
+        let empty = mirrored_zip64(ZipBuilder::new().build());
+        assert!(matches!(
+            read_bytes(&empty, "empty.zip"),
+            ArchiveOutcome::Accepted(i) if i.coverage.is_complete() && i.files.is_empty()
+        ));
+    }
+
+    #[test]
+    fn mirrored_zip64_requires_one_consistent_record() {
+        let original = mirrored_zip64(ZipBuilder::new().stored("demo/note.txt", b"x").build());
+        let eocd = original.len() - ZIP_EOCD_BYTES;
+        let locator = eocd - ZIP64_LOCATOR_BYTES;
+        let record = locator - ZIP64_RECORD_BASE_BYTES;
+        let reject = |bytes: &[u8]| {
+            assert_rejected_with(&read_bytes(bytes, "demo.zip"), "ZIP64 layout", |v| {
+                matches!(v, ArchiveViolation::MalformedArchive { .. })
+            });
+        };
+
+        let mut conflict = original.clone();
+        conflict[eocd + 12] ^= 1;
+        reject(&conflict);
+        let mut invalid_disk = original.clone();
+        invalid_disk[locator + 16] = 2;
+        reject(&invalid_disk);
+        let mut shifted = original;
+        for declared in [
+            record as u64 - 1,
+            record as u64 + 1, // not enough space for the fixed record
+            locator as u64,
+            locator as u64 + 1,
+            u64::MAX,
+        ] {
+            shifted[locator + 8..locator + 16].copy_from_slice(&declared.to_le_bytes());
+            reject(&shifted);
+        }
+
+        // Two exact-end records imply two different prefix lengths.
+        let mut ambiguous = empty_zip64_with_extensible_sector(ZIP64_RECORD_BASE_BYTES);
+        let nested = empty_zip64_with_extensible_sector(0);
+        ambiguous[ZIP64_RECORD_BASE_BYTES..2 * ZIP64_RECORD_BASE_BYTES]
+            .copy_from_slice(&nested[..ZIP64_RECORD_BASE_BYTES]);
+        let eocd = ambiguous.len() - ZIP_EOCD_BYTES;
+        ambiguous[eocd + 8..eocd + 20].fill(0);
+        reject(&ambiguous);
     }
 
     #[test]
@@ -2832,54 +3619,109 @@ mod tests {
 
     #[test]
     fn lie_about_size_is_aborted_at_the_real_byte_budget() {
-        // The DECLARED (central directory) uncompressed size is attacker-controlled.
-        // A hostile member declares 100 bytes but streams 1 MiB. The reader
-        // must abort on actual output, independently of that declaration.
-        let real = vec![b'z'; 1024 * 1024]; // 1 MiB actual content
+        let real = vec![b'z'; 1024 * 1024];
         let mut bytes = ZipBuilder::new().stored("demo/liar.bin", &real).build();
-        set_central_dir_uncompressed_size(&mut bytes, 100); // the lie
-
-        let sha = sha256_hex(&bytes);
         let limits = ArchiveLimits {
-            // The remaining-total budget binds before the member limit.
-            max_member_uncompressed: 512 * 1024, // > the declared lie (100), < real 1 MiB
-            max_total_uncompressed: 4096,        // the real streamed bytes blow past this
-            max_compression_ratio: 1_000_000_000, // never let the ratio be the trigger
+            max_member_uncompressed: 512 * 1024,
+            max_total_uncompressed: 4096,
             ..ArchiveLimits::default()
         };
-        struct NoopVisitor;
-        impl MemberVisitor for NoopVisitor {}
-        let outcome = read_wheel(
-            Cursor::new(bytes),
-            "demo-1.0-py3-none-any.whl",
-            &sha,
-            &limits,
-            &mut NoopVisitor,
-        );
-        let inspection = match &outcome {
-            ArchiveOutcome::Accepted(i) => i,
-            other => panic!("a size-lie must Accept with a coverage gap, got {other:?}"),
+        let inspect = |bytes: &[u8]| {
+            read_wheel(
+                Cursor::new(bytes),
+                "demo-1.0-py3-none-any.whl",
+                &sha256_hex(bytes),
+                &limits,
+                &mut CollectingVisitor::default(),
+            )
         };
-        // The member must NOT appear as a fully-inspected file (we aborted it
-        // mid-stream on the REAL byte budget, not the declared size).
-        assert!(
-            !inspection
-                .files
-                .iter()
-                .any(|f| f.location.to_string().ends_with("liar.bin")),
-            "a size-lie member must not be recorded as fully inspected"
+
+        // The ZIP reader detects this lie before our budget is reached.
+        // Its InvalidData must be a hard refusal, not a coverage gap.
+        set_central_dir_uncompressed_size(&mut bytes, 100);
+        let outcome = inspect(&bytes);
+        assert_rejected_with(
+            &outcome,
+            "underdeclared member",
+            |v| matches!(v, ArchiveViolation::CrcMismatch { member } if member == "demo/liar.bin"),
         );
-        // It is a byte-budget gap (the real bytes hit the total budget first).
-        assert!(
-            inspection.coverage.gaps.iter().any(|g| {
-                matches!(
-                    g.kind,
-                    CoverageGapKind::TotalBytesCapped | CoverageGapKind::MemberTooLarge
-                ) && g.location.to_string().ends_with("liar.bin")
-            }),
-            "the size-lie member must be a byte-budget coverage gap, gaps: {:?}",
-            inspection.coverage.gaps
-        );
+        if let ArchiveOutcome::Rejected { partial, .. } = outcome {
+            assert!(partial.files.is_empty());
+        }
+
+        // Still a lie, but now the real byte budget binds one byte before
+        // the reader would detect an overflow of the declared size.
+        set_central_dir_uncompressed_size(&mut bytes, 4097);
+        let inspection = match inspect(&bytes) {
+            ArchiveOutcome::Accepted(i) => i,
+            other => panic!("the byte budget must produce a gap, got {other:?}"),
+        };
+        assert!(inspection.files.is_empty());
+        assert!(inspection.coverage.gaps.iter().any(|g| {
+            g.kind == CoverageGapKind::TotalBytesCapped
+                && g.location.to_string().ends_with("liar.bin")
+        }));
+    }
+
+    #[test]
+    fn failed_declared_size_probe_debits_only_real_output() {
+        // More than one byte remains after 100, but only the first overrun
+        // byte may be consumed before refusing the member.
+        let body = [b'a'; 256];
+        let inspect = |bytes: &[u8], budget| {
+            let outcome = read_wheel(
+                Cursor::new(bytes),
+                "demo.zip",
+                &sha256_hex(bytes),
+                &ArchiveLimits {
+                    max_total_uncompressed: budget,
+                    ..ArchiveLimits::default()
+                },
+                &mut CollectingVisitor::default(),
+            );
+            let ArchiveOutcome::Rejected {
+                violations,
+                partial,
+            } = outcome
+            else {
+                panic!("a size or checksum mismatch must reject the archive");
+            };
+            assert!(matches!(
+                violations.as_slice(),
+                [ArchiveViolation::CrcMismatch { member }] if member == "first.bin"
+            ));
+            partial
+        };
+        for builder in [
+            ZipBuilder::new().stored("first.bin", &body),
+            ZipBuilder::new().file("first.bin", &body),
+        ] {
+            let mut bytes = builder.stored("next.bin", b"x").build();
+            let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+            bytes[central + 24..central + 28].copy_from_slice(&100u32.to_le_bytes());
+            let stopped = inspect(&bytes, 101);
+            assert!(stopped.files.is_empty());
+            assert!(matches!(
+                stopped.coverage.gaps.as_slice(),
+                [gap] if gap.kind == CoverageGapKind::TotalBytesCapped
+                    && gap.location.member_path.as_deref() == Some("next.bin")
+            ));
+
+            let fits = inspect(&bytes, 102);
+            assert!(fits.coverage.gaps.is_empty());
+            assert!(matches!(
+                fits.files.as_slice(),
+                [file] if file.location.member_path.as_deref() == Some("next.bin")
+                    && file.sha256 == sha256_hex(b"x")
+            ));
+
+            // A real EOF with a bad checksum consumes no probe byte.
+            bytes[central + 24..central + 28].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            bytes[central + 16] ^= 1;
+            let crc_only = inspect(&bytes, body.len() as u64 + 1);
+            assert!(crc_only.coverage.gaps.is_empty());
+            assert_eq!(crc_only.files, fits.files);
+        }
     }
 
     /// Patch the uncompressed-size field (4 bytes, little-endian, at offset 24 from
@@ -3049,7 +3891,7 @@ mod tests {
             .build();
         let sha = sha256_hex(&bytes);
         let limits = ArchiveLimits {
-            // Force the switch from a full buffer to the bounded native view.
+            // Below the member size so it requires the streaming fallback.
             max_member_uncompressed: 1024,
             max_total_uncompressed: 512 * 1024 * 1024,
             max_compression_ratio: 1_000_000,
@@ -3217,7 +4059,8 @@ mod tests {
             b = b.file(&format!("demo/_ext{i}.abi3.so"), &body);
         }
         let mut bytes = b.build();
-        // The inflated declaration must not force a streaming handoff.
+        // The declared 150 KiB exceeds the 128 KiB cap, but the real 100 KiB
+        // still fits in the buffer and must reach the deep parser.
         set_central_dir_uncompressed_size(&mut bytes, 150 * 1024);
         let sha = sha256_hex(&bytes);
 

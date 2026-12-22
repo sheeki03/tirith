@@ -119,7 +119,7 @@ impl Manifest {
             ));
         }
 
-        let signature = Signature::from_slice(&sig_bytes)
+        let signature = Signature::try_from(sig_bytes.as_slice())
             .map_err(|e| format!("invalid manifest signature: {e}"))?;
 
         let payload = self.canonical_payload();
@@ -286,7 +286,7 @@ impl IndexV2 {
                 SIGNATURE_LENGTH
             ));
         }
-        let signature = Signature::from_slice(&sig_bytes)
+        let signature = Signature::try_from(sig_bytes.as_slice())
             .map_err(|e| format!("invalid v2 index signature: {e}"))?;
         let payload = self.canonical_payload();
         use ed25519_dalek::Verifier;
@@ -3388,7 +3388,7 @@ mod tests {
         let sig_bytes =
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &idx.signature)
                 .unwrap();
-        let signature = Signature::from_slice(&sig_bytes).unwrap();
+        let signature = Signature::try_from(sig_bytes.as_slice()).unwrap();
         use ed25519_dalek::Verifier;
         assert!(key
             .verifying_key()

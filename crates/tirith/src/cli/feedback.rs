@@ -75,9 +75,9 @@ fn observed_incident(id: &str) -> Result<String, String> {
         return Err("incident is absent or ambiguous in bounded recent history; refresh Activity and select an available check".into());
     }
     // RFC3339 parsers may accept far more fractional digits than they retain.
-    // Store a normalized timestamp, never an unbounded copy of an audit field.
-    chrono::DateTime::parse_from_rfc3339(&matches[0].record.timestamp)
-        .map(|timestamp| timestamp.to_rfc3339())
+    // Keep the original offset for matching stored annotations, but never
+    // store an unbounded copy of an audit field.
+    tirith_core::utc::normalize_rfc3339(&matches[0].record.timestamp)
         .map_err(|_| "incident timestamp is unavailable".into())
 }
 

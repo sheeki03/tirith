@@ -220,6 +220,36 @@ mod tests {
     }
 
     #[test]
+    fn scaffold_tool_names_survive_the_policy_loader_as_literal_strings() {
+        use std::fmt::Write;
+
+        let server = "mcp:v1:sample";
+        let tools = [
+            "true",
+            "null",
+            "~",
+            "on",
+            "1e3",
+            "!!bool false",
+            "*defaults",
+            "read\x00\x1b\x7f",
+            "résumé\nstrict_warn: true",
+        ];
+        let mut yaml = format!(
+            "scan:\n  mcp_allowed_tools:\n    {}: # {}\n",
+            safe_scalar(server),
+            safe_inline_comment("source\nstrict_warn: true")
+        );
+        for tool in tools {
+            writeln!(yaml, "      - {}", safe_scalar(tool)).unwrap();
+        }
+        let policy = tirith_core::policy::Policy::try_parse_yaml(&yaml).unwrap();
+        assert_eq!(policy.scan.mcp_allowed_tools.len(), 1);
+        assert_eq!(policy.scan.mcp_allowed_tools[server], tools);
+        assert!(!policy.strict_warn);
+    }
+
+    #[test]
     fn safe_inline_comment_passes_safe_strings_unchanged() {
         assert_eq!(safe_inline_comment("/etc/foo.json"), "/etc/foo.json");
         assert_eq!(safe_inline_comment(".mcp.json"), ".mcp.json");

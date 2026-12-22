@@ -1160,7 +1160,7 @@ mod drift {
             let digest = format!("{:x}", Sha256::digest(format!("{kind}:{key}")));
             cache.join(format!("{kind}-{}.json", &digest[..32]))
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = tirith_core::utc::unix_seconds(jiff::Timestamp::now());
         let envelope = |value: Value| json!({"fetched_at": now, "value": value}).to_string();
         let osv = entry("osv", "pypi:tirith-local-observation:1");
         let negative = envelope(json!({"vulns": [], "has_more_pages": false}));

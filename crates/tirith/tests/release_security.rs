@@ -366,6 +366,47 @@ fn contents_read_only(value: &serde_yaml::Value) -> bool {
     })
 }
 
+const DEPENDENCY_HEALTH: &str = "./.github/workflows/dependency-health.yml";
+const SECURITY_CONTRACTS: &str = "./.github/workflows/security-contracts.yml";
+const EVENT_REF: &str = "${{ github.sha }}";
+const HISTORICAL_SHA: &str = "3a1a806ce4f20f824f6dccdb0898b8f8345ad39c";
+
+fn dependency_lanes_are_pinned(job: &serde_yaml::Value) -> bool {
+    // Only an include-only matrix proves which jobs can enter the historical
+    // checkout. The witness must independently name the same immutable tree.
+    let matrix = &job["strategy"]["matrix"];
+    let Some(rows) = matrix["include"].as_sequence() else {
+        return false;
+    };
+    if matrix.as_mapping().map(serde_yaml::Mapping::len) != Some(1)
+        || job.get("if").is_some()
+        || job["defaults"]["run"]["working-directory"].as_str() != Some("candidate")
+        || job["env"]["HISTORICAL_SHA"].as_str() != Some("${{ matrix.base }}")
+    {
+        return false;
+    }
+    let (mut historical, mut current) = (0, 0);
+    for row in rows {
+        let (Some(mode), Some(rust), Some(fields)) =
+            (row["mode"].as_str(), row["rust"].as_str(), row.as_mapping())
+        else {
+            return false;
+        };
+        match (mode, rust, row["slot"].as_str(), fields.len()) {
+            ("historical", "1.83.0", Some("msrv_183"), 4)
+                if row["base"].as_str() == Some(HISTORICAL_SHA) =>
+            {
+                historical += 1;
+            }
+            ("msrv", "1.89.0", Some("msrv_189"), 3) => current += 1,
+            ("policy" | "deny" | "development" | "release" | "fuzz", _, None, 2)
+                if !rust.starts_with("1.83") && !rust.contains("${{") => {}
+            _ => return false,
+        }
+    }
+    (historical, current) == (1, 1)
+}
+
 fn check_read_only_job(workflow: &str, name: &str, job: &serde_yaml::Value) -> Result<(), String> {
     for forbidden in ["environment", "secrets", "continue-on-error"] {
         if job.get(forbidden).is_some() {
@@ -381,10 +422,28 @@ fn check_read_only_job(workflow: &str, name: &str, job: &serde_yaml::Value) -> R
     if references_secret(job) {
         return Err(format!("{workflow}:{name} uses a secret"));
     }
-    let Some(steps) = job.get("steps") else {
-        return Ok(());
+    // Check the complete sequence for jobs that pin or consume comparison
+    // trees. A second checkout of a permitted path could replace the first.
+    let required: &[(&str, &str)] = match (workflow, name) {
+        (DEPENDENCY_HEALTH, "observe") => {
+            if !dependency_lanes_are_pinned(job) {
+                return Err(format!("{workflow}:{name} has unsafe dependency lanes"));
+            }
+            &[("candidate", EVENT_REF), ("historical", HISTORICAL_SHA)]
+        }
+        (SECURITY_CONTRACTS, "base") => &[("history", EVENT_REF)],
+        (SECURITY_CONTRACTS, "decisions") => &[
+            ("reviewed", "${{ needs.base.outputs.sha }}"),
+            ("candidate", EVENT_REF),
+        ],
+        _ => &[],
     };
-    for step in steps.as_sequence().expect("workflow steps") {
+    let mut remaining = required.iter();
+    let steps = job
+        .get("steps")
+        .map(|steps| steps.as_sequence().expect("workflow steps").as_slice())
+        .unwrap_or_default();
+    for step in steps {
         let Some((action, _)) = step["uses"].as_str().and_then(|s| s.split_once('@')) else {
             continue;
         };
@@ -392,28 +451,47 @@ fn check_read_only_job(workflow: &str, name: &str, job: &serde_yaml::Value) -> R
             continue;
         }
         let inputs = &step["with"];
-        // Only the independent comparison trees can differ from the event
-        // commit. Neither they nor the candidate may keep Git credentials.
-        let expected = match (workflow, inputs["path"].as_str()) {
-            ("./.github/workflows/security-contracts.yml", Some("reviewed")) if name == "base" => {
-                "refs/heads/main"
+        let unsafe_checkout = || format!("{workflow}:{name} has an unsafe checkout");
+        let expected = if required.is_empty() {
+            match (workflow, inputs["path"].as_str()) {
+                ("./.github/workflows/shell-latency.yml", Some("baseline")) => {
+                    "${{ env.BASELINE_SHA }}"
+                }
+                ("./.github/workflows/shell-latency.yml", Some("reviewed")) => {
+                    "${{ needs.inputs.outputs.driver }}"
+                }
+                _ => EVENT_REF,
             }
-            ("./.github/workflows/security-contracts.yml", Some("reviewed")) => {
-                "${{ needs.base.outputs.sha }}"
+        } else {
+            let &(path, reference) = remaining.next().ok_or_else(unsafe_checkout)?;
+            let condition_ok = if path == "historical" {
+                step["if"].as_str() == Some("matrix.mode == 'historical'")
+            } else {
+                step.get("if").is_none()
+            };
+            // No repository, token, or other checkout input overrides. Only
+            // the event-history reader needs a fourth input (full history).
+            let full_history = path == "history";
+            if !condition_ok
+                || step.get("env").is_some()
+                || step.get("continue-on-error").is_some()
+                || inputs["path"].as_str() != Some(path)
+                || inputs.as_mapping().map(serde_yaml::Mapping::len)
+                    != Some(if full_history { 4 } else { 3 })
+                || (full_history && inputs["fetch-depth"].as_u64() != Some(0))
+            {
+                return Err(unsafe_checkout());
             }
-            ("./.github/workflows/shell-latency.yml", Some("baseline")) => {
-                "${{ env.BASELINE_SHA }}"
-            }
-            ("./.github/workflows/shell-latency.yml", Some("reviewed")) => {
-                "${{ needs.inputs.outputs.driver }}"
-            }
-            _ => "${{ github.sha }}",
+            reference
         };
         if inputs["ref"].as_str() != Some(expected)
             || inputs["persist-credentials"].as_bool() != Some(false)
         {
-            return Err(format!("{workflow}:{name} has an unsafe checkout"));
+            return Err(unsafe_checkout());
         }
+    }
+    if remaining.next().is_some() {
+        return Err(format!("{workflow}:{name} is missing a required checkout"));
     }
     Ok(())
 }
@@ -452,8 +530,21 @@ fn check_candidate_graph<'a>(
         return Err(format!("{path} uses a workflow-level secret"));
     }
 
+    let jobs = yaml_key(root, "jobs").as_mapping().expect("workflow jobs");
+    if path == DEPENDENCY_HEALTH {
+        if !jobs.contains_key("observe") {
+            return Err(format!("{path} is missing its dependency observer"));
+        }
+        let events = yaml_key(root, "on");
+        for event in ["workflow_call", "workflow_dispatch"] {
+            if events[event].get("inputs").is_some() {
+                return Err(format!("{path} accepts {event} overrides"));
+            }
+        }
+    }
+
     stack.push(path);
-    for (name, job) in yaml_key(root, "jobs").as_mapping().expect("workflow jobs") {
+    for (name, job) in jobs {
         let name = name.as_str().expect("workflow job ID");
         if release_jobs.is_some_and(|selected| !selected.contains(name)) {
             continue;
@@ -538,6 +629,144 @@ fn candidate_graph_rejects_nested_inherited_secrets_and_write_permissions() {
         check(&secret).unwrap_err(),
         format!("{LEAF}:probe uses a secret")
     );
+}
+
+#[test]
+fn candidate_graph_limits_the_historical_checkout_to_one_pinned_lane() {
+    let workflow = &WORKFLOWS[DEPENDENCY_HEALTH];
+    let observer = &workflow["jobs"]["observe"];
+    let check = |job: &serde_yaml::Value| check_read_only_job(DEPENDENCY_HEALTH, "observe", job);
+    check(observer).unwrap();
+    assert!(check_read_only_job(DEPENDENCY_HEALTH, "other", observer).is_err());
+    assert!(check_read_only_job("./.github/workflows/other.yml", "observe", observer).is_err());
+
+    let reject = |label: &str, change: &dyn Fn(&mut serde_yaml::Value)| {
+        let mut changed = observer.clone();
+        change(&mut changed);
+        assert!(check(&changed).is_err(), "accepted {label}");
+    };
+    let steps = observer["steps"].as_sequence().unwrap();
+    let checkout = |path: &str| {
+        steps
+            .iter()
+            .position(|step| step["with"]["path"].as_str() == Some(path))
+            .unwrap()
+    };
+    let candidate = checkout("candidate");
+    let historical = checkout("historical");
+    for (index, key, value) in [
+        (candidate, "ref", HISTORICAL_SHA),
+        (candidate, "path", "historical"),
+        (historical, "ref", "${{ matrix.base }}"),
+        (historical, "ref", "${{ inputs.ref }}"),
+        (historical, "ref", "refs/heads/main"),
+        (
+            historical,
+            "ref",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (historical, "path", "candidate/historical"),
+        (historical, "repository", "${{ inputs.repository }}"),
+    ] {
+        reject(value, &|job| {
+            job["steps"][index]["with"][key] = value.into()
+        });
+    }
+    for index in [candidate, historical] {
+        reject("retained credentials", &|job| {
+            job["steps"][index]["with"]["persist-credentials"] = true.into();
+        });
+    }
+    reject("wrong checkout mode", &|job| {
+        job["steps"][historical]["if"] = "matrix.mode == 'msrv'".into();
+    });
+    reject("missing checkout", &|job| {
+        job["steps"].as_sequence_mut().unwrap().remove(historical);
+    });
+    reject("duplicate checkout", &|job| {
+        job["steps"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(steps[historical].clone());
+    });
+
+    let rows = observer["strategy"]["matrix"]["include"]
+        .as_sequence()
+        .unwrap();
+    let lane = |mode: &str| {
+        rows.iter()
+            .position(|row| row["mode"].as_str() == Some(mode))
+            .unwrap()
+    };
+    let old = lane("historical");
+    let current = lane("msrv");
+    for (index, key, value) in [
+        (old, "base", "${{ inputs.ref }}"),
+        (old, "base", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (old, "mode", "msrv"),
+        (old, "slot", "msrv_189"),
+        (current, "rust", "1.83.0"),
+        (current, "base", HISTORICAL_SHA),
+    ] {
+        reject(value, &|job| {
+            job["strategy"]["matrix"]["include"][index][key] = value.into();
+        });
+    }
+    reject("extra matrix axis", &|job| {
+        job["strategy"]["matrix"]["base"] = "${{ inputs.base }}".into();
+    });
+    reject("witness pin override", &|job| {
+        job["env"]["HISTORICAL_SHA"] = "${{ inputs.ref }}".into();
+    });
+    for index in [old, current] {
+        reject("missing compiler lane", &|job| {
+            job["strategy"]["matrix"]["include"]
+                .as_sequence_mut()
+                .unwrap()
+                .remove(index);
+        });
+        reject("duplicate compiler lane", &|job| {
+            job["strategy"]["matrix"]["include"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(rows[index].clone());
+        });
+    }
+
+    let check_graph = |workflow| {
+        let graph = Workflows::from([(DEPENDENCY_HEALTH.to_owned(), workflow)]);
+        check_candidate_graph(&graph, DEPENDENCY_HEALTH, None, &mut Vec::new())
+    };
+    check_graph(workflow.clone()).unwrap();
+    for event in ["workflow_call", "workflow_dispatch"] {
+        let mut changed = workflow.clone();
+        changed["on"][event]["inputs"]["ref"]["type"] = "string".into();
+        assert_eq!(
+            check_graph(changed).unwrap_err(),
+            format!("{DEPENDENCY_HEALTH} accepts {event} overrides")
+        );
+    }
+    let mut missing = workflow.clone();
+    missing["jobs"].as_mapping_mut().unwrap().remove("observe");
+    assert_eq!(
+        check_graph(missing).unwrap_err(),
+        format!("{DEPENDENCY_HEALTH} is missing its dependency observer")
+    );
+}
+
+#[test]
+fn candidate_graph_binds_comparison_history_to_the_event_commit() {
+    let jobs = &WORKFLOWS[SECURITY_CONTRACTS]["jobs"];
+    let mut base = jobs["base"].clone();
+    let check = |job: &serde_yaml::Value| check_read_only_job(SECURITY_CONTRACTS, "base", job);
+    check(&base).unwrap();
+    base["steps"][0]["with"]["ref"] = "refs/heads/main".into();
+    assert!(check(&base).is_err());
+    base["steps"][0]["with"]["path"] = "reviewed".into();
+    assert!(check(&base).is_err());
+    let decisions = &jobs["decisions"];
+    check_read_only_job(SECURITY_CONTRACTS, "decisions", decisions).unwrap();
+    assert!(check_read_only_job(SECURITY_CONTRACTS, "other", decisions).is_err());
 }
 
 #[test]

@@ -6501,7 +6501,7 @@ mod tests {
                 seed_test_receipt_ledger_pressure(session);
                 mutate_test_receipt_ledger(session, |ledger| {
                     let mut record = ledger.unresolved.pop_front().unwrap();
-                    let timestamp = chrono::Utc::now().to_rfc3339();
+                    let timestamp = crate::utc::rfc3339(jiff::Timestamp::now());
                     match case {
                         "warning" => {
                             record

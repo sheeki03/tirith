@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use jiff::{civil::Time, tz::Offset, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::AppError;
@@ -85,6 +86,16 @@ CREATE TABLE IF NOT EXISTS dead_letter (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Additive for existing databases and invisible to the previous reader.
+-- A provisional event can predate creation of the subscription itself.
+CREATE TABLE IF NOT EXISTS subscription_order (
+    subscription_id TEXT PRIMARY KEY,
+    revision        INTEGER NOT NULL,
+    reconciled      INTEGER NOT NULL,
+    held_access     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_dead_letter_sub ON dead_letter(subscription_id);
 CREATE INDEX IF NOT EXISTS idx_receipts_checkout ON pending_receipts(checkout_id);
 CREATE INDEX IF NOT EXISTS idx_receipts_expires ON pending_receipts(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sub_customer ON subscriptions(customer_id);
@@ -96,8 +107,12 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_sub ON api_keys(subscription_id);
 enum EventTimestampError {
     Missing,
     InvalidIncoming,
-    InvalidStored,
     Stale,
+}
+
+pub(crate) enum ProviderTimestamp {
+    Ordered(Timestamp),
+    Unsupported,
 }
 
 /// Whether a `subscription.updated` new-status revokes the API key, matching
@@ -107,32 +122,217 @@ enum EventTimestampError {
 /// defensively) revokes.
 /// A dropped update of a revoking status keeps paid access open, so those are
 /// the ones worth dead-lettering when they cannot be ordered.
-fn status_revokes(new_status: &str) -> bool {
+pub(crate) fn status_revokes(new_status: &str) -> bool {
     !matches!(new_status, "active" | "trialing" | "canceled")
 }
 
-/// Validate an event timestamp and compare it to the row version observed in
-/// the same transaction. A missing or unparseable timestamp is never allowed to
-/// carry a lifecycle side effect, and an unparseable legacy row fails closed
-/// until it is repaired deliberately.
+/// Polar and legacy rows require full RFC3339 dates, seconds and offsets.
+/// Jiff also accepts shorter forms, annotations and leap seconds (clamped
+/// to :59), which must not silently change lifecycle ordering.
+pub(crate) fn parse_provider_timestamp(value: &str) -> Option<ProviderTimestamp> {
+    let (base, suffix) = value.split_at_checked(19)?;
+    let bytes = base.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    // Retain the first nine fractional digits without rounding an event up.
+    let (local, zone) = if let Some(fraction) = suffix.strip_prefix('.') {
+        let zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = fraction.len() - zone.len();
+        if digits == 0 {
+            return None;
+        }
+        (&value[..20 + digits.min(9)], zone)
+    } else {
+        (base, suffix)
+    };
+    let offset = if matches!(zone, "Z" | "z") {
+        Offset::UTC
+    } else {
+        // HH:MM has the same 00:00..23:59 range as a civil clock, unlike
+        // Jiff's more permissive UTC offsets. Legacy rows also allow U+2212.
+        let hm = zone.strip_prefix(['+', '-', '\u{2212}'])?;
+        if !matches!(hm.as_bytes(), [_, _, b':', _, _]) {
+            return None;
+        }
+        let delta = Time::MIN.duration_until(hm.parse().ok()?);
+        Offset::try_from(if zone.starts_with('+') { delta } else { -delta }).ok()?
+    };
+    let local = local.parse().ok()?;
+    // Only a syntactically valid clock can reach the provisional path.
+    // Never order Jiff's clamped leap second or write a signed UTC year
+    // that the next delivery could not read.
+    if &bytes[17..] == b"60" {
+        return Some(ProviderTimestamp::Unsupported);
+    }
+    match offset.to_timestamp(local) {
+        Ok(timestamp) if Offset::UTC.to_datetime(timestamp).year() >= 0 => {
+            Some(ProviderTimestamp::Ordered(timestamp))
+        }
+        _ => Some(ProviderTimestamp::Unsupported),
+    }
+}
+
+pub(crate) fn parse_event_timestamp(value: &str) -> Option<Timestamp> {
+    match parse_provider_timestamp(value)? {
+        ProviderTimestamp::Ordered(timestamp) => Some(timestamp),
+        ProviderTimestamp::Unsupported => None,
+    }
+}
+
+/// An unreadable row is a migration hold, not an incoming event failure.
+/// Check it first so even a missing or unsupported delivery cannot change
+/// access or consume the provider's event ID before an explicit repair.
+pub(crate) fn stored_event_timestamp(value: Option<&str>) -> Result<Option<Timestamp>, AppError> {
+    value
+        .map(|value| {
+            parse_event_timestamp(value).ok_or_else(|| {
+                AppError::Internal("stored subscription last_event_at requires migration".into())
+            })
+        })
+        .transpose()
+}
+
+struct SubscriptionOrder {
+    last_event_at: Option<Timestamp>,
+    status: Option<String>,
+    revision: i64,
+    reconciled: bool,
+    pending: bool,
+}
+
+fn subscription_order(conn: &Connection, sub_id: &str) -> Result<SubscriptionOrder, AppError> {
+    let (stored, status, revision, reconciled, pending) = conn
+        .query_row(
+            "SELECT s.last_event_at, s.status, COALESCE(o.revision, 0), COALESCE(o.reconciled, 0),
+                    EXISTS(SELECT 1 FROM dead_letter WHERE subscription_id=?1
+                           AND reason LIKE 'unorderable_revocation:%')
+             FROM (SELECT ?1 AS id) target
+             LEFT JOIN subscriptions s ON s.id=target.id
+             LEFT JOIN subscription_order o ON o.subscription_id=target.id",
+            params![sub_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|e| AppError::Internal(format!("db read subscription order: {e}")))?;
+    Ok(SubscriptionOrder {
+        last_event_at: stored_event_timestamp(stored.as_deref())?,
+        status,
+        revision,
+        reconciled,
+        pending,
+    })
+}
+
+// Local revisions fence in-flight requests, including ties. They are not
+// provider timestamps. An unversioned snapshot stays a barrier to conflicting
+// deliveries: only another current-state read can establish their effect.
+fn advance_revision(
+    conn: &Connection,
+    sub_id: &str,
+    reconciled: bool,
+    held_access: bool,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO subscription_order (subscription_id, revision, reconciled, held_access)
+         VALUES (?1, 1, ?2, ?3) ON CONFLICT(subscription_id) DO UPDATE SET
+           revision=revision+1, reconciled=MAX(reconciled, excluded.reconciled),
+           held_access=excluded.held_access",
+        params![sub_id, reconciled, held_access],
+    )
+    .map_err(|e| AppError::Internal(format!("db advance subscription revision: {e}")))?;
+    Ok(())
+}
+
+// Read before changing the queue or subscription. A previous snapshot may
+// already have restored the key. A suspended key counts only while its
+// subscription still has live recovery work, not merely a retained log row.
+fn cancellation_entitled(conn: &Connection, sub_id: &str) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM api_keys k JOIN subscriptions s ON s.id=k.subscription_id
+           LEFT JOIN subscription_order o ON o.subscription_id=s.id
+           WHERE s.id=?1 AND s.status IN ('active','trialing','canceled')
+             AND ((k.revoked=0 AND s.tier!='unknown') OR
+                  (o.held_access=1 AND EXISTS(
+                    SELECT 1 FROM dead_letter dl
+                    WHERE dl.subscription_id=s.id AND dl.event_type LIKE 'subscription.%'
+                      AND ((dl.reason LIKE 'unorderable_revocation:%'
+                            AND dl.created_at > datetime('now', '-90 days'))
+                        OR (dl.reason='unresolvable_product' AND s.status='canceled'
+                            AND s.tier='unknown' AND o.reconciled=1
+                            AND dl.created_at > datetime('now', '-1 hour')))
+                  )))
+         )",
+        params![sub_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| AppError::Internal(format!("db read cancellation entitlement: {e}")))
+}
+
+impl SubscriptionOrder {
+    fn needs_confirmation(
+        &self,
+        conn: &Connection,
+        sub_id: &str,
+        status: &str,
+        tier: Option<&str>,
+        product_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        if self.status.as_deref() == Some("revoked") {
+            return Ok(false);
+        }
+        // Before the first reconciliation an ordered revocation (including
+        // a corrected redelivery) can still close access immediately.
+        if !self.reconciled {
+            return Ok(self.pending && !status_revokes(status));
+        }
+        if self.pending || self.status.as_deref() != Some(status) {
+            return Ok(true);
+        }
+        // No change to the confirmed state, including its product.
+        conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM subscriptions
+                               WHERE id=?1 AND tier=?2 AND product_id=?3)",
+            params![sub_id, tier, product_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| AppError::Internal(format!("db compare reconciled product: {e}")))
+    }
+}
+
+pub(crate) fn canonical_event_timestamp(timestamp: Timestamp) -> String {
+    format!("{timestamp:.9}")
+}
+
+/// Only order against a compatible row version read in the same transaction.
+/// An unorderable delivery may revoke provisionally but cannot advance it.
 fn ordered_event_timestamp(
     incoming: Option<&str>,
-    previous: Option<&str>,
+    previous: Option<Timestamp>,
     allow_equal: bool,
 ) -> Result<String, EventTimestampError> {
     let incoming = incoming.ok_or(EventTimestampError::Missing)?;
-    let incoming = chrono::DateTime::parse_from_rfc3339(incoming)
-        .map_err(|_| EventTimestampError::InvalidIncoming)?;
+    let incoming = parse_event_timestamp(incoming).ok_or(EventTimestampError::InvalidIncoming)?;
     if let Some(previous) = previous {
-        let previous = chrono::DateTime::parse_from_rfc3339(previous)
-            .map_err(|_| EventTimestampError::InvalidStored)?;
         if incoming < previous || (incoming == previous && !allow_equal) {
             return Err(EventTimestampError::Stale);
         }
     }
-    Ok(incoming
-        .to_utc()
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+    Ok(canonical_event_timestamp(incoming))
 }
 
 const INSERT_DEAD_LETTER_SQL: &str = "INSERT INTO dead_letter \
@@ -147,6 +347,67 @@ const INSERT_DEAD_LETTER_SQL: &str = "INSERT INTO dead_letter \
        created_at=datetime('now') \
      WHERE excluded.reason LIKE 'unorderable_revocation:%' \
        AND dead_letter.reason NOT LIKE 'unorderable_revocation:%'";
+
+const SNAPSHOT_RECHECK: &str = "unorderable_revocation:UnversionedSnapshot";
+
+fn queue_subscription_retry(
+    conn: &Connection,
+    event_id: &str,
+    sub_id: &str,
+    event_type: &str,
+    reason: &str,
+    ordered_at: Option<&str>,
+    payload: RedactedDeadLetterPayload,
+) -> Result<(), AppError> {
+    // A new delivery must not make an expired hold look live again.
+    let provisional = reason != "unresolvable_product";
+    let held_access = provisional && cancellation_entitled(conn, sub_id)?;
+    // Never expose an unsupported time as sortable to a rollback reader.
+    // Its original spelling survives in the allowlisted payload.
+    let written = conn
+        .execute(
+            INSERT_DEAD_LETTER_SQL,
+            params![
+                event_id,
+                sub_id,
+                event_type,
+                reason,
+                ordered_at,
+                payload.into_inner()
+            ],
+        )
+        .map_err(|e| AppError::Internal(format!("db queue subscription retry: {e}")))?;
+    if provisional && written != 0 {
+        advance_revision(conn, sub_id, false, held_access)?;
+        conn.execute(
+            "UPDATE api_keys SET revoked=1 WHERE subscription_id=?1",
+            params![sub_id],
+        )
+        .map_err(|e| AppError::Internal(format!("db provisional revoke: {e}")))?;
+    }
+    Ok(())
+}
+
+/// A corrected delivery supersedes its provisional reconciliation, not
+/// an unrelated pending product lookup for the same event.
+fn record_ordered_event(
+    conn: &Connection,
+    sub_id: &str,
+    event_id: &str,
+    event_type: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO webhook_events (event_id, event_type) VALUES (?1, ?2)",
+        params![event_id, event_type],
+    )
+    .map_err(|e| AppError::Internal(format!("db mark event: {e}")))?;
+    conn.execute(
+        "DELETE FROM dead_letter WHERE event_id=?1 AND reason LIKE 'unorderable_revocation:%'",
+        params![event_id],
+    )
+    .map_err(|e| AppError::Internal(format!("db resolve provisional event: {e}")))?;
+    advance_revision(conn, sub_id, false, false)
+}
 
 const DEAD_LETTER_REDACTION_MIGRATION: &str = "dead_letter_payload_redaction_v1";
 
@@ -319,18 +580,10 @@ impl Db {
                 return Ok(CreatedOutcome::Duplicate);
             }
 
-            let previous_event_at: Option<String> = tx
-                .query_row(
-                    "SELECT last_event_at FROM subscriptions WHERE id=?1",
-                    params![data.subscription_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .map_err(|e| AppError::Internal(format!("db read created order: {e}")))?
-                .flatten();
+            let order = subscription_order(&tx, &data.subscription_id)?;
             let occurred_at = match ordered_event_timestamp(
                 data.occurred_at.as_deref(),
-                previous_event_at.as_deref(),
+                order.last_event_at,
                 false,
             ) {
                 Ok(timestamp) => timestamp,
@@ -346,6 +599,36 @@ impl Db {
                 }
             };
 
+            if order.needs_confirmation(
+                &tx,
+                &data.subscription_id,
+                "active",
+                Some(&data.tier),
+                Some(&data.product_id),
+            )? {
+                queue_subscription_retry(
+                    &tx,
+                    &data.event_id,
+                    &data.subscription_id,
+                    &data.event_type,
+                    SNAPSHOT_RECHECK,
+                    Some(&occurred_at),
+                    RedactedDeadLetterPayload::lifecycle(
+                        &data.event_type,
+                        Some(&occurred_at),
+                        Some(&data.subscription_id),
+                        Some("active"),
+                        Some(&data.product_id),
+                        data.checkout_id.as_deref(),
+                        Some(&data.customer_id),
+                        Some(&data.tier),
+                    ),
+                )?;
+                tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
+                // Only a full redelivery can safely provision credentials.
+                return Err(AppError::Internal("activation awaiting provider confirmation".into()));
+            }
+
             // Reconcile status to 'active' unless the row is already
             // terminal ('revoked'). The CASE preserves 'revoked' so the
             // guard below can detect it.
@@ -358,7 +641,7 @@ impl Db {
                    -- back to 'active'; a user-canceled row still reconciles.
                    status=CASE WHEN subscriptions.status IN ('revoked','past_due') THEN subscriptions.status ELSE 'active' END,
                    email=excluded.email, product_id=excluded.product_id, tier=excluded.tier,
-                   last_event_at=MAX(COALESCE(subscriptions.last_event_at,''), excluded.last_event_at),
+                   last_event_at=excluded.last_event_at,
                    updated_at=datetime('now')",
                 params![
                     data.subscription_id,
@@ -380,11 +663,7 @@ impl Db {
                 )
                 .map_err(|e| AppError::Internal(format!("db read status: {e}")))?;
 
-            tx.execute(
-                "INSERT INTO webhook_events (event_id, event_type) VALUES (?1, ?2)",
-                params![data.event_id, data.event_type],
-            )
-            .map_err(|e| AppError::Internal(format!("db mark event: {e}")))?;
+            record_ordered_event(&tx, &data.subscription_id, &data.event_id, &data.event_type)?;
 
             // 'revoked' is absorbing — never provision on top of it.
             if status == "revoked" {
@@ -486,26 +765,43 @@ impl Db {
                 return Ok(false);
             }
 
-            let previous_event_at: Option<String> = tx
-                .query_row(
-                    "SELECT last_event_at FROM subscriptions WHERE id=?1",
-                    params![data.subscription_id],
-                    |row| row.get::<_, Option<String>>(0),
+            let order = subscription_order(&tx, &data.subscription_id)?;
+            let defer = |reason: &str, ordered_at: Option<&str>| {
+                queue_subscription_retry(
+                    &tx,
+                    &data.event_id,
+                    &data.subscription_id,
+                    "subscription.revoked",
+                    reason,
+                    ordered_at,
+                    RedactedDeadLetterPayload::lifecycle(
+                        "subscription.revoked",
+                        data.occurred_at.as_deref(),
+                        Some(&data.subscription_id),
+                        Some("revoked"),
+                        data.product_id.as_deref(),
+                        None,
+                        data.customer_id.as_deref(),
+                        data.tier.as_deref(),
+                    ),
                 )
-                .optional()
-                .map_err(|e| AppError::Internal(format!("db read revoked order: {e}")))?
-                .flatten();
+            };
             let occurred_at = match ordered_event_timestamp(
                 data.occurred_at.as_deref(),
-                previous_event_at.as_deref(),
+                order.last_event_at,
                 true,
             ) {
+                Ok(timestamp) if order.reconciled && order.status.as_deref() != Some("revoked") => {
+                    defer(SNAPSHOT_RECHECK, Some(&timestamp))?;
+                    tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
+                    return Ok(false);
+                }
                 Ok(occurred_at) => occurred_at,
                 Err(reason) => {
                     tracing::warn!(
                         event_id = %data.event_id,
                         ?reason,
-                        "subscription.revoked did not carry a provably newer timestamp; state unchanged"
+                        "subscription.revoked did not carry an orderable timestamp; timeline unchanged"
                     );
                     if matches!(reason, EventTimestampError::Stale) {
                         tx.execute(
@@ -514,38 +810,7 @@ impl Db {
                         )
                         .map_err(|e| AppError::Internal(format!("db mark stale revoked: {e}")))?;
                     } else {
-                        // An authenticated revocation that cannot be ordered is
-                        // still sufficient reason to fail closed. Revoke first,
-                        // retain no plaintext PII, and leave the webhook event
-                        // unprocessed so a redelivery or the reconciliation
-                        // worker can repair the malformed timeline.
-                        tx.execute(
-                            "UPDATE api_keys SET revoked=1 WHERE subscription_id=?1",
-                            params![data.subscription_id],
-                        )
-                        .map_err(|e| AppError::Internal(format!("db provisional revoke: {e}")))?;
-                        let payload = RedactedDeadLetterPayload::lifecycle(
-                            "subscription.revoked",
-                            data.occurred_at.as_deref(),
-                            Some(&data.subscription_id),
-                            Some("revoked"),
-                            data.product_id.as_deref(),
-                            None,
-                            data.customer_id.as_deref(),
-                            data.tier.as_deref(),
-                        );
-                        tx.execute(
-                            INSERT_DEAD_LETTER_SQL,
-                            params![
-                                data.event_id,
-                                data.subscription_id,
-                                "subscription.revoked",
-                                format!("unorderable_revocation:{reason:?}"),
-                                data.occurred_at,
-                                payload.into_inner(),
-                            ],
-                        )
-                        .map_err(|e| AppError::Internal(format!("db dead-letter revoked: {e}")))?;
+                        defer(&format!("unorderable_revocation:{reason:?}"), None)?;
                     }
                     tx.commit()
                         .map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
@@ -562,7 +827,7 @@ impl Db {
                    email=COALESCE(NULLIF(excluded.email,'unknown'), subscriptions.email),
                    tier=COALESCE(NULLIF(excluded.tier,'unknown'), subscriptions.tier),
                    product_id=COALESCE(NULLIF(excluded.product_id,'unknown'), subscriptions.product_id),
-                   last_event_at=MAX(COALESCE(subscriptions.last_event_at,''), COALESCE(excluded.last_event_at,'')),
+                   last_event_at=excluded.last_event_at,
                    updated_at=datetime('now')",
                 params![
                     data.subscription_id,
@@ -581,11 +846,7 @@ impl Db {
             )
             .map_err(|e| AppError::Internal(format!("db revoke key: {e}")))?;
 
-            tx.execute(
-                "INSERT INTO webhook_events (event_id, event_type) VALUES (?1, 'subscription.revoked')",
-                params![data.event_id],
-            )
-            .map_err(|e| AppError::Internal(format!("db mark event: {e}")))?;
+            record_ordered_event(&tx, &data.subscription_id, &data.event_id, "subscription.revoked")?;
 
             tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
             Ok(true)
@@ -640,19 +901,27 @@ impl Db {
                 return Ok(UpdatedOutcome::Duplicate);
             }
 
-            // Read previous status AND last_event_at BEFORE any writes so the
-            // terminal and ordering guards below can compare against the real
-            // prior state.
-            let prev_row: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT status, last_event_at FROM subscriptions WHERE id=?1",
-                    params![data.subscription_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+            let order = subscription_order(&tx, &data.subscription_id)?;
+            let queue = |reason: &str, ordered_at: Option<&str>| {
+                queue_subscription_retry(
+                    &tx,
+                    &data.event_id,
+                    &data.subscription_id,
+                    &data.event_type,
+                    reason,
+                    ordered_at,
+                    RedactedDeadLetterPayload::lifecycle(
+                        &data.event_type,
+                        data.occurred_at.as_deref(),
+                        Some(&data.subscription_id),
+                        Some(&data.new_status),
+                        data.product_id.as_deref(),
+                        None,
+                        data.customer_id.as_deref(),
+                        data.tier.as_deref(),
+                    ),
                 )
-                .optional()
-                .map_err(|e| AppError::Internal(format!("db read prev: {e}")))?;
-            let prev_status = prev_row.as_ref().map(|(s, _)| s.as_str());
-            let prev_last_event_at = prev_row.as_ref().and_then(|(_, t)| t.as_deref());
+            };
 
             // Missing, malformed, and stale timestamps are all non-advances.
             // This check runs before the terminal-state branch so every update
@@ -660,7 +929,7 @@ impl Db {
             // row and `revoked` updates routed through this generic seam.
             let occurred_at = match ordered_event_timestamp(
                 data.occurred_at.as_deref(),
-                prev_last_event_at,
+                order.last_event_at,
                 status_revokes(&data.new_status),
             ) {
                 Ok(occurred_at) => occurred_at,
@@ -668,42 +937,12 @@ impl Db {
                     tracing::warn!(
                         event_id = %data.event_id,
                         ?reason,
-                        "subscription update did not carry a provably newer timestamp; state unchanged"
+                        "subscription update did not carry an orderable timestamp; timeline unchanged"
                     );
                     if !matches!(reason, EventTimestampError::Stale)
                         && status_revokes(&data.new_status)
                     {
-                        tx.execute(
-                            "UPDATE api_keys SET revoked=1 WHERE subscription_id=?1",
-                            params![data.subscription_id],
-                        )
-                        .map_err(|e| {
-                            AppError::Internal(format!("db provisional update revoke: {e}"))
-                        })?;
-                        let payload = RedactedDeadLetterPayload::lifecycle(
-                            &data.event_type,
-                            data.occurred_at.as_deref(),
-                            Some(&data.subscription_id),
-                            Some(&data.new_status),
-                            data.product_id.as_deref(),
-                            None,
-                            data.customer_id.as_deref(),
-                            data.tier.as_deref(),
-                        );
-                        tx.execute(
-                            INSERT_DEAD_LETTER_SQL,
-                            params![
-                                data.event_id,
-                                data.subscription_id,
-                                data.event_type,
-                                format!("unorderable_revocation:{reason:?}"),
-                                data.occurred_at,
-                                payload.into_inner(),
-                            ],
-                        )
-                        .map_err(|e| {
-                            AppError::Internal(format!("db dead-letter update: {e}"))
-                        })?;
+                        queue(&format!("unorderable_revocation:{reason:?}"), None)?;
                     }
                     if matches!(reason, EventTimestampError::Stale)
                         || !status_revokes(&data.new_status)
@@ -729,7 +968,7 @@ impl Db {
             };
 
             // revoked absorbs every non-revoked transition.
-            if prev_status == Some("revoked") && data.new_status != "revoked" {
+            if order.status.as_deref() == Some("revoked") && data.new_status != "revoked" {
                 tx.execute(
                     "INSERT INTO webhook_events (event_id, event_type) VALUES (?1, ?2)",
                     params![data.event_id, data.event_type],
@@ -737,6 +976,17 @@ impl Db {
                 .map_err(|e| AppError::Internal(format!("db mark event: {e}")))?;
                 tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
                 return Ok(UpdatedOutcome::TerminalIgnored);
+            }
+            if order.needs_confirmation(
+                &tx,
+                &data.subscription_id,
+                &data.new_status,
+                data.resolved_tier.as_deref(),
+                data.product_id.as_deref(),
+            )? {
+                queue(SNAPSHOT_RECHECK, Some(&occurred_at))?;
+                tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
+                return Ok(UpdatedOutcome::ReconciliationPending);
             }
 
             tx.execute(
@@ -746,7 +996,7 @@ impl Db {
                    status=excluded.status,
                    customer_id=COALESCE(NULLIF(excluded.customer_id,'unknown'), subscriptions.customer_id),
                    email=COALESCE(NULLIF(excluded.email,'unknown'), subscriptions.email),
-                   last_event_at=MAX(COALESCE(subscriptions.last_event_at,''), COALESCE(excluded.last_event_at,'')),
+                   last_event_at=excluded.last_event_at,
                    updated_at=datetime('now')",
                 params![
                     data.subscription_id,
@@ -770,8 +1020,8 @@ impl Db {
                 }
             } else if data.tier_unknown {
                 tx.execute(
-                    "UPDATE subscriptions SET tier='unknown' WHERE id=?1",
-                    params![data.subscription_id],
+                    "UPDATE subscriptions SET tier='unknown', product_id=COALESCE(?2, 'unknown') WHERE id=?1",
+                    params![data.subscription_id, data.product_id],
                 )
                 .map_err(|e| AppError::Internal(format!("db set unknown tier: {e}")))?;
             }
@@ -827,11 +1077,12 @@ impl Db {
                 }
             };
 
-            tx.execute(
-                "INSERT INTO webhook_events (event_id, event_type) VALUES (?1, ?2)",
-                params![data.event_id, data.event_type],
-            )
-            .map_err(|e| AppError::Internal(format!("db mark event: {e}")))?;
+            record_ordered_event(&tx, &data.subscription_id, &data.event_id, &data.event_type)?;
+            if data.tier_unknown {
+                // Replace any provisional retry only after the correction
+                // has passed ordering and terminal checks, in this same tx.
+                queue("unresolvable_product", Some(&occurred_at))?;
+            }
 
             tx.commit().map_err(|e| AppError::Internal(format!("db commit: {e}")))?;
             Ok(outcome)
@@ -1099,8 +1350,14 @@ impl Db {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = acquire_db(&conn);
-            let event_id = dl.event_id.clone();
-            let written = conn
+            // Failed initial provisioning must respect the same migration hold.
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| AppError::Internal(format!("db dead letter tx: {e}")))?;
+            if let Some(sid) = dl.subscription_id.as_deref() {
+                subscription_order(&tx, sid)?;
+            }
+            let written = tx
                 .execute(
                     INSERT_DEAD_LETTER_SQL,
                     params![
@@ -1113,9 +1370,11 @@ impl Db {
                     ],
                 )
                 .map_err(|e| AppError::Internal(format!("db dead letter: {e}")))?;
+            tx.commit()
+                .map_err(|e| AppError::Internal(format!("db dead letter commit: {e}")))?;
             if written == 0 {
                 tracing::info!(
-                    event_id = %event_id,
+                    event_id = %dl.event_id,
                     "dead-letter write was superseded by the existing event row"
                 );
             }
@@ -1148,9 +1407,11 @@ impl Db {
             let conn = acquire_db(&conn);
             let mut stmt = conn
                 .prepare(
-                    "SELECT dl.id, dl.event_id, dl.subscription_id, dl.event_type, dl.occurred_at, s.tier, s.last_event_at, dl.reason
+                    "SELECT dl.id, dl.event_id, dl.subscription_id, dl.event_type, dl.occurred_at, s.tier, s.last_event_at, dl.reason,
+                            COALESCE(o.revision, 0), COALESCE(o.reconciled, 0)
                      FROM dead_letter dl
                      LEFT JOIN subscriptions s ON dl.subscription_id = s.id
+                     LEFT JOIN subscription_order o ON dl.subscription_id = o.subscription_id
                      WHERE (dl.reason='unresolvable_product'
                             OR dl.reason LIKE 'unorderable_revocation:%')
                        AND dl.event_type LIKE 'subscription.%'
@@ -1172,6 +1433,8 @@ impl Db {
                         current_tier: row.get(5)?,
                         last_event_at: row.get(6)?,
                         reason: row.get(7)?,
+                        revision: row.get(8)?,
+                        reconciled: row.get(9)?,
                     })
                 })
                 .map_err(|e| AppError::Internal(format!("db query retry: {e}")))?
@@ -1185,103 +1448,115 @@ impl Db {
 
     pub async fn apply_retry_tier_fix(
         &self,
-        dead_letter_id: i64,
-        sub_id: &str,
+        entry: RetryableDeadLetter,
         new_tier: &str,
         new_product_id: &str,
-        expected_last_event_at: Option<String>,
     ) -> Result<(), AppError> {
         let conn = self.conn.clone();
-        let sid = sub_id.to_string();
         let tier = new_tier.to_string();
         let pid = new_product_id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = acquire_db(&conn);
-            // repo-0448: compare-and-swap on the version observed when the
-            // Polar request STARTED. A plan transition landing mid-flight must
-            // not be overwritten by the stale response.
-            conn.execute(
-                "UPDATE subscriptions SET tier=?1, product_id=?2, updated_at=datetime('now') WHERE id=?3 AND tier='unknown' AND last_event_at IS ?4",
-                params![tier, pid, sid, expected_last_event_at],
-            )
-            .map_err(|e| AppError::Internal(format!("db retry tier fix: {e}")))?;
-            conn.execute(
-                "DELETE FROM dead_letter WHERE id=?1",
-                params![dead_letter_id],
-            )
-            .map_err(|e| AppError::Internal(format!("db delete dl: {e}")))?;
-            Ok(())
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| AppError::Internal(format!("db retry tier tx: {e}")))?;
+            if entry.requires_lifecycle() || !entry.claim(&tx, false)? {
+                return Ok(());
+            }
+            let sid = &entry.subscription_id;
+            let changed = tx
+                .execute(
+                    "UPDATE subscriptions SET tier=?1, product_id=?2, updated_at=datetime('now')
+                     WHERE id=?3 AND tier='unknown'",
+                    params![tier, pid, sid],
+                )
+                .map_err(|e| AppError::Internal(format!("db retry tier fix: {e}")))?;
+            if changed != 0 {
+                advance_revision(&tx, sid, false, false)?;
+            }
+            tx.commit()
+                .map_err(|e| AppError::Internal(format!("db retry tier commit: {e}")))
         })
         .await
         .map_err(|e| AppError::Internal(format!("spawn_blocking: {e}")))?
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn apply_retry_lifecycle_fix(
         &self,
-        dead_letter_id: i64,
-        event_id: &str,
-        event_type: &str,
-        sub_id: &str,
+        entry: RetryableDeadLetter,
         current_status: &str,
         current_tier: Option<&str>,
         current_product_id: Option<&str>,
-        expected_last_event_at: Option<String>,
     ) -> Result<bool, AppError> {
         let conn = self.conn.clone();
-        let event_id = event_id.to_string();
-        let event_type = event_type.to_string();
-        let sid = sub_id.to_string();
         let status = current_status.to_string();
-        let tier = current_tier.map(str::to_string);
         let product_id = current_product_id.map(str::to_string);
+        let tier = current_product_id.and(current_tier).map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let conn = acquire_db(&conn);
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| AppError::Internal(format!("db lifecycle retry tx: {e}")))?;
-            let reconciled_at =
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            if !entry.requires_lifecycle() {
+                return Ok(false);
+            }
+            let sid = &entry.subscription_id;
+            let continuing = status == "canceled" && cancellation_entitled(&tx, sid)?;
+            if !entry.claim(&tx, tier.is_none())? {
+                return Ok(false);
+            }
+            // A keyless activation needs the original signed delivery again:
+            // neither credentials nor the full event live in the retry queue.
+            let needs_provision = entry.event_type == "subscription.active"
+                && status == "active"
+                && !tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM api_keys WHERE subscription_id=?1)",
+                        params![sid],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|e| AppError::Internal(format!("db check activation key: {e}")))?;
+            // Only a signed, orderable event behind a recheck supplies a
+            // provider clock. Never timestamp the snapshot with server time.
+            let signed_at = if entry.reason == SNAPSHOT_RECHECK && !needs_provision {
+                entry.occurred_at.as_deref()
+            } else {
+                None
+            };
             let changed = tx
                 .execute(
-                    "INSERT INTO subscriptions \
-                     (id, tier, status, product_id, last_event_at) \
-                     VALUES (?1, COALESCE(?2, 'unknown'), ?3, COALESCE(?4, 'unknown'), ?5) \
-                     ON CONFLICT(id) DO UPDATE SET \
-                       status=excluded.status, \
-                       tier=COALESCE(?2, subscriptions.tier), \
-                       product_id=COALESCE(?4, subscriptions.product_id), \
-                       last_event_at=?5, \
-                       updated_at=datetime('now') \
-                     WHERE subscriptions.last_event_at IS ?6",
-                    params![
-                        sid,
-                        tier,
-                        status,
-                        product_id,
-                        reconciled_at,
-                        expected_last_event_at
-                    ],
+                    "INSERT INTO subscriptions (id, tier, status, product_id, last_event_at)
+                     VALUES (?1, COALESCE(?2, 'unknown'), ?3, COALESCE(?4, 'unknown'), ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                       status=excluded.status, tier=excluded.tier, product_id=excluded.product_id,
+                       last_event_at=COALESCE(excluded.last_event_at, subscriptions.last_event_at),
+                       updated_at=datetime('now')
+                     WHERE subscriptions.status!='revoked' OR excluded.status='revoked'",
+                    params![sid, tier, status, product_id, signed_at],
                 )
                 .map_err(|e| AppError::Internal(format!("db lifecycle reconcile: {e}")))?;
 
             if changed == 1 {
+                let revoked = tier.is_none()
+                    || status_revokes(&status)
+                    || (status == "canceled" && !continuing);
                 tx.execute(
                     "UPDATE api_keys SET revoked=?1 WHERE subscription_id=?2",
-                    params![if status_revokes(&status) { 1 } else { 0 }, sid],
+                    params![revoked, sid],
                 )
                 .map_err(|e| AppError::Internal(format!("db reconcile key: {e}")))?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO webhook_events (event_id, event_type) VALUES (?1, ?2)",
-                    params![event_id, event_type],
-                )
-                .map_err(|e| AppError::Internal(format!("db reconcile event: {e}")))?;
+                // A mapped cancellation carries entitlement on the key itself
+                // for any remaining retries. Only an unresolved cancellation
+                // still needs the hold; a revoking snapshot extinguishes it.
+                advance_revision(&tx, sid, true, tier.is_none() && continuing)?;
+                if !needs_provision {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO webhook_events (event_id, event_type) VALUES (?1, ?2)",
+                        params![entry.event_id, entry.event_type],
+                    )
+                    .map_err(|e| AppError::Internal(format!("db reconcile event: {e}")))?;
+                }
             }
-            tx.execute(
-                "DELETE FROM dead_letter WHERE id=?1",
-                params![dead_letter_id],
-            )
-            .map_err(|e| AppError::Internal(format!("db delete lifecycle dl: {e}")))?;
             tx.commit()
                 .map_err(|e| AppError::Internal(format!("db lifecycle retry commit: {e}")))?;
             Ok(changed == 1)
@@ -1290,16 +1565,16 @@ impl Db {
         .map_err(|e| AppError::Internal(format!("spawn_blocking: {e}")))?
     }
 
-    pub async fn delete_dead_letter(&self, dead_letter_id: i64) -> Result<(), AppError> {
+    pub async fn delete_dead_letter(&self, entry: RetryableDeadLetter) -> Result<(), AppError> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = acquire_db(&conn);
-            conn.execute(
-                "DELETE FROM dead_letter WHERE id=?1",
-                params![dead_letter_id],
-            )
-            .map_err(|e| AppError::Internal(format!("db delete dl: {e}")))?;
-            Ok(())
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| AppError::Internal(format!("db discard retry tx: {e}")))?;
+            entry.claim(&tx, false)?;
+            tx.commit()
+                .map_err(|e| AppError::Internal(format!("db discard retry commit: {e}")))
         })
         .await
         .map_err(|e| AppError::Internal(format!("spawn_blocking: {e}")))?
@@ -1454,16 +1729,49 @@ pub struct DeadLetterData {
     pub payload: RedactedDeadLetterPayload,
 }
 
-#[allow(dead_code)]
+#[derive(Clone)]
 pub struct RetryableDeadLetter {
     pub id: i64,
     pub event_id: String,
-    pub subscription_id: Option<String>,
+    pub subscription_id: String,
     pub event_type: String,
     pub occurred_at: Option<String>,
     pub current_tier: Option<String>,
     pub last_event_at: Option<String>,
     pub reason: String,
+    revision: i64,
+    reconciled: bool,
+}
+
+impl RetryableDeadLetter {
+    pub fn requires_lifecycle(&self) -> bool {
+        self.reconciled || self.reason.starts_with("unorderable_revocation:")
+    }
+
+    // Claim exactly the observed work and subscription version. A stale
+    // response cannot remove the next attempt or overwrite an equal-time
+    // transition. Failed transactions roll the claim back with the update.
+    fn claim(&self, conn: &Connection, keep_product_retry: bool) -> Result<bool, AppError> {
+        let order = subscription_order(conn, &self.subscription_id)?;
+        if order.revision != self.revision
+            || order.last_event_at != stored_event_timestamp(self.last_event_at.as_deref())?
+        {
+            return Ok(false);
+        }
+        let sql = if keep_product_retry {
+            "UPDATE dead_letter SET reason='unresolvable_product',
+               created_at=CASE WHEN reason='unresolvable_product' THEN created_at ELSE datetime('now') END
+             WHERE id=?1 AND event_id=?2 AND subscription_id=?3 AND reason=?4"
+        } else {
+            "DELETE FROM dead_letter WHERE id=?1 AND event_id=?2 AND subscription_id=?3 AND reason=?4"
+        };
+        conn.execute(
+            sql,
+            params![self.id, self.event_id, self.subscription_id, self.reason],
+        )
+        .map(|rows| rows == 1)
+        .map_err(|e| AppError::Internal(format!("db claim retry: {e}")))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1719,16 +2027,7 @@ mod tests {
         );
         let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
         assert!(db
-            .apply_retry_lifecycle_fix(
-                retry.id,
-                &retry.event_id,
-                &retry.event_type,
-                "sub_1",
-                "active",
-                Some("team"),
-                Some("prod_1"),
-                retry.last_event_at,
-            )
+            .apply_retry_lifecycle_fix(retry, "active", Some("team"), Some("prod_1"))
             .await
             .unwrap());
         assert_eq!(
@@ -1737,6 +2036,573 @@ mod tests {
         );
         assert!(dead_letter_rows(&db).is_empty());
         assert!(db.event_exists("evt_2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unsupported_provisional_rollback_preserves_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::env::var_os("TIRITH_TEST_EXPORT_ROLLBACK_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| temp.path().to_owned());
+        assert!(dir.is_absolute() && dir.read_dir().unwrap().next().is_none());
+        let file = dir.join("licenses.db");
+        std::fs::File::create_new(&file).unwrap();
+        let path = file.to_str().unwrap();
+        let db = Db::open(path).unwrap();
+        let mut seed = make_created("seed", "sub_1", "team");
+        seed.checkout_id = None;
+        seed.token = None;
+        db.process_subscription_created(seed).await.unwrap();
+        let mut delayed = make_revoked("delayed-revoke", "sub_1");
+        delayed.occurred_at = Some("2016-12-31T23:59:60Z".into());
+        assert!(!db.process_subscription_revoked(delayed).await.unwrap());
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(true)));
+        assert!(!db.event_exists("delayed-revoke").await.unwrap());
+        drop(db);
+
+        let reader = Db::open_readonly(path).unwrap();
+        let (sortable, payload, last): (Option<String>, String, String) = reader
+            .query_row(
+                "SELECT dl.occurred_at, dl.payload, s.last_event_at FROM dead_letter dl
+                 JOIN subscriptions s ON s.id=dl.subscription_id
+                 WHERE dl.event_id='delayed-revoke' AND dl.reason LIKE 'unorderable_revocation:%'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(sortable.is_none());
+        assert_eq!(last, "2024-01-01T00:00:00.000000000Z");
+        assert!(!payload.contains("test@example.com"));
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["timestamp"], "2016-12-31T23:59:60Z");
+    }
+
+    #[tokio::test]
+    async fn reconciliation_guards_delayed_events_across_reopen_and_allows_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("licenses.db");
+        let path = file.to_str().unwrap();
+        let db = Db::open(path).unwrap();
+        let mut seed = make_created("seed", "sub_1", "team");
+        seed.occurred_at = Some("2016-12-31T23:59:58Z".into());
+        db.process_subscription_created(seed).await.unwrap();
+        let mut due = make_updated("due", "sub_1", "past_due");
+        due.occurred_at = Some("2016-12-31T23:59:60Z".into());
+        db.process_subscription_updated(due).await.unwrap();
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        assert!(db
+            .apply_retry_lifecycle_fix(retry, "past_due", Some("team"), Some("prod_1"))
+            .await
+            .unwrap());
+        drop(db);
+
+        let db = Db::open(path).unwrap();
+        let mut delayed = make_updated("delayed", "sub_1", "active");
+        delayed.occurred_at = Some("2016-12-31T23:59:59Z".into());
+        assert_eq!(
+            db.process_subscription_updated(delayed).await.unwrap(),
+            UpdatedOutcome::ReconciliationPending
+        );
+        assert_eq!(read_stored_clock(&db), "2016-12-31T23:59:58.000000000Z");
+        assert_eq!(read_state(&db, "sub_1"), ("past_due".into(), Some(true)));
+        assert_eq!(
+            db.publish_refresh_token_if_authorized(
+                "keyhash_sub_1",
+                "sub_1",
+                "team",
+                "not-issued",
+                9_999_999_999,
+                0,
+            )
+            .await
+            .unwrap(),
+            RefreshPublishOutcome::NotAuthorized
+        );
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        assert!(db
+            .apply_retry_lifecycle_fix(retry, "past_due", Some("team"), Some("prod_1"))
+            .await
+            .unwrap());
+        assert_eq!(read_state(&db, "sub_1"), ("past_due".into(), Some(true)));
+
+        let mut recovered = make_updated("recovered", "sub_1", "active");
+        recovered.occurred_at = Some("2017-01-01T01:00:00.000000001+01:00".into());
+        db.process_subscription_updated(recovered).await.unwrap();
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        assert!(db
+            .apply_retry_lifecycle_fix(retry, "active", Some("team"), Some("prod_1"))
+            .await
+            .unwrap());
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(false)));
+        assert_eq!(read_stored_clock(&db), "2017-01-01T00:00:00.000000001Z");
+        assert!(db.event_exists("recovered").await.unwrap());
+        let mut stale = make_revoked("stale", "sub_1");
+        stale.occurred_at = Some("2017-01-01T00:00:00Z".into());
+        assert!(!db.process_subscription_revoked(stale).await.unwrap());
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(false)));
+        assert!(dead_letter_rows(&db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconciled_cancellation_only_continues_preexisting_access() {
+        for prior in ["active", "past_due"] {
+            let db = test_db();
+            db.process_subscription_created(make_created("seed", "sub_1", "team"))
+                .await
+                .unwrap();
+            let mut due = make_updated("due", "sub_1", "past_due");
+            due.occurred_at = None;
+            db.process_subscription_updated(due).await.unwrap();
+            let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            db.apply_retry_lifecycle_fix(retry, prior, Some("team"), Some("prod_1"))
+                .await
+                .unwrap();
+            db.process_subscription_updated(make_updated("cancel", "sub_1", "canceled"))
+                .await
+                .unwrap();
+            let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            db.apply_retry_lifecycle_fix(retry, "canceled", Some("team"), Some("prod_1"))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_state(&db, "sub_1"),
+                ("canceled".into(), Some(prior == "past_due"))
+            );
+        }
+    }
+
+    async fn queue_provisional_due(db: &Db, event_id: &str) {
+        let mut due = make_updated(event_id, "sub_1", "past_due");
+        due.occurred_at = Some("2016-12-31T23:59:60Z".into());
+        assert_eq!(
+            db.process_subscription_updated(due).await.unwrap(),
+            UpdatedOutcome::ReconciliationPending
+        );
+    }
+
+    #[tokio::test]
+    async fn reconciled_cancellation_continues_across_overlapping_retries() {
+        for (first_status, entitled) in [("canceled", true), ("active", true), ("past_due", false)]
+        {
+            let db = test_db();
+            db.process_subscription_created(make_created("seed", "sub_1", "team"))
+                .await
+                .unwrap();
+            queue_provisional_due(&db, "one").await;
+            queue_provisional_due(&db, "two").await;
+            assert!(db.lookup_api_key("keyhash_sub_1").await.unwrap().is_none());
+
+            let mut batch = db.get_retryable_dead_letters().await.unwrap();
+            let first = batch.pop().unwrap();
+            let stale = batch.pop().unwrap();
+            assert!(db
+                .apply_retry_lifecycle_fix(first, first_status, Some("team"), Some("prod_1"))
+                .await
+                .unwrap());
+            assert!(!db
+                .apply_retry_lifecycle_fix(stale, "canceled", Some("team"), Some("prod_1"))
+                .await
+                .unwrap());
+            assert_eq!(
+                read_state(&db, "sub_1"),
+                (first_status.into(), Some(!entitled))
+            );
+
+            let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            assert!(db
+                .apply_retry_lifecycle_fix(retry, "canceled", Some("team"), Some("prod_1"))
+                .await
+                .unwrap());
+            assert_eq!(
+                read_state(&db, "sub_1"),
+                ("canceled".into(), Some(!entitled))
+            );
+            assert_eq!(read_stored_clock(&db), "2024-01-01T00:00:00.000000000Z");
+            assert!(dead_letter_rows(&db).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciled_cancellation_rechecks_authority_while_product_is_unmapped() {
+        let mut config = crate::config::Config {
+            ed25519_seed_hex: String::new(),
+            polar_webhook_secret: String::new(),
+            polar_api_key: String::new(),
+            receipt_encryption_key: [0; 32],
+            product_tier_map: Default::default(),
+            kid: String::new(),
+            token_ttl_days: 0,
+            port: 0,
+            database_url: String::new(),
+            receipt_base_url: None,
+            trusted_proxy: false,
+            backup_r2_endpoint: None,
+            backup_r2_bucket: None,
+            backup_r2_access_key_id: None,
+            backup_r2_secret_access_key: None,
+        };
+        let snapshot = |status| serde_json::json!({"status": status, "product_id": "prod_new"});
+        for (observed, entitled) in [("canceled", true), ("past_due", false), ("active", false)] {
+            let db = test_db();
+            db.process_subscription_created(make_created("seed", "sub_1", "team"))
+                .await
+                .unwrap();
+            queue_provisional_due(&db, "due").await;
+            config.product_tier_map.clear();
+            let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            crate::apply_provider_snapshot(&db, &config, retry, &snapshot("canceled"))
+                .await
+                .unwrap();
+            let held = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            assert_eq!(held.reason, "unresolvable_product");
+            assert_eq!(held.current_tier.as_deref(), Some("unknown"));
+            assert!(db.lookup_api_key("keyhash_sub_1").await.unwrap().is_none());
+
+            // Even without a mapping, a subsequent confirmed loss of benefits
+            // must invalidate both the hold and any in-flight observation.
+            crate::apply_provider_snapshot(&db, &config, held.clone(), &snapshot(observed))
+                .await
+                .unwrap();
+            assert_eq!(read_state(&db, "sub_1"), (observed.into(), Some(true)));
+            config
+                .product_tier_map
+                .insert("prod_new".into(), "pro".into());
+            crate::apply_provider_snapshot(&db, &config, held, &snapshot("canceled"))
+                .await
+                .unwrap();
+            assert!(db.lookup_api_key("keyhash_sub_1").await.unwrap().is_none());
+
+            let fresh = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            crate::apply_provider_snapshot(&db, &config, fresh, &snapshot("canceled"))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_state(&db, "sub_1"),
+                ("canceled".into(), Some(!entitled))
+            );
+            assert_eq!(
+                db.get_subscription("sub_1").await.unwrap().unwrap().tier,
+                "pro"
+            );
+            assert_eq!(read_stored_clock(&db), "2024-01-01T00:00:00.000000000Z");
+            assert!(dead_letter_rows(&db).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciled_cancellation_does_not_inherit_expired_product_hold() {
+        let db = test_db();
+        db.process_subscription_created(make_created("seed", "sub_1", "team"))
+            .await
+            .unwrap();
+        queue_provisional_due(&db, "old").await;
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        assert!(db
+            .apply_retry_lifecycle_fix(retry, "canceled", None, Some("prod_new"))
+            .await
+            .unwrap());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE dead_letter SET created_at=datetime('now', '-2 hours') WHERE event_id='old'",
+                [],
+            )
+            .unwrap();
+        queue_provisional_due(&db, "new").await;
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        assert_eq!(retry.event_id, "new");
+        assert!(db
+            .apply_retry_lifecycle_fix(retry, "canceled", Some("pro"), Some("prod_new"))
+            .await
+            .unwrap());
+        assert!(db.lookup_api_key("keyhash_sub_1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn keyless_activation_waits_for_authority_and_full_redelivery() {
+        let db = test_db();
+        let mut paused = make_updated("pause", "sub_1", "paused");
+        paused.occurred_at = None;
+        db.process_subscription_updated(paused).await.unwrap();
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        db.apply_retry_lifecycle_fix(retry, "paused", Some("team"), Some("prod_1"))
+            .await
+            .unwrap();
+        let activate = || db.process_subscription_created(make_created("active", "sub_1", "team"));
+        assert!(matches!(activate().await, Err(AppError::Internal(_))));
+        assert!(!db.has_api_key("sub_1").await.unwrap());
+        assert_eq!(count_receipts(&db, "sub_1"), 0);
+        assert_eq!(db.count_tokens_for_subscription("sub_1"), 0);
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        db.apply_retry_lifecycle_fix(retry, "active", Some("team"), Some("prod_1"))
+            .await
+            .unwrap();
+        assert!(!db.event_exists("active").await.unwrap());
+        assert!(matches!(
+            activate().await.unwrap(),
+            CreatedOutcome::Provisioned
+        ));
+        assert!(matches!(
+            activate().await.unwrap(),
+            CreatedOutcome::Duplicate
+        ));
+        assert_eq!(count_receipts(&db, "sub_1"), 1);
+        assert_eq!(db.count_tokens_for_subscription("sub_1"), 1);
+    }
+
+    #[test]
+    fn event_timestamps_keep_legacy_storage_precision_and_ties() {
+        for (incoming, stored) in [
+            (
+                "2024-02-29T23:30:00-01:00",
+                "2024-03-01T00:30:00.000000000Z",
+            ),
+            ("2024-03-01 00:30:00.1z", "2024-03-01T00:30:00.100000000Z"),
+            (
+                "1969-12-31t23:59:59.9999999998\u{2212}00:00",
+                "1969-12-31T23:59:59.999999999Z",
+            ),
+        ] {
+            assert_eq!(
+                ordered_event_timestamp(Some(incoming), None, false).unwrap(),
+                stored
+            );
+            assert_eq!(
+                ordered_event_timestamp(
+                    Some(incoming),
+                    stored_event_timestamp(Some(stored)).unwrap(),
+                    false,
+                ),
+                Err(EventTimestampError::Stale)
+            );
+        }
+    }
+
+    #[test]
+    fn extended_or_unrepresentable_event_times_cannot_advance_a_row() {
+        let valid = stored_event_timestamp(Some("2024-03-01T00:00:00Z")).unwrap();
+        for invalid in [
+            "20240301T00:00:00Z",
+            "2024-03-01T00:00Z",
+            "2024-03-01T00:00:00",
+            "2024-03-01T00:00:00Z[UTC]",
+            "2024-03-01T00:00:00,1Z",
+            "2024-03-01T00:00:00+00",
+            "2024-03-01T00:00:00+0000",
+            "2024-03-01T00:00:00+00:00:01",
+            "2024-03-01T00:00:00+24:00",
+            "2016-12-31T23:59:60Z",
+            "0000-01-01T00:00:00+01:00",
+            "9999-12-31T23:59:59Z",
+        ] {
+            assert_eq!(
+                ordered_event_timestamp(Some(invalid), valid, true),
+                Err(EventTimestampError::InvalidIncoming),
+                "{invalid}"
+            );
+            assert!(
+                matches!(stored_event_timestamp(Some(invalid)), Err(AppError::Internal(message)) if message.contains("migration")),
+                "{invalid}"
+            );
+        }
+    }
+
+    fn set_stored_clock(db: &Db, value: &str) {
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE subscriptions SET last_event_at=?1 WHERE id='sub_1'",
+                params![value],
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    fn read_stored_clock(db: &Db) -> String {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT last_event_at FROM subscriptions WHERE id='sub_1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stored_clock_migration_hold_precedes_all_lifecycle_writes() {
+        let db = test_db();
+        db.process_subscription_created(make_created("seed", "sub_1", "team"))
+            .await
+            .unwrap();
+        let legacy = "2016-12-31T23:59:60.000000000Z";
+        set_stored_clock(&db, legacy);
+        let mut due = make_updated("due", "sub_1", "past_due");
+        due.occurred_at = Some("2016-12-31T23:59:59Z".into());
+        let mut unsupported = make_revoked("unsupported", "sub_1");
+        unsupported.occurred_at = Some("9999-12-31T23:59:59Z".into());
+
+        for (id, error) in [
+            (
+                "create",
+                db.process_subscription_created(make_created("create", "sub_1", "pro"))
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "due",
+                db.process_subscription_updated(due).await.unwrap_err(),
+            ),
+            (
+                "revoked",
+                db.process_subscription_revoked(make_revoked("revoked", "sub_1"))
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "unsupported",
+                db.process_subscription_revoked(unsupported)
+                    .await
+                    .unwrap_err(),
+            ),
+        ] {
+            assert!(matches!(error, AppError::Internal(message) if message.contains("migration")));
+            assert!(!db.event_exists(id).await.unwrap());
+        }
+        assert_eq!(read_stored_clock(&db), legacy);
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(false)));
+        assert_eq!(
+            db.get_subscription("sub_1").await.unwrap().unwrap().tier,
+            "team"
+        );
+        assert!(dead_letter_rows(&db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stored_clock_migration_hold_allows_redelivery_after_repair() {
+        let db = test_db();
+        db.process_subscription_created(make_created("seed", "sub_1", "team"))
+            .await
+            .unwrap();
+        db.process_subscription_updated(make_updated("due", "sub_1", "past_due"))
+            .await
+            .unwrap();
+        let legacy = "2016-12-31T23:59:60.000000000Z";
+        set_stored_clock(&db, legacy);
+        let active = || {
+            let mut data = make_updated("active", "sub_1", "active");
+            data.occurred_at = Some("2017-01-01T00:00:00.000000002Z".into());
+            data
+        };
+        assert!(matches!(
+            db.process_subscription_updated(active()).await,
+            Err(AppError::Internal(message)) if message.contains("migration")
+        ));
+        assert!(!db.event_exists("active").await.unwrap());
+        assert_eq!(read_state(&db, "sub_1"), ("past_due".into(), Some(true)));
+        assert_eq!(read_stored_clock(&db), legacy);
+
+        // A compatible offset encoding sorts later as text, but is one
+        // nanosecond earlier as an instant. Persist the actual new clock.
+        set_stored_clock(&db, "2017-01-01T02:00:00.000000001+02:00");
+        assert_eq!(
+            db.process_subscription_updated(active()).await.unwrap(),
+            UpdatedOutcome::Unrevoked
+        );
+        assert!(db.event_exists("active").await.unwrap());
+        assert_eq!(read_stored_clock(&db), "2017-01-01T00:00:00.000000002Z");
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(false)));
+    }
+
+    #[tokio::test]
+    async fn reconciliation_holds_an_incompatible_clock_and_never_advances_it() {
+        let db = test_db();
+        let mut created = make_created("seed", "sub_1", "team");
+        let precise = "2016-12-31T23:59:59.999999999Z";
+        created.occurred_at = Some(precise.into());
+        db.process_subscription_created(created).await.unwrap();
+        let mut due = make_updated("due", "sub_1", "past_due");
+        due.occurred_at = Some("2016-12-31T23:59:60Z".into());
+        assert_eq!(
+            db.process_subscription_updated(due).await.unwrap(),
+            UpdatedOutcome::ReconciliationPending
+        );
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        let payloads = dead_letter_payloads(&db);
+        assert!(!payloads[0].contains("test@example.com"));
+        let reconcile =
+            || db.apply_retry_lifecycle_fix(retry.clone(), "active", Some("team"), Some("prod_1"));
+
+        // A migration hold discovered after the retry read must not be
+        // mistaken for an ordinary superseded event.
+        let legacy = "2016-12-31T23:59:60.000000000Z";
+        set_stored_clock(&db, legacy);
+        assert!(matches!(
+            reconcile().await,
+            Err(AppError::Internal(message)) if message.contains("migration")
+        ));
+        assert_eq!(read_stored_clock(&db), legacy);
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(true)));
+        assert!(!db.event_exists("due").await.unwrap());
+        assert!(db.dead_letter_reason_for_event("due").is_some());
+
+        set_stored_clock(&db, precise);
+        assert!(reconcile().await.unwrap());
+        assert_eq!(read_stored_clock(&db), precise);
+        assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(false)));
+        assert!(db.event_exists("due").await.unwrap());
+        assert!(dead_letter_rows(&db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stored_clock_migration_hold_keeps_product_retries_pending() {
+        let db = test_db();
+        db.process_subscription_created(make_created("seed", "sub_1", "unknown"))
+            .await
+            .unwrap();
+        let failure = || DeadLetterData {
+            event_id: "product".into(),
+            subscription_id: Some("sub_1".into()),
+            event_type: "subscription.updated".into(),
+            reason: "unresolvable_product".into(),
+            occurred_at: None,
+            payload: RedactedDeadLetterPayload::lifecycle(
+                "subscription.updated",
+                None,
+                Some("sub_1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        };
+        db.insert_dead_letter(failure()).await.unwrap();
+        let retry = db.get_retryable_dead_letters().await.unwrap().remove(0);
+        let legacy = "9999-12-31T23:59:59Z";
+        set_stored_clock(&db, legacy);
+        assert!(matches!(
+            db.apply_retry_tier_fix(retry.clone(), "team", "prod_team")
+                .await,
+            Err(AppError::Internal(message)) if message.contains("migration")
+        ));
+        assert!(matches!(
+            db.delete_dead_letter(retry).await,
+            Err(AppError::Internal(message)) if message.contains("migration")
+        ));
+        assert!(db.dead_letter_reason_for_event("product").is_some());
+        assert_eq!(read_stored_clock(&db), legacy);
+        let subscription = db.get_subscription("sub_1").await.unwrap().unwrap();
+        assert_eq!(subscription.tier, "unknown");
+
+        let mut other = failure();
+        other.event_id = "other".into();
+        assert!(matches!(
+            db.insert_dead_letter(other).await,
+            Err(AppError::Internal(message)) if message.contains("migration")
+        ));
+        assert!(db.dead_letter_reason_for_event("other").is_none());
     }
 
     #[tokio::test]
@@ -2424,7 +3290,10 @@ mod tests {
     #[tokio::test]
     async fn test_migration_renames_price_id_to_product_id() {
         // Seed a DB carrying the legacy `price_id` column.
-        let conn = Connection::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("licenses.db");
+        let path = file.to_str().unwrap();
+        let conn = Connection::open(path).unwrap();
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS subscriptions (
@@ -2438,24 +3307,49 @@ mod tests {
                  created_at TEXT NOT NULL DEFAULT (datetime('now')),
                  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
              );
-             INSERT INTO subscriptions (id, tier, status, price_id) VALUES ('sub_old', 'pro', 'active', 'pri_abc');",
+             INSERT INTO subscriptions (id, tier, status, price_id, last_event_at)
+             VALUES ('sub_old', 'pro', 'active', 'pri_abc', '2024-03-01T00:15:00.000000001Z');",
         )
         .unwrap();
+        drop(conn);
 
-        Db::migrate(&conn).unwrap();
+        let db = Db::open(path).unwrap();
+        // One nanosecond newer across a leap-day offset. No product change.
+        let mut update = make_updated("evt_upgrade", "sub_old", "canceled");
+        update.occurred_at = Some("2024-02-29T23:15:00.000000002-01:00".into());
+        update.resolved_tier = None;
+        assert_eq!(
+            db.process_subscription_updated(update).await.unwrap(),
+            UpdatedOutcome::StatusUpdated
+        );
 
-        let product_id: String = conn
+        // The previous release's read projection must see the committed WAL row.
+        let conn = Db::open_readonly(path).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let (product_id, timestamp): (String, String) = conn
             .query_row(
-                "SELECT product_id FROM subscriptions WHERE id='sub_old'",
+                "SELECT product_id, last_event_at FROM subscriptions WHERE id='sub_old'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(product_id, "pri_abc");
+        assert_eq!(timestamp, "2024-03-01T00:15:00.000000002Z");
 
         assert!(conn
             .prepare("SELECT price_id FROM subscriptions LIMIT 0")
             .is_err());
+        drop(conn);
+        drop(db);
+
+        let reopened = Db::open(path).unwrap();
+        let sub = reopened.get_subscription("sub_old").await.unwrap().unwrap();
+        assert_eq!(sub.tier, "pro");
+        assert_eq!(sub.status, "canceled");
+        assert!(reopened.event_exists("evt_upgrade").await.unwrap());
     }
 
     #[test]
@@ -2541,7 +3435,10 @@ mod tests {
 
     #[test]
     fn dead_letter_redaction_migration_rolls_back_rows_and_marker_together() {
-        let conn = Connection::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("licenses.db");
+        let path = file.to_str().unwrap();
+        let conn = Connection::open(path).unwrap();
         conn.execute_batch(
             "CREATE TABLE dead_letter (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2569,7 +3466,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(Db::migrate(&conn).is_err());
+        drop(conn);
+        assert!(Db::open(path).is_err());
+        let conn = Db::open_readonly(path).unwrap();
         let payloads = {
             let mut statement = conn
                 .prepare("SELECT payload FROM dead_letter ORDER BY event_id")
@@ -2595,9 +3494,13 @@ mod tests {
             .unwrap();
         assert_eq!(marker_count, 0);
 
-        conn.execute_batch("DROP TRIGGER reject_second_redaction;")
+        drop(conn);
+        Connection::open(path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_second_redaction;")
             .unwrap();
-        Db::migrate(&conn).unwrap();
+        drop(Db::open(path).unwrap());
+        let conn = Db::open_readonly(path).unwrap();
         let remaining_canaries: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM dead_letter

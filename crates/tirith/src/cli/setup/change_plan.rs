@@ -139,7 +139,7 @@ pub(super) fn authorize_publication(
         ))
     })?;
     let permit = pending
-        .consume_default_for_operation(&operation, chrono::Utc::now())
+        .consume_default_for_operation(&operation, jiff::Timestamp::now())
         .map_err(|error| {
             refresh(format!(
                 "task gate refused configuration publication: {error}"
@@ -1691,9 +1691,9 @@ impl MutationService {
                     .map_err(refresh)?;
                 validate_claude_activation(record).map_err(refresh)?;
                 if let Some(review) = &record.impact_review {
-                    let age = chrono::Utc::now()
-                        .signed_duration_since(review.evaluated_at)
-                        .num_seconds();
+                    let age = jiff::Timestamp::now()
+                        .duration_since(review.evaluated_at)
+                        .as_secs();
                     if !(0..tirith_core::policy_rollout::EVIDENCE_MAX_AGE_SECONDS).contains(&age) {
                         return Err(refresh(
                             "policy impact review is stale or future-dated; prepare fresh evidence",
@@ -3189,7 +3189,7 @@ mod tests {
             exceptions: &[],
             exception_inventory_complete: true,
             clients: &[],
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
         })
         .unwrap()
     }

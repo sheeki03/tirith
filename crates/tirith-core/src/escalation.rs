@@ -5,11 +5,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::event_buffer::{EventKind, EventPrototype, TypedEvent};
 use crate::session_warnings::SessionWarnings;
 use crate::tokenize::{self, ShellType};
+use crate::utc;
 use crate::verdict::{Action, Evidence, Finding, RuleId, Severity, Verdict};
 
 /// Merge findings produced after the engine pass under the same policy as the
@@ -117,7 +119,7 @@ pub fn apply_escalation(
     session: &SessionWarnings,
     rules: &[EscalationRule],
 ) -> (Action, HashSet<String>, Vec<EscalationHit>, Option<String>) {
-    apply_escalation_at(current_action, findings, session, rules, chrono::Utc::now())
+    apply_escalation_at(current_action, findings, session, rules, Timestamp::now())
 }
 
 /// Evaluate escalation against an explicit clock and immutable session evidence.
@@ -126,15 +128,15 @@ pub(crate) fn apply_escalation_at(
     findings: &[Finding],
     session: &SessionWarnings,
     rules: &[EscalationRule],
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> (Action, HashSet<String>, Vec<EscalationHit>, Option<String>) {
     apply_escalation_at_with_urls(current_action, findings, session, rules, now, &[])
 }
 
 /// Contextual equivalent retaining every authority in the analyzed command.
-/// The caller supplies a frozen session, canonical UTC warning timestamps,
-/// and a clock supporting subtraction of the configured window (capped at
-/// `u32::MAX` minutes). Combined per-key and aggregate counts must fit `u32`.
+/// The caller supplies a frozen session, RFC 3339 warning timestamps,
+/// and a clock. Windows are capped at `u32::MAX` minutes. Combined per-key
+/// and aggregate counts must fit `u32`.
 /// Each rule consumes finite evidence; only a transition to Block can add a
 /// cause. No clock reads or session writes; cooldown hits are returned to the
 /// caller, not persisted here.
@@ -143,7 +145,7 @@ pub(crate) fn apply_escalation_at_with_urls(
     findings: &[Finding],
     session: &SessionWarnings,
     rules: &[EscalationRule],
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
     urls: &[crate::extract::ExtractedUrl],
 ) -> (Action, HashSet<String>, Vec<EscalationHit>, Option<String>) {
     let mut action = current_action;
@@ -222,26 +224,12 @@ pub(crate) fn apply_escalation_at_with_urls(
                         }
                     }
 
-                    let session_count = if *domain_scoped {
-                        match domain {
-                            Some(d) => count_session_events_at(
-                                session,
-                                Some(fid),
-                                Some(d),
-                                *window_minutes,
-                                now,
-                            ),
-                            None => count_session_events_at(
-                                session,
-                                Some(fid),
-                                None,
-                                *window_minutes,
-                                now,
-                            ),
-                        }
-                    } else {
-                        count_session_events_at(session, Some(fid), None, *window_minutes, now)
-                    };
+                    let session_count = session.count_matching_at(now, *window_minutes, |event| {
+                        event.rule_id == *fid
+                            && domain.as_deref().is_none_or(|domain| {
+                                event.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
+                            })
+                    });
 
                     let total = session_count + current_count;
                     if total >= *threshold {
@@ -279,7 +267,7 @@ pub(crate) fn apply_escalation_at_with_urls(
                         }
                     }
 
-                    let total = count_session_events_at(session, None, None, *window_minutes, now)
+                    let total = session.count_matching_at(now, *window_minutes, |_| true)
                         + findings.len() as u32;
                     if total >= *threshold {
                         action = target;
@@ -331,36 +319,18 @@ pub(crate) fn apply_escalation_at_with_urls(
     (action, causal, hits, reason)
 }
 
-/// Is an RFC 3339 timestamp within `minutes` of now? Fail-safe: an unparseable
-/// timestamp counts as within-window so cooldown stays active.
-fn is_within_minutes_at(timestamp: &str, minutes: u64, now: chrono::DateTime<chrono::Utc>) -> bool {
-    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
-        return true;
-    };
-    ts >= now - chrono::Duration::minutes(minutes.min(u32::MAX as u64) as i64)
+fn escalation_window(minutes: u64) -> SignedDuration {
+    SignedDuration::from_mins(minutes.min(u32::MAX as u64) as i64)
 }
 
-fn count_session_events_at(
-    session: &SessionWarnings,
-    rule: Option<&str>,
-    domain: Option<&str>,
-    minutes: u64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> u32 {
-    let cutoff =
-        (now - chrono::Duration::minutes(minutes.min(u32::MAX as u64) as i64)).to_rfc3339();
-    session
-        .events
-        .iter()
-        .filter(|event| {
-            rule.is_none_or(|rule| event.rule_id == rule)
-                && event.timestamp.as_str() >= cutoff.as_str()
-                && domain.is_none_or(|domain| {
-                    event.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
-                })
-        })
-        .count()
-        .min(u32::MAX as usize) as u32
+/// Preserve the historical fallback for malformed markers, but never grant
+/// cooldown credit for an instant the old reader could date and we cannot.
+fn is_within_minutes_at(timestamp: &str, minutes: u64, now: Timestamp) -> bool {
+    match utc::parse_rfc3339_detailed(timestamp) {
+        Ok(ts) => now.duration_since(ts) <= escalation_window(minutes),
+        Err(utc::Rfc3339Error::Unsupported) => false,
+        Err(utc::Rfc3339Error::Malformed) => true,
+    }
 }
 
 /// Apply per-rule action overrides (only "block" is valid). Returns the
@@ -735,9 +705,13 @@ fn apply_correlation_findings(
 ) {
     let start = effective.findings.len();
     for hit in correlation_hits {
-        let mut severity = hit.severity;
-        if let Some(override_sev) = policy.severity_override(&hit.rule_id) {
-            severity = override_sev;
+        let mut severity = policy
+            .severity_override(&hit.rule_id)
+            .unwrap_or(hit.severity);
+        // An incomplete session read is a refusal, not a tunable detection.
+        // Keep the ordinary policy behavior for every independent hit.
+        if hit.rule_id == RuleId::AnalysisIncomplete {
+            severity = severity.max(Severity::High);
         }
         effective.findings.push(Finding {
             rule_id: hit.rule_id,
@@ -803,7 +777,7 @@ pub(crate) fn verification_decision(
         policy,
         caller,
         &session,
-        chrono::Utc::now(),
+        Timestamp::now(),
         (cmd, shell.unwrap_or(ShellType::Posix), &urls),
         |provisional_events| {
             crate::session_warnings::correlate_session_with_provisional(
@@ -828,7 +802,7 @@ pub(crate) fn apply_read_only_session_effects(
     policy: &crate::policy::Policy,
     caller: CallerContext,
     session: &SessionWarnings,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
     (cmd, shell, urls): (&str, ShellType, &[crate::extract::ExtractedUrl]),
     correlate: impl FnOnce(&[TypedEvent]) -> Vec<crate::event_buffer::CorrelationHit>,
 ) -> bool {
@@ -855,7 +829,18 @@ pub(crate) fn apply_read_only_session_effects(
     let correlation_hits = if provisional_events.is_empty() {
         Vec::new()
     } else {
-        correlate(&provisional_events)
+        let mut hits = correlate(&provisional_events);
+        // Frozen previews correlate an in-memory ring, without the locked
+        // reader's validation. Include the same evidence gap exactly once.
+        if !hits
+            .iter()
+            .any(|hit| hit.rule_id == RuleId::AnalysisIncomplete)
+            && crate::execution_state::session_times(session)
+                == Ok(crate::execution_state::SessionTimes::Unsupported)
+        {
+            hits.push(crate::event_buffer::CorrelationHit::unsupported_session_time());
+        }
+        hits
     };
     apply_correlation_effects(effective, policy, &correlation_hits, caller)
 }
@@ -1033,7 +1018,7 @@ fn post_process_verdict_with_urls(
             &effective.findings,
             &session,
             &policy.escalation,
-            chrono::Utc::now(),
+            Timestamp::now(),
             urls,
         );
         if new_action != effective.action {
@@ -1118,7 +1103,7 @@ fn post_process_verdict_with_urls(
     // de-duplication. Retrying a Critical sequence must still block.
     let provisional_events = materialize_diagnostic_events(
         derive_event_prototypes_with_urls(cmd, &effective, shell, urls),
-        chrono::Utc::now(),
+        Timestamp::now(),
         crate::event_buffer::EventProvenance::Provisional,
     );
     let correlation_hits = if provisional_events.is_empty() {
@@ -1467,20 +1452,20 @@ pub(crate) fn derive_event_prototypes_with_urls(
 fn derive_typed_events(cmd: &str, verdict: &Verdict) -> Vec<TypedEvent> {
     materialize_diagnostic_events(
         derive_event_prototypes(cmd, verdict),
-        chrono::Utc::now(),
+        Timestamp::now(),
         crate::event_buffer::EventProvenance::Confirmed,
     )
 }
 
 fn materialize_diagnostic_events(
     prototypes: Vec<EventPrototype>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
     provenance: crate::event_buffer::EventProvenance,
 ) -> Vec<TypedEvent> {
     if prototypes.is_empty() {
         return Vec::new();
     }
-    let timestamp = now.to_rfc3339();
+    let timestamp = utc::rfc3339(now);
     prototypes
         .into_iter()
         .map(|prototype| prototype.materialize(String::new(), 0, timestamp.clone(), provenance))
@@ -2776,7 +2761,7 @@ mod tests {
     fn empty_session() -> SessionWarnings {
         SessionWarnings {
             session_id: "test".to_string(),
-            session_start: chrono::Utc::now().to_rfc3339(),
+            session_start: utc::rfc3339(Timestamp::now()),
             total_warnings: 0,
             hidden_findings: 0,
             hidden_low: 0,
@@ -2793,7 +2778,7 @@ mod tests {
 
     fn session_with_history(rule_id: &str, count: u32) -> SessionWarnings {
         let mut session = empty_session();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = utc::rfc3339(Timestamp::now());
         for _ in 0..count {
             session
                 .events
@@ -2928,7 +2913,7 @@ mod tests {
         session
             .escalation_events
             .push_back(crate::session_warnings::EscalationEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "shortened_url".to_string(),
                 domain: None,
             });
@@ -2950,13 +2935,140 @@ mod tests {
     }
 
     #[test]
+    fn stored_warning_offsets_use_the_inclusive_repeat_window() {
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let id = "repeat-window";
+        let path = crate::session_warnings::session_state_path(id).unwrap();
+        assert!(path.starts_with(&state.roots().root));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = utc::parse_rfc3339("2026-08-18T12:00:00Z").unwrap();
+        let findings = [make_finding(RuleId::ShortenedUrl, Severity::Medium)];
+        let rules = [EscalationRule::RepeatCount {
+            rule_ids: vec!["shortened_url".into()],
+            threshold: 2,
+            window_minutes: 1,
+            action: EscalationAction::Block,
+            domain_scoped: false,
+            cooldown_minutes: 0,
+        }];
+        for (timestamp, expected) in [
+            ("2026-08-18T11:59:00+00:00", Action::Block),
+            ("2026-08-18T06:59:00-05:00", Action::Block),
+            ("2026-08-18T13:58:59.999999999+02:00", Action::Warn),
+        ] {
+            let stored = serde_json::json!({
+                "session_id": id, "session_start": "2026-08-18T11:55:00Z",
+                "total_warnings": 1,
+                "events": [{
+                    "timestamp": timestamp, "rule_id": "shortened_url",
+                    "severity": "MEDIUM", "title": "warning",
+                    "command_redacted": "cmd", "domains": []
+                }]
+            });
+            std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+            let session = crate::session_warnings::load(id);
+            assert_eq!(session.events[0].timestamp, timestamp);
+            let (action, _, _, _) =
+                apply_escalation_at(Action::Warn, &findings, &session, &rules, now);
+            assert_eq!(action, expected, "{timestamp}");
+        }
+    }
+
+    #[test]
+    fn cooldown_includes_exact_cutoff_and_future_events() {
+        let now = utc::parse_rfc3339("2026-08-18T12:00:00.123456789Z").unwrap();
+        let findings = [make_finding(RuleId::ShortenedUrl, Severity::Medium)];
+        let rules = [EscalationRule::RepeatCount {
+            rule_ids: vec!["shortened_url".into()],
+            threshold: 1,
+            window_minutes: 1,
+            action: EscalationAction::Block,
+            domain_scoped: false,
+            cooldown_minutes: 1,
+        }];
+        for (timestamp, expected) in [
+            ("2026-08-18T12:59:00.123456788+01:00", Action::Block),
+            ("2026-08-18T12:59:00.123456789+01:00", Action::Warn),
+            ("2026-08-18T12:02:00Z", Action::Warn),
+            ("2016-12-31T23:59:60Z", Action::Block),
+            ("2017-01-01t00:59:60.123456789+01:00", Action::Block),
+            ("9999-12-31T23:59:59Z", Action::Block),
+            ("2016-02-31T23:59:60Z", Action::Warn),
+            ("2016-12-31T23:59:60.Z", Action::Warn),
+            ("2016-12-31T23:59:60+24:00", Action::Warn),
+            ("2016-12-31T23:59:61Z", Action::Warn),
+            ("invalid", Action::Warn),
+        ] {
+            let mut session = empty_session();
+            session
+                .escalation_events
+                .push_back(crate::session_warnings::EscalationEvent {
+                    timestamp: timestamp.into(),
+                    rule_id: "shortened_url".into(),
+                    domain: None,
+                });
+            let (action, _, _, _) =
+                apply_escalation_at(Action::Warn, &findings, &session, &rules, now);
+            assert_eq!(action, expected, "{timestamp}");
+        }
+    }
+
+    #[test]
+    fn stored_unsupported_cooldown_cannot_suppress_a_wildcard_escalation() {
+        let now = utc::parse_rfc3339("2017-01-01T00:00:01Z").unwrap();
+        // Even a clamped :59 would be within the window. The stored marker
+        // must not count as evidence for the aggregate cooldown.
+        let mut session: SessionWarnings = serde_json::from_value(serde_json::json!({
+            "session_id": "cooldown-test",
+            "session_start": "2016-12-31T23:55:00Z",
+            "total_warnings": 0,
+            "events": [],
+            "escalation_events": [
+                {"timestamp": "2016-12-31T23:59:60Z", "rule_id": "*"},
+                {"timestamp": "2017-01-01T00:00:00Z", "rule_id": "shortened_url"}
+            ]
+        }))
+        .unwrap();
+        let findings = [
+            make_finding(RuleId::ShortenedUrl, Severity::Medium),
+            make_finding(RuleId::NonAsciiHostname, Severity::Medium),
+        ];
+        let rules = [EscalationRule::RepeatCount {
+            rule_ids: vec!["*".into()],
+            threshold: 2,
+            window_minutes: 1,
+            action: EscalationAction::Block,
+            domain_scoped: false,
+            cooldown_minutes: 1,
+        }];
+        let (action, causal, hits, _) =
+            apply_escalation_at(Action::WarnAck, &findings, &session, &rules, now);
+        assert_eq!(action, Action::Block);
+        assert!(causal.contains("shortened_url") && causal.contains("non_ascii_hostname"));
+        assert!(matches!(hits.as_slice(), [hit] if hit.is_wildcard()));
+
+        // A separate representable marker for the same key still counts.
+        session
+            .escalation_events
+            .push_back(crate::session_warnings::EscalationEvent {
+                timestamp: "2017-01-01T00:00:00Z".into(),
+                rule_id: "*".into(),
+                domain: None,
+            });
+        let (action, causal, hits, _) =
+            apply_escalation_at(Action::WarnAck, &findings, &session, &rules, now);
+        assert_eq!(action, Action::WarnAck);
+        assert!(causal.is_empty() && hits.is_empty());
+    }
+
+    #[test]
     fn test_cooldown_zero_does_not_suppress() {
         // cooldown_minutes=0 disables cooldown entirely.
         let mut session = session_with_history("shortened_url", 4);
         session
             .escalation_events
             .push_back(crate::session_warnings::EscalationEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "shortened_url".to_string(),
                 domain: None,
             });
@@ -2981,7 +3093,7 @@ mod tests {
         session
             .escalation_events
             .push_back(crate::session_warnings::EscalationEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "*".to_string(),
                 domain: None,
             });
@@ -3718,7 +3830,7 @@ mod tests {
     #[test]
     fn repeat_escalation_at_window_boundary_supersedes_both_obligations() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
         let mut session = session_with_history("raw_ip_url", 1);
         let policy = crate::policy::Policy {
             strict_warn: true,
@@ -3743,7 +3855,7 @@ mod tests {
             Timings::default(),
         );
         for (age, expected) in [(61, Action::Warn), (60, Action::Block), (59, Action::Block)] {
-            session.events[0].timestamp = (now - chrono::Duration::seconds(age)).to_rfc3339();
+            session.events[0].timestamp = utc::rfc3339(now - SignedDuration::from_secs(age));
             let mut effective = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
             assert_eq!(effective.requires_approval, Some(true));
             apply_read_only_session_effects(
@@ -3753,7 +3865,7 @@ mod tests {
                 &session,
                 now,
                 ("printf reviewed", ShellType::Posix, &[]),
-                |events| crate::event_buffer::correlate(events, &now.to_rfc3339()),
+                |events| crate::event_buffer::correlate(events, &utc::rfc3339(now)),
             );
             let decision =
                 crate::execution_state::PreparedDecision::from_frozen_basis(&effective, &policy)
@@ -5685,11 +5797,11 @@ mod tests {
 
         let policy = crate::policy::Policy::default();
         let session_id = "w7-dedup-enforcement";
-        let base = chrono::Utc::now();
+        let base = Timestamp::now();
         crate::session_warnings::record_typed_event(
             session_id,
             TypedEvent::new(
-                &(base - chrono::Duration::seconds(10)).to_rfc3339(),
+                &utc::rfc3339(base - SignedDuration::from_secs(10)),
                 EventKind::SecretWrite,
                 "secret_file_write",
             ),
@@ -5697,7 +5809,7 @@ mod tests {
         crate::session_warnings::record_typed_event(
             session_id,
             TypedEvent::new(
-                &(base - chrono::Duration::seconds(5)).to_rfc3339(),
+                &utc::rfc3339(base - SignedDuration::from_secs(5)),
                 EventKind::Network,
                 "network_egress",
             ),
@@ -5753,6 +5865,189 @@ mod tests {
             2,
             "post-processing the retry must not persist another Network event"
         );
+
+        let path = crate::session_warnings::session_state_path(session_id).unwrap();
+        let mut legacy = after;
+        legacy
+            .events
+            .push_back(crate::session_warnings::WarningEvent {
+                timestamp: "2016-12-31T23:59:60Z".into(),
+                rule_id: "shortened_url".into(),
+                severity: "MEDIUM".into(),
+                title: "Unrelated warning".into(),
+                command_redacted: "printf reviewed".into(),
+                domains: Vec::new(),
+            });
+        legacy.total_warnings += 1;
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let raw = raw_verdict_with(Action::Allow, vec![], None);
+        // The coverage gap still refuses a typed command, but does not make
+        // the previous network completion evidence against that command.
+        let unrelated = post_process_verdict_for_verification(
+            &raw,
+            &policy,
+            "rm one",
+            session_id,
+            CallerContext::Cli,
+        );
+        assert_unapprovable_block(&unrelated);
+        assert!(matches!(
+            unrelated.findings.as_slice(),
+            [gap] if gap.rule_id == RuleId::AnalysisIncomplete
+        ));
+
+        let observed_block = std::cell::Cell::new(false);
+        let command = "curl https://retry.example";
+        let preflight = post_process_cli_preflight(
+            &raw,
+            &policy,
+            command,
+            session_id,
+            ShellType::Posix,
+            command,
+            |verdict| {
+                if verdict.action == Action::Block {
+                    observed_block.set(true);
+                }
+            },
+        );
+        assert!(observed_block.get());
+        let verified = post_process_verdict_for_verification(
+            &raw,
+            &policy,
+            command,
+            session_id,
+            CallerContext::Cli,
+        );
+        for verdict in [preflight, verified] {
+            assert_unapprovable_block(&verdict);
+            assert!(verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::SecretWriteThenNetwork));
+            assert_eq!(
+                verdict
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == RuleId::AnalysisIncomplete)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn frozen_session_keeps_dated_hits_without_clamping_an_unsupported_event() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let now = utc::parse_rfc3339("2017-01-01T00:00:01Z").unwrap();
+        let mut session = empty_session();
+        session.typed_events.push_back(
+            TypedEvent::new(
+                "2016-12-31T23:59:58Z",
+                EventKind::FileWrite,
+                "dependency_manifest_write",
+            )
+            .with_meta(crate::event_buffer::MANIFEST_FLAG_KEY, "true"),
+        );
+        // Clamping the leap second to :59 would invent another live pair.
+        session.typed_events.push_back(TypedEvent::new(
+            "2016-12-31T23:59:60Z",
+            EventKind::SecretWrite,
+            "secret_file_write",
+        ));
+        let mut verdict = raw_verdict_with(Action::Allow, vec![], None);
+        apply_read_only_session_effects(
+            &mut verdict,
+            &crate::policy::Policy::default(),
+            CallerContext::Cli,
+            &session,
+            now,
+            ("curl https://retry.example", ShellType::Posix, &[]),
+            |events| {
+                crate::event_buffer::correlate_with_history(
+                    session.typed_events.iter(),
+                    events,
+                    now,
+                )
+            },
+        );
+        assert_unapprovable_block(&verdict);
+        let rules = verdict
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            rules,
+            HashSet::from([
+                RuleId::DependencyChangeThenNetwork,
+                RuleId::AnalysisIncomplete
+            ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_typed_time_refuses_preflight_without_inventing_a_hit() {
+        let mut global = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        global.set_env("XDG_STATE_HOME", dir.path());
+        global.set_env("TIRITH_LOG", "0");
+        let session_id = "w7-unsupported-time";
+        let mut policy = crate::policy::Policy::default();
+        policy
+            .severity_overrides
+            .insert("analysis_incomplete".into(), Severity::Info);
+        let command = "curl https://retry.example";
+        let check = |raw: &Verdict| {
+            post_process_verdict(raw, &policy, command, session_id, CallerContext::Cli)
+        };
+        let raw = raw_verdict_with(Action::Allow, vec![], None);
+        assert_eq!(check(&raw).action, Action::Allow);
+        let path = crate::session_warnings::session_state_path(session_id).unwrap();
+        assert!(!path.exists());
+
+        let mut session = SessionWarnings::new(session_id);
+        session.typed_events.push_back(TypedEvent::new(
+            "9999-12-31T23:59:59Z",
+            EventKind::SecretWrite,
+            "secret_file_write",
+        ));
+        let bytes = serde_json::to_vec(&session).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        // An unrelated command has no provisional event to correlate.
+        let unrelated = post_process_verdict(
+            &raw,
+            &policy,
+            "printf reviewed",
+            session_id,
+            CallerContext::Cli,
+        );
+        assert_eq!(unrelated.action, Action::Allow);
+        let mut pending = raw.clone();
+        pending.requires_approval = Some(true);
+        pending.approval_fallback = Some("allow".into());
+        for verdict in [check(&raw), check(&pending)] {
+            assert_unapprovable_block(&verdict);
+            assert!(matches!(
+                verdict.findings.as_slice(),
+                [finding] if finding.rule_id == RuleId::AnalysisIncomplete
+                    && finding.severity == Severity::High
+            ));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        crate::session_warnings::record_typed_event(
+            session_id,
+            TypedEvent::new(
+                &utc::rfc3339(Timestamp::now()),
+                EventKind::Network,
+                "network_egress",
+            ),
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 }
 
@@ -5786,11 +6081,11 @@ mod contextual_escalation_tests {
     #[test]
     fn domain_scoped_escalation_and_cooldown_use_contextual_authorities() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let mut session = SessionWarnings::new("context-fixture");
         let rule_id = RuleId::PlainHttpToSink.to_string();
         session.events.push_back(WarningEvent {
-            timestamp: now.to_rfc3339(),
+            timestamp: utc::rfc3339(now),
             rule_id: rule_id.clone(),
             severity: "MEDIUM".into(),
             title: "prior warning".into(),
@@ -5799,7 +6094,7 @@ mod contextual_escalation_tests {
         });
         // A prior numeric-IP cooldown must not hide a DNS-domain repeat.
         session.escalation_events.push_back(EscalationEvent {
-            timestamp: now.to_rfc3339(),
+            timestamp: utc::rfc3339(now),
             rule_id: rule_id.clone(),
             domain: Some("127.0.0.0".into()),
         });
@@ -5840,7 +6135,7 @@ mod contextual_escalation_tests {
             Action::Warn
         );
         session.escalation_events.push_back(EscalationEvent {
-            timestamp: now.to_rfc3339(),
+            timestamp: utc::rfc3339(now),
             rule_id,
             domain: Some("0x7f.0x".into()),
         });

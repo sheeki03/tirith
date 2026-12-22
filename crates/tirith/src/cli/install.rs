@@ -24,6 +24,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use jiff::Timestamp;
 use sha2::{Digest as _, Sha256};
 
 use tirith_core::engine::{self, AnalysisContext};
@@ -308,7 +309,7 @@ impl InstallRunner for ProcessInstallRunner<'_> {
             program,
             args,
             &executable_sha256,
-            chrono::Utc::now(),
+            Timestamp::now(),
         )
         .map_err(|error| {
             std::io::Error::other(format!(
@@ -417,7 +418,7 @@ fn run_authorized_package_manager_command(
     operation: &tirith_core::task_boundary::BoundaryOperation<'_>,
 ) -> std::io::Result<InstallRunOutput> {
     authorization
-        .authorize_effect_at(operation, chrono::Utc::now())
+        .authorize_effect_at(operation, Timestamp::now())
         .map_err(|error| {
             std::io::Error::other(format!(
                 "package-manager authorization expired or changed at spawn: {error}"
@@ -2085,7 +2086,7 @@ fn authorize_package_manager_spawn(
     program: &str,
     args: &[String],
     executable_sha256: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> Result<
     tirith_core::task_boundary::TaskBoundaryPermit<
         tirith_core::task_boundary::PackageManagerExecutionBoundary,
@@ -2182,7 +2183,7 @@ impl<'a> AuthorizedRegistrySession<'a> {
         if actual != request {
             return Err(tirith_core::task_boundary::BoundaryAuthorizationError::ApprovalMismatch);
         }
-        permit.authorize_effect_at(&operation, chrono::Utc::now())?;
+        permit.authorize_effect_at(&operation, Timestamp::now())?;
         Ok(registry_api::gather_api_signals_exact(
             client, ecosystem, name, version,
         ))
@@ -2207,7 +2208,7 @@ impl<'a> AuthorizedRegistrySession<'a> {
         if actual != request {
             return Err(tirith_core::task_boundary::BoundaryAuthorizationError::ApprovalMismatch);
         }
-        permit.authorize_effect_at(&operation, chrono::Utc::now())?;
+        permit.authorize_effect_at(&operation, Timestamp::now())?;
         Ok(registry_api::gather_name_existence(client, ecosystem, name))
     }
 }
@@ -2255,7 +2256,7 @@ impl<'a> AuthorizedRegistryResolver<'a> {
         >(&binding, self.policy)
         .and_then(|authorization| {
             consume_exact_authorization(authorization, &operation, |authorization| {
-                authorization.consume_default(chrono::Utc::now())
+                authorization.consume_default(Timestamp::now())
             })
         })?;
         Ok(AuthorizedRegistrySession {
@@ -2283,7 +2284,7 @@ impl<'a> AuthorizedRegistryResolver<'a> {
         >(&binding, self.policy)
         .and_then(|authorization| {
             consume_exact_authorization(authorization, &operation, |authorization| {
-                authorization.consume_default(chrono::Utc::now())
+                authorization.consume_default(Timestamp::now())
             })
         })?;
         Ok(AuthorizedRegistrySession {
@@ -5046,7 +5047,7 @@ mod tests {
                     program,
                     args,
                     TEST_MANAGER_EXECUTABLE_SHA256,
-                    chrono::Utc::now(),
+                    Timestamp::now(),
                 )
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             }
@@ -6683,7 +6684,7 @@ mod tests {
             tirith_core::task_boundary::PackageManagerNetworkBoundary,
         >(&binding, &Policy::default())
         .unwrap()
-        .consume_default_for_operation(&operation, chrono::Utc::now())
+        .consume_default_for_operation(&operation, Timestamp::now())
         .unwrap();
         let session = AuthorizedRegistrySession {
             client: &client,
@@ -6716,7 +6717,7 @@ mod tests {
             tirith_core::task_boundary::PackageManagerNetworkBoundary,
         >(&binding, &Policy::default())
         .unwrap()
-        .consume_default_for_operation(&operation, chrono::Utc::now())
+        .consume_default_for_operation(&operation, Timestamp::now())
         .unwrap();
         let session = AuthorizedRegistrySession {
             client: &client,
@@ -6898,7 +6899,7 @@ mod tests {
             &changed_binding.operation(),
             |authorization| {
                 consumer_calls.set(consumer_calls.get() + 1);
-                authorization.consume_default(chrono::Utc::now())
+                authorization.consume_default(Timestamp::now())
             },
         );
 

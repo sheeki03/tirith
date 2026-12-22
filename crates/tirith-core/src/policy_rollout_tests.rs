@@ -10,9 +10,9 @@ use tirith_test_support::GlobalStateGuard;
 fn connected_publisher_observation_is_scoped_fresh_and_never_execution_or_adoption() {
     let _state = GlobalStateGuard::new().unwrap();
     let snapshot = EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let publisher = crate::policy_team_client::PublisherObservation {
-        observed_unix_ms: now.timestamp_millis() as u64,
+        observed_unix_ms: utc::unix_millis(now) as u64,
     };
     assert!(
         review_for_publisher(request(&snapshot, &snapshot.policy, &[], now), &publisher).is_err()
@@ -38,10 +38,25 @@ fn connected_publisher_observation_is_scoped_fresh_and_never_execution_or_adopti
         &snapshot,
         &snapshot.policy,
         &[],
-        now + chrono::Duration::milliseconds(60_001),
+        now + SignedDuration::from_millis(60_001),
     );
     input.scope = RolloutScope::RemoteManaged;
     assert!(review_for_publisher(input, &publisher).is_err());
+    // A negative fractional millisecond must not round up to a valid clock.
+    let mut input = request(
+        &snapshot,
+        &snapshot.policy,
+        &[],
+        Timestamp::UNIX_EPOCH - SignedDuration::from_nanos(1),
+    );
+    input.scope = RolloutScope::RemoteManaged;
+    let epoch = crate::policy_team_client::PublisherObservation {
+        observed_unix_ms: 0,
+    };
+    assert!(matches!(
+        review_for_publisher(input, &epoch),
+        Err("invalid review clock")
+    ));
     let mut forged = report;
     forged.scope = RolloutScope::PersonalUser;
     assert!(forged.validate_stored().is_err());
@@ -81,7 +96,7 @@ fn request<'a>(
     snapshot: &'a EffectivePolicySnapshot,
     candidate: &'a Policy,
     workflows: &'a [Workflow<'a>],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> ImpactRequest<'a> {
     ImpactRequest {
         id: id(),
@@ -99,9 +114,7 @@ fn request<'a>(
 }
 
 fn history_fixture() -> ImpactReport {
-    let now = DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = utc::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
     ImpactReport {
         schema_version: ROLLOUT_SCHEMA_VERSION,
         id: id(),
@@ -128,6 +141,63 @@ fn history_fixture() -> ImpactReport {
 }
 
 #[test]
+fn stored_review_preserves_fractional_precision_and_missing_observations() {
+    let mut stored = serde_json::to_value(history_fixture()).unwrap();
+    stored["evaluated_at"] = "2026-01-02T01:00:00.120+01:00".into();
+    stored["clients"] = serde_json::json!([
+        {"id": id(), "state": "unavailable"},
+        {"id": id(), "state": "local_policy_equivalent", "observed_at": "2026-01-01T00:00:00.120010Z"}
+    ]);
+    stored["counts"]["unavailable_clients"] = 1.into();
+    stored["counts"]["local_equivalent"] = 1.into();
+    let report: ImpactReport = serde_json::from_value(stored).unwrap();
+    report.validate_stored().unwrap();
+    let encoded = serde_json::to_value(&report).unwrap();
+    assert_eq!(encoded["evaluated_at"], "2026-01-02T00:00:00.120Z");
+    assert!(encoded["clients"][0]["observed_at"].is_null());
+    assert_eq!(
+        encoded["clients"][1]["observed_at"],
+        "2026-01-01T00:00:00.120010Z"
+    );
+    let at = report.evaluated_at + SignedDuration::from_micros(10);
+    let status = report.historical_evidence_status(at).unwrap();
+    assert_eq!(status.stale_client_timestamps, 1);
+    assert_eq!(status.missing_client_timestamps, 1);
+}
+
+#[test]
+fn stored_review_normalizes_legacy_offsets_and_rejects_invalid_expiry() {
+    let mut report = history_fixture();
+    let now = report.evaluated_at;
+    let deadline = now + SignedDuration::from_secs(1);
+    report.exceptions.push(ExceptionImpact {
+        id: id(),
+        owner: ExceptionOwner::LocalOperator { id: id() },
+        scope: ExceptionScope::User,
+        before: GrantState::Effective,
+        proposed: GrantState::Effective,
+        expires_at: Some(deadline.into()),
+        permanent: false,
+        owner_verified: true,
+        proposed_eligibility_available: true,
+    });
+    let mut stored = serde_json::to_value(&report).unwrap();
+    stored["evaluated_at"] = "2026-1-1 22:0:0-0200".into();
+    stored["exceptions"][0]["expires_at"] = "2026-1-2 0:0:1 UTC".into();
+    let restored: ImpactReport = serde::Deserialize::deserialize(&stored).unwrap();
+    restored.validate_stored().unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&report).unwrap()
+    );
+    let status = restored.historical_evidence_status(deadline).unwrap();
+    assert_eq!(status.expiries_reached_since_review, Some(1));
+
+    stored["exceptions"][0]["expires_at"] = "2026-1-2 0:0:1".into();
+    assert!(serde_json::from_value::<ImpactReport>(stored).is_err());
+}
+
+#[test]
 fn historical_age_projection_preserves_original_states_and_incomplete_inventory() {
     let mut report = history_fixture();
     let now = report.evaluated_at;
@@ -135,7 +205,7 @@ fn historical_age_projection_preserves_original_states_and_incomplete_inventory(
         ClientImpact {
             id: id(),
             state: ClientState::LocalPolicyEquivalent,
-            observed_at: Some(now - chrono::Duration::seconds(EVIDENCE_MAX_AGE_SECONDS - 1)),
+            observed_at: Some(now - SignedDuration::from_secs(EVIDENCE_MAX_AGE_SECONDS - 1)),
         },
         ClientImpact {
             id: id(),
@@ -145,7 +215,7 @@ fn historical_age_projection_preserves_original_states_and_incomplete_inventory(
         ClientImpact {
             id: id(),
             state: ClientState::InvalidTimestamp,
-            observed_at: Some(now + chrono::Duration::seconds(60)),
+            observed_at: Some(now + SignedDuration::from_secs(60)),
         },
         ClientImpact {
             id: id(),
@@ -160,7 +230,7 @@ fn historical_age_projection_preserves_original_states_and_incomplete_inventory(
     let initial = report.historical_evidence_status(now).unwrap();
     assert_eq!(initial.stale_client_timestamps, 0);
     let next = report
-        .historical_evidence_status(now + chrono::Duration::seconds(1))
+        .historical_evidence_status(now + SignedDuration::from_secs(1))
         .unwrap();
     assert_eq!(next.stale_client_timestamps, 1);
     assert_eq!(next.future_client_timestamps, 1);
@@ -188,7 +258,7 @@ fn historical_age_projection_handles_exact_expiry_staleness_and_clock_boundaries
             scope: ExceptionScope::User,
             before,
             proposed: before,
-            expires_at: Some(now + chrono::Duration::seconds(seconds)),
+            expires_at: Some((now + SignedDuration::from_secs(seconds)).into()),
             permanent: false,
             owner_verified: true,
             proposed_eligibility_available: true,
@@ -197,7 +267,7 @@ fn historical_age_projection_handles_exact_expiry_staleness_and_clock_boundaries
     report.counts.expired_exceptions = 1;
     let at = |seconds| {
         report
-            .historical_evidence_status(now + chrono::Duration::seconds(seconds))
+            .historical_evidence_status(now + SignedDuration::from_secs(seconds))
             .unwrap()
     };
     assert_eq!(at(14).expiries_reached_since_review, Some(0));
@@ -320,7 +390,7 @@ fn stale_and_future_workflow_evidence_are_explicitly_unavailable() {
         &snapshot,
         &snapshot.policy,
         &workflows,
-        frozen.captured_at + chrono::Duration::seconds(EVIDENCE_MAX_AGE_SECONDS),
+        frozen.captured_at + SignedDuration::from_secs(EVIDENCE_MAX_AGE_SECONDS),
     ))
     .unwrap();
     assert_eq!(stale.counts.unavailable, 1);
@@ -329,7 +399,7 @@ fn stale_and_future_workflow_evidence_are_explicitly_unavailable() {
         &snapshot,
         &snapshot.policy,
         &workflows,
-        frozen.captured_at - chrono::Duration::seconds(1),
+        frozen.captured_at - SignedDuration::from_secs(1),
     ))
     .unwrap();
     assert!(future.workflows[0]
@@ -341,14 +411,14 @@ fn stale_and_future_workflow_evidence_are_explicitly_unavailable() {
 fn exception_expiry_and_unavailable_owner_remain_visible_without_leaking_patterns() {
     let _state = GlobalStateGuard::new().unwrap();
     let snapshot = EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let grant = TrustGrant {
         id: id().as_str().into(),
         pattern: "PRIVATE_EXCEPTION".into(),
         rule_id: None,
         scope: GrantScope::User,
-        created_at: (now - chrono::Duration::hours(1)).to_rfc3339(),
-        expires_at: Some(now.to_rfc3339()),
+        created_at: utc::rfc3339(now - SignedDuration::from_hours(1)),
+        expires_at: Some(utc::rfc3339(now)),
         revoked_at: None,
         reason: Some("PRIVATE_REASON".into()),
     };
@@ -375,7 +445,7 @@ fn local_equivalence_is_distinct_from_stale_or_unavailable_clients() {
     let local_only = EffectivePolicySnapshot::resolve(None, ResolutionMode::LocalOnly);
     let mut other = snapshot.policy.clone();
     other.strict_warn = !other.strict_warn;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let clients = [
         ClientObservation::local_runtime(id(), &snapshot, &snapshot.policy, now),
         ClientObservation::local_runtime(id(), &snapshot, &other, now),
@@ -383,13 +453,13 @@ fn local_equivalence_is_distinct_from_stale_or_unavailable_clients() {
             id(),
             &snapshot,
             &snapshot.policy,
-            now - chrono::Duration::days(1),
+            now - SignedDuration::from_hours(24),
         ),
         ClientObservation::local_runtime(
             id(),
             &snapshot,
             &snapshot.policy,
-            now + chrono::Duration::seconds(1),
+            now + SignedDuration::from_secs(1),
         ),
         ClientObservation::unavailable(id()),
         ClientObservation::local_runtime(id(), &local_only, &local_only.policy, now),

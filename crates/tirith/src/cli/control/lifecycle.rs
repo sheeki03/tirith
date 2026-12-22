@@ -63,7 +63,7 @@ impl ServiceRecord {
             binary_sha256: binary.sha256().into(),
             cwd: cwd()?,
             token: secret(),
-            created_at: chrono::Utc::now().timestamp(),
+            created_at: tirith_core::utc::unix_seconds(jiff::Timestamp::now()),
         })
     }
 

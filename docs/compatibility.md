@@ -9,52 +9,158 @@ the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
 
 ## Unreleased compatibility changes
 
-These differences from 0.5.0 (released 2026-11-02) describe the pre-freeze
-build as of 2026-12-20 UTC, not a release commitment.
-
-**Policy files:** A policy that loaded in 0.5.0 can now block even a clean
-command. The schema stays at 2; an absent `schema_version` still means v1.
-Check both forms of the internal package list:
-
-- In v1, `internal_package_names` must be a list of nonblank strings.
-  A non-string entry is now an error, not a name to skip.
-- In v1 and v2, each `package_policy.internal_package_names` entry must
-  have a nonblank string `name`. An optional `ecosystem` must be a string
-  or null. A missing name does not default to an empty string.
-
-0.5.0 accepted blank names in both forms. A malformed declaration now
-rejects the whole policy. If that file supplies the required policy,
-`tirith check` fails closed (normally Block, exit 1), with
-`policy_path_used: "fail-closed"` and `tirith-effective-policy-unavailable`.
-Correct the reported field and run `tirith policy validate` before retrying.
-Loading never edits the file.
-
-When a v1 file lists `shared` both at the top level and in a nested
-`{name: shared, ecosystem: npm}` entry, 0.5.0 kept only the npm scope.
-Migration now retains both declarations in either key order. The unscoped
-name covers PyPI as well as npm for dependency-confusion checks. A nested
-npm-only entry by itself still covers only npm.
-
 **Rust callers:** `tirith_core::policy_migrations::MigrationError` adds
 `InvalidField { field, expected }`. This breaks exhaustive matches against
-the 0.5 enum and requires a minor-line change, not a 0.5.x patch. Handle it
-as a rejected policy: `field` identifies the declaration and `expected`
-describes the required shape. This is distinct from a schema version error.
+the 0.5 enum and requires the next minor release, not a 0.5.x patch. Handle
+`MigrationError::InvalidField { field, expected }` as a rejected policy:
+`field` identifies the declaration and `expected` describes the required
+shape. This is distinct from an invalid or unsupported schema version.
 
-**Human output (#295):** `Safer:` guidance for a download piped to an
-interpreter now starts on its own line. `Fix:` already did. Local pipes do
-not gain download guidance. This display change leaves `check` exit codes
-and JSON schemas 3 and 4 unchanged. In either schema the decoded
-`description` can still contain a newline before `Safer:` for
+**Policy authors:** the schema stays at 2. An absent `schema_version` still
+means v1. In v1, top-level `internal_package_names` must be a list of
+nonblank strings. Tirith merges them into `package_policy.internal_package_names`
+in memory, preserving existing entries and each legacy name's coverage
+across ecosystems. In **both v1 and v2**, each nested entry needs a nonblank
+string `name` and, if present, a string or null `ecosystem`.
+
+A policy that loaded in 0.5.0 can now be rejected **before migration**.
+Examples include a v1 list such as `[tool, 123]`, an empty or whitespace-only
+name, or a nested entry missing `name`. If the selected policy fails to load,
+even a clean command blocks by default (`tirith check` exits 1). Look for
+`policy_path_used: "fail-closed"` and `tirith-effective-policy-unavailable`.
+Correct the reported field, run `tirith policy validate` on that policy and
+retry the check. The loader does not edit the file.
+
+**CLI callers:** in human output, built-in `Safer:` guidance for a download
+piped to an interpreter now starts on its own line. `Fix:` already did.
+This layout change does not affect `check` exit codes or JSON schemas 3 and 4.
+The decoded `description` can still contain a newline before `Safer:` for
 `curl_pipe_shell`, `wget_pipe_shell`, `httpie_pipe_shell`, `xh_pipe_shell`
-or `pipe_to_interpreter`. Match `rule_id`, not line breaks or labels.
-Render `description` and `remediation` as untrusted text.
+or `pipe_to_interpreter`. Local output piped to an interpreter does not gain
+download guidance. Match `rule_id`, not line breaks or labels. Render
+`description` and `remediation` as untrusted text.
 
 When comparing verdicts, distinguish a [literal POSIX `LD_LIBRARY_PATH`
 clear](troubleshooting.md#clearing-a-library-search-path) from a list with
 empty components. Only the former avoids that assignment's loader finding.
 A [numeric curl operand](troubleshooting.md#numeric-curl-destinations-and-ports)
 can be a second host, not a port. Keep findings for each destination.
+
+### Time and YAML migration
+
+**Not published yet.** The next minor release requires Rust **1.89.0** for
+native builds and for Rust programs that use `tirith-core`. Published 0.5.0
+and the 0.5.x maintenance line keep their **1.83.0** minimum. The patched DNS,
+PDF, archive and signature libraries need Rust 1.85 to 1.88, so staying on 1.83
+would mean excusing known advisories in every release.
+
+In the [dependency checks](release-checklist.md#package-and-cli-evidence),
+Rust 1.83.0 builds only the pristine pre-migration `main` checkout at
+`3a1a806ce4f20f824f6dccdb0898b8f8345ad39c` with its original locks.
+That historical comparison is neither a test of the published binaries nor
+evidence that the candidate or a fresh dependency resolution works on 1.83.0.
+
+#### Updating a Rust caller
+
+Use `jiff` 0.2 (the candidate uses 0.2.35 with `std` and `serde`). The types
+are not interchangeable with `chrono`:
+
+| Previously | Candidate | Examples in `tirith_core` |
+|---|---|---|
+| `chrono::DateTime<chrono::Utc>` | `jiff::Timestamp` | Clock supplied to `trust_grants::expiry`, `policy_rollout::ImpactRequest::now` and `history_aggregate::summarize` |
+| `chrono::DateTime<chrono::Utc>` grant expiry | `utc::GrantDeadline` | `Expiry::Active` payload and `policy_rollout::ExceptionImpact::expires_at` |
+| `chrono::Duration` | `jiff::SignedDuration` | Elapsed time from `now.duration_since(earlier)`; use checked arithmetic for deadlines |
+| `chrono::NaiveDate` | `jiff::civil::Date` | `command_card::Card::not_expired` and `verify_against_trusted` take a date; `history_aggregate::AggregateReport` returns `window_start` and `window_end` as dates |
+
+Replace `Utc::now()` with `Timestamp::now()` at the clock source. If the caller
+injects time, keep passing that same instant through the decision. For example,
+this fixed clock exercises a grant at its exact deadline:
+
+```rust
+use jiff::{SignedDuration, Timestamp};
+use tirith_core::trust_grants::{expiry, Expiry};
+use tirith_core::utc;
+
+let now: Timestamp = utc::parse_rfc3339("2026-01-01T23:59:00.120Z").unwrap();
+let deadline = now.checked_add(SignedDuration::from_secs(60)).unwrap();
+let stored = "2026-01-02T01:00:00.120+01:00";
+assert_eq!(expiry(Some(stored), now), Expiry::Active(deadline.into()));
+assert_eq!(expiry(Some(stored), deadline), Expiry::Expired);
+```
+
+Use `utc::date(now)` for the UTC day. For raw YAML APIs such as
+`policy_migrations::migrate_forward(&mut value)`, pass a `yaml_serde::Value`,
+not a `Value` from the old `serde_yaml` package. To keep existing Rust imports,
+use `serde_yaml = { package = "yaml_serde", version = "0.10.7" }` in your
+manifest. The package change does not require a new policy schema or file name.
+
+#### Stored timestamps and expiry
+
+- `utc::parse_rfc3339` and `value.parse::<utc::GrantDeadline>()` require a padded
+  `YYYY-MM-DD` date, `T`, `t` or a space, and `HH:MM:SS` with an optional
+  decimal fraction. An offset is mandatory: `Z`, `z`, `+HH:MM` or `-HH:MM`.
+  A negative offset may also use the Unicode minus sign (`−`, U+2212).
+  Offsets must be less than 24 hours in magnitude. Compare instants, not
+  strings. The reader keeps the first nine fractional digits without rounding.
+- `utc::rfc3339` writes UTC with `+00:00` (for example,
+  trust TTLs); `utc::rfc3339_z` and typed rollout fields write `Z`. Both
+  use 0, 3, 6 or 9 fractional digits, so `.120` stays `.120`. Fixed-width
+  `utc::seconds`, `utc::millis` and `utc::nanos` use 0, 3 and 9 digits with
+  `Z`. `utc::normalize_rfc3339` preserves a nonzero numeric offset. Do not
+  reformat signed records or use Jiff's default display as a wire encoder.
+- Typed Serde fields such as `ImpactReport::evaluated_at` use `utc::wire`.
+  For optional clock fields such as `ClientImpact::observed_at`,
+  `#[serde(default, with = "tirith_core::utc::wire::option")]` accepts
+  missing or null as `None`; an invalid value fails deserialization.
+  The typed reader first tries `utc::parse_rfc3339`. Only its fallback for
+  legacy timestamps is limited to 128 bytes, including padding. It also
+  accepts signed years, unpadded components, surrounding whitespace,
+  `UTC` (case-insensitive) and `±HHMM`. Seconds and an explicit offset are
+  still required. For example, `2026-1-1 22:0:0-0200` reads back as
+  `2026-01-02T00:00:00Z` in a typed field but is not a valid trust deadline.
+- **Grant creation, expiry and revocation** preserve second `60` and the
+  final civil day of 9999. A revocation remains inactive. Cleanup counts
+  30 elapsed days of 86,400 seconds from the revocation, including the
+  starting leap second if present. Expired grants are pruned first, even
+  if recently revoked. Under storage pressure the oldest tombstones can
+  also be removed sooner. A retention deadline outside the calendar is
+  not a reason to remove a record early.
+  `2016-12-31T23:59:60Z` sorts after `23:59:59.999999999Z` and before the
+  next minute. `9999-12-31T23:59:59Z` remains an expiry, not permanent trust.
+  For a stored report, `ExceptionImpact::expires_at` also accepts the bounded
+  legacy spellings above. It serializes in UTC with grouped fractions and `Z`.
+  Live grants still require the strict syntax. UTC conversion must fit the
+  civil calendar; an offset crossing into year 10000 is refused.
+- **Other clock fields**, including evaluation and client observation
+  times, still reject second `60` and instants beyond
+  `9999-12-30T22:00:00.999999999Z` after offset conversion. A previously
+  readable record with one of these fields can still fail to load.
+- `tirith trust add` defaults to 30 days. `--ttl` takes positive whole
+  minutes, hours or days (`30m`, `1h`, `7d`); overflow is an error.
+  A deadline expires at equality, even with a different offset. Only
+  absent or null stored expiry means no deadline. Inspect `state` and
+  `state_reason` in `tirith trust list --expired --format json`, not just
+  `expires_at`: an invalid date can display as null. For a deliberate
+  change to an unrevoked grant, `tirith trust expiry <id>` takes exactly
+  one of `--ttl` or `--permanent`. Do not use permanence to work around
+  a rejected date.
+- A v2 task receipt also expires at equality; issuer clock skew gives no
+  grace after expiry. By contrast, `tirith command-card create` takes an
+  **inclusive UTC calendar date** with `--expires YYYY-MM-DD`. The date-only
+  parser `utc::parse_date` accepts unpadded months and days but rejects a
+  time of day. The timestamp fallback above does not apply to calendar dates.
+
+**Before switching binaries**, retain the original reader and a consistent
+private snapshot taken before any candidate writes. On disposable copies,
+use the old reader to identify previously valid records the candidate rejects.
+Also test the old reader on candidate output. If either direction fails,
+stop the upgrade. Unsupported timestamps require an explicit, reviewed
+[migration and recovery rehearsal](release-checklist.md#time-and-yaml-migration)
+with the old reader. Never round a leap second, substitute an expiry, delete
+evidence or automatically roll back a live installation. A binary swap
+cannot restore data.
+
+### Preflight and unavailable policy
 
 A standalone `tirith check` is preflight. Session escalation or correlation
 can tighten the initial stateless policy decision. The check can record
@@ -344,10 +450,11 @@ backend; pass text directly to `tirith paste` instead.
 
 - Both `policy.yaml` and `policy.yml` extensions are accepted (`.yaml` preferred)
 - Policy format is additive: new keys may appear
-- Existing keys will not change semantics within a major version
-- `web3_guard` and `task_gate` are new top-level sections. Both are optional and
-  both default to inert, so a policy written before they existed loads and
-  behaves identically. See
+- Existing keys keep their semantics within a major version. Check the
+  [unreleased validation changes](#unreleased-compatibility-changes) for
+  malformed package declarations that older readers accepted.
+- `web3_guard` and `task_gate` are optional top-level sections. Both default
+  to inert, so omitting them does not enable either guard. See
   [web3 command guard](security/web3-command-guard.md) and
   [task envelope](task-envelope.md) for the field references
 - Loading a policy migrates it in memory, not on disk. Unchanged policy bytes

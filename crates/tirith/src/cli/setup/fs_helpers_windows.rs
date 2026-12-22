@@ -638,7 +638,7 @@ fn backup_name(destination: &Path, bytes: &[u8]) -> String {
     format!(
         "{BACKUP_MARKER}{}-{}_{}_{}",
         destination_tag(destination),
-        chrono::Local::now().format("%Y%m%d-%H%M%S-%9f"),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S-%9f"),
         content_binding(destination, bytes.len() as u64, &digest),
         uuid::Uuid::new_v4().simple()
     )
@@ -693,7 +693,7 @@ fn new_displaced_path(destination: &Path, expected: &FileGeneration) -> Result<P
     Ok(parent.join(format!(
         "{DISPLACED_MARKER}{}-{}_{}_{}",
         destination_tag(destination),
-        chrono::Local::now().format("%Y%m%d-%H%M%S-%9f"),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S-%9f"),
         recovery_binding(destination, expected),
         uuid::Uuid::new_v4().simple()
     )))

@@ -1,10 +1,12 @@
 use etcetera::BaseStrategy;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::agent_origin::AgentOrigin;
 use crate::policy_snapshot::{self as snapshot, InputReader, PolicySource};
+use crate::utc;
 
 #[path = "policy_bounded_runtime.rs"]
 mod bounded_runtime;
@@ -16,32 +18,33 @@ pub(crate) use bounded_runtime::{
 };
 
 std::thread_local! {
-    static CHECK_OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHECK_OFFLINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static POLICY_DIAGNOSTIC_CAPTURES: std::cell::RefCell<Vec<PolicyDiagnosticCaptureState>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Run a synchronous check on this thread without fetching remote policy when
-/// `offline` is set. Nested calls cannot relax an outer offline check. Runtime
-/// discovery still resolves enrollment, credentials, cache and failure policy.
+/// Scope the caller's network mode to this synchronous check. An explicit
+/// online request is distinct from no check on a daemon started offline.
+/// Nested calls cannot relax an outer offline check. Offline discovery still
+/// resolves enrollment, credentials, cache and failure policy.
 pub fn with_check_offline<T>(offline: bool, f: impl FnOnce() -> T) -> T {
-    if !offline {
-        return f();
-    }
-
-    struct Restore(bool);
+    struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
             CHECK_OFFLINE.set(self.0);
         }
     }
 
-    let _restore = Restore(CHECK_OFFLINE.replace(true));
+    let _restore = Restore(CHECK_OFFLINE.replace(Some(offline || check_offline())));
     f()
 }
 
-pub(crate) fn check_offline() -> bool {
+pub(crate) fn scoped_check_offline() -> Option<bool> {
     CHECK_OFFLINE.get()
+}
+
+pub(crate) fn check_offline() -> bool {
+    scoped_check_offline().unwrap_or(false)
 }
 
 #[derive(Default)]
@@ -291,8 +294,8 @@ const TEAM_DISABLE_HINT: &str =
 fn team_grace_diagnostic(expires_unix_ms: u64, age_seconds: u64) -> (String, String) {
     let until = i64::try_from(expires_unix_ms)
         .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|time| time.to_rfc3339())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+        .map(utc::rfc3339)
         .unwrap_or_else(|| "the end of its grace period".into());
     (
         format!("grace:{expires_unix_ms}"),
@@ -1944,8 +1947,8 @@ impl Policy {
                         remote.fetched_at = fetched_unix_ms.and_then(|fetched| {
                             i64::try_from(fetched)
                                 .ok()
-                                .and_then(chrono::DateTime::from_timestamp_millis)
-                                .map(|time| time.to_rfc3339())
+                                .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                                .map(utc::rfc3339)
                         });
                     });
                     if let Some(crate::policy_team_enrollment::CacheAge::Grace {
@@ -2065,7 +2068,7 @@ impl Policy {
                         // Never replace a known-good cache with malformed remote
                         // bytes. The envelope is also bound to this exact
                         // endpoint/credential identity.
-                        let validated_at = chrono::Utc::now().to_rfc3339();
+                        let validated_at = utc::rfc3339(Timestamp::now());
                         if let Err(error) = cache_remote_policy_with_metadata(
                             &server_url,
                             &api_key,
@@ -3556,7 +3559,7 @@ impl Policy {
         } else {
             None
         };
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         for grant in store.applicable(project.as_ref(), now) {
             if let Expiry::Active(deadline) =
                 crate::trust_grants::expiry(grant.expires_at.as_deref(), now)
@@ -3631,7 +3634,7 @@ impl Policy {
             None => return,
         };
 
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
 
         for entry in entries {
             let expiry = crate::trust_grants::expiry_value(entry.get("ttl_expires"), now);
@@ -4752,7 +4755,7 @@ fn remote_cache_receipt_path(cache_path: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn cache_remote_policy(server_url: &str, api_key: &str, yaml: &str) -> std::io::Result<()> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = utc::rfc3339(Timestamp::now());
     cache_remote_policy_with_metadata(
         server_url,
         api_key,
@@ -4832,13 +4835,13 @@ fn observe_cached_fetch_metadata(path: &Path, cache_bytes: &[u8]) {
     if receipt.schema != 1 || receipt.cache_sha256 != crate::util::sha256_hex(cache_bytes) {
         return;
     }
-    let Ok(fetched) = chrono::DateTime::parse_from_rfc3339(&receipt.fetch.fetched_at) else {
+    let Ok(fetched) = utc::parse_rfc3339(&receipt.fetch.fetched_at) else {
         return;
     };
-    let Ok(validated) = chrono::DateTime::parse_from_rfc3339(&receipt.validated_at) else {
+    let Ok(validated) = utc::parse_rfc3339(&receipt.validated_at) else {
         return;
     };
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     if fetched > now || validated > now || validated < fetched {
         return;
     }
@@ -4848,8 +4851,7 @@ fn observe_cached_fetch_metadata(path: &Path, cache_bytes: &[u8]) {
         remote.server_date = receipt.fetch.server_date;
         remote.etag = receipt.fetch.etag;
         remote.last_modified = receipt.fetch.last_modified;
-        remote.cache_age_seconds =
-            Some((now - fetched.with_timezone(&chrono::Utc)).num_seconds() as u64);
+        remote.cache_age_seconds = Some(now.duration_since(fetched).as_secs() as u64);
         remote.freshness = "recorded_fetch".into();
     });
 }
@@ -8603,6 +8605,7 @@ custom_rules:
 mod snapshot_cache_tests {
     use super::*;
     use crate::policy_snapshot::{EffectivePolicySnapshot, ResolutionMode};
+    use jiff::SignedDuration;
     use tirith_test_support::GlobalStateGuard;
 
     fn fixture(mode: &str) -> GlobalStateGuard {
@@ -8629,8 +8632,9 @@ mod snapshot_cache_tests {
     }
 
     fn cache() -> PathBuf {
-        let fetched = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
-        let validated = (chrono::Utc::now() - chrono::Duration::seconds(59)).to_rfc3339();
+        let now = Timestamp::now();
+        let fetched = utc::rfc3339(now - SignedDuration::from_secs(60));
+        let validated = utc::rfc3339(now - SignedDuration::from_secs(59));
         cache_remote_policy_with_metadata(
             "http://127.0.0.1:1",
             "cache-credential",
@@ -8830,7 +8834,7 @@ mod snapshot_cache_tests {
             if mutate == 0 {
                 value["cache_sha256"] = serde_json::Value::String("mismatched".into());
             } else {
-                let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+                let future = utc::rfc3339(Timestamp::now() + SignedDuration::from_hours(1));
                 value["fetch"]["fetched_at"] = serde_json::Value::String(future.clone());
                 value["validated_at"] = serde_json::Value::String(future);
             }

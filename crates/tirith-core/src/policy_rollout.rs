@@ -1,6 +1,6 @@
 //! Bounded policy impact and adoption evidence. Evaluation is pure over captured
 //! observations; this module neither publishes policy nor issues permission.
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -8,6 +8,7 @@ use crate::evaluation::{DecisionKind, EvidenceGap, FrozenEvaluation};
 use crate::policy::Policy;
 use crate::policy_snapshot::{EffectivePolicySnapshot, ResolutionMode};
 use crate::trust_grants::{GrantScope, GrantState, ProjectIdentity, TrustGrant};
+use crate::utc;
 use crate::verdict::RuleId;
 
 pub const ROLLOUT_SCHEMA_VERSION: u32 = 1;
@@ -16,6 +17,7 @@ pub const MAX_EXCEPTIONS: usize = 512;
 pub const MAX_CLIENTS: usize = 1024;
 pub const MAX_RULES_PER_WORKFLOW: usize = 32;
 pub const EVIDENCE_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
+const EVIDENCE_MAX_AGE: SignedDuration = SignedDuration::from_secs(EVIDENCE_MAX_AGE_SECONDS);
 
 /// Random record identity only: the team policy identity type, a canonical
 /// nonzero UUID. A credential or command digest cannot be used as a public
@@ -74,7 +76,7 @@ pub struct Exception<'a> {
 /// A client-supplied revision remains a report, never verified adoption.
 pub struct ClientObservation {
     id: RecordId,
-    observed_at: Option<DateTime<Utc>>,
+    observed_at: Option<Timestamp>,
     state: ClientState,
 }
 impl ClientObservation {
@@ -82,7 +84,7 @@ impl ClientObservation {
         id: RecordId,
         snapshot: &EffectivePolicySnapshot,
         candidate: &Policy,
-        observed_at: DateTime<Utc>,
+        observed_at: Timestamp,
     ) -> Self {
         let state = if snapshot.resolution_mode != ResolutionMode::Runtime {
             ClientState::Unavailable
@@ -144,7 +146,8 @@ pub enum ImpactGap {
 pub struct WorkflowImpact {
     pub id: RecordId,
     pub evidence_id: RecordId,
-    pub captured_at: DateTime<Utc>,
+    #[serde(with = "crate::utc::wire")]
+    pub captured_at: Timestamp,
     pub owner: Option<RecordId>,
     pub before: DecisionKind,
     pub proposed: DecisionKind,
@@ -164,7 +167,8 @@ pub struct ExceptionImpact {
     pub scope: ExceptionScope,
     pub before: GrantState,
     pub proposed: GrantState,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub expires_at: Option<utc::GrantDeadline>,
     pub permanent: bool,
     pub owner_verified: bool,
     pub proposed_eligibility_available: bool,
@@ -174,7 +178,8 @@ pub struct ExceptionImpact {
 pub struct ClientImpact {
     pub id: RecordId,
     pub state: ClientState,
-    pub observed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::utc::wire::option")]
+    pub observed_at: Option<Timestamp>,
 }
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,7 +210,8 @@ pub struct ImpactReport {
     pub candidate_coverage: CandidateCoverage,
     pub candidate_profile: Option<crate::protection_profiles::ProtectionProfile>,
     pub candidate_profile_version: Option<u32>,
-    pub evaluated_at: DateTime<Utc>,
+    #[serde(with = "crate::utc::wire")]
+    pub evaluated_at: Timestamp,
     pub workflows: Vec<WorkflowImpact>,
     pub exceptions: Vec<ExceptionImpact>,
     pub exception_inventory_complete: bool,
@@ -238,7 +244,8 @@ impl HistoricalReviewFreshness {
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoricalEvidenceStatus {
     pub schema_version: u32,
-    pub checked_at: DateTime<Utc>,
+    #[serde(with = "crate::utc::wire")]
+    pub checked_at: Timestamp,
     pub review_freshness: HistoricalReviewFreshness,
     /// Null when the review itself is future-dated; no elapsed interval exists.
     pub expiries_reached_since_review: Option<usize>,
@@ -250,23 +257,25 @@ pub struct HistoricalEvidenceStatus {
 impl ImpactReport {
     pub fn historical_evidence_status(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<HistoricalEvidenceStatus, String> {
         self.validate_stored()?;
         let review_freshness = if self.evaluated_at > now {
             HistoricalReviewFreshness::InvalidTimestamp
-        } else if (now - self.evaluated_at).num_seconds() >= EVIDENCE_MAX_AGE_SECONDS {
+        } else if now.duration_since(self.evaluated_at) >= EVIDENCE_MAX_AGE {
             HistoricalReviewFreshness::Stale
         } else {
             HistoricalReviewFreshness::Recent
         };
         let expiries_reached_since_review = (self.evaluated_at <= now).then(|| {
+            let start = utc::GrantDeadline::from(self.evaluated_at);
+            let end = utc::GrantDeadline::from(now);
             self.exceptions
                 .iter()
                 .filter(|exception| {
                     exception
                         .expires_at
-                        .is_some_and(|at| self.evaluated_at < at && at <= now)
+                        .is_some_and(|at| start < at && at <= end)
                 })
                 .count()
         });
@@ -282,7 +291,7 @@ impl ImpactReport {
         for client in &self.clients {
             match client.observed_at {
                 Some(at) if at > now => result.future_client_timestamps += 1,
-                Some(at) if (now - at).num_seconds() >= EVIDENCE_MAX_AGE_SECONDS => {
+                Some(at) if now.duration_since(at) >= EVIDENCE_MAX_AGE => {
                     result.stale_client_timestamps += 1;
                 }
                 None => result.missing_client_timestamps += 1,
@@ -360,8 +369,7 @@ impl ImpactReport {
                         .contains(&ImpactGap::ManagedConstraintsUnresolved))
                 || (workflow.captured_at > self.evaluated_at
                     && !workflow.gaps.contains(&ImpactGap::FutureWorkflow))
-                || ((self.evaluated_at - workflow.captured_at).num_seconds()
-                    >= EVIDENCE_MAX_AGE_SECONDS
+                || (self.evaluated_at.duration_since(workflow.captured_at) >= EVIDENCE_MAX_AGE
                     && !workflow.gaps.contains(&ImpactGap::StaleWorkflow))
             {
                 return Err("stored rollout workflow has inconsistent impact evidence".into());
@@ -419,16 +427,14 @@ pub struct ImpactRequest<'a> {
     pub exceptions: &'a [Exception<'a>],
     pub exception_inventory_complete: bool,
     pub clients: &'a [ClientObservation],
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 pub fn review_for_publisher(
     request: ImpactRequest<'_>,
     publisher: &crate::policy_team_client::PublisherObservation,
 ) -> Result<ImpactReport, &'static str> {
-    let now: u64 = request
-        .now
-        .timestamp_millis()
+    let now: u64 = utc::unix_millis(request.now)
         .try_into()
         .map_err(|_| "invalid review clock")?;
     if request.scope != RolloutScope::RemoteManaged
@@ -500,9 +506,7 @@ pub fn review(request: ImpactRequest<'_>) -> Result<ImpactReport, &'static str> 
         let mut row_gaps = Vec::new();
         if workflow.evidence.captured_at > request.now {
             row_gaps.push(ImpactGap::FutureWorkflow);
-        } else if (request.now - workflow.evidence.captured_at).num_seconds()
-            >= EVIDENCE_MAX_AGE_SECONDS
-        {
+        } else if request.now.duration_since(workflow.evidence.captured_at) >= EVIDENCE_MAX_AGE {
             row_gaps.push(ImpactGap::StaleWorkflow);
         }
         if before.gaps.contains(&EvidenceGap::DetectorPolicyChanged)
@@ -568,8 +572,7 @@ pub fn review(request: ImpactRequest<'_>) -> Result<ImpactReport, &'static str> 
                 .grant
                 .expires_at
                 .as_deref()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.with_timezone(&Utc)),
+                .and_then(|value| value.parse().ok()),
             permanent: exception.grant.expires_at.is_none(),
             owner_verified,
             proposed_eligibility_available: request.candidate_coverage
@@ -675,10 +678,10 @@ fn impact_change(before: DecisionKind, proposed: DecisionKind, gaps: &[ImpactGap
 
 /// The state an observation's age forces at `at`: a future timestamp is
 /// invalid and one at least `EVIDENCE_MAX_AGE_SECONDS` old is stale.
-fn client_freshness(observed_at: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Option<ClientState> {
+fn client_freshness(observed_at: Option<Timestamp>, at: Timestamp) -> Option<ClientState> {
     match observed_at {
         Some(observed) if observed > at => Some(ClientState::InvalidTimestamp),
-        Some(observed) if (at - observed).num_seconds() >= EVIDENCE_MAX_AGE_SECONDS => {
+        Some(observed) if at.duration_since(observed) >= EVIDENCE_MAX_AGE => {
             Some(ClientState::Stale)
         }
         _ => None,

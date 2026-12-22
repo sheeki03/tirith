@@ -32,6 +32,30 @@ Tirith 0.5.0 is in Phase 3. Clients since 0.4.0 carry the v1+v2 reader, the
 feed serves v1 only, and v2 publication is not enabled. One visible effect is
 that [source ages](threatdb-freshness.md) stay unavailable until Phase 4.
 
+## Offline Go interval review (proposal only)
+
+This trial is independent of Phase 4. Neither the updater nor `tirith check`
+selects `.go-review` files. Use a disposable directory, explicit local
+OpenSSF `MAL-*.json` records and a **test key only**. Do not use the release
+key, the production cache or the publisher. To exercise the round trip with
+self-contained fixtures, run `cargo test --locked -p tirith --test go_review`.
+
+For a manual comparison use `tirith-threatdb-compile build-go-review` with
+one `--record PATH` per input, a positive `--sequence`, a `--review-key-file`
+and a new `--output PATH.go-review`. Keep the resulting source digest and
+sequence. Reopen with `tirith-threatdb-compile query-go-review` using `--input`,
+`--source-sha256`, the same `--sequence`, an independently supplied
+`--public-key-file`, a case-sensitive `--module` and a concrete `--version`
+such as `v0.2.0`. Both key files contain base64-encoded 32-byte values:
+a test seed for the builder and its public key for the reader.
+
+Check just below, at and above each boundary. `fixed` and `limit` exclude
+the endpoint; `last_affected` includes it. An unpinned query can be
+`unresolved`. `no_record` means no match in these inputs, not package safety.
+Refuse a wrong key, sequence or source digest. Remove the local artifact to
+end the trial. It must never replace a database, trigger a pin change or be
+published as a v2 asset.
+
 ## Safety properties
 
 These are implemented in DB-B and are what make the staged rollout safe:

@@ -1,5 +1,6 @@
 use base64::Engine;
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -50,7 +51,7 @@ pub fn verify_webhook(
     let ts: i64 = timestamp
         .parse()
         .map_err(|_| WebhookError::InvalidTimestamp)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::unix_seconds(Timestamp::now());
     // checked_sub guards against overflow on extreme timestamps.
     let expired = now
         .checked_sub(ts)
@@ -157,7 +158,7 @@ mod tests {
         let (secret, key) = make_secret();
         let body = b"test body content";
         let msg_id = "msg_abc123";
-        let ts = chrono::Utc::now().timestamp().to_string();
+        let ts = crate::unix_seconds(Timestamp::now()).to_string();
         let sig_header = sign_body(&key, msg_id, &ts, body);
 
         assert!(verify_webhook(&secret, msg_id, &ts, body, &sig_header, 300).is_ok());
@@ -168,7 +169,7 @@ mod tests {
         let (secret, _) = make_secret();
         let body = b"test body";
         let msg_id = "msg_abc123";
-        let ts = chrono::Utc::now().timestamp().to_string();
+        let ts = crate::unix_seconds(Timestamp::now()).to_string();
 
         let wrong_key = b"wrong-secret-key-32bytes-long!!!";
         let sig_header = sign_body(wrong_key, msg_id, &ts, body);
@@ -182,7 +183,7 @@ mod tests {
         let (secret, key) = make_secret();
         let body = b"body";
         let msg_id = "msg_xyz";
-        let old_ts = (chrono::Utc::now().timestamp() - 600).to_string();
+        let old_ts = (crate::unix_seconds(Timestamp::now()) - 600).to_string();
         let sig_header = sign_body(&key, msg_id, &old_ts, body);
 
         let result = verify_webhook(&secret, msg_id, &old_ts, body, &sig_header, 300);
@@ -194,7 +195,7 @@ mod tests {
         let (secret, key) = make_secret();
         let body = b"rotation test";
         let msg_id = "msg_rot";
-        let ts = chrono::Utc::now().timestamp().to_string();
+        let ts = crate::unix_seconds(Timestamp::now()).to_string();
 
         let valid_sig = sign_body(&key, msg_id, &ts, body);
         // Key rotation: a stale signature first, then the current one.
@@ -212,7 +213,7 @@ mod tests {
     #[test]
     fn test_no_v1_signatures() {
         let (secret, _) = make_secret();
-        let ts = chrono::Utc::now().timestamp().to_string();
+        let ts = crate::unix_seconds(Timestamp::now()).to_string();
 
         let result = verify_webhook(&secret, "msg_id", &ts, b"body", "v2,abc", 300);
         assert!(matches!(result, Err(WebhookError::InvalidSignatureFormat)));

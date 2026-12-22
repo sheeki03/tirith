@@ -13,7 +13,8 @@ axum = { version = "=0.8.8", default-features = false, features = ["http1", "jso
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-rusqlite = { version = "=0.32.1", features = ["bundled", "limits"] }
+# Preserve checked u64 conversions for Unix milliseconds and report sequences.
+rusqlite = { workspace = true, features = ["limits", "fallible_uint"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

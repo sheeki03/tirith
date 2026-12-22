@@ -169,11 +169,28 @@ environment, production signing, attestation or publication authority.
 
 ### Package and CLI evidence
 
-For each [dependency health](../.github/workflows/dependency-health.yml)
-lane on Rust **1.83.0** (supported) and **1.89.0** (proposal), require the
-locked default and all-target/all-feature workspace checks, unchanged
-workspace and fuzz locks, and **both** fresh consumer checks below. A
-passing trial cannot replace the supported compiler or change its floor.
+Match the [dependency health](../.github/workflows/dependency-health.yml)
+evidence to the source under review. For each locked workspace, require
+both default and all-target/all-feature checks, including the servers.
+Retain the original workspace and fuzz locks from each checkout separately.
+
+- **Historical comparison — Rust and Cargo 1.83.0.**
+  Build only pristine pre-migration `main` at
+  `3a1a806ce4f20f824f6dccdb0898b8f8345ad39c` with its pinned locks.
+  The candidate's probe records the historical locks separately from the
+  dispatch's lock-integrity evidence. Candidate builds and fresh resolutions
+  are unsupported in this lane, not passes.
+- **Next minor release — Rust and Cargo 1.89.0.** Require the locked candidate
+  workspace and fresh library and CLI checks for **both** pairs below.
+  Use release Cargo **1.97.0** to produce the candidate archives, not to
+  stand in for their 1.89.0 consumers. Keep the separate stable, release
+  and pinned nightly fuzz checks.
+- **0.5.x maintenance patch — separate supported tree.** Require that patch's
+  locked workspace and both fresh consumer pairs on **1.83.0**. Retain the
+  separate 1.89.0 comparison on the supported graph. Neither the historical
+  checkout nor the 1.89.0 graph can qualify the patch or waive a failed check.
+
+For each release candidate, use these two package pairs:
 
 - **Published:** use independently pinned crates.io `tirith-core` and
   `tirith` 0.5.0 archives and the pinned embedded CLI lock. These are not
@@ -196,9 +213,10 @@ both failures if both consumers fail. A successful package assembly or
 
 For the scoped human-output correction, retain the failing reference and
 [CLI acceptance cases](implementation-plan.md#7-issue-register) for #295.
-Require the inert offline refusal (exit 1), one trusted `Safer:`/`Fix:` pair
-and unchanged JSON schemas 3 and 4. Do not count this as Windows editor
-or command-delivery evidence.
+For a download piped to an interpreter, require the inert offline refusal
+(exit 1), one trusted `Safer:` line before the existing `Fix:` line and
+unchanged JSON schemas 3 and 4. A local pipe must not gain download guidance.
+Do not count this as Windows editor or command-delivery evidence.
 
 ### Performance scope
 
@@ -212,8 +230,8 @@ For a release, compare the candidate to the **published v0.5.0 executable**
 Check each receipt for `baseline_kind: published-v0.5.0`, the native archive
 and binary digests from the pinned, signature-verified release manifest,
 and `activation: managed-init` using each binary's own private hooks.
-Both source revisions report 0.5.0 and share a lockfile; neither fact
-identifies the shipping bytes. Retain the report and all 36 JSONL cohorts
+A matching version or lockfile does not identify the shipping bytes.
+Retain the report and all 36 JSONL cohorts
 per lane (protected, no-hook and resource replay for each of 12 arms).
 The verifier checks their digests, ordered sessions, signed database,
 controls, resource accounting and recalculated ranks and noise limits.
@@ -248,14 +266,83 @@ block the merge window itself.
   authorize resumption of production publication; never blanket-enable jobs.
 - [ThreatDB v2 rollout](threatdb-v2-rollout.md): the separate database-format
   playbook.
+- [Time and YAML migration](#time-and-yaml-migration): mandatory for this
+  Rust 1.89.0 candidate, including the rollback rehearsal.
+
+### Time and YAML migration
+
+**Adopted for the next minor line on 2026-12-22; release still held.** This
+tree requires Rust 1.89.0 and replaces `chrono` with `jiff` and `serde_yaml`
+with `yaml_serde`. Both replacements change public Rust types and some
+[readers](compatibility.md#time-and-yaml-migration). Complete all five checks
+below on the exact release candidate. The supported 0.5.x line remains on
+Rust 1.83.0.
+
+1. **Separate compiler evidence.** Require the historical comparison and
+   the [package and CLI evidence](#package-and-cli-evidence).
+   The candidate's native builds and fresh consumers require Rust 1.89.0.
+   A standalone qualification tool tested on its own Rust 1.83.0 floor
+   does not exercise the candidate workspace.
+2. **Compare actual decisions.** Run `policy_migration_contract` and
+   `yaml_compatibility` against both parsers. Include setup edits and undo,
+   workflows, malformed documents, aliases, duplicate keys, tags, scalar
+   types and bounds. Compare refusal and diagnostics, policy precedence,
+   effective rules, verdict, approval and acknowledgement, not just parsing.
+   Include blank legacy and nested package names and a missing nested `name`.
+   Require refusal without mutation and a default `check` block (exit 1,
+   `policy_path_used: "fail-closed"`) even on otherwise clean input.
+3. **Exercise both directions on private, disposable copies.** Preserve the
+   previous executable, rollback evidence and a consistent pre-upgrade
+   snapshot before any candidate writes. Exercise the candidate on copies
+   of previous-version data and the previous reader on copies of candidate
+   output. Require both directions to work for every claimed rollback
+   path. Require the updater to refuse a contract-1-only replacement
+   when contract 2 is required, even with empty stores.
+   Include policy and trust stores, rollout attachments, session history,
+   audit logs and heads, receipts and replay state, and server databases.
+   Check ordering, freshness, revocation and expiry immediately before,
+   at and after deadlines. Compare signed bytes and verification results;
+   never regenerate evidence to make a comparison pass.
+4. **Record every difference for owner review.** Cover `Z`, `z`, numeric
+   offsets including U+2212 minus, `T`, `t` and space separators, grouped
+   and fixed fractions, pre-epoch times, UTC day changes, optional fields
+   and legacy Serde-only spellings. Require `2016-12-31T23:59:60Z` and
+   `9999-12-31T23:59:59Z` to remain valid grant deadlines across all three
+   readers and writers. Compare exact report bytes, expiry at equality and
+   the originating reader's recovery on each unchanged earlier bundle.
+   Check grant creation and revocation separately from expiry: list active
+   and revoked siblings, prepare and reopen a personal rollout without
+   activating it, and verify a complete inventory and unchanged grant bytes.
+   Compare tombstone retention immediately before, at and after 30 elapsed
+   days, including a fractional leap second and a date near year 9999.
+   Separately check for unsupported values in other timestamp fields.
+   Stop on unsupported data or changed decisions. Require an explicit,
+   owner-reviewed migration and recovery plan for affected records. Test it
+   on copies with both readers. Never clamp an instant, remove an expiry or
+   rewrite signed evidence. A clean new-write round trip is not sufficient.
+5. **Rehearse recovery in isolation.** Restore a copy of the pre-upgrade
+   snapshot with the old reader. Account for newer audit entries, revocations
+   and replay decisions without losing or overwriting them. Retain both
+   binaries, both sets of records and the originating client for its operation
+   journal. Keep the release on hold if recovery cannot preserve decisions.
+   Never automatically roll back a live installation or use a contract-1-only
+   reader to recover contract-2 state. On a self-replaceable test installation,
+   preview with `tirith update --rollback --dry-run --json`. This checks declared
+   formats, not every stored value. Rehearse `tirith update --rollback` only
+   with a compatible saved executable, matching evidence and successful
+   [reader checks](compatibility.md#persisted-state-and-rollback). For managed
+   test installs use the owning package manager under the same constraints.
+   Reload the host and verify policy, trust and blocking behavior again.
 
 ### Platform and host evidence
 
 [Native platform observations](../.github/workflows/native-platform-qualification.yml)
 on `qualification/rust-*` are separate from candidate qualification and
-installed-host evidence. Hold each required host until its own observations
-are available. Do not infer a pass from a cross-build, hosted runner,
-private profile, emulation or another platform.
+installed-host evidence. On this line, require Rust 1.89.0 for the
+native observation harnesses, CLI and Android link job. Keep 0.5.x
+maintenance observations on Rust 1.83.0. Hold each required host until
+its own observations are available. Do not infer a pass from a cross-build,
+hosted runner, private profile, emulation or another platform.
 
 For [operator-run controls](../crates/tirith/tests/platform_qualification.rs),
 obtain approval for the actual host and any mutations. Use a fresh private

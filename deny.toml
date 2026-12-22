@@ -1,39 +1,7 @@
 [advisories]
 version = 2
-
-# The repository owner reviews each exception and decides whether to retain it.
-# Dates are next review deadlines, not evidence of a fix. Check both workspace
-# and fuzz locks before removing an ID here and in .cargo/audit.toml.
-# RUSTSEC-2026-0491 review-by: 2026-12-26; reason: Reachable in Hickory 0.24.4 DNS replies. Query limits and timeouts do not cap allocation from record counts. Resolver migration to 0.26.2 is pending.
-# RUSTSEC-2026-0009 review-by: 2027-01-15; reason: The workspace locks time 0.3.37 via lopdf with no known untrusted RFC 2822 parsing path. Fuzz locks 0.3.55.
-# RUSTSEC-2026-0187 review-by: 2027-01-15; reason: PDF analysis checks nesting in raw bytes and decoded active object streams before loading. Patched lopdf 0.42 exceeds Rust 1.83.
-# RUSTSEC-2026-0367 review-by: 2027-01-15; reason: Tirith reads zip 2.4.2 members by index instead of extracting files with archive-supplied SUID or SGID bits.
-# RUSTSEC-2026-0368 review-by: 2027-01-15; reason: ZIP inspection rejects symlink members rather than creating links outside an extraction directory.
-# RUSTSEC-2026-0369 review-by: 2027-01-15; reason: ZIP inspection does not call extract or apply member permissions through symlinks.
-# RUSTSEC-2026-0429 review-by: 2027-01-15; reason: The ZIP reader caps symlink evidence reads instead of using ZipArchive::extract to allocate from the declared size.
-# RUSTSEC-2026-0459 review-by: 2027-01-15; reason: Only the license and policy servers bundle SQLite. Both rely on trusted storage to exclude crafted WAL files, even though only the license server enables WAL.
-# RUSTSEC-2026-0119 review-by: 2027-01-31; reason: Hickory encodes lookups for individual hostnames, not arbitrary DNS messages supplied for re-encoding.
-# RUSTSEC-2026-0487 review-by: 2027-01-31; reason: Hickory receives wire replies, not zone-file SVCB or HTTPS alpn text.
-# RUSTSEC-2026-0489 review-by: 2027-01-31; reason: DNS lookups bypass Hickory's zone-file parser for quoted parameter values.
-# RUSTSEC-2026-0490 review-by: 2027-01-31; reason: DNS lookups do not pass record text through Hickory's zone-file tokenizer.
-# RUSTSEC-2024-0449 review-by: 2027-01-31; reason: Deprecated serde_yaml pulls in unmaintained unsafe-libyaml. Replacement requires comparing policy and setup parsing behavior.
-# RUSTSEC-2026-0441 review-by: 2027-01-31; reason: Unmaintained pin-utils 0.1.0 remains transitive through futures-util and hyper in the workspace lock, not the fuzz lock.
-ignore = [
-    "RUSTSEC-2026-0009",
-    "RUSTSEC-2026-0187",
-    "RUSTSEC-2026-0119",
-    "RUSTSEC-2024-0449",
-    "RUSTSEC-2026-0367",
-    "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369",
-    "RUSTSEC-2026-0429",
-    "RUSTSEC-2026-0487",
-    "RUSTSEC-2026-0489",
-    "RUSTSEC-2026-0490",
-    "RUSTSEC-2026-0491",
-    "RUSTSEC-2026-0459",
-    "RUSTSEC-2026-0441",
-]
+# No advisory exceptions. Keep both workspace and fuzz locks free of chrono.
+ignore = []
 
 [licenses]
 version = 2

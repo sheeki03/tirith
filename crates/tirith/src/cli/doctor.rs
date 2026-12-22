@@ -1450,15 +1450,24 @@ fn check_detection_gaps(current_paranoia: u8) -> Option<DetectionGapInfo> {
         return None;
     }
 
-    let seven_days_ago = chrono::Utc::now() - chrono::Duration::days(7);
-    let since_str = seven_days_ago.to_rfc3339();
+    let seven_days_ago = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(7 * 24))
+        .ok()?;
+    let since_str = tirith_core::utc::rfc3339(seven_days_ago);
 
     let filter = tirith_core::audit_aggregator::AuditFilter {
         since: Some(since_str),
         entry_type: Some("verdict".to_string()),
         ..Default::default()
     };
-    let verdicts = tirith_core::audit_aggregator::filter_records(&read_result.records, &filter);
+    let verdicts =
+        match tirith_core::audit_aggregator::try_filter_records(&read_result.records, &filter) {
+            Ok(records) => records,
+            Err(e) => {
+                eprintln!("tirith: doctor: detection coverage unavailable: {e}");
+                return None;
+            }
+        };
     if verdicts.is_empty() {
         return None;
     }
@@ -2481,7 +2490,7 @@ fn looks_like_secret(value: &str) -> bool {
 pub(crate) fn build_bundle_text(home: Option<&std::path::Path>) -> String {
     let info = gather_info();
     let compat = gather_compat();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = tirith_core::utc::rfc3339(jiff::Timestamp::now());
 
     let mut out = String::new();
     let mut line = |s: String| {
@@ -5567,6 +5576,27 @@ mod tests {
                 info.protection_mode, "guarded",
                 "TIRITH_STATUS=blocks must map to protection_mode=guarded"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detection_coverage_is_unavailable_for_unplaceable_audit_records() {
+        with_fake_env(true, |home, _cwd| {
+            let _xdg_data = EnvGuard::set("XDG_DATA_HOME", home);
+            let data = tirith_core::policy::data_dir().unwrap();
+            assert!(data.starts_with(home));
+            std::fs::create_dir_all(&data).unwrap();
+            let log = data.join("log.jsonl");
+            let current = tirith_core::utc::rfc3339(jiff::Timestamp::now());
+            let record = format!(r#"{{"timestamp":"{current}","action":"Warn"}}"#);
+            std::fs::write(&log, &record).unwrap();
+            let paranoia = 2;
+            assert_eq!(check_detection_gaps(paranoia).unwrap().total_commands, 1);
+
+            let historic = r#"{"timestamp":"9999-12-31T23:59:59Z","action":"Block"}"#;
+            std::fs::write(log, format!("{record}\n{historic}\n")).unwrap();
+            assert!(check_detection_gaps(paranoia).is_none());
         });
     }
 

@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,7 @@ use tirith_core::mcp::response_inspect::{self, InspectOutcome, ResponseKind, Res
 use tirith_core::mcp::types::{ContentItem, JsonRpcError, JsonRpcResponse, ToolCallResult};
 use tirith_core::policy::GatewayProfile;
 use tirith_core::tokenize::ShellType;
+use tirith_core::utc;
 use tirith_core::verdict::{Action, Finding, Severity};
 
 /// Per-run gateway options (CLI surface). M7 ch4: `filter_output` (opt-in,
@@ -689,7 +691,7 @@ fn projected_gateway_audit_entry(
 ) -> AuditEntry {
     let project = privacy_project_gateway_audit_text;
     AuditEntry {
-        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ts: utc::millis(Timestamp::now()),
         decision: project(decision),
         action_taken: project(action_taken),
         rule_ids: rule_ids.iter().map(|value| project(value)).collect(),
@@ -4357,7 +4359,7 @@ fn handle_unmatched_tool_call(
         }
     };
     let boundary_authorization =
-        match pending_authorization.reserve_default_for_operation(&operation, chrono::Utc::now()) {
+        match pending_authorization.reserve_default_for_operation(&operation, Timestamp::now()) {
             Ok(authorization) => authorization,
             Err(error) => {
                 if let Ok(mut table) = pending.lock() {
@@ -4820,8 +4822,7 @@ fn handle_guarded_call(
                     ));
                     return Ok(());
                 }
-                match task_challenge.verify_receipts(&receipts, keyring.keys(), chrono::Utc::now())
-                {
+                match task_challenge.verify_receipts(&receipts, keyring.keys(), Timestamp::now()) {
                     Ok(pending) => pending,
                     Err(error) => {
                         send_guarded_task_boundary_error(
@@ -5094,7 +5095,7 @@ fn handle_guarded_call(
                 // committed at the writer seam; a failure can therefore abort
                 // both this lease and the known-zero strict record.
                 let task_boundary_authorization = match pending_task_authorization
-                    .reserve_default_for_operation(&task_operation, chrono::Utc::now())
+                    .reserve_default_for_operation(&task_operation, Timestamp::now())
                 {
                     Ok(authorization) => authorization,
                     Err(error) => {
@@ -6139,7 +6140,7 @@ fn write_task_boundary_audit(
     session_id: &str,
 ) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_task_boundary",
         "tool_name": tool_name,
         "command_hash_prefix": cmd_hash,
@@ -6152,7 +6153,7 @@ fn write_task_boundary_audit(
 
 fn write_server_message_audit(decision: &str, kind: &str, rule_ids: &[String], reason: &str) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_server_message",
         "message_kind": kind,
         "decision": decision,
@@ -6718,7 +6719,7 @@ fn augment_response_bytes(line: Vec<u8>, findings: &[Finding]) -> Vec<u8> {
 /// late response, unknown id). `count` is the number of entries affected.
 fn write_pending_lifecycle_audit(event: &str, count: usize) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_pending_lifecycle",
         "event": event,
         "count": count,
@@ -6794,7 +6795,7 @@ fn build_schema_block(id: Value, message: &str, reason_code: &str) -> String {
 /// C2 — one JSONL audit line for a JSON-schema gate decision (input or output).
 fn write_schema_audit(direction: &str, decision: &str, tool_name: &str, reason: &str) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_schema_validation",
         "schema": direction,
         "decision": decision,
@@ -6822,7 +6823,7 @@ fn serialize_filtered_response_or_block(parsed: &Value) -> Vec<u8> {
         Ok(bytes) => bytes,
         Err(error) => {
             write_gateway_audit_json(serde_json::json!({
-                "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "ts": utc::millis(Timestamp::now()),
                 "kind": "gateway_output_filter",
                 "decision": "block",
                 "error": format!("filtered response could not be serialized: {error}"),
@@ -6889,7 +6890,7 @@ fn apply_output_filter_to_response(
         Ok(t) => t,
         Err(e) => {
             let entry = serde_json::json!({
-                "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "ts": utc::millis(Timestamp::now()),
                 "kind": "gateway_output_filter",
                 "decision": "block",
                 "error": e.to_string(),
@@ -7525,7 +7526,7 @@ fn build_descriptor_approval_block(id: Value, reason: &'static str) -> String {
 
 fn write_descriptor_approval_audit(decision: &str, descriptor_count: usize) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_descriptor_approval",
         "surface": "tools/list",
         "decision": decision,
@@ -7561,7 +7562,7 @@ fn write_descriptor_lock_load_error_audit(
         GatewayDescriptorBaselineError::UnsupportedLaunchBinding => "unsupported_launch_binding",
     };
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_descriptor_lock_load_error",
         "surface": "mcp.lock",
         "decision": decision,
@@ -7592,7 +7593,7 @@ fn build_descriptor_drift_audit(
         }
     }
     let mut entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_descriptor_drift",
         "surface": "tools/list",
         "decision": "block",
@@ -7657,7 +7658,7 @@ fn write_response_inspect_audit(
     violation_codes: &[&str],
 ) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_response_inspect",
         "surface": kind.label(),
         "decision": decision,
@@ -8152,7 +8153,7 @@ fn build_result_envelope_block_with_rule_ids(
 /// so it's small and dedicated).
 fn write_filter_audit_line(outcome: &FilterOutcome) {
     let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": utc::millis(Timestamp::now()),
         "kind": "gateway_output_filter",
         "decision": match outcome.action {
             Action::Block => "block",
@@ -8252,7 +8253,7 @@ fn complete_known_zero_execution_rollback(
             Ok(()) => break,
             Err(error) => {
                 attempts = attempts.saturating_add(1);
-                if attempts == 1 || attempts % 20 == 0 {
+                if attempts == 1 || attempts.is_multiple_of(20) {
                     eprintln!(
                         "tirith gateway: known-zero strict rollback is still pending after \
                          {attempts} attempt(s): {error}; forwarding remains stopped"
@@ -8277,7 +8278,7 @@ fn complete_known_zero_replay_rollback(
             Ok(()) => break,
             Err(rollback_error) => {
                 attempts = attempts.saturating_add(1);
-                if attempts == 1 || attempts % 20 == 0 {
+                if attempts == 1 || attempts.is_multiple_of(20) {
                     eprintln!(
                         "tirith gateway: known-zero replay rollback is still pending after \
                          {attempts} attempt(s): {rollback_error}; forwarding remains stopped"
@@ -8302,7 +8303,7 @@ fn forward_guarded(
     // the writer invocation. A writer error is commit-unknown by definition and
     // legitimately leaves both receipt consumption and unresolved history.
     let _permit = authorization
-        .commit_at_effect(operation, chrono::Utc::now())
+        .commit_at_effect(operation, Timestamp::now())
         .map_err(GuardedForwardError::Authorization)?;
     forward(writer, line).map_err(GuardedForwardError::Transport)
 }
@@ -8971,7 +8972,7 @@ mod tests {
         let boundary_authorization = challenge
             .complete_without_receipts()
             .unwrap()
-            .reserve_default_for_operation(&operation, chrono::Utc::now())
+            .reserve_default_for_operation(&operation, Timestamp::now())
             .unwrap();
         let line = serde_json::to_vec(&request).unwrap();
         let mut forwarded = Vec::new();

@@ -343,7 +343,8 @@ severity_overrides:
         // Only the Low finding is present when the block is observed.
         // The later Medium correlation must not replace that cause.
         policy(overrides);
-        let prior = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let prior =
+            tirith_core::utc::rfc3339(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
         tirith_core::session_warnings::record_typed_event(
             &session,
             TypedEvent::new(&prior, EventKind::FileWrite, "fixture")
@@ -424,7 +425,8 @@ fn withheld_preview_does_not_hide_correlation_or_its_stronger_refusal() {
 ",
     );
     let session = "codex-correlation";
-    let prior = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    let prior =
+        tirith_core::utc::rfc3339(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
     tirith_core::session_warnings::record_typed_event(
         session,
         TypedEvent::new(&prior, EventKind::SecretWrite, "fixture"),

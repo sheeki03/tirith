@@ -91,10 +91,33 @@ class AdvisoryPolicy(unittest.TestCase):
         report = results(policy([], review(FIRST)), policy([]))
         self.assertEqual(report["parity"][0], "passed")
         self.assertEqual(report["reviews"][0], "failed")
-        self.assertEqual(results(policy([]), policy([]))["reviews"][0], "passed")
+
+    def test_explicit_empty_lists_preserve_policy_evidence(self):
+        report = results(policy([]), policy([]))
+        self.assertEqual(report["parity"], ("passed", {"ids": []}))
+        self.assertEqual(report["reviews"][0], "passed")
+        self.assertEqual(report["reviews"][1]["reviews"], {})
+
+    def test_empty_list_requires_an_explicit_matching_peer(self):
+        empty = policy([])
+        for other in ("", "[advisories]", "[licenses]\nignore = []", policy([FIRST], review(FIRST))):
+            with self.subTest(other=other):
+                self.assertEqual(results(empty, other)["parity"][0], "failed")
+                self.assertEqual(results(other, empty)["parity"][0], "failed")
+        self.assertEqual(results("[advisories]", "[advisories]")["parity"][0], "failed")
 
 
 class LockedGraphs(unittest.TestCase):
+    def test_floor_requires_the_matching_lane_rustc_and_cargo(self):
+        for mode, floor, other in (("historical", "1.83.0", "1.89.0"), ("msrv", "1.89.0", "1.83.0")):
+            for requested in (floor, other):
+                for rustc in (floor, other):
+                    for cargo in (floor, other):
+                        with self.subTest(mode=mode, requested=requested, rustc=rustc, cargo=cargo):
+                            info = {"rustc": f"rustc {rustc} (fixture)", "cargo": f"cargo {cargo} (fixture)"}
+                            self.assertEqual(HEALTH.matches_floor(mode, requested, info),
+                                             requested == rustc == cargo == floor)
+
     def test_each_workspace_has_its_own_lock_witness(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -110,6 +133,53 @@ class LockedGraphs(unittest.TestCase):
             self.assertEqual(evidence["changed"], ["fuzz/Cargo.lock"])
             (root / "Cargo.lock").unlink()
             self.assertEqual(HEALTH.lock_integrity(root, locks)[::2], ("missing_evidence", None))
+
+    def test_historical_builds_use_the_base_but_lock_integrity_attests_the_dispatch(self):
+        for absent in (None, "candidate", "historical"):
+            with self.subTest(absent=absent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                base, candidate, output = root / "historical", root / "candidate", root / "reports"
+                output.mkdir()
+                graphs = {}
+                for checkout, prefix in ((base, "historical."), (candidate, "")):
+                    (checkout / "fuzz").mkdir(parents=True)
+                    graph = graphs[checkout] = {}
+                    for name, retained in (("Cargo.lock", "workspace.Cargo.lock"), ("fuzz/Cargo.lock", "fuzz.Cargo.lock")):
+                        path = checkout / name
+                        path.write_text(f"# {checkout.name}/{name}\nversion = 4\n")
+                        graph[name] = {"path": prefix + retained, "sha256": HEALTH.sha256(path)}
+                (base / "Cargo.toml").write_text('[workspace.package]\nversion = "0.5.0"\nrust-version = "1.83.0"\n')
+                if absent:
+                    (root / absent / "Cargo.lock").unlink()
+                if absent == "candidate":
+                    del graphs[candidate]["Cargo.lock"]
+                index = {"locks": graphs[candidate]}
+                git = [HEALTH.HISTORICAL["source_sha"], b""]
+                tools = (b"rustc 1.83.0 (fixture)\nhost: fixture", b"cargo 1.83.0 (fixture)", b"", b"")
+                results = [subprocess.CompletedProcess([], 0, stdout=data) for data in tools]
+                with (patch.object(HEALTH, "ROOT", candidate),
+                      patch.object(HEALTH, "HISTORICAL", dict(HEALTH.HISTORICAL, locks=graphs[base])),
+                      patch.dict(os.environ, HISTORICAL_ROOT=str(base), RUST_STATUS="success"),
+                      patch.object(HEALTH.subprocess, "check_output", side_effect=git),
+                      patch.object(HEALTH, "run_probe", side_effect=results) as run):
+                    rows = {name: (status, evidence) for name, status, _, evidence in
+                            HEALTH.cargo_checks("historical", "1.83.0", output, index)}
+                integrity = rows.pop("lock-integrity")
+                self.assertEqual(set(rows), {"workspace-default", "workspace-all"})
+                if absent == "historical":
+                    self.assertNotIn("historical", index)
+                    self.assertEqual(integrity, ("missing_evidence", None))
+                    self.assertEqual(set(rows.values()), {("missing_evidence", None)})
+                    self.assertFalse(run.called)
+                    continue
+                self.assertEqual([call.kwargs["cwd"] for call in run.call_args_list if "cwd" in call.kwargs], [base, base])
+                self.assertEqual({status for status, _ in rows.values()}, {"passed"})
+                for _, detail in rows.values():
+                    self.assertEqual(detail["commands"][0]["argv"][:3], ["cargo", "+1.83.0", "check"])
+                self.assertEqual(index["historical"]["locks"], graphs[base])
+                for name, pin in graphs[base].items():
+                    self.assertEqual((output / pin["path"]).read_bytes(), (base / name).read_bytes())
+                self.assertEqual(integrity, ("missing_evidence", None) if absent else ("passed", graphs[candidate]))
 
     def test_release_build_requires_matching_core_even_if_cargo_could_compile(self):
         cli = '[[package]]\nname = "tirith"\nversion = "1.2.3"\ndependencies = ["tirith-core"]\n'
@@ -137,26 +207,26 @@ class LockedGraphs(unittest.TestCase):
 
 
 class MissingInputLocks(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, *, floor="1.89.0"):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         for parent in ("fuzz", ".cargo", ".github/workflows"):
             (root / parent).mkdir(parents=True)
         (root / ".github/workflows/dependency-health.yml").write_text("name: fixture\n")
-        (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+        (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "1.2.3"\nrust-version = "{floor}"\n')
         for path in ("deny.toml", ".cargo/audit.toml"):
             (root / path).write_text(policy([]))
         for path in HEALTH.LOCKS:
             (root / path).write_text(f"# {path}\nversion = 4\n")
         return root
 
-    def observe(self, root, mode):
+    def observe(self, root, mode, *, packager="1.97.0"):
         output = root / "reports"
-        toolchain = "1.83.0" if mode == "msrv" else "1.97.0"
+        toolchain = "1.89.0" if mode == "msrv" else "1.97.0"
         argv = ["health", mode, "--toolchain", toolchain, "--output", str(output)]
         with (patch.object(HEALTH, "ROOT", root), patch.object(HEALTH.sys, "argv", argv),
-              patch.dict(os.environ, {"PACKAGE_TOOLCHAIN": "1.97.0", "PATH": str(root)}, clear=True),
+              patch.dict(os.environ, {"PACKAGE_TOOLCHAIN": packager, "PATH": str(root)}, clear=True),
               patch.object(HEALTH.subprocess, "check_output", return_value="a" * 40),
               patch.object(HEALTH, "tool_info", return_value={"cargo": f"cargo {toolchain}"})):
             self.assertEqual(HEALTH.main(), 1)
@@ -168,21 +238,21 @@ class MissingInputLocks(unittest.TestCase):
         for row in index["records"]:
             case = row["case_id"].split("/")[1]
             rows[case] = row
-            if row["status"] == "missing_evidence" or row["evidence_location"] is None:
-                self.assertIn(row["status"], ("missing_evidence", "incomplete"))
+            if row["status"] in ("missing_evidence", "incomplete"):
                 self.assertIsNone(row["evidence_location"])
                 self.assertIsNone(row["evidence_digest"])
             else:
+                self.assertIsNotNone(row["evidence_location"])
                 self.assertEqual(row["evidence_digest"], HEALTH.sha256(output / row["evidence_location"]))
         return index, rows
 
-    def probe(self, mode, missing, exit_code=0):
-        root = self.fixture()
+    def probe(self, mode, missing, exit_code=0, *, floor=HEALTH.FLOORS["msrv"], packager=HEALTH.PACKAGE_TOOLCHAIN):
+        root = self.fixture(floor=floor)
         for path in missing:
             (root / path).unlink()
         result = subprocess.CompletedProcess([], exit_code, stdout=b"offline fixture")
         with patch.object(HEALTH, "run_probe", return_value=result) as commands:
-            index, rows = self.observe(root, mode)
+            index, rows = self.observe(root, mode, packager=packager)
         self.assertEqual(set(index["locks"]), set(HEALTH.LOCKS) - set(missing))
         for path in missing:
             self.assertFalse((root / path).exists())
@@ -304,9 +374,19 @@ esac
         statuses, commands = self.probe("msrv", ["Cargo.lock"], exit_code=1)
         self.assertEqual(statuses, {"workspace-default": "missing_evidence", "workspace-all": "missing_evidence",
                                     "published": "failed", "packaged": "missing_evidence"})
-        self.assertEqual(commands, [["cargo", "+1.83.0", "generate-lockfile"],
-                                    ["cargo", "+1.83.0", "info", "--registry", "crates-io",
+        self.assertEqual(commands, [["cargo", "+1.89.0", "generate-lockfile"],
+                                    ["cargo", "+1.89.0", "info", "--registry", "crates-io",
                                      "tirith@" + HEALTH.PUBLISHED_CORE]])
+
+    def test_missing_lock_does_not_mask_a_wrong_floor_or_allow_an_unpinned_packager(self):
+        statuses, commands = self.probe("msrv", ["Cargo.lock"], floor="1.83.0")
+        self.assertEqual(statuses, {"workspace-default": "missing_evidence", "workspace-all": "missing_evidence",
+                                    "published": "incomplete", "packaged": "missing_evidence"})
+        self.assertEqual(commands, [])
+        statuses, commands = self.probe("msrv", ["fuzz/Cargo.lock"], exit_code=1, packager="1.89.0")
+        self.assertEqual(statuses, {"workspace-default": "failed", "workspace-all": "failed",
+                                    "published": "failed", "packaged": "incomplete"})
+        self.assertEqual([argv[2] for argv in commands], ["check", "check", "generate-lockfile", "info"])
 
     def test_missing_fuzz_lock_still_records_all_workspace_and_consumer_failures(self):
         statuses, commands = self.probe("msrv", ["fuzz/Cargo.lock"], exit_code=1)
@@ -314,7 +394,7 @@ esac
                                                  "failed"))
         self.assertEqual([argv[2] for argv in commands],
                          ["check", "check", "generate-lockfile", "info", "package", "package"])
-        self.assertEqual([argv[1] for argv in commands], ["+1.83.0"] * 4 + ["+1.97.0"] * 2)
+        self.assertEqual([argv[1] for argv in commands], ["+1.89.0"] * 4 + ["+1.97.0"] * 2)
 
     def test_failing_library_does_not_hide_independent_cli_exit_or_unsupported_graph(self):
         root = self.fixture()
@@ -498,7 +578,7 @@ class ConsumerSource(unittest.TestCase):
                 self.enterContext(patch.object(HEALTH, key, value))
         self.case = case
         commands = [dict(argv=argv, exit_code=0, output="") for argv in
-                    HEALTH.cli_commands(case, self.version, "1.83.0", "1.97.0")]
+                    HEALTH.cli_commands(case, self.version, "1.89.0", "1.97.0")]
         env = {**os.environ, "CARGO_HOME": str(self.root / "empty-cache"), "CARGO_NET_OFFLINE": "true",
                "CARGO_TARGET_DIR": str(self.root / "target")}
         for command in commands[1:]:
@@ -525,7 +605,7 @@ class ConsumerSource(unittest.TestCase):
         return dict(core=identity, cli=cli, package_sha256=checksum if staged else None)
 
     def admit(self, detail):
-        HEALTH.check_cli_evidence(self.root, self.case, detail, self.version, "1.83.0", "1.97.0",
+        HEALTH.check_cli_evidence(self.root, self.case, detail, self.version, "1.89.0", "1.97.0",
                                   self.core_pin, self.cli_pin)
 
     def assert_rejected_cli_lock_changes(self, detail, wrong_registry):
@@ -558,6 +638,14 @@ class ConsumerSource(unittest.TestCase):
                     self.admit(dict(detail, cli=dict(cli, resolved_lock=rebound)))
         lock.write_bytes(original)
 
+        # A valid lock cannot attest a compiled dependency absent from its graph.
+        unlocked = dict(reason="compiler-artifact", package_id=f"registry+{HEALTH.CRATES_IO}#bridge@1.0.0",
+                        target=dict(name="bridge", kind=["lib"]), features=[])
+        command = cli["commands"][-1]
+        with patch.dict(command, output=json.dumps(unlocked) + "\n" + command["output"]):
+            with self.assertRaisesRegex(ValueError, "absent from lock"):
+                self.admit(detail)
+
     def test_published_cli_refuses_an_old_core_or_wrong_checksum_even_with_updated_witnesses(self):
         detail = self.cli_evidence("published")
         self.admit(detail)
@@ -569,6 +657,15 @@ class ConsumerSource(unittest.TestCase):
         detail = self.cli_evidence("packaged")
         self.admit(detail)
         cli = detail["cli"]
+        for compiler, packager in (("1.83.0", "1.97.0"), ("1.89.0", "1.89.0")):
+            with self.subTest(compiler=compiler, packager=packager):
+                changed = deepcopy(detail)
+                argv = HEALTH.cli_commands(self.case, self.version, compiler, packager)
+                for command, args in zip(changed["cli"]["commands"], argv, strict=True):
+                    command["argv"] = args
+                with self.assertRaisesRegex(ValueError, "compiler or packager"):
+                    HEALTH.check_cli_evidence(self.root, self.case, changed, self.version, compiler, packager,
+                                              self.core_pin, self.cli_pin)
         for code in (1, False, None):
             for index in range(len(cli["commands"])):
                 with self.subTest(code=code, index=index):
@@ -586,11 +683,6 @@ class ConsumerSource(unittest.TestCase):
         command = changed["cli"]["commands"][-1]
         command["output"] = command["output"].replace('["default"]', '["default","test-network-seams"]')
         with self.assertRaisesRegex(ValueError, "features"):
-            self.admit(changed)
-        unlocked = dict(reason="compiler-artifact", package_id=f"registry+{HEALTH.CRATES_IO}#bridge@1.0.0",
-                        target=dict(name="bridge", kind=["lib"]), features=[])
-        command["output"] = json.dumps(unlocked) + "\n" + cli["commands"][-1]["output"]
-        with self.assertRaisesRegex(ValueError, "absent from lock"):
             self.admit(changed)
         self.assert_rejected_cli_lock_changes(detail, HEALTH.CRATES_IO)
         embedded = self.root / cli["packaged_lock"]["path"]
@@ -619,10 +711,12 @@ class ConsumerSource(unittest.TestCase):
         manifest = self.root / "Cargo.toml"
         supported = 'chrono = "0.4"\nserde_yaml = "0.9"\n'
         proposed = 'jiff = "0.2.35"\nserde_yaml = { package = "yaml_serde", version = "0.10.7" }\n'
-        for floor, deps, graph in (("1.83", supported, "supported"), ("1.89.0", proposed, "proposed"),
+        for floor, deps, graph in (("1.89.0", proposed, "proposed"), ("1.89", proposed, None),
+                                   ("1.83", supported, None), ("1.83.0", supported, None),
                                    ("1.83", proposed, None), ("1.89.0", supported, None),
+                                   ("1.89.0", proposed.replace("serde_yaml =", "yaml_serde ="), None),
                                    ("1.89.0", proposed + 'chrono = "0.4"\n', None),
-                                   ("1.83", supported + 'extra = {package="yaml_serde", version="0.10"}\n', None)):
+                                   ("1.89.0", proposed + 'extra = {package="yaml_serde", version="0.10"}\n', None)):
             with self.subTest(floor=floor, deps=deps):
                 manifest.write_text(f'[workspace.package]\nrust-version = "{floor}"\n[workspace.dependencies]\n' + deps)
                 if graph is None:
@@ -630,15 +724,13 @@ class ConsumerSource(unittest.TestCase):
                         HEALTH.api_graph(self.root)
                 else:
                     self.assertEqual(HEALTH.api_graph(self.root), graph)
-        with self.assertRaisesRegex(ValueError, "compiler"):
-            HEALTH.api_commands("proposed", "1.83.0")
+        for graph, compiler in (("published", "1.83.0"), ("proposed", "1.83.0"),
+                                ("supported", "1.83.0"), ("supported", "1.89.0")):
+            with self.subTest(graph=graph, compiler=compiler), self.assertRaisesRegex(ValueError, "compiler"):
+                HEALTH.api_commands(graph, compiler)
 
-    def api_evidence(self, graph, *, broken=False):
-        """Exercise the producer offline with small type-incompatible directory packages.
-
-        The policy job has one compiler. Use it for both fixture graphs; only
-        the two real MSRV jobs qualify the full callers and their compilers.
-        """
+    def api_evidence(self, graph, *, broken=None):
+        """Use the policy compiler offline; only the 1.89 job qualifies the real callers."""
         directory = tempfile.TemporaryDirectory(dir=self.root)
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -646,20 +738,21 @@ class ConsumerSource(unittest.TestCase):
         public = graph == "published"
         trial = graph == "proposed"
         case = "published" if public else "packaged"
-        compiler = "1.89.0" if trial else "1.83.0"
+        compiler = "1.89.0"
         clock, yaml, instant = ("jiff", "yaml_serde", "Timestamp") if trial else ("chrono", "serde_yaml", "DateTime")
-        floor = "1.89.0" if trial else "1.83"
-        deps = ('jiff = "0.2.35"\nserde_yaml = {package="yaml_serde", version="0.10.7"}\n' if trial
-                else 'chrono = "0.4"\nserde_yaml = "0.9"\n')
+        # Both consumers are launched from the proposal, not the historical checkout.
         (workspace / "tools/qualification").mkdir(parents=True)
         (workspace / "Cargo.toml").write_text(
-            f'[workspace.package]\nrust-version = "{floor}"\n[workspace.dependencies]\n' + deps)
+            '[workspace.package]\nrust-version = "1.89.0"\n[workspace.dependencies]\n'
+            'jiff = "0.2.35"\nserde_yaml = {package="yaml_serde", version="0.10.7"}\n')
         program = workspace / "tools/qualification" / ("consumer_proposed.rs" if trial else "consumer_supported.rs")
         field = "" if public else ", InvalidField"
-        arm = "" if broken and not trial else "MigrationError::InvalidField => false,"
-        if not trial:
-            arm = '#[cfg(not(feature = "published"))] ' + arm if arm else ""
-        ty = "chrono::DateTime" if broken and trial else f"{clock}::{instant}"
+        arm = "MigrationError::InvalidField => false,"
+        if public and broken != "InvalidField":
+            arm = '#[cfg(not(feature = "published"))] ' + arm
+        elif trial and broken == "InvalidField":
+            arm = ""
+        ty = "chrono::DateTime" if broken == "chrono" else f"{clock}::{instant}"
         program.write_text(f"""use tirith_core::{{Expiry, MigrationError}};
 fn main() {{
     let deadline: {ty} = {clock}::{instant};
@@ -668,7 +761,7 @@ fn main() {{
         MigrationError::InvalidVersion => true,
         {arm}
     }});
-    println!("TIRITH_CONSUMER graph={graph} clock={clock} yaml={yaml} legacy_deadlines={0 if trial else 2}");
+    println!("TIRITH_CONSUMER graph={graph} clock={clock} yaml={yaml} legacy_deadlines=2");
 }}
 """)
         library = (f"pub enum Expiry {{ Active({clock}::{instant}) }}\n"
@@ -691,7 +784,7 @@ fn main() {{
                 f'source = "{registry}"\nchecksum = "{checksum}"\ndependencies = ["{clock}", "{yaml}"]\n')
         vendor = root / "public/vendor"
         for name, version in ((clock, "0.2.35" if trial else "0.4.43"), (yaml, "0.10.7" if trial else "0.9.34+deprecated"),
-                              ("serde_json", "1.0.157"), ("tempfile", "3.24.0")):
+                              ("serde_json", "1.0.157" if trial else "1.0.149"), ("tempfile", "3.24.0")):
             crate = vendor / f"{name}-{version}"
             (crate / "src").mkdir(parents=True)
             (crate / "Cargo.toml").write_text(
@@ -731,7 +824,7 @@ fn main() {{
                     HEALTH.api_check(*args)
                 command = detail["api"]["commands"][-1]
                 self.assertNotEqual(command["exit_code"], 0)
-                self.assertIn("chrono" if trial else "InvalidField", command["output"])
+                self.assertIn(broken, command["output"])
                 self.assertNotIn("marker", detail["api"])
                 return
             HEALTH.api_check(*args)
@@ -740,21 +833,24 @@ fn main() {{
         return root, case, detail, pins
 
     def test_msrv_consumer_runs_supported_api_probe(self):
-        for graph in ("published", "supported"):
-            with self.subTest(graph=graph):
-                _, _, detail, _ = self.api_evidence(graph)
-                run = detail["api"]["commands"][-1]
-                self.assertEqual("--features" in run["argv"], graph == "published")
-                self.assertEqual(run["output"].splitlines()[-1],
-                                 f"TIRITH_CONSUMER graph={graph} clock=chrono yaml=serde_yaml legacy_deadlines=2")
-        self.api_evidence("supported", broken=True)
+        _, _, detail, _ = self.api_evidence("published")
+        for command in detail["api"]["commands"]:
+            self.assertEqual(command["argv"][1], "+1.89.0")
+            self.assertEqual(command["argv"][-2:], ["--features", "published"])
+        run = detail["api"]["commands"][-1]
+        self.assertEqual(run["output"].splitlines()[-1],
+                         "TIRITH_CONSUMER graph=published clock=chrono yaml=serde_yaml legacy_deadlines=2")
+        self.api_evidence("published", broken="InvalidField")
 
     def test_msrv_189_consumer_runs_proposed_api_probe(self):
         root, case, detail, pins = self.api_evidence("proposed")
+        for command in detail["api"]["commands"]:
+            self.assertEqual(command["argv"][1], "+1.89.0")
+            self.assertNotIn("--features", command["argv"])
         run = detail["api"]["commands"][-1]
         self.assertEqual(run["output"].splitlines()[-1],
-                         "TIRITH_CONSUMER graph=proposed clock=jiff yaml=yaml_serde legacy_deadlines=0")
-        for change in ("exit", "boolean", "marker", "artifact", "binary", "feature", "source", "graph", "toolchain"):
+                         "TIRITH_CONSUMER graph=proposed clock=jiff yaml=yaml_serde legacy_deadlines=2")
+        for change in ("exit", "boolean", "marker", "deadlines", "artifact", "binary", "feature", "source", "graph", "toolchain"):
             with self.subTest(change=change):
                 altered = deepcopy(detail)
                 api = altered["api"]
@@ -763,6 +859,8 @@ fn main() {{
                     command["exit_code"] = 101 if change == "exit" else False
                 elif change == "marker":
                     command["output"] = command["output"].replace("clock=jiff", "clock=chrono")
+                elif change == "deadlines":
+                    command["output"] = command["output"].replace("legacy_deadlines=2", "legacy_deadlines=0")
                 elif change == "artifact":
                     command["output"] = command["output"].replace("#yaml_serde@", "#serde_yaml@")
                 elif change == "binary":
@@ -787,7 +885,9 @@ fn main() {{
                 altered["api"]["resolved_lock"]["sha256"] = HEALTH.sha256(lock)
                 with self.assertRaises(ValueError):
                     HEALTH.check_api_evidence(root, case, altered, *pins)
-        self.api_evidence("proposed", broken=True)
+        for broken in ("chrono", "InvalidField"):
+            with self.subTest(broken=broken):
+                self.api_evidence("proposed", broken=broken)
 
     def test_compiled_consumer_graph_controls(self):
         checker = self.root / "graph-tests"

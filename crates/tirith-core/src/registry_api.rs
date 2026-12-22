@@ -793,11 +793,7 @@ impl HttpRegistryClient {
 
         if self.use_cache {
             if let Some(cached) = load_cache(ecosystem, name, exact_version) {
-                // The cache path alone proves neither the native package
-                // identity nor the release selected by an exact lookup.
-                if metadata_identity_matches(&cached, ecosystem, name, exact_version) {
-                    return Ok(cached);
-                }
+                return Ok(cached);
             }
         }
 
@@ -1165,8 +1161,8 @@ fn fetch_pypi(
         None => latest_version.clone().unwrap_or_default(),
     };
 
-    // An unreadable upload could predate every readable one. Independent
-    // release dates are still useful when the package age is unknown.
+    // A missing upload can predate every readable one. Keep collecting the
+    // independent release dates even when the package's age becomes unknown.
     let mut complete_history = true;
     let mut earliest: Option<u64> = None;
     let mut latest_ver_unix: Option<u64> = None;
@@ -1515,13 +1511,8 @@ fn url_path_segment(name: &str) -> String {
 
 /// Parse an RFC-3339 timestamp to Unix epoch seconds.
 fn parse_rfc3339_to_unix(s: &str) -> Option<u64> {
-    let dt = chrono::DateTime::parse_from_rfc3339(s.trim()).ok()?;
-    let secs = dt.timestamp();
-    if secs < 0 {
-        None
-    } else {
-        Some(secs as u64)
-    }
+    let dt = crate::utc::parse_rfc3339(s.trim()).ok()?;
+    u64::try_from(crate::utc::unix_seconds(dt)).ok()
 }
 
 /// Greatest version key by `(major, minor, patch)` — a best-effort "newest"
@@ -1573,7 +1564,8 @@ struct CacheEnvelope<T = RegistryMetadata> {
     value: T,
 }
 
-/// Cache file path for a package, under the tirith state dir.
+/// Numeric publication dates cannot be revalidated without the original
+/// timestamps. Keep both readers' projections independent, including rollback.
 fn cache_path(ecosystem: Ecosystem, name: &str, exact_version: Option<&str>) -> Option<PathBuf> {
     let state = policy::state_dir()?;
     let key = format!("{ecosystem}:{name}:{}", exact_version.unwrap_or("<latest>"));
@@ -1582,7 +1574,7 @@ fn cache_path(ecosystem: Ecosystem, name: &str, exact_version: Option<&str>) -> 
     Some(
         state
             .join("registry-api-cache")
-            .join(format!("pkg-{hex}.json")),
+            .join(format!("pkg-utc-v1-{hex}.json")),
     )
 }
 
@@ -1598,6 +1590,18 @@ fn load_cache(
     let content = std::fs::read_to_string(path).ok()?;
     let mut envelope: CacheEnvelope = serde_json::from_str(&content).ok()?;
     if unix_now().saturating_sub(envelope.fetched_at) > CACHE_TTL_SECS {
+        return None;
+    }
+    // A cache key alone proves neither the package nor the selected release.
+    if !metadata_identity_matches(&envelope.value, ecosystem, name, exact_version) {
+        return None;
+    }
+    // Rebinding an older selection to latest would also transfer its scripts,
+    // yanked status and dist facts.
+    if exact_version.is_none()
+        && envelope.value.selected_version.is_some()
+        && envelope.value.selected_version != envelope.value.latest_version
+    {
         return None;
     }
     if ecosystem == Ecosystem::PyPI {
@@ -2684,7 +2688,8 @@ mod tests {
     fn rfc3339_parsing() {
         assert!(parse_rfc3339_to_unix("2020-01-01T00:00:00Z").is_some());
         assert!(parse_rfc3339_to_unix("2020-01-01T00:00:00.000Z").is_some());
-        assert!(parse_rfc3339_to_unix("2016-12-31T23:59:60Z").is_some());
+        assert_eq!(parse_rfc3339_to_unix("2016-12-31T23:59:60Z"), None);
+        assert_eq!(parse_rfc3339_to_unix("9999-12-31T23:59:59Z"), None);
         assert_eq!(
             parse_rfc3339_to_unix(" 1970-01-01T01:00:00.999+01:00 "),
             Some(0)
@@ -2876,40 +2881,58 @@ mod tests {
     #[test]
     fn pypi_cache_only_replays_first_publication_from_a_complete_history() {
         let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
-        let metadata = RegistryMetadata {
-            source: "pypi".into(),
-            package_name: Some("probe".into()),
-            created_unix: Some(100),
-            latest_version: Some("2.0".into()),
-            latest_version_unix: Some(200),
-            selected_version: Some("1.0".into()),
-            ..Default::default()
-        };
-        let version = Some("1.0");
-        let path = cache_path(Ecosystem::PyPI, "probe", version).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut entry = serde_json::json!({"fetched_at": unix_now(), "value": metadata});
-        std::fs::write(&path, entry.to_string()).unwrap();
-        assert!(load_cache(Ecosystem::PyPI, "probe", version).is_none());
+        for version in [None, Some("1.0")] {
+            let metadata = RegistryMetadata {
+                source: "pypi".into(),
+                package_name: Some("probe".into()),
+                created_unix: Some(100),
+                latest_version: Some("2.0".into()),
+                latest_version_unix: Some(200),
+                selected_version: version.map(str::to_owned),
+                ..Default::default()
+            };
+            let path = cache_path(Ecosystem::PyPI, "probe", version).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut entry = serde_json::json!({"fetched_at": unix_now(), "value": metadata});
+            std::fs::write(&path, entry.to_string()).unwrap();
+            assert!(load_cache(Ecosystem::PyPI, "probe", version).is_none());
 
-        // Even a stale minimum cannot override an explicit history gap.
-        entry["pypi_history_complete"] = false.into();
-        std::fs::write(path, entry.to_string()).unwrap();
-        let cached = load_cache(Ecosystem::PyPI, "probe", version).unwrap();
-        assert_eq!(cached.created_unix, None);
-        assert_eq!(cached.latest_version_unix, Some(200));
-        assert_eq!(
-            provenance_from_metadata(&cached).latest_version_age_days,
-            None
-        );
-        store_cache(Ecosystem::PyPI, "probe", version, &cached);
-        assert_eq!(load_cache(Ecosystem::PyPI, "probe", version), Some(cached));
+            // Even a stale minimum cannot override an explicit history gap.
+            entry["pypi_history_complete"] = false.into();
+            std::fs::write(path, entry.to_string()).unwrap();
+            let cached = load_cache(Ecosystem::PyPI, "probe", version).unwrap();
+            assert_eq!(cached.created_unix, None);
+            assert_eq!(cached.latest_version_unix, Some(200));
+            assert_eq!(cached.selected_version.as_deref(), version);
+            assert_eq!(
+                provenance_from_metadata(&cached)
+                    .latest_version_age_days
+                    .is_some(),
+                version.is_none(),
+                "only the unbound lookup may borrow the latest publication"
+            );
 
-        store_cache(Ecosystem::PyPI, "probe", version, &metadata);
-        assert_eq!(
-            load_cache(Ecosystem::PyPI, "probe", version),
-            Some(metadata)
-        );
+            store_cache(Ecosystem::PyPI, "probe", version, &cached);
+            assert_eq!(load_cache(Ecosystem::PyPI, "probe", version), Some(cached));
+            store_cache(Ecosystem::PyPI, "probe", version, &metadata);
+            assert_eq!(
+                load_cache(Ecosystem::PyPI, "probe", version),
+                Some(metadata)
+            );
+        }
+    }
+
+    #[test]
+    fn cache_rejects_metadata_bound_to_a_different_release() {
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let mut metadata = meta_clean();
+        metadata.selected_version = Some("1.0.0".into());
+        metadata.selected_version_unix = Some(100);
+        metadata.yanked_or_deprecated = true;
+        for version in [None, metadata.latest_version.as_deref()] {
+            store_cache(Ecosystem::Npm, "react", version, &metadata);
+            assert!(load_cache(Ecosystem::Npm, "react", version).is_none());
+        }
     }
 
     #[cfg(unix)]
@@ -2922,7 +2945,8 @@ mod tests {
         use crate::verdict::{Action, RuleId};
 
         let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
-        let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let yesterday = jiff::Timestamp::now().as_second() - 86_400;
+        let yesterday = crate::utc::seconds(jiff::Timestamp::from_second(yesterday).unwrap());
         let body = serde_json::json!({
             "info": {"name": "probe", "version": "1.2.3"},
             "releases": {"1.2.3": [{"upload_time_iso_8601": yesterday}]}
@@ -2990,8 +3014,59 @@ mod tests {
                 .verdict
                 .findings
                 .iter()
-                .any(|finding| finding.rule_id == RuleId::PackagePolicyNewerThanDays));
+                .any(|finding| { finding.rule_id == RuleId::PackagePolicyNewerThanDays }));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pypi_utc_cache_refreshes_incompatible_ages_without_replacing_supported_state() {
+        use crate::ssrf_guard::test_support::http_response;
+
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let yesterday = unix_now() - SECONDS_PER_DAY;
+        let upload = crate::utc::seconds(jiff::Timestamp::from_second(yesterday as i64).unwrap());
+        let body = serde_json::json!({
+            "info": {"name": "probe", "version": "2.0"},
+            "releases": {
+                "1.0": [{"upload_time_iso_8601": "9999-12-31T23:59:59Z"}],
+                "2.0": [{"upload_time_iso_8601": upload}]
+            }
+        });
+        let fixture = PathKeyedRegistryServer::start(
+            vec![(
+                "/pypi/probe/json",
+                http_response("200 OK", &[], body.to_string().as_bytes()),
+            )],
+            2,
+        );
+        let mut client =
+            HttpRegistryClient::with_base_url_for_test(&format!("http://{}", fixture.address()));
+        let fresh = client.fetch(Ecosystem::PyPI, "probe").unwrap();
+        assert_eq!(fresh.created_unix, None);
+        assert_eq!(fresh.selected_version_unix, Some(yesterday));
+
+        // The supported reader could parse both uploads. Its minimum is
+        // plausible even though one of the contributing inputs is unsupported.
+        let digest = sha2::Sha256::digest(format!("{}:probe:<latest>", Ecosystem::PyPI));
+        let path = policy::state_dir()
+            .unwrap()
+            .join("registry-api-cache")
+            .join(format!("pkg-{}.json", hex::encode(&digest[..16])));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut supported = serde_json::json!({
+            "fetched_at": unix_now(), "pypi_history_complete": true, "value": fresh
+        });
+        supported["value"]["created_unix"] = yesterday.into();
+        let bytes = serde_json::to_vec(&supported).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        client.use_cache = true;
+        let refreshed = client.fetch(Ecosystem::PyPI, "probe").unwrap();
+        assert_eq!(refreshed, fresh);
+        assert_eq!(fixture.finish().get("/pypi/probe/json"), Some(&2));
+        assert_eq!(client.fetch(Ecosystem::PyPI, "probe").unwrap(), fresh);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

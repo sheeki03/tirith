@@ -284,6 +284,11 @@
   }
   function field(title, type = 'text', value = '', placeholder = '') { const label = element('label', title); const input = element('input'); input.type = type; input.value = value; input.placeholder = placeholder; if (type === 'checkbox') label.replaceChildren(input, document.createTextNode(title)); else label.append(input); return { label, input }; }
   function select(title, options) { const label = element('label', title); const input = element('select'); input.setAttribute('aria-label', title); for (const [value, text] of options) { const option = element('option', text); option.value = value; input.append(option); } label.append(input); return { label, input }; }
+  function exceptionExpiryLabel(grant) {
+    if (grant.state_reason === 'invalid_expiry' || (grant.permanent === false && !grant.expires_at)) return 'Invalid or unsupported expiry (inactive)';
+    if (grant.expires_at) return grant.expires_at;
+    return grant.state === 'invalid' ? 'Expiry unavailable (inactive)' : 'No expiry recorded';
+  }
   async function exceptions() {
     const data = await api('/api/exceptions'); const wrapper = element('div'); const list = panel('Recorded exceptions');
     const search = field('Search exceptions', 'search'); list.append(search.label); const rows = element('div'); list.append(rows);
@@ -291,7 +296,7 @@
       rows.replaceChildren(); const grants = (data.grants || []).filter(grant => JSON.stringify(grant).toLowerCase().includes(search.input.value.toLowerCase()));
       if (!grants.length) rows.append(paragraph('No exceptions match this view.', 'empty'));
       for (const grant of grants) {
-        const node = element('div', undefined, 'row'); const copy = element('div'); copy.append(element('strong', grant.pattern || 'Unusable grant'), element('small', `${grant.scope} · ${grant.rule_id || 'All rules'} · ${grant.expires_at || 'No expiry recorded'}`), paragraph(grant.state_reason || '', 'muted'), rawDetails('Inspect exception and scope', grant));
+        const node = element('div', undefined, 'row'); const copy = element('div'); copy.append(element('strong', grant.pattern || 'Unusable grant'), element('small', `${grant.scope} · ${grant.rule_id || 'All rules'} · ${exceptionExpiryLabel(grant)}`), paragraph(grant.state_reason || '', 'muted'), rawDetails('Inspect exception and scope', grant));
         const actions = element('div', undefined, 'actions');
         if (grant.id) { actions.append(button('Revoke', () => plan({ kind: 'trust_revoke', grant_id: grant.id })), button('Change expiry', () => expiryDialog(grant))); }
         if (grant.id && ['user', 'project'].includes(grant.scope)) actions.append(button('Explain trust eligibility', () => requestDialog(() => api('/api/exceptions/explain', {target:grant.id, scope:grant.scope}), value => showDialog('Permission explanation', value))));
@@ -531,7 +536,7 @@
     if (view.current_observation) operationContent.append(paragraph(observations[view.current_observation] || 'The server outcome could not be confirmed.', 'notice'));
     if (view.last_operation_observation) operationContent.append(row('Server outcome', view.last_operation_observation.failure_code || view.last_operation_observation.published_revision || 'No committed revision', view.last_operation_observation.outcome));
     for (const workflow of view.impact_review?.workflows || []) operationContent.append(row(workflow.id, `${workflow.before} → ${workflow.proposed}`, workflow.comparison_available ? workflow.change : 'Comparison unavailable'));
-    for (const exception of view.impact_review?.exceptions || []) operationContent.append(row(exception.id, exception.expires_at ? `Expires ${exception.expires_at}` : 'No expiry recorded', exception.proposed));
+    for (const exception of view.impact_review?.exceptions || []) operationContent.append(row(exception.id, exception.expires_at ? `Expires ${exception.expires_at}` : exceptionExpiryLabel(exception), exception.proposed));
     const request = {operation_id:view.operation_id,review_id:view.review_id,rollback:view.kind === 'rollback'};
     if (['prepared','submitted'].includes(view.phase) && view.historical_evidence?.review_freshness === 'recent') {
       const reviewed = field('I reviewed this policy, its workflow impact and unavailable evidence', 'checkbox'); operationContent.append(reviewed.label);

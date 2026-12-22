@@ -2361,7 +2361,7 @@ fn check_command_card_hot_with_trusted_dir(
             }];
         }
     };
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::utc::date(jiff::Timestamp::now());
     // Strip `# tirith-card:` marker lines before the byte-for-byte comparison
     // (the marker is transport metadata) — else a comment-carried command always
     // falsely MISMATCHES its own correctly-signed card. No-op for `--card`.
@@ -2412,7 +2412,7 @@ fn verified_command_card_hot(ctx: &AnalysisContext) -> Option<crate::command_car
             &command,
             command_card_shell_token(ctx.shell),
             &trusted,
-            chrono::Utc::now().date_naive(),
+            crate::utc::date(jiff::Timestamp::now()),
         ),
         CardOutcome::Verified
     )
@@ -5107,12 +5107,10 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use crate::custom_rule_dsl::{evaluate, Reputation, WhenClause};
         use crate::threatdb::{Confidence, Ecosystem, ThreatDb, ThreatDbWriter, ThreatSource};
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
         // Build a tiny signed DB: one malicious npm package + one known-popular
         // npm package. A third installed package is in NEITHER index.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         writer.add_package(
             Ecosystem::Npm,
@@ -5181,10 +5179,8 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use crate::custom_rule_dsl::{evaluate, PkgReputation, Reputation, WhenClause};
         use crate::threatdb::{Confidence, Ecosystem, ThreatDb, ThreatDbWriter, ThreatSource};
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 92);
         for (ecosystem, name, affected) in [
             (Ecosystem::Npm, "digit-selector", "1.2.3"),
@@ -5293,10 +5289,8 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use crate::custom_rule_dsl::{evaluate, Reputation, WhenClause};
         use crate::threatdb::{Confidence, Ecosystem, ThreatDb, ThreatDbWriter, ThreatSource};
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         // Docker image `evil/img`, malicious ONLY at tag `1.0` (version-specific,
         // not all-versions-malicious). The engine lowercases the image name before
@@ -5356,15 +5350,13 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use crate::custom_rule_dsl::{evaluate, Reputation, WhenClause};
         use crate::threatdb::{Confidence, Ecosystem, ThreatDb, ThreatDbWriter, ThreatSource};
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
         // Two DB records for the SAME image but keyed to different version strings:
         // one keyed to a digest, one keyed to a tag. `check_package` matches a
         // record only when the threaded `version` string is in its affected list,
         // so each record requires its own identifier to surface.
         let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         // `digestonly/img` is malicious ONLY at the digest (no tag in its list).
         writer.add_package(

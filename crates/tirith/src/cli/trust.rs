@@ -1,7 +1,9 @@
 use std::fs;
 use std::io::{self, Write};
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use tirith_core::utc;
 
 pub use tirith_core::policy::TrustScopeKind as ScopeKind;
 
@@ -235,29 +237,30 @@ fn load_repo_store(path: &std::path::Path) -> Result<TrustStore, String> {
 /// Parse a duration string like "1h", "7d", "30d" into an expiry timestamp.
 #[cfg(test)]
 fn parse_ttl(ttl: &str) -> Result<String, String> {
-    tirith_core::trust_grants::expiry_from_ttl(ttl, chrono::Utc::now())
+    tirith_core::trust_grants::expiry_from_ttl(ttl, Timestamp::now())
 }
 
 /// Expired and malformed timestamps are inactive, matching enforcement.
 fn is_expired(entry: &TrustEntry) -> bool {
     matches!(
-        tirith_core::trust_grants::expiry(entry.ttl_expires.as_deref(), chrono::Utc::now()),
+        tirith_core::trust_grants::expiry(entry.ttl_expires.as_deref(), Timestamp::now()),
         tirith_core::trust_grants::Expiry::Expired | tirith_core::trust_grants::Expiry::Invalid
     )
 }
 
 /// Format the time remaining until an RFC3339 expiry, e.g. "in 6d" / "in 2h".
-/// Returns `None` for a permanent (no-TTL) entry, "expired" when already past.
+/// Show the exact deadline when it cannot be represented as a relative duration.
 #[cfg(test)]
 fn humanize_expiry(ttl_expires: Option<&str>) -> Option<String> {
-    let exp = ttl_expires?;
-    let expiry = chrono::DateTime::parse_from_rfc3339(exp).ok()?;
-    let now = chrono::Utc::now();
-    let delta = expiry.signed_duration_since(now);
-    if delta.num_seconds() <= 0 {
+    let deadline = ttl_expires?;
+    let Ok(expiry) = utc::parse_rfc3339(deadline) else {
+        deadline.parse::<utc::GrantDeadline>().ok()?;
+        return Some(deadline.to_owned());
+    };
+    let secs = expiry.duration_since(Timestamp::now()).as_secs();
+    if secs <= 0 {
         return Some("expired".to_string());
     }
-    let secs = delta.num_seconds();
     let human = if secs >= 86400 {
         format!("in {}d", secs / 86400)
     } else if secs >= 3600 {
@@ -440,7 +443,7 @@ fn operator_grant_rows(show_expired: bool) -> Result<Vec<TrustListRow>, String> 
             }
         };
     let store = TrustGrantStore::parse(&bytes).map_err(str::to_string)?;
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let mut rows = Vec::new();
     for grant in store.records().into_iter().flatten() {
         if grant.revoked_at.is_some() {
@@ -840,7 +843,7 @@ fn current_trust_snapshot() -> (TrustSnapshot, Option<String>) {
     entries.dedup();
     (
         TrustSnapshot {
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: utc::rfc3339(Timestamp::now()),
             entries,
         },
         incomplete,
@@ -962,6 +965,62 @@ fn diff_entry_of(key: &str) -> DiffEntry {
     }
 }
 
+#[derive(Serialize)]
+struct TrustAuditRow {
+    timestamp: String,
+    action: String,
+    scope: String,
+    pattern: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_expires: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TrustAuditReport {
+    entries: Vec<TrustAuditRow>,
+    skipped_lines: usize,
+    // No time filter means no timestamp parsing or exclusions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unplaceable_timestamps: Option<usize>,
+}
+
+fn trust_audit_report(
+    log: tirith_core::audit_aggregator::ReadLogResult,
+    cutoff: Option<Timestamp>,
+) -> TrustAuditReport {
+    let mut entries = Vec::new();
+    let mut unplaceable = 0;
+    for entry in log.records {
+        if entry.entry_type != "trust_change" {
+            continue;
+        }
+        if let Some(start) = cutoff {
+            let Ok(timestamp) = utc::parse_rfc3339(&entry.timestamp) else {
+                unplaceable += 1;
+                continue;
+            };
+            if timestamp < start {
+                continue;
+            }
+        }
+        entries.push(TrustAuditRow {
+            timestamp: entry.timestamp,
+            action: entry.trust_action.unwrap_or_else(|| "?".to_string()),
+            scope: entry.trust_scope.unwrap_or_else(|| "?".to_string()),
+            pattern: entry.trust_pattern.unwrap_or_default(),
+            rule_id: entry.trust_rule_id,
+            ttl_expires: entry.trust_ttl_expires,
+        });
+    }
+    TrustAuditReport {
+        entries,
+        skipped_lines: log.skipped_lines,
+        unplaceable_timestamps: cutoff.map(|_| unplaceable),
+    }
+}
+
 /// `tirith trust audit` — show recorded trust-store mutations (M6 ch3).
 ///
 /// Walks the audit-log JSONL and filters entries with
@@ -969,7 +1028,7 @@ fn diff_entry_of(key: &str) -> DiffEntry {
 /// `--since <duration>` (e.g. `7d`, `24h`, `15m`).
 pub fn audit(since: Option<&str>, json: bool) -> i32 {
     let cutoff = match since {
-        Some(s) => match parse_relative_duration(s) {
+        Some(s) => match parse_relative_duration(s, Timestamp::now()) {
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!(
@@ -987,20 +1046,21 @@ pub fn audit(since: Option<&str>, json: bool) -> i32 {
         return 1;
     };
 
-    if !log_path.exists() {
+    if matches!(log_path.try_exists(), Ok(false)) {
         if json {
-            // Same envelope shape as the normal path so consumers never special-case
-            // "no log yet": `entries` always an array, `skipped_lines` always present.
-            let _ = print_json(&serde_json::json!({"entries": [], "skipped_lines": 0_usize}));
-        } else {
-            eprintln!(
-                "{}",
-                trust_error_line(
-                    "audit",
-                    &format!("no audit log yet at {}", log_path.display())
-                )
-            );
+            return print_json(&TrustAuditReport {
+                entries: Vec::new(),
+                skipped_lines: 0,
+                unplaceable_timestamps: cutoff.map(|_| 0),
+            });
         }
+        eprintln!(
+            "{}",
+            trust_error_line(
+                "audit",
+                &format!("no audit log yet at {}", log_path.display())
+            )
+        );
         return 0;
     }
 
@@ -1035,54 +1095,28 @@ pub fn audit(since: Option<&str>, json: bool) -> i32 {
         );
     }
 
-    #[derive(Serialize)]
-    struct TrustAuditRow {
-        timestamp: String,
-        action: String,
-        scope: String,
-        pattern: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        rule_id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        ttl_expires: Option<String>,
-    }
-
-    let mut rows: Vec<TrustAuditRow> = Vec::new();
-    for entry in result.records {
-        if entry.entry_type != "trust_change" {
-            continue;
-        }
-        if let Some(cutoff_ts) = cutoff {
-            if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&entry.timestamp) {
-                if ts.to_utc() < cutoff_ts {
-                    continue;
-                }
-            }
-        }
-        rows.push(TrustAuditRow {
-            timestamp: entry.timestamp,
-            action: entry.trust_action.unwrap_or_else(|| "?".to_string()),
-            scope: entry.trust_scope.unwrap_or_else(|| "?".to_string()),
-            pattern: entry.trust_pattern.unwrap_or_default(),
-            rule_id: entry.trust_rule_id,
-            ttl_expires: entry.trust_ttl_expires,
-        });
-    }
-
+    let report = trust_audit_report(result, cutoff);
     if json {
-        // Skipped-line count lets a JSON consumer detect a corrupted log without parsing stderr.
-        return print_json(&serde_json::json!({
-            "entries": rows,
-            "skipped_lines": result.skipped_lines,
-        }));
+        return print_json(&report);
     }
 
-    if rows.is_empty() {
-        eprintln!("tirith: trust audit: no trust-store mutations recorded");
+    let unplaceable = report.unplaceable_timestamps.unwrap_or(0);
+    if unplaceable > 0 {
+        eprintln!(
+            "tirith: trust audit: excluded {unplaceable} trust-store mutation(s) with unsupported \
+             or malformed timestamps; omit --since to see the full history"
+        );
+    }
+    if report.entries.is_empty() {
+        if cutoff.is_some() {
+            eprintln!("tirith: trust audit: no trust-store mutations matched --since");
+        } else {
+            eprintln!("tirith: trust audit: no trust-store mutations recorded");
+        }
         return 0;
     }
     println!("{:<26} {:<8} {:<6} pattern", "timestamp", "action", "scope");
-    for r in &rows {
+    for r in &report.entries {
         let rule_suffix = match &r.rule_id {
             Some(rid) => format!("  [rule: {rid}]"),
             None => String::new(),
@@ -1101,7 +1135,7 @@ pub fn audit(since: Option<&str>, json: bool) -> i32 {
 
 /// Parse a relative-duration string (`7d`, `24h`, `15m`) into the UTC
 /// timestamp that the duration is "ago from now".
-fn parse_relative_duration(s: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+fn parse_relative_duration(s: &str, now: Timestamp) -> Result<Timestamp, String> {
     let s = s.trim();
     if s.is_empty() {
         return Err("empty duration".into());
@@ -1113,7 +1147,7 @@ fn parse_relative_duration(s: &str) -> Result<chrono::DateTime<chrono::Utc>, Str
     let n: i64 = num_str
         .parse()
         .map_err(|_| format!("not a number: {num_str:?}"))?;
-    let seconds = match unit {
+    match unit {
         "d" => n.checked_mul(86_400),
         "h" => n.checked_mul(3_600),
         "m" => n.checked_mul(60),
@@ -1124,8 +1158,8 @@ fn parse_relative_duration(s: &str) -> Result<chrono::DateTime<chrono::Utc>, Str
             ))
         }
     }
-    .ok_or_else(|| format!("duration overflow: {s}"))?;
-    Ok(chrono::Utc::now() - chrono::Duration::seconds(seconds))
+    .and_then(|seconds| now.checked_sub(SignedDuration::from_secs(seconds)).ok())
+    .ok_or_else(|| format!("duration overflow: {s}"))
 }
 
 /// `tirith trust diff` — show what changed in the trust set since the previous
@@ -1321,11 +1355,62 @@ mod tests {
     }
 
     #[test]
+    fn trust_audit_since_legacy_timestamps_are_reported_only_for_trust_changes() {
+        let input = r#"{"timestamp":"2016-12-31T23:59:60Z","action":"Add","entry_type":"trust_change","trust_pattern":"legacy"}
+{"timestamp":"9999-12-31T23:59:59Z","action":"Add","entry_type":"trust_change"}
+{"timestamp":"undated","action":"Add","entry_type":"trust_change"}
+{"timestamp":"invalid","action":"Block"}
+{"timestamp":"2026-01-01T00:00:00.123456788Z","action":"Add","entry_type":"trust_change"}
+{"timestamp":"2025-12-31T19:00:00.123456789-05:00","action":"Add","entry_type":"trust_change","trust_pattern":"boundary"}
+not JSON"#;
+        let render = |cutoff| {
+            let log = tirith_core::audit_aggregator::parse_log(input, None);
+            serde_json::to_value(trust_audit_report(log, cutoff)).unwrap()
+        };
+        let cutoff = utc::parse_rfc3339("2026-01-01T00:00:00.123456789Z").unwrap();
+        let bounded = render(Some(cutoff));
+        assert_eq!(bounded["skipped_lines"], 1);
+        assert_eq!(bounded["unplaceable_timestamps"], 3);
+        assert_eq!(bounded["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(bounded["entries"][0]["pattern"], "boundary");
+        assert_eq!(
+            bounded["entries"][0]["timestamp"],
+            "2025-12-31T19:00:00.123456789-05:00"
+        );
+
+        let history = render(None);
+        assert!(history.get("unplaceable_timestamps").is_none());
+        assert_eq!(history["skipped_lines"], 1);
+        assert_eq!(history["entries"].as_array().unwrap().len(), 5);
+        assert_eq!(history["entries"][0]["timestamp"], "2016-12-31T23:59:60Z");
+        assert_eq!(history["entries"][1]["timestamp"], "9999-12-31T23:59:59Z");
+        assert_eq!(history["entries"][2]["timestamp"], "undated");
+    }
+
+    #[test]
+    fn audit_window_preserves_subseconds_and_refuses_overflow() {
+        let now = Timestamp::constant(86_400, 123_456_789);
+        for window in ["1d", "24h", "1440m", "86400s"] {
+            assert_eq!(
+                parse_relative_duration(window, now).unwrap(),
+                Timestamp::constant(0, 123_456_789)
+            );
+        }
+        for window in ["9223372036854775807d", "9223372036854775807s"] {
+            assert_eq!(
+                parse_relative_duration(window, now).unwrap_err(),
+                format!("duration overflow: {window}")
+            );
+        }
+        assert!(parse_relative_duration("1s", Timestamp::MIN).is_err());
+    }
+
+    #[test]
     fn test_parse_ttl_days() {
         let result = parse_ttl("7d");
         assert!(result.is_ok());
-        let expiry = chrono::DateTime::parse_from_rfc3339(&result.unwrap()).unwrap();
-        let expected_min = chrono::Utc::now() + chrono::Duration::days(6);
+        let expiry = utc::parse_rfc3339(&result.unwrap()).unwrap();
+        let expected_min = Timestamp::now() + SignedDuration::from_hours(6 * 24);
         assert!(expiry > expected_min);
     }
 
@@ -1361,7 +1446,7 @@ mod tests {
             pattern: "example.com".to_string(),
             rule_id: None,
             ttl_expires: None,
-            added: chrono::Utc::now().to_rfc3339(),
+            added: utc::rfc3339(Timestamp::now()),
             source: "cli".to_string(),
             reason: None,
         };
@@ -1370,12 +1455,12 @@ mod tests {
 
     #[test]
     fn test_is_expired_future() {
-        let future = chrono::Utc::now() + chrono::Duration::hours(1);
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
         let entry = TrustEntry {
             pattern: "example.com".to_string(),
             rule_id: None,
-            ttl_expires: Some(future.to_rfc3339()),
-            added: chrono::Utc::now().to_rfc3339(),
+            ttl_expires: Some(utc::rfc3339(future)),
+            added: utc::rfc3339(Timestamp::now()),
             source: "cli".to_string(),
             reason: None,
         };
@@ -1384,12 +1469,12 @@ mod tests {
 
     #[test]
     fn test_is_expired_past() {
-        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        let past = Timestamp::now() - SignedDuration::from_hours(1);
         let entry = TrustEntry {
             pattern: "example.com".to_string(),
             rule_id: None,
-            ttl_expires: Some(past.to_rfc3339()),
-            added: chrono::Utc::now().to_rfc3339(),
+            ttl_expires: Some(utc::rfc3339(past)),
+            added: utc::rfc3339(Timestamp::now()),
             source: "cli".to_string(),
             reason: None,
         };
@@ -1403,7 +1488,7 @@ mod tests {
             pattern: "example.com".to_string(),
             rule_id: None,
             ttl_expires: Some("not-a-timestamp".to_string()),
-            added: chrono::Utc::now().to_rfc3339(),
+            added: utc::rfc3339(Timestamp::now()),
             source: "cli".to_string(),
             reason: None,
         };
@@ -1742,8 +1827,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trust.json");
 
-        let past = chrono::Utc::now() - chrono::Duration::hours(1);
-        let future = chrono::Utc::now() + chrono::Duration::hours(1);
+        let past = Timestamp::now() - SignedDuration::from_hours(1);
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
 
         let store = TrustStore {
             version: 1,
@@ -1751,16 +1836,16 @@ mod tests {
                 TrustEntry {
                     pattern: "expired.com".to_string(),
                     rule_id: None,
-                    ttl_expires: Some(past.to_rfc3339()),
-                    added: chrono::Utc::now().to_rfc3339(),
+                    ttl_expires: Some(utc::rfc3339(past)),
+                    added: utc::rfc3339(Timestamp::now()),
                     source: "cli".to_string(),
                     reason: None,
                 },
                 TrustEntry {
                     pattern: "valid.com".to_string(),
                     rule_id: None,
-                    ttl_expires: Some(future.to_rfc3339()),
-                    added: chrono::Utc::now().to_rfc3339(),
+                    ttl_expires: Some(utc::rfc3339(future)),
+                    added: utc::rfc3339(Timestamp::now()),
                     source: "cli".to_string(),
                     reason: None,
                 },
@@ -1768,7 +1853,7 @@ mod tests {
                     pattern: "forever.com".to_string(),
                     rule_id: None,
                     ttl_expires: None,
-                    added: chrono::Utc::now().to_rfc3339(),
+                    added: utc::rfc3339(Timestamp::now()),
                     source: "cli".to_string(),
                     reason: None,
                 },
@@ -1848,12 +1933,16 @@ mod tests {
     #[test]
     fn test_humanize_expiry() {
         assert_eq!(humanize_expiry(None), None);
-        let future = chrono::Utc::now() + chrono::Duration::days(6) + chrono::Duration::hours(2);
-        let h = humanize_expiry(Some(&future.to_rfc3339())).unwrap();
+        assert_eq!(humanize_expiry(Some("2099-01-01T00:00:61Z")), None);
+        for deadline in ["2099-01-01T00:00:60Z", "9999-12-31T23:59:59Z"] {
+            assert_eq!(humanize_expiry(Some(deadline)).as_deref(), Some(deadline));
+        }
+        let future = Timestamp::now() + SignedDuration::from_hours(6 * 24 + 2);
+        let h = humanize_expiry(Some(&utc::rfc3339(future))).unwrap();
         assert!(h.starts_with("in 6d"), "got {h}");
-        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        let past = Timestamp::now() - SignedDuration::from_hours(1);
         assert_eq!(
-            humanize_expiry(Some(&past.to_rfc3339())),
+            humanize_expiry(Some(&utc::rfc3339(past))),
             Some("expired".to_string())
         );
     }
@@ -2464,7 +2553,7 @@ mod tests {
             pattern: "https://mirror.example/install.sh".into(),
             rule_id: Some("pipe_to_interpreter".into()),
             scope: GrantScope::User,
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: utc::rfc3339(Timestamp::now()),
             expires_at: None,
             revoked_at: None,
             reason: None,
@@ -2483,7 +2572,7 @@ mod tests {
             before.entries
         );
         record_trust_snapshot(&before);
-        grant.revoked_at = Some(chrono::Utc::now().to_rfc3339());
+        grant.revoked_at = Some(utc::rfc3339(Timestamp::now()));
         write(&grant);
         let (after, _) = current_trust_snapshot();
         assert!(!after.entries.iter().any(|entry| entry == key));

@@ -236,7 +236,7 @@ impl SegmentPlan {
             "operation_id":id,"segment_id":change.source(),"record_count":records,"archive_bytes":manifest.bytes,
             "archive_sha256":manifest.sha256,"checkpoint_sha256":hash(&checkpoint),
             "record_availability":"operator_deleted","active_chain_modified":false,
-            "irreversible":true,"recorded_at":chrono::Utc::now().to_rfc3339()})).map_err(|e| e.to_string())?;
+            "irreversible":true,"recorded_at":tirith_core::utc::rfc3339(jiff::Timestamp::now())})).map_err(|e| e.to_string())?;
         let plan = Self {
             schema_version: 1,
             operation_id: id.into(),
@@ -628,7 +628,11 @@ mod tests {
                 .unwrap()
                 .join("audit-segments")
                 .join(&source_id);
-            assert!(source.join("deleted.json").exists());
+            let deleted = std::fs::read(source.join("deleted.json")).unwrap();
+            let tombstone: serde_json::Value = serde_json::from_slice(&deleted).unwrap();
+            let recorded_at = tombstone["recorded_at"].as_str().unwrap();
+            assert!(recorded_at.ends_with("+00:00"));
+            assert!(tirith_core::utc::parse_rfc3339(recorded_at).is_ok());
             assert!(source.join("checkpoint.json").exists());
             assert!(!source.join("0000.chunk").exists());
             assert!(!source.join("manifest.json").exists());

@@ -595,7 +595,7 @@ mod write_json_tests {
             &changed_operation,
             |pending| {
                 replay_writes.fetch_add(1, Ordering::SeqCst);
-                pending.consume_default(chrono::Utc::now())
+                pending.consume_default(jiff::Timestamp::now())
             },
         );
 
@@ -747,7 +747,7 @@ mod write_json_tests {
                 &changed_operation,
                 |pending| {
                     replay_writes.fetch_add(1, Ordering::SeqCst);
-                    pending.consume_default(chrono::Utc::now())
+                    pending.consume_default(jiff::Timestamp::now())
                 },
             );
             let error = match result {
@@ -1316,7 +1316,7 @@ pub(crate) fn delete_prepared_config_file_permitted(
     }
     let boundary_permit =
         consume_config_write_authorization_with(pending_authorization, &operation, |pending| {
-            pending.consume_default(chrono::Utc::now())
+            pending.consume_default(jiff::Timestamp::now())
         })
         .map_err(config_write_gate_error)?;
     permit
@@ -1412,7 +1412,7 @@ fn commit_config_write_permit_with_operation(
     }
     let boundary_permit =
         consume_config_write_authorization_with(pending_authorization, operation, |pending| {
-            pending.consume_default(chrono::Utc::now())
+            pending.consume_default(jiff::Timestamp::now())
         })
         .map_err(config_write_gate_error)?;
     permit

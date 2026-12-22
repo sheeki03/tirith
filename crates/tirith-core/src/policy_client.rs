@@ -93,7 +93,7 @@ pub fn fetch_remote_policy_with_metadata(
             Ok(FetchedRemotePolicy {
                 yaml,
                 metadata: RemoteFetchMetadata {
-                    fetched_at: chrono::Utc::now().to_rfc3339(),
+                    fetched_at: crate::utc::rfc3339(jiff::Timestamp::now()),
                     server_date,
                     etag,
                     last_modified,

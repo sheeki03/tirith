@@ -19,6 +19,7 @@ use base64::Engine as _;
 use fs2::FileExt;
 use serde::{Serialize, Serializer};
 
+use crate::utc;
 use crate::verdict::Verdict;
 
 // Audit files are durable, attacker-influenceable inputs. Keep every read and
@@ -217,7 +218,7 @@ fn is_lowercase_sha256(value: &str) -> bool {
 }
 
 fn is_bounded_rfc3339(value: &str) -> bool {
-    value.len() <= 64 && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+    value.len() <= 64 && utc::parse_rfc3339(value).is_ok()
 }
 
 fn privacy_project_audit_origin(
@@ -396,7 +397,7 @@ impl TrustedReceiptDigest {
             return None;
         }
         let mut bytes = [0u8; 32];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let pair = std::str::from_utf8(pair).ok()?;
             bytes[index] = u8::from_str_radix(pair, 16).ok()?;
         }
@@ -1868,7 +1869,7 @@ fn log_verdict_with_raw_inner(
     };
     let safe_origin = privacy_project_audit_origin(safe_verdict.agent_origin.clone());
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(session_id),
         action: format!("{:?}", safe_verdict.action),
         rule_ids: safe_verdict
@@ -1972,7 +1973,7 @@ pub fn log_hook_event_for_session(
     detail: Option<&str>,
 ) {
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(session_id),
         action: "hook".to_string(),
         rule_ids: vec![],
@@ -2026,7 +2027,7 @@ pub fn log_task_boundary_assessment(
         crate::task_boundary::BoundaryOutcome::Deny { .. } => "deny",
     };
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
         action: action.to_string(),
         rule_ids: Vec::new(),
@@ -2072,7 +2073,7 @@ pub fn log_trust_change(
     scope: &str,
 ) -> Result<(), String> {
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
         action: "trust".to_string(),
         rule_ids: vec![],
@@ -2158,7 +2159,7 @@ pub(crate) fn log_capsule_run_receipt(
             Err(reason) => return ReceiptAnchor::Failed(reason),
         };
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
         action: privacy_project_audit_text(&format!("capsule_{status}")),
         rule_ids: Vec::new(),

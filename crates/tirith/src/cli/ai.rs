@@ -504,7 +504,7 @@ pub fn quarantine(file: &str, do_move: bool, yes: bool, json: bool) -> i32 {
     // (R15-ai.rs:516) — hence `mut`.
     let mut sha = tirith_core::clipboard::content_sha256_hex(&content);
     let short_sha = sha[..sha.len().min(16)].to_string();
-    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     let basename = src
         .file_name()
         .and_then(|n| n.to_str())
@@ -888,10 +888,9 @@ fn confirmation_possible() -> bool {
     is_terminal::is_terminal(std::io::stdin()) && is_terminal::is_terminal(std::io::stderr())
 }
 
-/// Whether a `std::fs::rename` error means source and destination are on
-/// DIFFERENT filesystems (atomic rename impossible → copy-then-delete fallback).
-/// Matches the raw OS code, not `ErrorKind::CrossesDevices` (stabilized in 1.85;
-/// MSRV is 1.83): `EXDEV` on POSIX, `ERROR_NOT_SAME_DEVICE` (17) on Windows.
+/// Only a cross-device rename failure permits the copy-then-delete fallback.
+/// Match `EXDEV` on POSIX and `ERROR_NOT_SAME_DEVICE` (17) on Windows to
+/// keep this check compatible with the Rust 1.83 line.
 fn is_cross_device(err: &std::io::Error) -> bool {
     match err.raw_os_error() {
         #[cfg(unix)]
@@ -1342,7 +1341,7 @@ fn snapshot_update(force: bool, json: bool) -> i32 {
     }
 
     let snap = Snapshot {
-        updated_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: tirith_core::utc::rfc3339(jiff::Timestamp::now()),
         root: root.display().to_string(),
         files: entries,
     };
@@ -1833,7 +1832,7 @@ mod tests {
         create_quarantine_dir(&qdir).expect("create qdir");
         let sha = tirith_core::clipboard::content_sha256_hex(body);
         let short_sha = &sha[..sha.len().min(16)];
-        let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
         let base = format!("{ts}-{short_sha}-.cursorrules");
 
         // Pre-seed a SENTINEL with DIFFERENT bytes at the computed base path.

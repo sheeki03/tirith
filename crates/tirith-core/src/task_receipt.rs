@@ -14,14 +14,15 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt as _;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{IngressAdapter, ProposedAction, SourceKind, MAX_REPLAY_ENTRIES};
 use crate::effects::CommandEffectKind;
 use crate::task_boundary::OwnedBoundary;
+use crate::utc;
 use crate::web3_policy::{TaskGateMode, TaskGatePolicy, Web3GuardAction};
 
 pub const PROVENANCE_RECEIPT_V2: u16 = 2;
@@ -574,8 +575,8 @@ impl ProvenanceReceiptV2 {
         receipt_id: &str,
         issuer_key_id: &str,
         projection: &TaskAuthorizationProjectionV1,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
         nonce: &str,
     ) -> Result<Self, ReceiptV2Error> {
         let receipt = Self {
@@ -596,8 +597,8 @@ impl ProvenanceReceiptV2 {
             enforcement_projection_sha256: projection.enforcement_projection_sha256.clone(),
             boundary_operation_sha256: projection.boundary_operation_sha256.clone(),
             authorization_projection_sha256: projection.context_digest()?,
-            issued_at: issued_at.to_rfc3339(),
-            expires_at: expires_at.to_rfc3339(),
+            issued_at: utc::rfc3339(issued_at),
+            expires_at: utc::rfc3339(expires_at),
             nonce: nonce.to_string(),
             signature: String::new(),
         };
@@ -736,7 +737,7 @@ pub struct ValidatedReceiptV2 {
     boundary: OwnedBoundary,
     action_index: u16,
     boundary_operation_sha256: String,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 impl ValidatedReceiptV2 {
@@ -752,7 +753,7 @@ impl ValidatedReceiptV2 {
         &self.authorization_projection_sha256
     }
 
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> Timestamp {
         self.expires_at
     }
 }
@@ -804,7 +805,7 @@ pub fn verify_receipt_v2(
     receipt: &ProvenanceReceiptV2,
     expected: &TaskAuthorizationProjectionV1,
     trusted_keys: &BTreeMap<String, [u8; 32]>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<ValidatedReceiptV2, ReceiptV2Error> {
     receipt.validate_shape()?;
     if receipt.signature.len() != ED25519_SIGNATURE_HEX_BYTES {
@@ -833,11 +834,11 @@ pub fn verify_receipt_v2(
     if expires_at <= issued_at {
         return Err(ReceiptV2Error::InvalidLifetime);
     }
-    if expires_at.signed_duration_since(issued_at) > TimeDelta::seconds(RECEIPT_V2_MAX_TTL_SECONDS)
+    if expires_at.duration_since(issued_at) > SignedDuration::from_secs(RECEIPT_V2_MAX_TTL_SECONDS)
     {
         return Err(ReceiptV2Error::LifetimeTooLong);
     }
-    if issued_at > now + TimeDelta::seconds(RECEIPT_V2_CLOCK_SKEW_SECONDS) {
+    if issued_at.duration_since(now) > SignedDuration::from_secs(RECEIPT_V2_CLOCK_SKEW_SECONDS) {
         return Err(ReceiptV2Error::NotYetValid);
     }
     // Clock skew is intentionally one-sided: it tolerates an issuer clock up to
@@ -868,7 +869,7 @@ pub(crate) fn verify_authorization_set(
     receipts: &[ProvenanceReceiptV2],
     expected: &[TaskAuthorizationProjectionV1],
     trusted_keys: &BTreeMap<String, [u8; 32]>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<VerifiedProvenanceEvidence, ReceiptV2Error> {
     if expected.is_empty() {
         return Err(ReceiptV2Error::InvalidAuthorizationSet);
@@ -969,10 +970,8 @@ fn compare_context(
     Ok(())
 }
 
-fn parse_timestamp(value: &str, field: &'static str) -> Result<DateTime<Utc>, ReceiptV2Error> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .map_err(|_| ReceiptV2Error::InvalidTimestamp(field))
+fn parse_timestamp(value: &str, field: &'static str) -> Result<Timestamp, ReceiptV2Error> {
+    utc::parse_rfc3339(value).map_err(|_| ReceiptV2Error::InvalidTimestamp(field))
 }
 
 fn validate_nonempty_text(
@@ -1186,7 +1185,7 @@ pub trait ReplayStore: Send + Sync {
     fn consume(
         &self,
         receipt: &ValidatedReceiptV2,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError>;
 
     /// Atomically consume every receipt in one authorization decision. Either
@@ -1194,7 +1193,7 @@ pub trait ReplayStore: Send + Sync {
     fn consume_batch(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         let _ = (receipts, now);
         // Preserve source compatibility for existing embedding stores without
@@ -1210,7 +1209,7 @@ pub trait ReplayStore: Send + Sync {
     fn reserve_batch(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayReservationOutcome, ReplayStoreError> {
         let _ = (receipts, now);
         Err(ReplayStoreError::Unavailable(
@@ -1224,7 +1223,7 @@ pub trait ReplayStore: Send + Sync {
     fn commit_reservation(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         let _ = (reservation, now);
         Err(ReplayStoreError::Unavailable(
@@ -1297,7 +1296,7 @@ impl ReplayStore for DurableReplayStore {
     fn consume(
         &self,
         receipt: &ValidatedReceiptV2,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         self.consume_batch(std::slice::from_ref(receipt), now)
     }
@@ -1305,35 +1304,35 @@ impl ReplayStore for DurableReplayStore {
     fn consume_batch(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         if receipts.is_empty() {
             return Err(ReplayStoreError::EmptyBatch);
         }
-        self.consume_batch_with_clock(receipts, now, &Utc::now)
+        self.consume_batch_with_clock(receipts, now, &Timestamp::now)
     }
 
     fn reserve_batch(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayReservationOutcome, ReplayStoreError> {
         if receipts.is_empty() {
             return Err(ReplayStoreError::EmptyBatch);
         }
-        self.reserve_batch_with_clock(receipts, now, &Utc::now)
+        self.reserve_batch_with_clock(receipts, now, &Timestamp::now)
     }
 
     fn commit_reservation(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
-        self.commit_reservation_with_clock(reservation, now, &Utc::now)
+        self.commit_reservation_with_clock(reservation, now, &Timestamp::now)
     }
 
     fn abort_reservation(&self, reservation: &ReplayReservation) -> Result<(), ReplayStoreError> {
-        self.abort_reservation_inner(reservation, Utc::now())
+        self.abort_reservation_inner(reservation, Timestamp::now())
     }
 }
 
@@ -1342,13 +1341,15 @@ impl DurableReplayStore {
     fn reserve_batch_with_clock(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
-        clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        clock: &dyn Fn() -> Timestamp,
     ) -> Result<ReplayReservationOutcome, ReplayStoreError> {
-        if receipts.is_empty() {
-            return Err(ReplayStoreError::EmptyBatch);
-        }
-        if receipts.iter().any(|receipt| now >= receipt.expires_at()) {
+        let receipt_expiry = receipts
+            .iter()
+            .map(ValidatedReceiptV2::expires_at)
+            .min()
+            .ok_or(ReplayStoreError::EmptyBatch)?;
+        if now >= receipt_expiry {
             return Err(ReplayStoreError::Expired);
         }
         let batch_entries = replay_entries(receipts)?;
@@ -1357,11 +1358,7 @@ impl DurableReplayStore {
         let mut ledger = load_ledger(&self.ledger_path())?;
         let reserve_now = clock();
         ledger.prune_expired(reserve_now)?;
-        let receipt_expiries = batch_entries
-            .iter()
-            .map(parse_replay_expiry)
-            .collect::<Result<Vec<_>, _>>()?;
-        if receipt_expiries.iter().any(|expiry| reserve_now >= *expiry) {
+        if reserve_now >= receipt_expiry {
             return Err(ReplayStoreError::Expired);
         }
         if ledger.contains_consumed(&batch_entries) {
@@ -1376,16 +1373,10 @@ impl DurableReplayStore {
         if live_receipts.saturating_add(batch_entries.len()) > MAX_REPLAY_ENTRIES {
             return Err(ReplayStoreError::Capacity);
         }
-        let ttl =
-            TimeDelta::from_std(REPLAY_RESERVATION_TTL).map_err(|_| ReplayStoreError::Corrupt)?;
-        let lease_cap = reserve_now
-            .checked_add_signed(ttl)
-            .ok_or(ReplayStoreError::Corrupt)?;
-        let receipt_expiry = receipt_expiries
-            .into_iter()
-            .min()
-            .ok_or(ReplayStoreError::EmptyBatch)?;
-        let lease_expires_at = lease_cap.min(receipt_expiry);
+        // If the fixed positive TTL overflows, every signed expiry is earlier.
+        let lease_expires_at = reserve_now
+            .checked_add(REPLAY_RESERVATION_TTL)
+            .map_or(receipt_expiry, |deadline| deadline.min(receipt_expiry));
         if reserve_now >= lease_expires_at {
             return Err(ReplayStoreError::Expired);
         }
@@ -1394,7 +1385,7 @@ impl DurableReplayStore {
         ledger.reservations.push(ReplayReservationEntry {
             reservation_id: reservation_id.clone(),
             batch_sha256: batch_sha256.clone(),
-            lease_expires_at: lease_expires_at.to_rfc3339(),
+            lease_expires_at: utc::rfc3339(lease_expires_at),
             entries: batch_entries,
         });
         ledger
@@ -1411,8 +1402,8 @@ impl DurableReplayStore {
     fn reserve_batch_with_clock(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
-        _clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        _clock: &dyn Fn() -> Timestamp,
     ) -> Result<ReplayReservationOutcome, ReplayStoreError> {
         let _ = (receipts, now);
         Err(ReplayStoreError::BlockedNative)
@@ -1422,8 +1413,8 @@ impl DurableReplayStore {
     fn commit_reservation_with_clock(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
-        clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        clock: &dyn Fn() -> Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         self.commit_reservation_with_clock_and_failures(
             reservation,
@@ -1437,8 +1428,8 @@ impl DurableReplayStore {
     fn commit_reservation_with_clock_and_failures(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
-        clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        clock: &dyn Fn() -> Timestamp,
         failures: ReplayCommitFailureInjection,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         ensure_secure_directory(&self.root)?;
@@ -1552,8 +1543,8 @@ impl DurableReplayStore {
     fn commit_reservation_with_clock(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
-        _clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        _clock: &dyn Fn() -> Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         let _ = (reservation, now);
         Err(ReplayStoreError::BlockedNative)
@@ -1563,7 +1554,7 @@ impl DurableReplayStore {
     fn abort_reservation_inner(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), ReplayStoreError> {
         ensure_secure_directory(&self.root)?;
         let _lock = open_and_lock(&self.lock_path(), self.lock_timeout)?;
@@ -1610,7 +1601,7 @@ impl DurableReplayStore {
     fn abort_reservation_inner(
         &self,
         reservation: &ReplayReservation,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), ReplayStoreError> {
         let _ = (reservation, now);
         Err(ReplayStoreError::BlockedNative)
@@ -1624,8 +1615,8 @@ impl DurableReplayStore {
     fn consume_batch_with_clock(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
-        clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        clock: &dyn Fn() -> Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         if receipts.iter().any(|receipt| now >= receipt.expires_at()) {
             return Err(ReplayStoreError::Expired);
@@ -1674,8 +1665,8 @@ impl DurableReplayStore {
     fn consume_batch_with_clock(
         &self,
         receipts: &[ValidatedReceiptV2],
-        now: DateTime<Utc>,
-        _clock: &dyn Fn() -> DateTime<Utc>,
+        now: Timestamp,
+        _clock: &dyn Fn() -> Timestamp,
     ) -> Result<ReplayOutcome, ReplayStoreError> {
         let _ = (receipts, now);
         Err(ReplayStoreError::BlockedNative)
@@ -1702,7 +1693,7 @@ impl Default for ReplayLedger {
 }
 
 impl ReplayLedger {
-    fn prune_expired(&mut self, now: DateTime<Utc>) -> Result<(), ReplayStoreError> {
+    fn prune_expired(&mut self, now: Timestamp) -> Result<(), ReplayStoreError> {
         if self.schema_version != REPLAY_LEDGER_SCHEMA_VERSION
             || self.live_receipt_count()? > MAX_REPLAY_ENTRIES
         {
@@ -1791,7 +1782,7 @@ impl ReplayLedger {
     fn reservation_retry_after_ms(
         &self,
         candidates: &[ReplayEntry],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<u64>, ReplayStoreError> {
         let mut retry_after_ms = None;
         for reservation in &self.reservations {
@@ -1807,11 +1798,11 @@ impl ReplayLedger {
             let lease_expires_at =
                 parse_timestamp(&reservation.lease_expires_at, "lease_expires_at")
                     .map_err(|_| ReplayStoreError::Corrupt)?;
-            let remaining = lease_expires_at.signed_duration_since(now);
-            if remaining <= TimeDelta::zero() {
+            let remaining = lease_expires_at.duration_since(now);
+            if remaining <= SignedDuration::ZERO {
                 continue;
             }
-            let millis = remaining.num_milliseconds().max(1) as u64;
+            let millis = remaining.as_millis().max(1) as u64;
             let bounded = millis.min(REPLAY_RESERVATION_TTL.as_millis() as u64);
             retry_after_ms = Some(retry_after_ms.map_or(bounded, |seen: u64| seen.min(bounded)));
         }
@@ -1879,7 +1870,7 @@ fn replay_entries(receipts: &[ValidatedReceiptV2]) -> Result<Vec<ReplayEntry>, R
             issuer_key_id: receipt.issuer_key_id().to_string(),
             receipt_id: receipt.receipt_id().to_string(),
             authorization_projection_sha256: receipt.authorization_projection_sha256().to_string(),
-            expires_at: receipt.expires_at().to_rfc3339(),
+            expires_at: utc::rfc3339(receipt.expires_at()),
             committed_reservation_id: None,
         });
     }
@@ -1891,7 +1882,7 @@ fn replay_identity(entry: &ReplayEntry) -> (&str, &str) {
     (&entry.issuer_key_id, &entry.receipt_id)
 }
 
-fn parse_replay_expiry(entry: &ReplayEntry) -> Result<DateTime<Utc>, ReplayStoreError> {
+fn parse_replay_expiry(entry: &ReplayEntry) -> Result<Timestamp, ReplayStoreError> {
     parse_timestamp(&entry.expires_at, "expires_at").map_err(|_| ReplayStoreError::Corrupt)
 }
 
@@ -2169,9 +2160,9 @@ mod tests {
     use ed25519_dalek::Signer as _;
     use std::sync::LazyLock;
 
-    static TEST_NOW: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
+    static TEST_NOW: LazyLock<Timestamp> = LazyLock::new(Timestamp::now);
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         *TEST_NOW
     }
 
@@ -2252,8 +2243,8 @@ mod tests {
 
     fn signed_receipt(
         projection: &TaskAuthorizationProjectionV1,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
     ) -> (ProvenanceReceiptV2, BTreeMap<String, [u8; 32]>) {
         signed_receipt_with_id(projection, "receipt-1", issued_at, expires_at)
     }
@@ -2261,8 +2252,8 @@ mod tests {
     fn signed_receipt_with_id(
         projection: &TaskAuthorizationProjectionV1,
         receipt_id: &str,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
     ) -> (ProvenanceReceiptV2, BTreeMap<String, [u8; 32]>) {
         let signing = ed25519_dalek::SigningKey::from_bytes(&[31u8; 32]);
         let public = signing.verifying_key().to_bytes();
@@ -2634,8 +2625,8 @@ mod tests {
             let projection = projection_with_acquisition(adapter, canonical_identity);
             let (receipt, keys) = signed_receipt(
                 &projection,
-                now() - TimeDelta::minutes(1),
-                now() + TimeDelta::minutes(59),
+                now() - SignedDuration::from_mins(1),
+                now() + SignedDuration::from_mins(59),
             );
             let artifacts = [
                 format!("{projection:?}"),
@@ -2667,8 +2658,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         assert!(verify_receipt_v2(&receipt, &expected, &keys, now()).is_ok());
 
@@ -2716,8 +2707,8 @@ mod tests {
         let expected = projection();
         let (receipt, _) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let mut unknown = serde_json::to_value(&receipt).unwrap();
         unknown
@@ -2742,21 +2733,73 @@ mod tests {
     }
 
     #[test]
+    fn v2_preserves_signed_fractions_and_expiry_near_the_timestamp_limit() {
+        let expected = projection();
+        let second = Timestamp::MAX.as_second();
+        let issued = Timestamp::new(second, 100_000_000).expect("issuance in the final second");
+        let expires = Timestamp::new(second, 123_400_000).expect("expiry in the final second");
+        let (receipt, keys) = signed_receipt(&expected, issued, expires);
+        assert!(receipt.issued_at.ends_with(".100+00:00"));
+        assert!(receipt.expires_at.ends_with(".123400+00:00"));
+
+        // The tolerated clock skew extends beyond the representable range.
+        let validated =
+            verify_receipt_v2(&receipt, &expected, &keys, issued).expect("valid at issuance");
+        assert_eq!(validated.expires_at(), expires);
+        assert!(matches!(
+            verify_receipt_v2(&receipt, &expected, &keys, expires),
+            Err(ReceiptV2Error::Expired)
+        ));
+
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().expect("isolated replay store");
+            let store = DurableReplayStore::with_root(temp.path().join("replay"));
+            // Put the later expiry first in both batch and ledger order.
+            let (later, _) = signed_receipt_with_id(&expected, "receipt-0", issued, Timestamp::MAX);
+            let later =
+                verify_receipt_v2(&later, &expected, &keys, issued).expect("valid until MAX");
+            let batch = &[later, validated];
+            let outcome = store.reserve_batch_with_clock(batch, issued, &|| issued);
+            let Ok(ReplayReservationOutcome::Reserved(reservation)) = outcome else {
+                panic!("expected a fresh reservation, got {outcome:?}");
+            };
+            let ledger = load_ledger(&store.ledger_path()).expect("read reserved batch");
+            let [lease] = ledger.reservations.as_slice() else {
+                panic!("expected one atomic reservation");
+            };
+            assert_eq!(lease.lease_expires_at, receipt.expires_at);
+            assert!(matches!(
+                store.reserve_batch_with_clock(batch, expires, &|| issued),
+                Err(ReplayStoreError::Expired)
+            ));
+            assert!(matches!(
+                store.reserve_batch_with_clock(batch, issued, &|| expires),
+                Err(ReplayStoreError::Expired)
+            ));
+            assert!(matches!(
+                store.commit_reservation_with_clock(&reservation, issued, &|| expires),
+                Err(ReplayStoreError::Expired)
+            ));
+        }
+    }
+
+    #[test]
     fn v2_time_window_enforces_skew_order_and_one_hour_ttl() {
         let expected = projection();
         let reference = now();
 
         let (edge, keys) = signed_receipt(
             &expected,
-            reference + TimeDelta::minutes(5),
-            reference + TimeDelta::minutes(65),
+            reference + SignedDuration::from_mins(5),
+            reference + SignedDuration::from_mins(65),
         );
         assert!(verify_receipt_v2(&edge, &expected, &keys, reference).is_ok());
 
         let (future, keys) = signed_receipt(
             &expected,
-            reference + TimeDelta::minutes(5) + TimeDelta::milliseconds(1),
-            reference + TimeDelta::minutes(65),
+            reference + SignedDuration::from_mins(5) + SignedDuration::from_millis(1),
+            reference + SignedDuration::from_mins(65),
         );
         assert_eq!(
             verify_receipt_v2(&future, &expected, &keys, reference).unwrap_err(),
@@ -2766,15 +2809,18 @@ mod tests {
         let (too_long, keys) = signed_receipt(
             &expected,
             reference,
-            reference + TimeDelta::hours(1) + TimeDelta::milliseconds(1),
+            reference + SignedDuration::from_hours(1) + SignedDuration::from_millis(1),
         );
         assert_eq!(
             verify_receipt_v2(&too_long, &expected, &keys, reference).unwrap_err(),
             ReceiptV2Error::LifetimeTooLong
         );
 
-        let (reversed, keys) =
-            signed_receipt(&expected, reference, reference - TimeDelta::milliseconds(1));
+        let (reversed, keys) = signed_receipt(
+            &expected,
+            reference,
+            reference - SignedDuration::from_millis(1),
+        );
         assert_eq!(
             verify_receipt_v2(&reversed, &expected, &keys, reference).unwrap_err(),
             ReceiptV2Error::InvalidLifetime
@@ -2788,13 +2834,16 @@ mod tests {
 
         let (before_expiry, keys) = signed_receipt(
             &expected,
-            reference - TimeDelta::minutes(59),
-            reference + TimeDelta::milliseconds(1),
+            reference - SignedDuration::from_mins(59),
+            reference + SignedDuration::from_millis(1),
         );
         assert!(verify_receipt_v2(&before_expiry, &expected, &keys, reference).is_ok());
 
-        let (at_expiry, keys) =
-            signed_receipt(&expected, reference - TimeDelta::hours(1), reference);
+        let (at_expiry, keys) = signed_receipt(
+            &expected,
+            reference - SignedDuration::from_hours(1),
+            reference,
+        );
         assert_eq!(
             verify_receipt_v2(&at_expiry, &expected, &keys, reference).unwrap_err(),
             ReceiptV2Error::Expired
@@ -2802,8 +2851,8 @@ mod tests {
 
         let (past_expiry, keys) = signed_receipt(
             &expected,
-            reference - TimeDelta::hours(1),
-            reference - TimeDelta::milliseconds(1),
+            reference - SignedDuration::from_hours(1),
+            reference - SignedDuration::from_millis(1),
         );
         assert_eq!(
             verify_receipt_v2(&past_expiry, &expected, &keys, reference).unwrap_err(),
@@ -2812,8 +2861,8 @@ mod tests {
 
         let (expired, keys) = signed_receipt(
             &expected,
-            reference - TimeDelta::minutes(66),
-            reference - TimeDelta::minutes(6),
+            reference - SignedDuration::from_mins(66),
+            reference - SignedDuration::from_mins(6),
         );
         assert_eq!(
             verify_receipt_v2(&expired, &expected, &keys, reference).unwrap_err(),
@@ -2829,8 +2878,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
 
@@ -2868,8 +2917,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("replay");
         let expected = projection();
-        let issued = now() - TimeDelta::minutes(1);
-        let expires = now() + TimeDelta::minutes(59);
+        let issued = now() - SignedDuration::from_mins(1);
+        let expires = now() + SignedDuration::from_mins(59);
         let (first_receipt, keys) = signed_receipt_with_id(&expected, "receipt-a", issued, expires);
         let (second_receipt, _) = signed_receipt_with_id(&expected, "receipt-b", issued, expires);
         let store = DurableReplayStore::with_root(root);
@@ -2912,8 +2961,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
 
@@ -2964,15 +3013,14 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let _abandoned = store
             .reserve_batch_with_clock(std::slice::from_ref(&validated), now(), &now)
             .unwrap();
-        let recovered_at =
-            now() + TimeDelta::from_std(REPLAY_RESERVATION_TTL).unwrap() + TimeDelta::seconds(1);
+        let recovered_at = now() + REPLAY_RESERVATION_TTL + SignedDuration::from_secs(1);
         let recovered = store
             .reserve_batch_with_clock(std::slice::from_ref(&validated), recovered_at, &|| {
                 recovered_at
@@ -2994,8 +3042,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = Arc::new(verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap());
         let barrier = Arc::new(Barrier::new(2));
@@ -3042,8 +3090,9 @@ mod tests {
         let root = temp.path().join("replay");
         let store = DurableReplayStore::with_root(root.clone());
         let expected = projection();
-        let expiry = now() + TimeDelta::seconds(10);
-        let (receipt, keys) = signed_receipt(&expected, now() - TimeDelta::minutes(1), expiry);
+        let expiry = now() + SignedDuration::from_secs(10);
+        let (receipt, keys) =
+            signed_receipt(&expected, now() - SignedDuration::from_mins(1), expiry);
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let reservation = match store
             .reserve_batch_with_clock(std::slice::from_ref(&validated), now(), &now)
@@ -3072,8 +3121,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let reservation = match store
@@ -3115,8 +3164,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let ReplayReservationOutcome::Reserved(reservation) = store
@@ -3158,7 +3207,7 @@ mod tests {
             fn consume(
                 &self,
                 receipt: &ValidatedReceiptV2,
-                now: DateTime<Utc>,
+                now: Timestamp,
             ) -> Result<ReplayOutcome, ReplayStoreError> {
                 self.inner.consume(receipt, now)
             }
@@ -3181,8 +3230,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let ReplayReservationOutcome::Reserved(reservation) = store
@@ -3233,8 +3282,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let outcome = DurableReplayStore::with_root(PathBuf::from(root))
@@ -3299,8 +3348,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = Arc::new(verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap());
         let barrier = Arc::new(Barrier::new(3));
@@ -3341,12 +3390,13 @@ mod tests {
     fn replay_consumption_and_pruning_expire_at_equality() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let expected = projection();
-        let (receipt, keys) = signed_receipt(&expected, now() - TimeDelta::hours(1), now());
+        let (receipt, keys) =
+            signed_receipt(&expected, now() - SignedDuration::from_hours(1), now());
         let validated = verify_receipt_v2(
             &receipt,
             &expected,
             &keys,
-            now() - TimeDelta::milliseconds(1),
+            now() - SignedDuration::from_millis(1),
         )
         .unwrap();
         let expired_temp = tempfile::tempdir().unwrap();
@@ -3367,7 +3417,7 @@ mod tests {
                     issuer_key_id: "0123456789abcdef".to_string(),
                     receipt_id: "expired-at-equality".to_string(),
                     authorization_projection_sha256: "ab".repeat(32),
-                    expires_at: now().to_rfc3339(),
+                    expires_at: utc::rfc3339(now()),
                     committed_reservation_id: None,
                 }],
                 reservations: Vec::new(),
@@ -3376,8 +3426,8 @@ mod tests {
         .unwrap();
         let (fresh_receipt, fresh_keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let fresh = verify_receipt_v2(&fresh_receipt, &expected, &fresh_keys, now()).unwrap();
         assert_eq!(
@@ -3401,8 +3451,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
 
@@ -3485,8 +3535,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let store = DurableReplayStore::with_root_and_lock_timeout(root, Duration::from_millis(20));
@@ -3504,10 +3554,13 @@ mod tests {
         let root = temp.path().join("replay");
         let store = DurableReplayStore::with_root(root);
         let started = now();
-        let expires_at = started + TimeDelta::seconds(1);
+        let expires_at = started + SignedDuration::from_secs(1);
         let expected = projection();
-        let (receipt, keys) =
-            signed_receipt(&expected, started - TimeDelta::minutes(1), expires_at);
+        let (receipt, keys) = signed_receipt(
+            &expected,
+            started - SignedDuration::from_mins(1),
+            expires_at,
+        );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, started).unwrap();
 
         assert!(matches!(
@@ -3536,7 +3589,7 @@ mod tests {
                     issuer_key_id: "0123456789abcdef".to_string(),
                     receipt_id: format!("live-{index}"),
                     authorization_projection_sha256: "ab".repeat(32),
-                    expires_at: (now() + TimeDelta::minutes(30)).to_rfc3339(),
+                    expires_at: utc::rfc3339(now() + SignedDuration::from_mins(30)),
                     committed_reservation_id: None,
                 })
                 .collect(),
@@ -3547,8 +3600,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         let store = DurableReplayStore::with_root(root.clone());
@@ -3570,8 +3623,8 @@ mod tests {
         let expected = projection();
         let (mut receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         receipt.signature = "00".repeat(64);
         assert!(verify_receipt_v2(&receipt, &expected, &keys, now()).is_err());
@@ -3585,8 +3638,8 @@ mod tests {
         let expected = projection();
         let (receipt, keys) = signed_receipt(
             &expected,
-            now() - TimeDelta::minutes(1),
-            now() + TimeDelta::minutes(59),
+            now() - SignedDuration::from_mins(1),
+            now() + SignedDuration::from_mins(59),
         );
         let validated = verify_receipt_v2(&receipt, &expected, &keys, now()).unwrap();
         assert!(matches!(

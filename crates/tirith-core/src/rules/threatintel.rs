@@ -1181,10 +1181,11 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::threatdb::{Confidence, ThreatDbFormat, ThreatDbWriter, ThreatSource};
+    use crate::threatdb::{
+        test_signing_key, Confidence, ThreatDbFormat, ThreatDbWriter, ThreatSource,
+    };
     use crate::tokenize;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
 
     fn tokenize_and_extract(input: &str) -> Vec<PackageRef> {
         tokenize_and_extract_for_shell(input, ShellType::Posix)
@@ -1594,7 +1595,7 @@ mod tests {
     #[test]
     fn curl_empty_hex_host_numeric_reading_is_checked_against_ip_indicators() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 87);
         writer.add_ip(
             std::net::Ipv4Addr::new(10, 0, 0, 5),
@@ -1615,7 +1616,7 @@ mod tests {
     #[test]
     fn npm_alias_command_cannot_bypass_target_threat_record() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 90);
         writer.add_package(
             Ecosystem::Npm,
@@ -1659,7 +1660,7 @@ mod tests {
     #[test]
     fn padding_a_command_line_cannot_hide_a_package_from_assessment() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 91);
         writer.add_package(
             Ecosystem::Npm,
@@ -1716,7 +1717,7 @@ mod tests {
     #[test]
     fn prefix_word_and_alias_installs_reach_the_threat_db() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 92);
         writer.add_package(
             Ecosystem::Npm,
@@ -1785,7 +1786,7 @@ mod tests {
         // Regression: pr173-0020 — the v2 malicious-URL index must be queried
         // in production, not just at compile-time validation. An exact URL hit
         // whose host is NOT in the hostname feed must still fire High.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 98);
         writer.add_malicious_url(
             "http://sfrclak.example:8000/6202033",
@@ -1826,7 +1827,7 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // pr173-0020 — when BOTH the exact URL and its hostname are listed,
         // the exact-URL finding subsumes the hostname finding (one finding).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 99);
         writer.add_malicious_url("http://evil.example/x", ThreatSource::OssfMalicious);
         writer.add_hostname("evil.example", ThreatSource::OssfMalicious);
@@ -1851,7 +1852,7 @@ mod tests {
     #[test]
     fn malicious_package_in_nested_executable_body_reaches_threat_intel() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 96);
         writer.add_package(
             Ecosystem::Npm,
@@ -1907,7 +1908,7 @@ mod tests {
         assert_eq!(scoped[0].alias, None);
         assert_eq!(scoped[0].version, VersionIntent::Exact("1.2.3".to_string()));
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 93);
         writer.add_package(
             Ecosystem::Npm,
@@ -2420,7 +2421,7 @@ mod tests {
     #[test]
     fn command_to_threatdb_uses_registry_package_and_version_identity() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 88);
         for (eco, name, version) in [
             (Ecosystem::PyPI, "malware-pkg", "1.0rc1"),
@@ -2567,7 +2568,7 @@ mod tests {
     #[test]
     fn digit_leading_resolver_selectors_emit_unresolved_warning() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 89);
         for (eco, name) in [
             (Ecosystem::Npm, "evil-npm"),
@@ -2617,7 +2618,7 @@ mod tests {
     #[test]
     fn trailing_dot_hostname_alias_remains_a_high_threat_match() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 97);
         writer.add_hostname("malicious.example", ThreatSource::Urlhaus);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
@@ -2692,7 +2693,7 @@ mod tests {
     #[test]
     fn curl_empty_hex_dns_indicator_survives_ingestion_and_lookup() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 97);
         writer.add_hostname("0x7f.0x", ThreatSource::Urlhaus);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");

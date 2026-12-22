@@ -454,7 +454,7 @@ fn md_inline_escape(value: &str) -> String {
 /// a one-line "unavailable" note rather than aborting).
 fn build_report(state: Option<&IncidentState>) -> String {
     let mut s = String::new();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = tirith_core::utc::rfc3339(jiff::Timestamp::now());
 
     s.push_str("# Tirith Incident Report\n\n");
     s.push_str(&format!("Generated: {now}\n\n"));
@@ -480,14 +480,20 @@ fn build_report(state: Option<&IncidentState>) -> String {
         }
         None => {
             s.push_str("Status: inactive (no incident flag present at report time)\n\n");
-            s.push_str("This report reflects the CURRENT machine state. Timeline rows are not\n");
-            s.push_str("bounded to an incident window because no `started_at` is recorded.\n\n");
+            s.push_str("This report reflects the CURRENT machine state. Timeline rows and top\n");
+            s.push_str("findings use the audit log tail without an incident time filter.\n\n");
         }
     }
 
-    let since = state.map(|st| st.started_at);
-    append_timeline(&mut s, since);
-    append_top_findings(&mut s, since);
+    match read_report_log() {
+        Ok(log) => append_audit_sections(&mut s, state.map(|st| st.started_at), log),
+        Err(message) => {
+            let note = md_inline_escape(&message);
+            for section in ["Timeline", "Top findings"] {
+                s.push_str(&format!("## {section}\n\n_{note}_\n\n"));
+            }
+        }
+    }
     append_persistence(&mut s);
     append_env(&mut s);
     append_path(&mut s);
@@ -499,54 +505,73 @@ fn build_report(state: Option<&IncidentState>) -> String {
 
 /// Parse an RFC-3339 audit timestamp to unix epoch seconds. `None` on failure.
 fn ts_to_epoch(ts: &str) -> Option<u64> {
-    chrono::DateTime::parse_from_rfc3339(ts)
+    tirith_core::utc::parse_rfc3339(ts)
         .ok()
-        .map(|dt| dt.timestamp().max(0) as u64)
+        .map(|dt| tirith_core::utc::unix_seconds(dt).max(0) as u64)
 }
 
-/// Audit timeline: every audit record whose timestamp is at or after `since`
-/// (or all recent records when `since` is `None`), newest first.
-fn append_timeline(s: &mut String, since: Option<u64>) {
-    s.push_str("## Timeline\n\n");
-    let Some(path) = tirith_core::audit::audit_log_path() else {
-        s.push_str("_Audit log path unavailable._\n\n");
-        return;
-    };
-    if !path.exists() {
-        s.push_str("_No audit log on this machine yet._\n\n");
-        return;
+/// Read one bounded tail so both audit sections describe the same records.
+fn read_report_log() -> Result<tirith_core::audit_aggregator::ReadLogResult, String> {
+    let path = tirith_core::audit::audit_log_path()
+        .ok_or_else(|| "Audit log path unavailable.".to_string())?;
+    match path.try_exists() {
+        Ok(false) => Err("No audit log on this machine yet.".to_string()),
+        Err(e) => Err(format!("Could not access audit log: {e}")),
+        Ok(true) => tirith_core::audit_aggregator::read_log_tail(&path, 10_000)
+            .map_err(|e| format!("Could not read audit log: {e}")),
     }
-    // repo-0481: bounded tail read (the incident window only needs the newest
-    // records; the full log can be arbitrarily large).
-    let records = match tirith_core::audit_aggregator::read_log_tail(&path, 10_000) {
-        Ok(r) => {
-            if r.truncated {
-                s.push_str("_Recent audit tail only; older history was not inspected._\n\n");
+}
+
+fn append_audit_sections(
+    s: &mut String,
+    since: Option<u64>,
+    mut log: tirith_core::audit_aggregator::ReadLogResult,
+) {
+    let mut notes = String::new();
+    if log.truncated {
+        notes.push_str("_Recent audit tail only; older history was not inspected._\n\n");
+    }
+    if log.skipped_lines > 0 {
+        notes.push_str(&format!(
+            "_Skipped {} malformed audit log line(s)._\n\n",
+            log.skipped_lines
+        ));
+    }
+    if let Some(start) = since {
+        let mut unplaceable = 0;
+        log.records.retain(|r| match ts_to_epoch(&r.timestamp) {
+            Some(seconds) => seconds >= start,
+            None => {
+                unplaceable += 1;
+                false
             }
-            r.records
+        });
+        if unplaceable > 0 {
+            notes.push_str(&format!(
+                "_Excluded {unplaceable} audit record(s) with unsupported or malformed timestamps \
+                 from the incident window._\n\n"
+            ));
         }
-        Err(e) => {
-            s.push_str(&format!("_Could not read audit log: {e}_\n\n"));
-            return;
-        }
-    };
+    }
 
-    // Filter to the incident window, newest first.
-    let mut rows: Vec<&tirith_core::audit_aggregator::AuditRecord> = records
-        .iter()
-        .filter(|r| match since {
-            Some(start) => ts_to_epoch(&r.timestamp)
-                .map(|e| e >= start)
-                .unwrap_or(true),
-            None => true,
-        })
-        .collect();
-    rows.reverse();
+    s.push_str("## Timeline\n\n");
+    s.push_str(&notes);
+    append_timeline(s, &log.records, since.is_some());
+    s.push_str("## Top findings\n\n");
+    s.push_str(&notes);
+    append_top_findings(s, &log.records, since.is_some());
+}
 
+/// Audit records in newest-first log order, after any incident time filter.
+fn append_timeline(
+    s: &mut String,
+    rows: &[tirith_core::audit_aggregator::AuditRecord],
+    bounded: bool,
+) {
     if rows.is_empty() {
         // CodeRabbit R9 #K: only call it an "incident window" when there is one.
-        if since.is_some() {
-            s.push_str("_No audit entries in the incident window._\n\n");
+        if bounded {
+            s.push_str("_No audit entries matched the incident window._\n\n");
         } else {
             s.push_str("_No recent audit entries._\n\n");
         }
@@ -556,7 +581,7 @@ fn append_timeline(s: &mut String, since: Option<u64>) {
     let shown = rows.len().min(REPORT_TIMELINE_ROWS);
     // No active incident → "recent entries", not "since incident start".
     let plural = if rows.len() == 1 { "y" } else { "ies" };
-    if since.is_some() {
+    if bounded {
         s.push_str(&format!(
             "{} entr{plural} since incident start (showing {shown}):\n\n",
             rows.len(),
@@ -569,7 +594,7 @@ fn append_timeline(s: &mut String, since: Option<u64>) {
     }
     s.push_str("| time | action | rules | command (redacted) |\n");
     s.push_str("| --- | --- | --- | --- |\n");
-    for r in rows.into_iter().take(REPORT_TIMELINE_ROWS) {
+    for r in rows.iter().rev().take(REPORT_TIMELINE_ROWS) {
         let rules = if r.rule_ids.is_empty() {
             "-".to_string()
         } else {
@@ -595,61 +620,32 @@ fn redact_preview(already_redacted: &str) -> String {
 }
 
 /// Top recent findings by rule_id frequency within the window.
-fn append_top_findings(s: &mut String, since: Option<u64>) {
-    s.push_str("## Top findings\n\n");
-    let Some(path) = tirith_core::audit::audit_log_path() else {
-        s.push_str("_Audit log path unavailable._\n\n");
-        return;
-    };
-    if !path.exists() {
-        s.push_str("_No audit log on this machine yet._\n\n");
-        return;
-    }
-    // repo-0481: bounded tail read (the incident window only needs the newest
-    // records; the full log can be arbitrarily large).
-    let records = match tirith_core::audit_aggregator::read_log_tail(&path, 10_000) {
-        Ok(r) => {
-            if r.truncated {
-                s.push_str("_Recent audit tail only; older history was not inspected._\n\n");
-            }
-            r.records
-        }
-        Err(e) => {
-            s.push_str(&format!("_Could not read audit log: {e}_\n\n"));
-            return;
-        }
-    };
-
-    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for r in &records {
-        let in_window = match since {
-            Some(start) => ts_to_epoch(&r.timestamp)
-                .map(|e| e >= start)
-                .unwrap_or(true),
-            None => true,
-        };
-        if !in_window {
-            continue;
-        }
+fn append_top_findings(
+    s: &mut String,
+    records: &[tirith_core::audit_aggregator::AuditRecord],
+    bounded: bool,
+) {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for r in records {
         for rule in &r.rule_ids {
-            *counts.entry(rule.clone()).or_insert(0) += 1;
+            *counts.entry(rule).or_insert(0) += 1;
         }
     }
     if counts.is_empty() {
-        if since.is_some() {
-            s.push_str("_No findings recorded in the incident window._\n\n");
+        if bounded {
+            s.push_str("_No findings matched the incident window._\n\n");
         } else {
             s.push_str("_No findings recorded recently._\n\n");
         }
         return;
     }
-    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     s.push_str("| count | rule_id |\n");
     s.push_str("| --- | --- |\n");
     for (rule, count) in ranked.into_iter().take(REPORT_TOP_FINDINGS) {
-        s.push_str(&format!("| {count} | {} |\n", md_cell(&rule)));
+        s.push_str(&format!("| {count} | {} |\n", md_cell(rule)));
     }
     s.push('\n');
 }
@@ -908,6 +904,44 @@ mod tests {
         assert_eq!(md_inline_escape("a*b_c`d"), "a\\*b\\_c\\`d");
         // A clean value is unchanged.
         assert_eq!(md_inline_escape("alice"), "alice");
+    }
+
+    #[test]
+    fn incident_window_accounts_for_unplaceable_rows_in_both_sections() {
+        let input = r#"{"timestamp":"2016-12-31T23:59:60Z","action":"Block","rule_ids":["legacy"],"command_redacted":"excluded preview"}
+{"timestamp":"9999-12-31T23:59:59Z","action":"Block","rule_ids":["legacy"]}
+{"timestamp":"undated","action":"Warn","rule_ids":["legacy"]}
+{"timestamp":"2025-12-31T23:59:59.999999999Z","action":"Block","rule_ids":["earlier"]}
+{"timestamp":"2025-12-31T19:00:00-05:00","action":"Block","rule_ids":["boundary"]}
+not JSON"#;
+        let render = |since| {
+            let mut report = String::new();
+            let log = tirith_core::audit_aggregator::parse_log(input, None);
+            super::append_audit_sections(&mut report, since, log);
+            report
+        };
+
+        let bounded = render(Some(1_767_225_600)); // 2026-01-01T00:00:00Z
+        let (timeline, findings) = bounded.split_once("## Top findings").unwrap();
+        for section in [timeline, findings] {
+            assert!(section.contains("Excluded 3 audit record(s)"));
+            assert!(section.contains("unsupported or malformed timestamps"));
+            assert!(section.contains("Skipped 1 malformed audit log line"));
+            assert!(!section.contains("legacy"));
+            assert!(!section.contains("earlier"));
+        }
+        assert!(timeline.contains("1 entry since incident start"));
+        assert!(timeline.contains("2025-12-31T19:00:00-05:00"));
+        assert!(!timeline.contains("excluded preview"));
+        assert!(findings.contains("| 1 | boundary |"));
+
+        let history = render(None);
+        assert!(!history.contains("Excluded"));
+        assert!(history.contains("5 recent entries"));
+        assert!(history.contains("2016-12-31T23:59:60Z"));
+        assert!(history.contains("9999-12-31T23:59:59Z"));
+        assert!(history.contains("undated"));
+        assert!(history.contains("| 3 | legacy |"));
     }
 
     #[test]

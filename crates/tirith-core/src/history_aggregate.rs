@@ -5,10 +5,11 @@
 //! future-dated record can never leave a stale count behind.
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp, ToSpan};
 use serde::Serialize;
 
 use crate::history::{Availability, HistoryEvent, HistoryReader};
+use crate::utc;
 
 const EXAMPLES_PER_RULE: usize = 3;
 const RULE_LIMIT: usize = 1024;
@@ -52,8 +53,10 @@ pub struct AggregateReport {
     /// Always true: every report is a complete view that replaces the last.
     pub replace_previous: bool,
     pub availability: Availability,
-    pub window_start: NaiveDate,
-    pub window_end: NaiveDate,
+    #[serde(serialize_with = "serialize_window_date")]
+    pub window_start: Date,
+    #[serde(serialize_with = "serialize_window_date")]
+    pub window_end: Date,
     pub window_basis: &'static str,
     pub counts: CheckCounts,
     pub other_records: u64,
@@ -71,6 +74,23 @@ pub struct AggregateReport {
     pub semantics: &'static str,
 }
 
+// Schema 1 uses four digits after the sign, as in UTC timestamp rendering.
+// Keep civil dates typed: the start of a window need not be a valid instant.
+fn serialize_window_date<S: serde::Serializer>(
+    date: &Date,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if date.year() >= 0 {
+        return date.serialize(serializer);
+    }
+    serializer.collect_str(&format_args!(
+        "-{:04}-{:02}-{:02}",
+        date.year().unsigned_abs(),
+        date.month(),
+        date.day()
+    ))
+}
+
 #[derive(Default)]
 struct Tally {
     counts: CheckCounts,
@@ -86,17 +106,17 @@ struct Tally {
 /// never inside the window.
 pub fn summarize(
     reader: &HistoryReader,
-    now: DateTime<Utc>,
+    now: Timestamp,
     days: u32,
     logging_enabled: bool,
 ) -> Result<AggregateReport, &'static str> {
     if !(1..=31).contains(&days) {
         return Err("aggregate window must be between 1 and 31 UTC days");
     }
-    let end = now.date_naive();
+    let end = utc::date(now);
     let start = end
-        .checked_sub_days(chrono::Days::new(u64::from(days - 1)))
-        .ok_or("aggregate date window is unsupported")?;
+        .checked_sub(i64::from(days - 1).days())
+        .map_err(|_| "aggregate date window is unsupported")?;
     let page = reader.suffix(logging_enabled)?;
     let mut tally = Tally::default();
     if page.availability != Availability::RefreshRequired {
@@ -148,17 +168,15 @@ pub fn summarize(
 }
 
 impl Tally {
-    fn observe(&mut self, event: &HistoryEvent, start: NaiveDate, now: DateTime<Utc>) {
-        let Ok(timestamp) = DateTime::parse_from_rfc3339(&event.record.timestamp)
-            .map(|time| time.with_timezone(&Utc))
-        else {
+    fn observe(&mut self, event: &HistoryEvent, start: Date, now: Timestamp) {
+        let Ok(timestamp) = utc::parse_rfc3339(&event.record.timestamp) else {
             return;
         };
         if timestamp > now {
             self.future_records = self.future_records.saturating_add(1);
             return;
         }
-        if timestamp.date_naive() < start {
+        if utc::date(timestamp) < start {
             return;
         }
         if event.semantics != "recorded_check" {
@@ -232,7 +250,7 @@ impl Tally {
             // of a newly protected secret. Withhold oversized examples instead.
             row.examples.push(CheckExample {
                 record_id: event.record_id.clone(),
-                timestamp: timestamp.to_rfc3339(),
+                timestamp: utc::rfc3339(timestamp),
                 action,
                 command_preview: if truncated {
                     "Command withheld: exceeds aggregate example limit".into()
@@ -267,7 +285,7 @@ pub fn display_projection(report: &AggregateReport, patterns: &[String]) -> serd
 mod tests {
     use super::*;
     use std::io::Write;
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         "2026-09-12T12:00:00Z".parse().unwrap()
     }
     fn line(timestamp: &str, action: &str, kind: &str) -> String {
@@ -276,8 +294,68 @@ mod tests {
             serde_json::json!({"timestamp":timestamp,"action":action,"entry_type":kind,"command_redacted":"private fixture","rule_ids":["curl_pipe_shell","curl_pipe_shell"],"bypass_requested":true,"bypass_honored":false})
         )
     }
-    fn refresh(reader: &HistoryReader, now: DateTime<Utc>) -> AggregateReport {
+    fn refresh(reader: &HistoryReader, now: Timestamp) -> AggregateReport {
         summarize(reader, now, 7, true).unwrap()
+    }
+
+    #[test]
+    fn aggregate_crosses_year_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("log");
+        let observed = "0000-01-01T00:30:00+01:00";
+        std::fs::write(&path, line(observed, "Allow", "verdict")).unwrap();
+        let reader = HistoryReader::new(path);
+        let previous = Date::new(-1, 12, 31).unwrap();
+        let cases = [
+            (
+                "0000-01-01T00:00:00Z",
+                2,
+                Date::new(0, 1, 1).unwrap(),
+                "0000-01-01",
+            ),
+            (observed, 1, previous, "-0001-12-31"),
+        ];
+        for (clock, days, end, end_text) in cases {
+            let now = utc::parse_rfc3339(clock).unwrap();
+            let report = summarize(&reader, now, days, true).unwrap();
+            assert_eq!(report.window_start, previous);
+            assert_eq!(report.window_end, end);
+            assert_eq!(report.counts.allowed_checks, 1);
+            for value in [
+                serde_json::to_value(&report).unwrap(),
+                display_projection(&report, &[]),
+            ] {
+                assert_eq!(value["window_start"], "-0001-12-31");
+                assert_eq!(value["window_end"], end_text);
+                assert_eq!(
+                    value["rules"][0]["examples"][0]["timestamp"],
+                    "-0001-12-31T23:30:00+00:00"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn utc_window_excludes_the_previous_day_and_future_nanoseconds() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("log");
+        let log = line("2026-09-06T01:59:59.999999999+02:00", "Block", "verdict")
+            + &line("2026-09-05T21:00:00-03:00", "Allow", "verdict")
+            + &line("2026-09-12T14:00:00+02:00", "Warn", "verdict")
+            + &line("2026-09-12T12:00:00.000000001Z", "Block", "verdict");
+        std::fs::write(&path, log).unwrap();
+        let report = refresh(&HistoryReader::new(path), now());
+        assert_eq!(report.counts.recorded_checks, 2);
+        assert_eq!(report.counts.allowed_checks, 1);
+        assert_eq!(report.counts.warning_checks, 1);
+        assert_eq!(report.future_dated_records, 1);
+        let projected = display_projection(&report, &[]);
+        assert_eq!(projected["window_start"], "2026-09-06");
+        assert_eq!(projected["window_end"], "2026-09-12");
+        assert_eq!(
+            projected["rules"][0]["examples"][0]["timestamp"],
+            "2026-09-06T00:00:00+00:00"
+        );
     }
 
     #[test]
@@ -365,7 +443,7 @@ mod tests {
         let before = refresh(&reader, now());
         assert_eq!(before.counts.recorded_checks, 0);
         assert_eq!(before.future_dated_records, 1);
-        let after = refresh(&reader, now() + chrono::Duration::minutes(2));
+        let after = refresh(&reader, now() + jiff::SignedDuration::from_mins(2));
         assert!(after.replace_previous);
         assert_eq!(after.counts.recorded_checks, 1);
         let rewind = refresh(&reader, now());

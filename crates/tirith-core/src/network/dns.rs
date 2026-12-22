@@ -8,24 +8,16 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[cfg(any(unix, target_os = "windows", test))]
-use hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use hickory_resolver::{config::ResolveHosts, net::runtime::TokioRuntimeProvider, ResolverBuilder};
 use hickory_resolver::{
-    caching_client::CachingClient,
-    config::LookupIpStrategy,
-    error::{ResolveError, ResolveErrorKind},
     lookup::Lookup,
-    lookup_ip::{LookupIp, LookupIpFuture},
-    name_server::{NameServerPool, TokioConnectionProvider},
+    lookup_ip::LookupIp,
+    net::{DnsError, NetError},
     proto::{
-        error::ProtoError,
-        op::{Message, MessageType, OpCode, Query, ResponseCode},
+        op::{Query, ResponseCode},
         rr::{Name, RecordType},
-        xfer::{
-            DnsHandle, DnsRequest, DnsRequestOptions, DnsResponse, DnsResponseStream, FirstAnswer,
-            RetryDnsHandle,
-        },
     },
-    Hosts, IntoName, TokioAsyncResolver,
+    Hosts, TokioResolver,
 };
 
 /// Known DNS-based blocklists for threat intelligence.
@@ -38,356 +30,222 @@ const DNS_BLOCKLISTS: &[(&str, &str)] = &[
 /// One daemon analysis shares this budget across every attacker-controlled host.
 const MAX_DNSBL_SUBJECTS: usize = 16;
 const MAX_DNSBL_QUERIES: usize = 32;
-const MAX_DNSBL_RESULTS: usize = 32;
 const MAX_DNSBL_ADDRESSES: usize = 8;
 const MAX_DNSBL_BUDGET: Duration = Duration::from_secs(8);
 const MAX_RESOLVED_ADDRESSES: usize = 32;
 
-fn require_online() -> Result<(), &'static str> {
-    if crate::policy::check_offline() {
-        Err("DNS lookup disabled by offline mode")
-    } else {
-        Ok(())
+pub(crate) fn require_online() -> Result<(), String> {
+    // Decide on the check thread, before handing work to either the provider
+    // runtime or the DNS worker. Neither should consult the daemon's environment.
+    if crate::policy::scoped_check_offline().unwrap_or_else(super::offline_env_active) {
+        return Err("DNS resolution disabled in offline mode".to_string());
     }
+    Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum LookupEvidence {
-    Addresses(Vec<IpAddr>),
-    // A single address can rule out a destination, never authorize it.
-    NonPublic(IpAddr),
+fn absolute_name(name: &str) -> String {
+    // Prevent search-suffix expansion of attacker-controlled names.
+    format!("{}.", name.trim_end_matches('.'))
 }
 
-/// A prefix of an answer is never sufficient for a public-address decision:
-/// the first omitted record could be a private address.
-fn complete_answer(mut ips: impl Iterator<Item = IpAddr>) -> io::Result<LookupEvidence> {
-    let addresses = ips.by_ref().take(MAX_RESOLVED_ADDRESSES).collect();
+fn address_prefix(ips: impl Iterator<Item = IpAddr>) -> io::Result<Vec<IpAddr>> {
+    let addresses: Vec<_> = ips.take(MAX_RESOLVED_ADDRESSES).collect();
+    if addresses.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "empty DNS answer"));
+    }
+    Ok(addresses)
+}
+
+/// A prefix cannot establish that a destination is public: the first omitted
+/// record could be private. Check the combined answer, not a cap per family.
+fn complete_answer(mut ips: impl Iterator<Item = IpAddr>) -> io::Result<Vec<IpAddr>> {
+    let addresses = address_prefix(ips.by_ref())?;
     if ips.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "DNS answer exceeds the address limit",
         ));
     }
-    Ok(LookupEvidence::Addresses(addresses))
+    Ok(addresses)
 }
 
-/// Hickory 0.24 can return the truncated UDP response if TCP fallback fails.
-/// Check it *before* the cache strips the header, including on CNAME lookups.
-#[derive(Clone)]
-struct CompleteResponses(RetryDnsHandle<NameServerPool<TokioConnectionProvider>>);
-
-impl DnsHandle for CompleteResponses {
-    type Response = DnsResponseStream;
-    type Error = ProtoError;
-
-    fn send<R: Into<DnsRequest>>(&self, request: R) -> Self::Response {
-        let request = request.into();
-        let Some(query) = request.query().cloned() else {
-            return ProtoError::from("missing DNS question").into();
-        };
-        let response = self.0.send(request).first_answer();
-        Box::pin(async move { complete_response(query, response.await) }).into()
-    }
-}
-
-fn complete_response(
-    query: Query,
-    result: Result<DnsResponse, ResolveError>,
-) -> Result<DnsResponse, ProtoError> {
-    let response = match result {
-        Ok(response) => response,
-        Err(error) => {
-            // The pool converts negatives to ResolveError, whereas the protocol
-            // stream carries ProtoError. Retain the actual question, RCODE and
-            // SOA for Hickory's negative cache. Without an SOA, 0.24 cannot
-            // distinguish empty NODATA from a referral: fail the lookup.
-            if let ResolveErrorKind::NoRecordsFound {
-                query: answered,
-                response_code,
-                soa: Some(soa),
-                negative_ttl: Some(_),
-                ..
-            } = error.kind()
-            {
-                if answered.as_ref() == &query
-                    && soa.dns_class() == query.query_class()
-                    && soa.name().zone_of(query.name())
-                {
-                    let mut negative = Message::new();
-                    negative
-                        .set_message_type(MessageType::Response)
-                        .set_response_code(*response_code)
-                        .add_query(query)
-                        .add_name_server(soa.as_ref().clone().into_record_of_rdata());
-                    return DnsResponse::from_message(negative);
-                }
-            }
-            return Err(io::Error::from(error).into());
-        }
-    };
-
-    if response.truncated()
-        || response.message_type() != MessageType::Response
-        || response.op_code() != OpCode::Query
-        || response.response_code() != ResponseCode::NoError
-        || response.queries() != std::slice::from_ref(&query)
-        || !response.answers().iter().any(|record| {
-            record.name() == query.name()
-                && record.dns_class() == query.query_class()
-                && (record.record_type() == query.query_type()
-                    || record.record_type() == RecordType::CNAME)
-        })
-        || response.answers().iter().any(|record| {
-            record.data().is_none()
-                || (record.record_type().is_ip_addr()
-                    && (record.record_type() != query.query_type()
-                        || record.dns_class() != query.query_class()))
-        })
-    {
-        return Err("incomplete DNS response".into());
-    }
-    Ok(response)
-}
-
-// In Hickory 0.24, Name equality ignores the root dot but Hash includes it.
-// A single Hosts map can therefore merge two spellings on insertion, before
-// we can compare their answers. Partition *aliases*, not lines: a hosts row
-// may contain both forms. DNSBL continues to use the system resolver as-is.
-#[derive(Default)]
-struct ClassificationHosts {
-    bare: Hosts,
-    rooted: Hosts,
-}
-
-#[cfg(any(unix, windows, test))]
-impl ClassificationHosts {
-    fn from_system() -> Self {
-        #[cfg(unix)]
-        let file = std::fs::File::open("/etc/hosts");
-        #[cfg(windows)]
-        let file = {
-            let Some(root) = std::env::var_os("SystemRoot") else {
-                return Self::default();
-            };
-            std::fs::File::open(std::path::PathBuf::from(root).join(r"System32\drivers\etc\hosts"))
-        };
-        #[cfg(not(any(unix, windows)))]
-        let file = Ok(io::empty());
-
-        file.and_then(Self::read).unwrap_or_default()
-    }
-
-    fn read(input: impl io::Read) -> io::Result<Self> {
-        use hickory_resolver::proto::rr::domain::TryParseIp;
-        use std::io::BufRead;
-
-        let mut hosts = Self::default();
-        for line in io::BufReader::new(input).lines() {
-            let line = line?;
-            let mut fields = line
-                .split('#')
-                .next()
-                .unwrap_or_default()
-                .split_whitespace();
-            let Some(address) = fields.next().and_then(|value| value.try_parse_ip()) else {
-                continue;
-            };
-            let kind = address.record_type();
-            for alias in fields {
-                let Ok(name) = alias.to_lowercase().parse::<Name>() else {
-                    continue;
-                };
-                let map = if name.is_fqdn() {
-                    &mut hosts.rooted
-                } else {
-                    &mut hosts.bare
-                };
-                let query = Query::query(name.clone(), kind);
-                // Retain one excess row so oversized answers still fail, but
-                // stop repeatedly copying an already oversized RRset.
-                if map
-                    .lookup_static_host(&query)
-                    .is_some_and(|answer| answer.records().len() > MAX_RESOLVED_ADDRESSES)
-                {
-                    continue;
-                }
-                map.insert(name, kind, Lookup::from_rdata(query, address.clone()));
-            }
-        }
-        Ok(hosts)
-    }
-}
-
-struct ClassificationLookup {
-    client: CachingClient<CompleteResponses, ProtoError>,
-    options: DnsRequestOptions,
-    hosts: Option<ClassificationHosts>,
-}
-
-impl ClassificationLookup {
-    #[cfg(any(unix, target_os = "windows", test))]
-    fn new(config: ResolverConfig, options: ResolverOpts) -> Self {
-        let pool = NameServerPool::from_config(
-            config.name_servers().to_vec().into(),
-            options.clone(),
-            TokioConnectionProvider::default(),
-        );
-        let transport = CompleteResponses(RetryDnsHandle::new(pool, options.attempts));
-        let mut request = DnsRequestOptions::default();
-        request.recursion_desired = options.recursion_desired;
-        request.use_edns = options.edns0;
-        Self {
-            client: CachingClient::new(
-                options.cache_size,
-                transport,
-                options.preserve_intermediates,
-            ),
-            options: request,
-            hosts: options
-                .use_hosts_file
-                .then(ClassificationHosts::from_system),
-        }
-    }
-
-    fn static_answers(&self, name: &Name) -> io::Result<(Option<LookupIp>, Option<LookupIp>)> {
-        fn same_addresses(a: &Lookup, b: &Lookup) -> bool {
-            // Bound both spellings before comparing. Check both directions:
-            // repeated rows must not mask an extra address on either side.
-            let subset = |left: &Lookup, right: &Lookup| {
-                left.iter().all(|ip| right.iter().any(|other| ip == other))
-            };
-            a.records().len() <= MAX_RESOLVED_ADDRESSES
-                && b.records().len() <= MAX_RESOLVED_ADDRESSES
-                && subset(a, b)
-                && subset(b, a)
-        }
-
-        let Some(hosts) = &self.hosts else {
-            return Ok((None, None));
-        };
-
-        // The undotted spelling is never handed to the network resolver.
-        let mut relative = name.clone();
-        relative.set_fqdn(false);
-        let mut bare = Query::query(relative, RecordType::A);
-        let mut dotted = Query::query(name.clone(), RecordType::A);
-        let mut family = |kind| {
-            let a = hosts.bare.lookup_static_host(bare.set_query_type(kind));
-            let b = hosts.rooted.lookup_static_host(dotted.set_query_type(kind));
-            match (a, b) {
-                // Count equivalent mappings once, in the bare entry's connect order.
-                (Some(a), Some(b)) if !same_addresses(&a, &b) => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "conflicting hosts file addresses",
-                )),
-                (a, b) => Ok(a.or(b).map(LookupIp::from)),
-            }
-        };
-        Ok((family(RecordType::A)?, family(RecordType::AAAA)?))
-    }
-
-    async fn lookup_fqdn(&self, fqdn: &str) -> io::Result<LookupEvidence> {
-        let mut name = fqdn.into_name().map_err(io::Error::other)?;
-        name.set_fqdn(true);
-        let local = self.static_answers(&name)?;
-        // A hosts miss is not proof of NODATA. Query only the absolute
-        // name, with no second hosts lookup or search candidates.
-        let lookup = |name, strategy| async move {
-            LookupIpFuture::lookup(
-                vec![name],
-                strategy,
-                self.client.clone(),
-                self.options,
-                None,
-                None,
-            )
-            .await
-        };
-        classification_answer(
-            local,
-            lookup(name.clone(), LookupIpStrategy::Ipv4Only),
-            lookup(name, LookupIpStrategy::Ipv6Only),
-        )
-        .await
-    }
-}
-
-async fn classification_answer(
-    (v4, v6): (Option<LookupIp>, Option<LookupIp>),
-    lookup_v4: impl Future<Output = Result<LookupIp, ResolveError>>,
-    lookup_v6: impl Future<Output = Result<LookupIp, ResolveError>>,
-) -> io::Result<LookupEvidence> {
-    fn non_public(answer: &LookupIp) -> Option<IpAddr> {
-        answer.iter().take(MAX_RESOLVED_ADDRESSES).find(|ip| {
-            crate::url_validate::classify_ip(ip) != crate::url_validate::AddressScope::Global
-        })
-    }
-
-    // Preserve a complete local answer. If only one family is present,
-    // exclude known private origins before polling either network future.
-    if let (Some(a), Some(b)) = (&v4, &v6) {
-        return complete_answer(a.iter().chain(b.iter()));
-    }
-    if let Some(ip) = v4.as_ref().or(v6.as_ref()).and_then(non_public) {
-        return Ok(LookupEvidence::NonPublic(ip));
-    }
-
-    enum Family {
-        Addresses(LookupIp),
-        NoData,
-        Incomplete(io::Error),
-    }
-    use Family::{Addresses, Incomplete, NoData};
-
-    // A transport failure must wait for the other family: it may still veto
-    // the origin. Only a non-public address can cancel the sibling lookup.
-    async fn family(
-        local: Option<LookupIp>,
-        lookup: impl Future<Output = Result<LookupIp, ResolveError>>,
-        kind: RecordType,
-    ) -> Result<Family, IpAddr> {
-        if let Some(answer) = local {
-            return Ok(Addresses(answer));
-        }
-        let answer = match lookup.await {
-            Ok(answer) => answer,
-            Err(error) => {
-                if let ResolveErrorKind::NoRecordsFound {
-                    response_code: ResponseCode::NoError,
-                    soa: Some(_),
-                    negative_ttl: Some(_),
-                    ..
-                } = error.kind()
-                {
-                    return Ok(NoData);
-                }
-                return Ok(Incomplete(io::Error::other(error)));
-            }
-        };
-        let records = answer.as_lookup().records();
-        if records.iter().any(|record| record.data().is_none())
-            || !records.iter().any(|record| record.record_type() == kind)
+/// Only a completed NODATA response permits a single-stack destination.
+/// A referral, NXDOMAIN inconsistent with the other answer, or a transport
+/// failure cannot establish that the missing family has no private records.
+fn family_answer(result: Result<Lookup, NetError>) -> io::Result<Option<LookupIp>> {
+    match result {
+        Err(NetError::Dns(DnsError::NoRecordsFound(missing)))
+            if missing.response_code == ResponseCode::NoError
+                && (missing.ns.is_none() || missing.soa.is_some()) =>
         {
-            return Ok(Incomplete(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing DNS address record",
-            )));
+            Ok(None)
         }
-        if let Some(ip) = non_public(&answer) {
+        Err(error) => Err(io::Error::other(error)),
+        Ok(answer) if answer.message().truncation => Err(io::Error::other(NetError::Truncated)),
+        Ok(answer) => {
+            if answer.message().response_code != ResponseCode::NoError
+                || !answer
+                    .answers()
+                    .iter()
+                    .any(|record| record.record_type() == answer.query().query_type())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete DNS answer",
+                ));
+            }
+            Ok(Some(answer.into()))
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LookupAnswer {
+    Addresses(Vec<IpAddr>),
+    // A single real address can exclude an origin, never authorize it.
+    NonPublic(IpAddr),
+}
+
+fn non_public(answer: &LookupIp) -> Option<IpAddr> {
+    use crate::url_validate::{classify_ip, AddressScope};
+
+    answer
+        .iter()
+        .take(MAX_RESOLVED_ADDRESSES)
+        .find(|ip| classify_ip(ip) != AddressScope::Global)
+}
+
+// Only non-public evidence can cancel the other family. Keep a transport or
+// protocol failure inside the join: its sibling may still prove exclusion.
+async fn checked_family(
+    lookup: impl Future<Output = Result<Lookup, NetError>>,
+) -> Result<io::Result<Option<LookupIp>>, IpAddr> {
+    let result = family_answer(lookup.await);
+    if let Ok(Some(answer)) = &result {
+        if let Some(ip) = non_public(answer) {
             return Err(ip);
         }
-        Ok(Addresses(answer))
+    }
+    Ok(result)
+}
+
+async fn classification_answer<F>(
+    hosts: &Hosts,
+    fqdn: &str,
+    lookup: impl Fn(Name, RecordType) -> F,
+) -> io::Result<LookupAnswer>
+where
+    F: Future<Output = Result<Lookup, NetError>>,
+{
+    let name = Name::from_utf8(fqdn).map_err(io::Error::other)?;
+    let mut query = Query::query(name, RecordType::A);
+    let mut v4 = hosts.lookup_static_host(&query).map(LookupIp::from);
+    query.set_query_type(RecordType::AAAA);
+    let mut v6 = hosts.lookup_static_host(&query).map(LookupIp::from);
+
+    match (&v4, &v6) {
+        (Some(_), Some(_)) => {}
+        (Some(local), None) | (None, Some(local)) => {
+            // Check both Hosts keys before disclosing this name to DNS.
+            if let Some(ip) = non_public(local) {
+                return Ok(LookupAnswer::NonPublic(ip));
+            }
+            if v4.is_none() {
+                v4 = family_answer(lookup(query.name, RecordType::A).await)?;
+            } else {
+                v6 = family_answer(lookup(query.name, RecordType::AAAA).await)?;
+            }
+        }
+        (None, None) => {
+            // Hickory's lookup_ip accepts either successful family even when
+            // the other failed. Both typed lookups share caller cancellation.
+            match tokio::try_join!(
+                checked_family(lookup(query.name.clone(), RecordType::A)),
+                checked_family(lookup(query.name, RecordType::AAAA))
+            ) {
+                Ok((a, aaaa)) => {
+                    v4 = a?;
+                    v6 = aaaa?;
+                }
+                Err(ip) => return Ok(LookupAnswer::NonPublic(ip)),
+            }
+        }
+    }
+    complete_answer(v4.iter().chain(&v6).flat_map(LookupIp::iter)).map(LookupAnswer::Addresses)
+}
+
+struct SystemLookup {
+    resolver: TokioResolver,
+    // DNSBL uses Hickory's own hosts handling and bounded prefix semantics.
+    classification_hosts: Option<Hosts>,
+}
+
+impl SystemLookup {
+    #[cfg(any(unix, target_os = "windows"))]
+    fn from_system(dual_stack: bool) -> Result<Self, String> {
+        let builder = TokioResolver::builder_tokio()
+            .map_err(|error| format!("failed to load system DNS config: {error}"))?;
+        Self::build(builder, dual_stack)
     }
 
-    match tokio::try_join!(
-        family(v4, lookup_v4, RecordType::A),
-        family(v6, lookup_v6, RecordType::AAAA),
-    ) {
-        Err(ip) => Ok(LookupEvidence::NonPublic(ip)),
-        Ok((Incomplete(error), _) | (_, Incomplete(error))) => Err(error),
-        Ok((NoData, NoData)) => Err(io::Error::new(io::ErrorKind::NotFound, "empty DNS answer")),
-        Ok((Addresses(a), Addresses(b))) => complete_answer(a.iter().chain(b.iter())),
-        Ok((Addresses(a), NoData) | (NoData, Addresses(a))) => complete_answer(a.iter()),
+    #[cfg(not(any(unix, target_os = "windows")))]
+    fn from_system(_dual_stack: bool) -> Result<Self, String> {
+        Err("system DNS configuration is unsupported on this platform".to_string())
+    }
+
+    #[cfg(any(unix, target_os = "windows", test))]
+    fn build(
+        mut builder: ResolverBuilder<TokioRuntimeProvider>,
+        dual_stack: bool,
+    ) -> Result<Self, String> {
+        // Own the single Hosts snapshot for classification so both families
+        // can be inspected before either network future starts. Match Hickory's
+        // host-file modes and fallback, without reading the file twice.
+        let classification_hosts = dual_stack.then(|| {
+            let mode = std::mem::replace(
+                &mut builder.options_mut().use_hosts_file,
+                ResolveHosts::Never,
+            );
+            match mode {
+                ResolveHosts::Never => Hosts::default(),
+                ResolveHosts::Always | ResolveHosts::Auto => {
+                    Hosts::from_system().unwrap_or_default()
+                }
+            }
+        });
+        let resolver = builder
+            .build()
+            .map_err(|error| format!("failed to build DNS resolver: {error}"))?;
+        Ok(Self {
+            resolver,
+            classification_hosts,
+        })
+    }
+
+    async fn lookup_fqdn(&self, fqdn: &str) -> io::Result<LookupAnswer> {
+        // These are hostnames, not DNS presentation syntax. An escape can
+        // alias a different Hosts entry or consume the final root separator.
+        if fqdn.contains('\\') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS hostname contains an escape",
+            ));
+        }
+        if let Some(hosts) = &self.classification_hosts {
+            return classification_answer(hosts, fqdn, |name, kind| {
+                self.resolver.lookup(name, kind)
+            })
+            .await;
+        }
+
+        // DNSBL searches for positive evidence in a bounded sample. A
+        // larger answer must not discard a listing in the prefix.
+        let lookup = self
+            .resolver
+            .lookup_ip(fqdn)
+            .await
+            .map_err(io::Error::other)?;
+        address_prefix(lookup.iter()).map(LookupAnswer::Addresses)
     }
 }
 
@@ -398,42 +256,20 @@ type FixtureLookup = dyn Fn(&str) -> LookupFuture + Send + Sync;
 
 #[derive(Clone)]
 enum LookupSource {
-    System(Arc<TokioAsyncResolver>),
-    Classification(Arc<ClassificationLookup>),
+    System(Arc<SystemLookup>),
     #[cfg(test)]
     Fixture(Arc<FixtureLookup>),
 }
 
-/// Socket-only lookup driven by the caller's runtime and deadline. Neither the
-/// HTTP connector nor the synchronous worker needs a blocking libc DNS task.
+/// Socket-only provider lookup driven by the HTTP request's own deadline.
 #[derive(Clone)]
 pub(crate) struct AsyncSystemResolver(LookupSource);
 
 impl AsyncSystemResolver {
-    #[cfg(any(unix, target_os = "windows"))]
-    fn from_system(dual_stack: bool) -> Result<Self, String> {
-        let (config, options) = hickory_resolver::system_conf::read_system_conf()
-            .map_err(|error| format!("failed to load system DNS config: {error}"))?;
-        Ok(Self::from_config(config, options, dual_stack))
-    }
-
-    #[cfg(any(unix, target_os = "windows", test))]
-    fn from_config(config: ResolverConfig, options: ResolverOpts, dual_stack: bool) -> Self {
-        Self(if dual_stack {
-            LookupSource::Classification(Arc::new(ClassificationLookup::new(config, options)))
-        } else {
-            LookupSource::System(Arc::new(TokioAsyncResolver::tokio(config, options)))
-        })
-    }
-
-    #[cfg(not(any(unix, target_os = "windows")))]
-    fn from_system(_dual_stack: bool) -> Result<Self, String> {
-        Err("system DNS configuration is unsupported on this platform".to_string())
-    }
-
     pub(crate) fn for_classification() -> Result<Self, String> {
         require_online()?;
-        Self::from_system(true)
+        let lookup = SystemLookup::from_system(true)?;
+        Ok(Self(LookupSource::System(Arc::new(lookup))))
     }
 
     #[cfg(test)]
@@ -448,32 +284,15 @@ impl AsyncSystemResolver {
     }
 
     pub(crate) async fn lookup_ips(&self, name: &str) -> io::Result<Vec<IpAddr>> {
-        match self.lookup(name).await? {
-            LookupEvidence::Addresses(ips) => Ok(ips),
-            LookupEvidence::NonPublic(_) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing to connect to a non-public DNS address",
-            )),
-        }
-    }
-
-    async fn lookup(&self, name: &str) -> io::Result<LookupEvidence> {
-        require_online()
-            .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
-        // Suppress search-suffix expansion on every path.
-        let fqdn = format!("{}.", name.trim_end_matches('.'));
+        let fqdn = absolute_name(name);
         match &self.0 {
-            LookupSource::System(resolver) => {
-                let lookup = resolver
-                    .lookup_ip(fqdn.as_str())
-                    .await
-                    .map_err(io::Error::other)?;
-                // DNSBL samples a bounded prefix; it never authorizes a connection.
-                Ok(LookupEvidence::Addresses(
-                    lookup.iter().take(MAX_DNSBL_RESULTS).collect(),
-                ))
-            }
-            LookupSource::Classification(resolver) => resolver.lookup_fqdn(&fqdn).await,
+            LookupSource::System(lookup) => match lookup.lookup_fqdn(&fqdn).await? {
+                LookupAnswer::Addresses(addresses) => Ok(addresses),
+                LookupAnswer::NonPublic(_) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to connect to non-public address",
+                )),
+            },
             #[cfg(test)]
             LookupSource::Fixture(lookup) => complete_answer(lookup(&fqdn).await?.into_iter()),
         }
@@ -491,7 +310,7 @@ pub trait DnsResolver {
 }
 
 struct LookupRequest {
-    name: String,
+    fqdn: String,
     deadline: Instant,
     reply: mpsc::SyncSender<Option<Vec<IpAddr>>>,
 }
@@ -508,17 +327,21 @@ pub struct SystemDnsResolver {
 }
 
 impl SystemDnsResolver {
+    /// Build a DNSBL resolver. Answers may be prefixes, not proof that every
+    /// address for a destination is public.
     pub fn new() -> Result<Self, String> {
-        // Preserve the system lookup strategy for DNSBL queries.
-        Self::start(|| AsyncSystemResolver::from_system(false))
+        require_online()?;
+        Self::spawn(|| SystemLookup::from_system(false))
     }
 
     pub(crate) fn for_classification() -> Result<Self, String> {
-        Self::start(AsyncSystemResolver::for_classification)
+        require_online()?;
+        Self::spawn(|| SystemLookup::from_system(true))
     }
 
-    fn start(create: fn() -> Result<AsyncSystemResolver, String>) -> Result<Self, String> {
-        require_online()?;
+    fn spawn(
+        configure: impl FnOnce() -> Result<SystemLookup, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (requests, receiver) = mpsc::sync_channel::<LookupRequest>(1);
         let (initialized_tx, initialized_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let worker = std::thread::Builder::new()
@@ -536,9 +359,10 @@ impl SystemDnsResolver {
                         return;
                     }
                 };
+                // Enter the worker's runtime for both system configuration and build.
                 let created = {
                     let _entered = runtime.enter();
-                    create()
+                    configure()
                 };
                 let resolver = match created {
                     Ok(resolver) => resolver,
@@ -552,25 +376,16 @@ impl SystemDnsResolver {
                 }
 
                 while let Ok(request) = receiver.recv() {
-                    if request.deadline <= Instant::now() {
-                        let _ = request.reply.send(None);
-                        continue;
-                    }
-                    let result = runtime.block_on(async {
-                        let evidence = tokio::time::timeout_at(
-                            request.deadline.into(),
-                            resolver.lookup(&request.name),
-                        )
-                        .await
-                        .ok()?
-                        .ok()?;
-                        // The browsing classifier excludes any non-public
-                        // answer. Pass the real veto, never a public prefix.
-                        Some(match evidence {
-                            LookupEvidence::Addresses(ips) => ips,
-                            LookupEvidence::NonPublic(ip) => vec![ip],
-                        })
-                    });
+                    // A queued request may already have expired. Don't even poll
+                    // the lookup in that case: timeout_at polls its future first.
+                    let result = if Instant::now() >= request.deadline {
+                        None
+                    } else {
+                        runtime.block_on(Self::bounded_lookup(
+                            request.deadline,
+                            resolver.lookup_fqdn(&request.fqdn),
+                        ))
+                    };
                     let _ = request.reply.send(result);
                 }
             })
@@ -591,26 +406,45 @@ impl SystemDnsResolver {
             }
         }
     }
+
+    async fn bounded_lookup(
+        deadline: Instant,
+        lookup: impl Future<Output = io::Result<LookupAnswer>>,
+    ) -> Option<Vec<IpAddr>> {
+        match tokio::time::timeout_at(deadline.into(), lookup)
+            .await
+            .ok()?
+            .ok()?
+        {
+            LookupAnswer::Addresses(addresses) => Some(addresses),
+            // BrowsingOrigin rejects this witness. None would instead admit
+            // the unverified origin for a cache read and report a DNS gap.
+            LookupAnswer::NonPublic(ip) => Some(vec![ip]),
+        }
+    }
 }
 
 impl DnsResolver for SystemDnsResolver {
     fn lookup_ips(&self, name: &str, deadline: Instant) -> Option<Vec<IpAddr>> {
-        // The worker does not inherit the caller's thread-local check scope.
-        require_online().ok()?;
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        if remaining.is_zero() {
+        // A retained resolver can outlive the check that created it. Only
+        // the caller, not the worker, sees this check's offline scope.
+        if crate::policy::check_offline() || Instant::now() >= deadline {
             return None;
         }
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
             .as_ref()?
             .try_send(LookupRequest {
-                name: name.to_string(),
+                fqdn: absolute_name(name),
                 deadline,
                 reply,
             })
             .ok()?;
-        response.recv_timeout(remaining).ok().flatten()
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        response
+            .recv_timeout(remaining)
+            .ok()?
+            .filter(|_| Instant::now() < deadline)
     }
 }
 
@@ -668,24 +502,19 @@ impl DnsRequestBudget {
     ) -> Option<Vec<IpAddr>> {
         let normalized = normalize_dns_name(subject)?;
         if !self.subjects.contains(&normalized) {
-            require_online().ok()?;
             if self.subjects.len() >= self.max_subjects {
                 return None;
             }
             self.subjects.insert(normalized.clone());
         }
-        self.resolve_query(resolver, normalized)
+        self.resolve_query(resolver, &normalized)
     }
 
-    fn resolve_query(
-        &mut self,
-        resolver: &dyn DnsResolver,
-        normalized: String,
-    ) -> Option<Vec<IpAddr>> {
+    fn resolve_query(&mut self, resolver: &dyn DnsResolver, name: &str) -> Option<Vec<IpAddr>> {
+        let normalized = normalize_dns_name(name)?;
         if let Some(cached) = self.cache.get(&normalized) {
             return cached.clone();
         }
-        require_online().ok()?;
         if self.queries >= self.max_queries || Instant::now() >= self.deadline {
             return None;
         }
@@ -707,9 +536,6 @@ fn normalize_dns_name(name: &str) -> Option<String> {
 
 /// Backwards-compatible per-call entry point.
 pub fn check_dns_blocklist(domain: &str) -> Vec<String> {
-    if super::offline_env_active() {
-        return Vec::new();
-    }
     let Ok(resolver) = SystemDnsResolver::new() else {
         return Vec::new();
     };
@@ -742,7 +568,7 @@ pub fn check_dns_blocklist_with(
         for &(zone, display_name) in DNS_BLOCKLISTS {
             let query = format!("{reversed}.{zone}");
             if budget
-                .resolve_query(resolver, query)
+                .resolve_query(resolver, &query)
                 .is_some_and(|addresses| addresses.iter().any(is_dnsbl_listing))
                 && !matches.iter().any(|present| present == display_name)
             {
@@ -808,340 +634,383 @@ mod tests {
         }
     }
 
+    // Never consult the machine's hosts file or upstream servers, even if an
+    // unexpected name is requested. A search suffix makes relative queries visible.
+    fn no_upstream_lookup(dual_stack: bool) -> Result<SystemLookup, String> {
+        use hickory_resolver::config::ResolverConfig;
+
+        let search = vec!["search.test.".parse().unwrap()];
+        let config = ResolverConfig::from_parts(None, search, vec![]);
+        let mut builder =
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+        builder.options_mut().use_hosts_file = ResolveHosts::Never;
+        SystemLookup::build(builder, dual_stack)
+    }
+
+    fn hosts_lookup(
+        data: &str,
+        dual_stack: bool,
+    ) -> impl FnOnce() -> Result<SystemLookup, String> + Send + 'static {
+        let mut hosts = Hosts::default();
+        hosts.read_hosts_conf(data.as_bytes()).unwrap();
+        move || {
+            let mut lookup = no_upstream_lookup(dual_stack)?;
+            if dual_stack {
+                lookup.classification_hosts = Some(hosts);
+            } else {
+                lookup.resolver.set_hosts(Arc::new(hosts));
+            }
+            Ok(lookup)
+        }
+    }
+
+    fn classification_resolvers(data: &str) -> (AsyncSystemResolver, SystemDnsResolver) {
+        let lookup = hosts_lookup(data, true)().unwrap();
+        let provider = AsyncSystemResolver(LookupSource::System(Arc::new(lookup)));
+        let worker = SystemDnsResolver::spawn(hosts_lookup(data, true)).unwrap();
+        (provider, worker)
+    }
+
+    fn hosts_resolver(data: &str) -> SystemDnsResolver {
+        SystemDnsResolver::spawn(hosts_lookup(data, false)).unwrap()
+    }
+
+    fn assert_system_dns_disabled() {
+        assert!(matches!(SystemDnsResolver::new(), Err(error) if error.contains("offline")));
+        assert!(
+            matches!(SystemDnsResolver::for_classification(), Err(error) if error.contains("offline"))
+        );
+        assert!(
+            matches!(AsyncSystemResolver::for_classification(), Err(error) if error.contains("offline"))
+        );
+    }
+
+    #[test]
+    fn offline_mode_refuses_system_dns() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.set_env("TIRITH_OFFLINE", " yes ");
+        assert_system_dns_disabled();
+    }
+
+    #[test]
+    fn online_check_overrides_offline_daemon_only_for_its_scope() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.set_env("TIRITH_OFFLINE", "1");
+        crate::policy::with_check_offline(false, || {
+            require_online().unwrap();
+            let resolver = hosts_resolver("192.0.2.10 host.example\n");
+            let lookup =
+                || resolver.lookup_ips("host.example", Instant::now() + Duration::from_secs(5));
+            let expected = ["192.0.2.10".parse::<IpAddr>().unwrap()];
+            assert_eq!(lookup().unwrap(), expected);
+            // A concurrent unscoped caller must still observe the process default.
+            std::thread::spawn(assert_system_dns_disabled)
+                .join()
+                .unwrap();
+            crate::policy::with_check_offline(true, || {
+                assert_system_dns_disabled();
+                assert!(lookup().is_none());
+            });
+            require_online().unwrap();
+            assert_eq!(lookup().unwrap(), expected);
+        });
+        assert_system_dns_disabled();
+    }
+
+    #[test]
+    fn offline_check_blocks_dns_on_online_daemon_and_restores_default() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH_OFFLINE");
+        require_online().unwrap();
+        crate::policy::with_check_offline(true, || {
+            assert_system_dns_disabled();
+            crate::policy::with_check_offline(false, assert_system_dns_disabled);
+        });
+        require_online().unwrap();
+    }
+
+    #[test]
+    fn retained_resolver_refuses_dispatch_only_inside_offline_check() {
+        let mut resolver = hosts_resolver(
+            "192.0.2.10 host.example\n\
+             127.0.0.2 10.2.0.192.zen.spamhaus.org\n",
+        );
+        let check = |dns: &SystemDnsResolver| {
+            check_dns_blocklist_with("host.example", dns, &mut DnsRequestBudget::dnsbl())
+        };
+        assert_eq!(check(&resolver), ["Spamhaus ZEN"]);
+        crate::policy::with_check_offline(true, || {
+            // Observe the queue itself: dropping a reply after dispatch
+            // would also return no listings, but would leak the query.
+            let (probe, requests) = mpsc::sync_channel(1);
+            let online = resolver.requests.replace(probe).unwrap();
+            let mut budget = DnsRequestBudget::new(Instant::now() + Duration::from_secs(1), 1, 4);
+            assert!(check_dns_blocklist_with("host.example", &resolver, &mut budget).is_empty());
+            assert!(matches!(
+                requests.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            resolver.requests = Some(online);
+        });
+        assert_eq!(check(&resolver), ["Spamhaus ZEN"]);
+    }
+
+    #[tokio::test]
+    async fn worker_uses_absolute_names_and_preserves_mixed_answers() {
+        let resolver = hosts_resolver(
+            "93.184.216.34 host mixed.test\n\
+             2001:abcd::1 host private.test\n\
+             10.0.0.7 host.search.test private.test\n\
+             ::1 host.search.test mixed.test\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let public = resolver.lookup_ips("host", deadline).unwrap();
+        assert!(crate::url_validate::validate_resolved_destination("host", &public, None).is_ok());
+
+        for (host, local) in [("mixed.test.", "::1"), ("private.test", "10.0.0.7")] {
+            let ips = resolver.lookup_ips(host, deadline).unwrap();
+            assert_eq!(ips.len(), 2);
+            assert!(ips.contains(&local.parse().unwrap()));
+            assert!(crate::url_validate::validate_resolved_destination(host, &ips, None).is_err());
+        }
+    }
+
     #[test]
     fn dnsbl_large_answer_retains_first_listing() {
         use std::fmt::Write;
 
-        let resolver = SystemDnsResolver::start(|| {
-            let config = ResolverConfig::from_parts(None, vec![], vec![]);
-            let mut options = ResolverOpts::default();
-            options.use_hosts_file = false;
-            options.ip_strategy = LookupIpStrategy::Ipv4Only;
-            let mut resolver = AsyncSystemResolver::from_config(config, options, false);
-            let LookupSource::System(system) = &mut resolver.0 else {
-                unreachable!()
-            };
-
-            // The 33rd result sorts first if retained. It and the ninth IPv4
-            // address have distinct listings outside the two sampling bounds.
-            let mut data = String::new();
-            for n in 1..=32 {
-                writeln!(data, "192.0.2.{n} large.test.").unwrap();
-            }
-            data.push_str(
-                "192.0.2.0 large.test.\n\
-                 127.0.0.2 1.2.0.192.zen.spamhaus.org.\n\
-                 127.0.0.2 0.2.0.192.bl.spamcop.net.\n\
-                 127.0.0.2 9.2.0.192.dnsbl.sorbs.net.\n",
-            );
-            let hosts = Hosts::default().read_hosts_conf(data.as_bytes()).unwrap();
-            Arc::get_mut(system).unwrap().set_hosts(Some(hosts));
-            Ok(resolver)
-        })
-        .unwrap();
+        // Put .8 last in the 32-address prefix and .0 just outside it. Only
+        // sorting after staging and sampling exactly eight reaches .8 but
+        // neither .0 nor .9. The refusal on .1 must not count as a listing.
+        let mut hosts = String::new();
+        for n in (1..=32).filter(|&n| n != 8) {
+            writeln!(hosts, "192.0.2.{n} large.test").unwrap();
+        }
+        hosts.push_str(
+            "192.0.2.8 large.test\n\
+             192.0.2.0 large.test\n\
+             127.0.0.2 1.2.0.192.zen.spamhaus.org\n\
+             127.0.0.2 8.2.0.192.bl.spamcop.net\n\
+             127.0.0.2 0.2.0.192.dnsbl.sorbs.net 9.2.0.192.dnsbl.sorbs.net\n\
+             127.255.255.254 1.2.0.192.dnsbl.sorbs.net\n",
+        );
+        let resolver = hosts_resolver(&hosts);
         let mut budget = DnsRequestBudget::dnsbl();
         assert_eq!(
             check_dns_blocklist_with("large.test", &resolver, &mut budget),
-            ["Spamhaus ZEN"]
+            ["Spamhaus ZEN", "SpamCop"]
         );
-        let retained = budget.resolve_subject(&resolver, "large.test").unwrap();
-        assert_eq!(retained.len(), 32);
-        assert_eq!(budget.queries, 1 + 8 * DNS_BLOCKLISTS.len());
     }
 
     #[tokio::test]
-    async fn classification_requires_both_families_but_dnsbl_keeps_system_strategy() {
+    async fn oversized_answer_never_exposes_a_public_prefix() {
         use std::fmt::Write;
 
-        // No upstream servers and no machine hosts file. A missing family
-        // therefore fails immediately, rather than returning NODATA.
-        let search = vec!["suffix.test.".parse().unwrap()];
-        let config = ResolverConfig::from_parts(None, search, vec![]);
-        let mut options = ResolverOpts::default();
-        options.use_hosts_file = false;
-        options.ip_strategy = LookupIpStrategy::Ipv6Only;
-        let dnsbl = AsyncSystemResolver::from_config(config.clone(), options.clone(), false);
-        assert_eq!(
-            dnsbl.lookup_ips("localhost").await.unwrap(),
-            ["::1".parse::<IpAddr>().unwrap()]
-        );
-
-        let mut resolver = AsyncSystemResolver::from_config(config, options, true);
-        let LookupSource::Classification(lookup) = &mut resolver.0 else {
-            unreachable!()
-        };
-        let mut data = String::from(
-            "93.184.216.34 mixed.test only-v4.test overflow.test\n\
-             ::1 mixed.test only-v6.test only-v4.test.suffix.test overflow.test\n\
-             2001:abcd::1 full.test\n",
-        );
+        let names = "full.test overflow.test overflow-v6.test";
+        let mut hosts = format!("2001:abcd::1 {names}\n");
         for n in 1..MAX_RESOLVED_ADDRESSES {
-            writeln!(data, "93.184.216.{n} full.test overflow.test").unwrap();
+            writeln!(hosts, "93.184.216.{n} {names}").unwrap();
         }
-        let hosts = ClassificationHosts::read(data.as_bytes()).unwrap();
-        Arc::get_mut(lookup).unwrap().hosts = Some(hosts);
-        let ips = resolver.lookup_ips("mixed.test.").await.unwrap();
-        let expected: [IpAddr; 2] = ["93.184.216.34".parse().unwrap(), "::1".parse().unwrap()];
-        assert_eq!(ips, expected);
-        assert!(
-            crate::url_validate::validate_resolved_destination("mixed.test", &ips, None).is_err()
-        );
-        let full = resolver.lookup_ips("full.test").await.unwrap();
+        // Classification reads A then AAAA. The rooted private AAAA must not
+        // disappear just beyond a full public prefix from undotted entries.
+        hosts.push_str("127.0.0.1 overflow.test\n::1 overflow-v6.test.\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (provider, worker) = classification_resolvers(&hosts);
+        let full = provider.lookup_ips("full.test.").await.unwrap();
         assert_eq!(full.len(), MAX_RESOLVED_ADDRESSES);
-        assert!(full.contains(&"2001:abcd::1".parse().unwrap()));
-        for host in ["only-v4.test", "only-v6.test", "overflow.test"] {
-            assert!(resolver.lookup_ips(host).await.is_err());
-        }
-    }
-
-    #[test]
-    fn browsing_excludes_private_hosts_but_keeps_partial_public_unverified() {
-        let resolver = SystemDnsResolver::start(|| {
-            let config = ResolverConfig::from_parts(None, vec![], vec![]);
-            let mut options = ResolverOpts::default();
-            options.use_hosts_file = false;
-            let mut lookup = ClassificationLookup::new(config, options);
-            let data = b"10.0.0.1 private.test.\n::1 local.test\n93.184.216.34 public.test.\n";
-            lookup.hosts = Some(ClassificationHosts::read(&data[..]).unwrap());
-            Ok(AsyncSystemResolver(LookupSource::Classification(Arc::new(
-                lookup,
-            ))))
-        })
-        .unwrap();
-        let mut budget = DnsRequestBudget::new(Instant::now() + Duration::from_secs(2), 3, 3);
-        for (host, ip) in [("private.test", "10.0.0.1"), ("local.test.", "::1")] {
+        assert_eq!(worker.lookup_ips("full.test", deadline).unwrap(), full);
+        for name in ["overflow.test", "overflow-v6.test."] {
             assert_eq!(
-                budget.resolve_subject(&resolver, host),
-                Some(vec![ip.parse::<IpAddr>().unwrap()])
+                provider.lookup_ips(name).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
             );
+            assert!(worker.lookup_ips(name, deadline).is_none());
         }
-        assert_eq!(budget.resolve_subject(&resolver, "public.test"), None);
     }
 
     #[tokio::test]
-    async fn classification_checks_both_hosts_spellings_per_family() {
-        let config = ResolverConfig::from_parts(None, vec![], vec![]);
-        let mut options = ResolverOpts::default();
-        options.use_hosts_file = false;
-        let mut lookup = ClassificationLookup::new(config, options);
-        assert!(lookup.hosts.is_none());
-
-        let mut data = String::from(
-            "93.184.216.34 Bare.test Dot.test. split.test reverse.test. same.test same.test.\n\
-             2001:abcd::1 bare.test dot.test. split.test. reverse.test same.test same.test.\n\
-             93.184.216.35 ordered.test\n\
-             93.184.216.34 ordered.test ordered.test. over.test\n\
-             93.184.216.35 ordered.test.\n\
-             2001:abcd::1 ordered.test ordered.test. over.test over.test.\n\
-             93.184.216.34 v4.test v4.test. v6.test\n\
-             2001:abcd::1 v4.test. v6.test v6.test.\n\
-             10.0.0.1 V4.test\n\
-             ::1 V6.test.\n\
-             93.184.216.34 Duplicate.test. duplicate.test # not-an-alias.test\n\
-             10.0.0.1 duplicate.test.\n\
-             93.184.216.34 duplicate.test\n\
-             2001:abcd::1 duplicate.test.\n",
-        );
-        for _ in 0..=MAX_RESOLVED_ADDRESSES {
-            data.push_str("93.184.216.34 over.test.\n");
-        }
-        lookup.hosts = Some(ClassificationHosts::read(data.as_bytes()).unwrap());
-        assert!(matches!(
-            lookup.static_answers(&Name::from_ascii("not-an-alias.test.").unwrap()),
-            Ok((None, None))
-        ));
-        let resolver = AsyncSystemResolver(LookupSource::Classification(Arc::new(lookup)));
-        let expected: [IpAddr; 2] = [
-            "93.184.216.34".parse().unwrap(),
-            "2001:abcd::1".parse().unwrap(),
-        ];
-        for host in [
-            "BARE.test.",
-            "dot.TEST",
-            "Split.test",
-            "reverse.test.",
-            "same.test",
-        ] {
-            assert_eq!(resolver.lookup_ips(host).await.unwrap(), expected, "{host}");
-        }
+    async fn classification_respects_disabled_hosts_and_rejects_search_aliases() {
+        let disabled = no_upstream_lookup(true).unwrap();
         assert_eq!(
-            resolver.lookup_ips("ordered.test.").await.unwrap(),
-            [IpAddr::from([93, 184, 216, 35]), expected[0], expected[1]]
+            disabled.resolver.options().use_hosts_file,
+            hickory_resolver::config::ResolveHosts::Never
         );
-        for host in [
-            "v4.test.",
-            "v6.test",
-            "over.test",
-            "duplicate.test",
-            "DUPLICATE.test.",
-        ] {
-            let result = resolver.lookup_ips(host).await;
-            assert_eq!(
-                result.as_ref().err().map(io::Error::kind),
-                Some(io::ErrorKind::InvalidData),
-                "{host}: {result:?}"
-            );
+        assert!(disabled.lookup_fqdn("host.").await.is_err());
+
+        let (provider, worker) = classification_resolvers(
+            "93.184.216.34 host\n\
+             2001:abcd::1 host\n\
+             10.0.0.7 host.search.test alias.search.test\n\
+             ::1 host.search.test alias.search.test\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let expected: [IpAddr; 2] = ["93.184.216.34", "2001:abcd::1"].map(|ip| ip.parse().unwrap());
+        for name in ["host", "host."] {
+            assert_eq!(provider.lookup_ips(name).await.unwrap(), expected);
+            assert_eq!(worker.lookup_ips(name, deadline).unwrap(), expected);
+        }
+        for name in ["alias", r"h\ost", "host\\"] {
+            assert!(provider.lookup_ips(name).await.is_err());
+            assert!(worker.lookup_ips(name, deadline).is_none());
         }
     }
 
     #[tokio::test]
-    async fn static_answers_only_query_missing_public_families() {
-        use std::future::ready;
+    async fn classification_keeps_both_families_and_refuses_partial_success() {
+        let data = "93.184.216.34 public.test mixed.test v4-only.test rooted.test.\n\
+                    2001:abcd::1 public.test v6-only.test rooted.test.\n\
+                    ::1 mixed.test\n\
+                    93.184.216.34 conflict.test.\n\
+                    2001:abcd::1 conflict.test.\n\
+                    10.0.0.7 conflict.test\n";
+        let (provider, worker) = classification_resolvers(data);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (name, v6, allowed) in [
+            ("public.test", "2001:abcd::1", true),
+            ("rooted.test", "2001:abcd::1", true),
+            ("rooted.test.", "2001:abcd::1", true),
+            ("mixed.test.", "::1", false),
+        ] {
+            let expected: [IpAddr; 2] = ["93.184.216.34".parse().unwrap(), v6.parse().unwrap()];
+            let ips = provider.lookup_ips(name).await.unwrap();
+            assert_eq!(ips, expected);
+            assert_eq!(worker.lookup_ips(name, deadline).unwrap(), expected);
+            assert_eq!(
+                crate::url_validate::validate_resolved_destination(name, &ips, None).is_ok(),
+                allowed
+            );
+        }
+        // Both spellings feed one RRset. A public rooted entry cannot shadow
+        // a private address under the undotted spelling of the same name.
+        let expected: [IpAddr; 3] =
+            ["93.184.216.34", "10.0.0.7", "2001:abcd::1"].map(|ip| ip.parse().unwrap());
+        for name in ["conflict.test", "conflict.test."] {
+            let ips = provider.lookup_ips(name).await.unwrap();
+            assert_eq!(ips, expected);
+            assert_eq!(worker.lookup_ips(name, deadline).unwrap(), expected);
+            assert!(crate::url_validate::validate_resolved_destination(name, &ips, None).is_err());
+        }
+        // With no upstreams, a missing hosts entry is a lookup failure, not
+        // authoritative evidence of an absent address family.
+        for name in ["v4-only.test", "v6-only.test"] {
+            assert!(provider.lookup_ips(name).await.is_err());
+            assert!(worker.lookup_ips(name, deadline).is_none());
+        }
+    }
 
-        let mut options = ResolverOpts::default();
-        options.use_hosts_file = false;
-        let mut lookup =
-            ClassificationLookup::new(ResolverConfig::from_parts(None, vec![], vec![]), options);
-        lookup.hosts = Some(
-            ClassificationHosts::read(&b"93.184.216.34 host.test\n2001:abcd::1 host.test.\n"[..])
-                .unwrap(),
-        );
-        let (v4, v6) = lookup
-            .static_answers(&Name::from_ascii("host.test.").unwrap())
+    #[tokio::test]
+    async fn single_non_public_hosts_family_excludes_without_dns() {
+        let data = "10.0.0.7 private-v4.test\n::1 private-v6.test.\n";
+        let (provider, worker) = classification_resolvers(data);
+        let mut hosts = Hosts::default();
+        hosts.read_hosts_conf(data.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (name, address) in [
+            ("private-v4.test.", "10.0.0.7"),
+            ("private-v6.test.", "::1"),
+        ] {
+            let address: IpAddr = address.parse().unwrap();
+            let answer = classification_answer(&hosts, name, |_, _| async {
+                panic!("a private hosts entry must not trigger an upstream query")
+            })
+            .await
             .unwrap();
-        let expected = LookupEvidence::Addresses(vec![
-            "93.184.216.34".parse().unwrap(),
-            "2001:abcd::1".parse().unwrap(),
-        ]);
-        let no_query = || async { panic!("queried a family already supplied by the hosts file") };
-        assert_eq!(
-            classification_answer((v4.clone(), v6.clone()), no_query(), no_query())
-                .await
-                .unwrap(),
-            expected
-        );
-        let (v4, v6) = (v4.unwrap(), v6.unwrap());
-        assert_eq!(
-            classification_answer((Some(v4.clone()), None), no_query(), ready(Ok(v6.clone())))
-                .await
-                .unwrap(),
-            expected
-        );
-        assert_eq!(
-            classification_answer((None, Some(v6)), ready(Ok(v4)), no_query())
-                .await
-                .unwrap(),
-            expected
-        );
-    }
-
-    #[tokio::test]
-    async fn classification_accepts_soa_nodata_but_not_partial_failure_or_referral() {
-        use hickory_resolver::proto::rr::{
-            rdata::{A, NS, SOA},
-            Name, RData, Record,
-        };
-        use std::future::ready;
-
-        let name = Name::from_ascii("provider.test.").unwrap();
-        let v4 = LookupIp::from(Lookup::from_rdata(
-            Query::query(name.clone(), RecordType::A),
-            RData::A(A::new(93, 184, 216, 34)),
-        ));
-        let v6 = Query::query(name.clone(), RecordType::AAAA);
-        let negative = |code, authority: Option<RData>| {
-            let mut message = Message::new();
-            message
-                .set_message_type(MessageType::Response)
-                .add_query(v6.clone())
-                .set_response_code(code);
-            if let Some(data) = authority {
-                message.add_name_server(Record::from_rdata(name.clone(), 60, data));
-            }
-            let reply = DnsResponse::from_message(message).unwrap();
-            let pool = ResolveError::from_response(reply, false);
-            complete_response(v6.clone(), pool)
-                .map_err(ResolveError::from)
-                .and_then(|reply| ResolveError::from_response(reply, false))
-                .unwrap_err()
-        };
-        let private = LookupIp::from(Lookup::from_rdata(
-            Query::query(name.clone(), RecordType::A),
-            RData::A(A::new(10, 0, 0, 1)),
-        ));
-        let classify = |a, b| classification_answer((None, None), ready(a), ready(b));
-        let soa = RData::SOA(SOA::new(name.clone(), name.clone(), 1, 60, 60, 60, 60));
-        let nodata = negative(ResponseCode::NoError, Some(soa.clone()));
-        assert_eq!(
-            classify(Ok(v4.clone()), Err(nodata.clone())).await.unwrap(),
-            LookupEvidence::Addresses(vec![IpAddr::from([93, 184, 216, 34])])
-        );
-        assert_eq!(
-            classify(Err(nodata.clone()), Err(nodata))
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
-        );
-        for error in [
-            negative(ResponseCode::NoError, None),
-            negative(ResponseCode::NoError, Some(RData::NS(NS(name.clone())))),
-            negative(ResponseCode::NXDomain, Some(soa)),
-            negative(ResponseCode::Refused, None),
-            ResolveErrorKind::Timeout.into(),
-        ] {
-            let err = classify(Ok(v4.clone()), Err(error.clone()))
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert!(matches!(answer, LookupAnswer::NonPublic(ip) if ip == address));
+            assert_eq!(worker.lookup_ips(name, deadline).unwrap(), [address]);
             assert_eq!(
-                classify(Ok(private.clone()), Err(error)).await.unwrap(),
-                LookupEvidence::NonPublic(IpAddr::from([10, 0, 0, 1]))
+                provider.lookup_ips(name).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
             );
         }
     }
 
     #[tokio::test]
-    async fn private_ipv6_vetoes_before_or_during_an_unanswered_ipv4_lookup() {
-        use hickory_resolver::proto::rr::{rdata::AAAA, RData};
-        use std::future::{pending, ready};
+    async fn failed_or_pending_family_cannot_erase_non_public_evidence() {
+        use hickory_resolver::net::NoRecords;
 
-        let ip = std::net::Ipv6Addr::LOCALHOST;
-        let private = LookupIp::from(Lookup::from_rdata(
-            Query::query(Name::from_ascii("private.test.").unwrap(), RecordType::AAAA),
-            RData::AAAA(AAAA(ip)),
-        ));
-        let veto = LookupEvidence::NonPublic(IpAddr::V6(ip));
-        let local = classification_answer(
-            (None, Some(private.clone())),
-            async { panic!("a private hosts entry must not trigger an A query") },
-            async { panic!("a static AAAA answer is already available") },
-        );
-        assert_eq!(local.await.unwrap(), veto);
-
-        let remote = classification_answer((None, None), pending(), ready(Ok(private)));
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), remote)
+        let hosts = Hosts::default();
+        for (kind, address) in [(RecordType::A, "10.0.0.7"), (RecordType::AAAA, "::1")] {
+            let address: IpAddr = address.parse().unwrap();
+            for pending in [false, true] {
+                let lookup = |name, family| async move {
+                    let query = Query::query(name, family);
+                    if family == kind {
+                        tokio::task::yield_now().await;
+                        Ok(Lookup::from_rdata(query, address.into()))
+                    } else if pending {
+                        std::future::pending().await
+                    } else {
+                        Err(NoRecords::new(query, ResponseCode::NXDomain).into())
+                    }
+                };
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    classification_answer(&hosts, "private.test.", lookup),
+                )
                 .await
-                .expect("a private AAAA answer should cancel the pending A lookup")
-                .unwrap(),
-            veto
+                .expect("classification waited on an irrelevant family")
+                .unwrap();
+                assert!(matches!(answer, LookupAnswer::NonPublic(ip) if ip == address));
+            }
+        }
+
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let answer = classification_answer(&hosts, "public.test.", |name, kind| async move {
+            if kind == RecordType::A {
+                Ok(Lookup::from_rdata(Query::query(name, kind), public.into()))
+            } else {
+                Err(NetError::Timeout)
+            }
+        })
+        .await;
+        assert!(
+            answer.is_err(),
+            "partial public evidence must stay incomplete"
         );
     }
 
     #[test]
-    fn classification_rejects_truncated_or_missing_address_data_before_caching() {
-        use hickory_resolver::proto::rr::{rdata::A, Name, RData, Record};
+    fn classification_accepts_nodata_but_not_incomplete_family_errors() {
+        use hickory_resolver::net::NoRecords;
 
-        let name = Name::from_ascii("provider.test.").unwrap();
-        let query = Query::query(name.clone(), RecordType::A);
-        let address = RData::A(A::new(93, 184, 216, 34));
-        let mut message = Message::new();
-        message
-            .set_message_type(MessageType::Response)
-            .add_query(query.clone())
-            .add_answer(Record::from_rdata(name.clone(), 60, address));
-        let check = |message| {
-            let response = DnsResponse::from_message(message).unwrap();
-            complete_response(query.clone(), Ok(response))
-        };
-        assert!(check(message.clone()).is_ok());
-        message.set_truncated(true);
-        assert!(check(message.clone()).is_err());
-        message
-            .set_truncated(false)
-            .add_answer(Record::with(name, RecordType::A, 60));
-        assert!(check(message).is_err());
+        let nodata = NoRecords::new(Query::new(), ResponseCode::NoError);
+        assert!(family_answer(Err(nodata.into())).unwrap().is_none());
+        for error in [
+            NetError::Truncated,
+            NetError::Timeout,
+            NoRecords::new(Query::new(), ResponseCode::NXDomain).into(),
+        ] {
+            assert!(family_answer(Err(error)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_drops_pending_lookup() {
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf("93.184.216.34 pending.test\n".as_bytes())
+            .unwrap();
+        let (sender, receiver) = mpsc::channel::<()>();
+        let lookup = classification_answer(&hosts, "pending.test.", move |_, kind| {
+            assert_eq!(kind, RecordType::AAAA);
+            let pending = sender.clone();
+            async move {
+                let _in_flight = pending;
+                std::future::pending().await
+            }
+        });
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            SystemDnsResolver::bounded_lookup(deadline, lookup),
+        )
+        .await
+        .expect("lookup outlived its deadline");
+        assert!(
+            result.is_none(),
+            "a timeout cannot certify the public A record"
+        );
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
@@ -1150,37 +1019,6 @@ mod tests {
             reverse_ipv4(std::net::Ipv4Addr::new(192, 168, 1, 100)),
             "100.1.168.192"
         );
-    }
-
-    #[test]
-    fn retained_resolver_does_not_dispatch_or_spend_budget_in_an_offline_scope() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let resolver = SystemDnsResolver::start(|| {
-            Ok(AsyncSystemResolver::for_test(|host| {
-                CALLS.fetch_add(1, Ordering::Relaxed);
-                let answers = match host {
-                    "host.example." => vec![IpAddr::from([192, 0, 2, 10])],
-                    "10.2.0.192.zen.spamhaus.org." => vec![IpAddr::from([127, 0, 0, 2])],
-                    _ => Vec::new(),
-                };
-                std::future::ready(Ok(answers))
-            }))
-        })
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut budget = DnsRequestBudget::new(deadline, 1, 4);
-        crate::policy::with_check_offline(true, || {
-            assert!(resolver.lookup_ips("host.example", deadline).is_none());
-            assert!(check_dns_blocklist_with("other.example", &resolver, &mut budget).is_empty());
-            assert_eq!(CALLS.load(Ordering::Relaxed), 0);
-        });
-        assert_eq!(
-            check_dns_blocklist_with("host.example", &resolver, &mut budget),
-            ["Spamhaus ZEN"]
-        );
-        assert_eq!(CALLS.load(Ordering::Relaxed), 4);
     }
 
     #[test]

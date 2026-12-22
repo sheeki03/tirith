@@ -124,10 +124,12 @@ impl IncidentState {
     }
 
     /// RFC-3339 display of `started_at`, falling back to raw epoch seconds when
-    /// outside chrono's range.
+    /// outside the supported timestamp range.
     pub fn started_at_display(&self) -> String {
-        chrono::DateTime::from_timestamp(self.started_at as i64, 0)
-            .map(|dt| dt.to_rfc3339())
+        i64::try_from(self.started_at)
+            .ok()
+            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+            .map(crate::utc::rfc3339)
             .unwrap_or_else(|| format!("{} (epoch seconds)", self.started_at))
     }
 }
@@ -1013,8 +1015,20 @@ mod tests {
             started_by: "tester".to_string(),
             reason: "demo".to_string(),
         };
-        let disp = s.started_at_display();
-        assert!(disp.contains("2023"), "got {disp}");
+        assert_eq!(s.started_at_display(), "2023-11-14T22:13:20+00:00");
+    }
+
+    #[test]
+    fn started_at_display_does_not_wrap_unsigned_epochs() {
+        let s = IncidentState {
+            started_at: u64::MAX,
+            started_by: String::new(),
+            reason: String::new(),
+        };
+        assert_eq!(
+            s.started_at_display(),
+            "18446744073709551615 (epoch seconds)"
+        );
     }
 
     #[cfg(unix)]

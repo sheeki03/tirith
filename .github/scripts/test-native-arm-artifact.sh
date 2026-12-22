@@ -49,7 +49,7 @@ PY
 # container, keeping the runner's host toolchain out of artifact interpretation.
 docker run --rm --network none --cpus 1 --memory 256m --pids-limit 64 \
   -v "$script_dir:/fixtures:ro" -v "$output:/output" \
-  rust:1.83-slim-bookworm@sha256:200f14b0b84ac302774ef5963119f7d949fcf72bd24b365f5ddb829b254c9594 \
+  rust:1.89-slim-bookworm@sha256:d7fc7de78bb8c1469933aeecbf801314d30d7d6e9f0578bba4cfa285bfa37fe6 \
   sh -c 'readelf -h /output/tirith > /output/elf-header.txt && readelf -l /output/tirith > /output/elf-program-headers.txt && cc -O2 -Wall -Wextra -Werror /fixtures/native-capsule-probe.c -o /output/probe && cc -O2 -Wall -Wextra -Werror /fixtures/native-capsule-cancellation.c -o /output/cancel-probe'
 if ! grep -Eq 'Machine:[[:space:]]+AArch64' "$output/elf-header.txt"; then
   echo 'artifact is not an ARM64 executable' >&2

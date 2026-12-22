@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -524,6 +525,8 @@ class NativeWorkflow(unittest.TestCase):
             name = re.search(r"^        id: (offline_report|offline_gate|witness)$", step, re.M)
             if name:
                 cls.scripts[name[1]] = re.search(r"^        run: \|\n((?:          .*\n|\n)+)", step, re.M)[1]
+        dependency = text(ROOT / ".github/workflows/dependency-health.yml").split("        id: witness\n")[1]
+        cls.scripts["dependency"] = re.search(r"^        run: \|\n((?:          .*\n|\n)+)", dependency + "\n", re.M)[1]
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -539,6 +542,116 @@ class NativeWorkflow(unittest.TestCase):
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return dict(line.split("=", 1) for line in text(outputs).splitlines())
+
+    def test_historical_comparator_cannot_replace_current_consumers(self):
+        if sys.platform == "darwin":
+            # The Ubuntu witness uses GNU sha256sum --check --strict.
+            self.env["PATH"] = ("/opt/homebrew/opt/coreutils/libexec/gnubin:"
+                                "/usr/local/opt/coreutils/libexec/gnubin:" + self.env["PATH"])
+        root = self.root / "dependency-health"
+        root.mkdir()
+        base = "3a1a806ce4f20f824f6dccdb0898b8f8345ad39c"
+        exclusions = ["candidate-locked", "published-fresh", "historical-packaged-fresh", "candidate-packaged-fresh"]
+        (self.root / "fuzz").mkdir()
+
+        def retain(prefix):
+            pair = {}
+            for name, filename in (("Cargo.lock", "workspace.Cargo.lock"), ("fuzz/Cargo.lock", "fuzz.Cargo.lock")):
+                path = prefix + filename
+                data = f"# {path} fixture\nversion = 4\n".encode()
+                (root / path).write_bytes(data)
+                if not prefix:
+                    (self.root / name).write_bytes(data)
+                pair[name] = dict(path=path, sha256=hashlib.sha256(data).hexdigest())
+            return pair
+
+        locks = retain("historical.")
+        dispatch = retain("")
+        scope = dict(source_sha=base, locks=locks,
+                     exclusions=[dict(case_id=name, status="unsupported", reason="outside this lane")
+                                 for name in exclusions])
+        locked = ["workspace-default", "workspace-all", "lock-integrity"]
+
+        def witness(slot, mode, checks, history=None, status="passed", ok=False, *,
+                    pair=dispatch, integrity=None, integrity_path="lock-integrity.json", replay="success"):
+            records = []
+            for check in checks:
+                if check == "lock-integrity":
+                    location = integrity_path
+                    data = json.dumps(pair if integrity is None else integrity).encode()
+                else:
+                    location = check + ".json"
+                    data = json.dumps({"case": check}).encode()
+                (root / location).write_bytes(data)
+                records.append(dict(mode=mode, case_id=f"{mode}/{check}", status=status,
+                                    source_sha=self.env["GITHUB_SHA"], platform="Linux-x86_64",
+                                    run_id="123", run_attempt="2", evidence_location=location,
+                                    evidence_digest=hashlib.sha256(data).hexdigest()))
+            doc = dict(records=records)
+            if pair is not None:
+                doc["locks"] = pair
+            if history is not None:
+                doc["historical"] = history
+            (root / "index.json").write_text(json.dumps(doc))
+            outputs = self.execute("dependency", ok=ok, PROBE="success", RUNNER_TEMP=str(self.root), SLOT=slot,
+                                   MODE="msrv" if slot == "msrv_189" else "historical",
+                                   REPLAY=replay if slot == "msrv_189" else "skipped",
+                                   HISTORICAL_SHA=base, UPLOAD='{"artifact-id":"7"}')
+            if not ok:
+                self.assertEqual(outputs, {})
+                return
+            result = json.loads(outputs[slot])
+            self.assertEqual(result["cases"], [row["case_id"] for row in records])
+            self.assertEqual(result.get("historical"), history)
+
+        old, current = "historical-1.83.0", "msrv-1.89.0"
+        consumers = locked + ["published", "packaged"]
+        witness("msrv_183", old, locked, scope, ok=True)
+        # A valid file left at the expected path cannot authorize a different record.
+        witness("msrv_183", old, locked, scope, integrity_path="other.json")
+        witness("msrv_183", old, locked, scope, pair=None, integrity=dispatch)
+        witness("msrv_183", old, locked, scope, pair=locks)
+        witness("msrv_183", old, locked, scope, integrity=locks)
+        for name, retained in dispatch.items():
+            with self.subTest(lock=name):
+                witness("msrv_183", old, locked, scope, pair={k: v for k, v in dispatch.items() if k != name})
+                swapped = {**dispatch, name: dict(retained, sha256=locks[name]["sha256"])}
+                witness("msrv_183", old, locked, scope, pair=swapped)
+                saved = root / retained["path"]
+                checkout = self.root / name
+                saved.unlink()
+                witness("msrv_183", old, locked, scope)
+                saved.symlink_to(checkout)
+                witness("msrv_183", old, locked, scope)
+                saved.unlink()
+                saved.hardlink_to(checkout)
+                witness("msrv_183", old, locked, scope)
+                saved.unlink()
+                # All evidence agrees internally, but the saved bytes belong to the base.
+                saved.write_bytes((root / locks[name]["path"]).read_bytes())
+                witness("msrv_183", old, locked, scope, pair=swapped)
+                saved.write_bytes(checkout.read_bytes())
+        for excluded in exclusions[1:]:
+            with self.subTest(scope=excluded):
+                changed = [dict(row, status="passed") if row["case_id"] == excluded else row
+                           for row in scope["exclusions"]]
+                witness("msrv_183", old, locked, dict(scope, exclusions=changed))
+        witness("msrv_189", current, consumers, ok=True)
+        for replay in ("skipped", "failure"):
+            with self.subTest(replay=replay):
+                witness("msrv_189", current, consumers, replay=replay)
+        witness("msrv_183", old, locked)
+        witness("msrv_183", old, locked, dict(scope, source_sha=self.env["GITHUB_SHA"]))
+        witness("msrv_183", old, locked, dict(scope, exclusions=scope["exclusions"][:-1]))
+        witness("msrv_183", old, locked, dict(scope, locks={"Cargo.lock": locks["Cargo.lock"]}))
+        witness("msrv_183", old, locked, dict(scope, locks={
+            **locks, "Cargo.lock": {**locks["Cargo.lock"], "sha256": locks["fuzz/Cargo.lock"]["sha256"]}}))
+        witness("msrv_183", old, consumers, scope)
+        witness("msrv_189", old, locked, scope)
+        witness("msrv_189", current, consumers, scope)
+        witness("msrv_189", current, consumers, status="unsupported")
+        for check in consumers:
+            witness("msrv_189", current, [name for name in consumers if name != check])
 
     def report(self):
         rows = []

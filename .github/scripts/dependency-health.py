@@ -30,6 +30,24 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCKS = ("Cargo.lock", "fuzz/Cargo.lock")
+FLOORS = {"historical": "1.83.0", "msrv": "1.89.0"}
+PACKAGE_TOOLCHAIN = "1.97.0"
+# The workflow and both candidate locks still belong to the dispatch SHA.
+# This separate input identifies exactly what the historical compiler builds.
+HISTORICAL = {
+    "source_sha": "3a1a806ce4f20f824f6dccdb0898b8f8345ad39c",
+    "locks": {
+        "Cargo.lock": {"path": "historical.workspace.Cargo.lock",
+                       "sha256": "c530f7189a5c690b843121961fe4c56707854d877a9b8f621b7162422468bdb4"},
+        "fuzz/Cargo.lock": {"path": "historical.fuzz.Cargo.lock",
+                            "sha256": "923a25c73afdc18c67106a7d2fda7bc325db744c48a9364fa85cd78aa1ac9032"},
+    },
+    "exclusions": [
+        {"case_id": "candidate-locked", "status": "unsupported", "reason": "candidate requires Rust 1.89.0"},
+        *({"case_id": case, "status": "unsupported", "reason": "fresh resolution can require edition2024"}
+          for case in ("published-fresh", "historical-packaged-fresh", "candidate-packaged-fresh")),
+    ],
+}
 COMMAND_TIMEOUT = 15 * 60
 PUBLISHED_CORE = "0.5.0"  # Released comparator, independent of the proposed workspace version.
 # Reviewed crates.io archives, independent of the resolution under test.
@@ -39,8 +57,7 @@ PUBLISHED_CLI_LOCK_SHA256 = "377b57ec9bcfaaf7cdb2e853bdade41343c0fa23d80a4db2767
 CLI_BINARIES = ("tirith", "tirith-threatdb-compile", "tirith-package-approval-authority")
 LIBRARY_CHECK = ["check", "--locked", "--lib", "--message-format=json", "--quiet"]
 API_BIN = "tirith-graph-consumer"
-API_TYPES = {"published": ("chrono", "serde_yaml"), "supported": ("chrono", "serde_yaml"),
-             "proposed": ("jiff", "yaml_serde")}
+API_TYPES = {"published": ("chrono", "serde_yaml"), "proposed": ("jiff", "yaml_serde")}
 API_TYPE_NAMES = ("chrono", "jiff", "serde_yaml", "yaml_serde")
 MAX_LOG = 4 << 20
 MAX_LOCK = 2 << 20
@@ -54,15 +71,17 @@ REVIEW = re.compile(rf"# ({ADVISORY}) review-by: ([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2
 
 # Keep the locked baseline, fresh consumers and release compiler separate. In
 # particular, --all-targets means Cargo targets on the recorded native host.
+WORKSPACE_CHECKS = {
+    "workspace-default": "check --locked --workspace",
+    "workspace-all": "check --locked --workspace --all-targets --all-features",
+}
 COMMANDS = {
     "deny": {
         "workspace": "deny --locked --workspace --manifest-path Cargo.toml --config deny.toml check",
         "fuzz": "deny --locked --workspace --manifest-path fuzz/Cargo.toml --config deny.toml check",
     },
-    "msrv": {
-        "workspace-default": "check --locked --workspace",
-        "workspace-all": "check --locked --workspace --all-targets --all-features",
-    },
+    "historical": WORKSPACE_CHECKS,
+    "msrv": WORKSPACE_CHECKS,
     "development": {"clippy": "clippy --locked --workspace --all-targets -- -D warnings"},
     "release": {
         "cli": "build --release --locked --bins --package tirith",
@@ -328,17 +347,14 @@ def api_graph(root):
         name = spec.get("package", alias) if isinstance(spec, dict) else alias
         if alias in API_TYPE_NAMES or name in API_TYPE_NAMES:
             types[alias] = name
-    floor = package.get("rust-version")
-    if floor in ("1.83", "1.83.0") and types == {"chrono": "chrono", "serde_yaml": "serde_yaml"}:
-        return "supported"
-    if floor in ("1.89", "1.89.0") and types == {"jiff": "jiff", "serde_yaml": "yaml_serde"}:
+    if package.get("rust-version") == FLOORS["msrv"] and types == {"jiff": "jiff", "serde_yaml": "yaml_serde"}:
         return "proposed"
     raise ValueError("ambiguous or unsupported workspace API graph")
 
 
 def api_marker(graph):
     clock, yaml = API_TYPES[graph]
-    return f"TIRITH_CONSUMER graph={graph} clock={clock} yaml={yaml} legacy_deadlines={0 if graph == 'proposed' else 2}"
+    return f"TIRITH_CONSUMER graph={graph} clock={clock} yaml={yaml} legacy_deadlines=2"
 
 
 def api_features(graph):
@@ -346,8 +362,7 @@ def api_features(graph):
 
 
 def api_commands(graph, toolchain):
-    if (graph not in API_TYPES or toolchain not in ("1.83.0", "1.89.0")
-            or (graph == "proposed" and toolchain != "1.89.0")):
+    if graph not in API_TYPES or toolchain != FLOORS["msrv"]:
         raise ValueError("unsupported API graph or compiler")
     prefix = ["cargo", "+" + toolchain]
     features = ["--features", "published"] if graph == "published" else []
@@ -367,7 +382,7 @@ def api_consumer(project, version, graph, source, archive=None):
         raise ValueError("stale API core archive")
     registry = '' if archive is None else ', registry = "candidate"'
     if graph == "proposed":
-        floor, features = "1.89.0", ""
+        floor, features = FLOORS["msrv"], ""
         dependencies = ('jiff = { version = "0.2.35", default-features = false, features = ["std", "serde"] }\n'
                         'yaml_serde = "0.10.7"\nserde_json = "1.0.157"\n')
     else:
@@ -470,6 +485,28 @@ def lock_integrity(root, locks):
     if changed:
         return "failed", f"lock drift: {', '.join(changed)}", {"changed": changed}
     return "passed", "repository locks unchanged", locks
+
+
+def historical_workspace(output):
+    location = os.getenv("HISTORICAL_ROOT")
+    if not location:
+        raise ValueError("missing historical checkout")
+    root = Path(location).resolve()
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=30).strip()
+    if root == ROOT or source != HISTORICAL["source_sha"]:
+        raise ValueError("wrong historical checkout")
+    missing = [path for path in HISTORICAL["locks"] if not (root / path).is_file()]
+    if missing:
+        raise FileNotFoundError(f"missing historical lockfile: {', '.join(missing)}")
+    if subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain", "--ignored"],
+                               cwd=root, timeout=30):
+        raise ValueError("historical checkout is not pristine")
+    for path, pin in HISTORICAL["locks"].items():
+        retained = output / pin["path"]
+        shutil.copyfile(root / path, retained)
+        if sha256(retained) != pin["sha256"]:
+            raise ValueError(f"wrong historical lock: {path}")
+    return root
 
 
 def scrub(text, scratch):
@@ -670,6 +707,8 @@ def locked_artifacts(output, packages, root):
 
 def check_cli_evidence(root, case, detail, version, toolchain, packager, expected_core_sha256, expected_cli_sha256):
     """Read-only admission: compare to independent archive pins, not producer claims."""
+    if toolchain != FLOORS["msrv"] or packager != PACKAGE_TOOLCHAIN:
+        raise ValueError("wrong CLI consumer compiler or packager")
     cli = detail["cli"]
     if (set(cli) != {"commands", "version", "package_sha256", "features", "packaged_lock", "resolved_lock", "core"}
             or cli["version"] != version or not digest(expected_core_sha256) or not digest(expected_cli_sha256)
@@ -1010,6 +1049,12 @@ def consumer_checks(case, detail, scratch, toolchain, output, version, deadline)
         raise ValueError("; ".join(failures))
 
 
+def matches_floor(mode, toolchain, info):
+    expected = FLOORS[mode]
+    return (toolchain == expected and info["rustc"].startswith(f"rustc {expected} ")
+            and info["cargo"].startswith(f"cargo {expected} "))
+
+
 def tool_info(mode, toolchain):
     if os.environ.get("RUST_STATUS", "success") != "success":
         raise ValueError("Rust toolchain installation failed")
@@ -1026,6 +1071,8 @@ def tool_info(mode, toolchain):
     if not target:
         raise ValueError("rustc did not report its host")
     info = {"rustc": rustc, "target": target, "cargo": version("cargo", f"+{toolchain}", "--version")}
+    if mode in FLOORS and not matches_floor(mode, toolchain, info):
+        raise ValueError(f"{mode} requires Rust and Cargo {FLOORS[mode]}")
     if mode == "deny":
         info["cargo_deny"] = version("cargo-deny", "--version")
         if info["cargo_deny"] != f"cargo-deny {os.getenv('CARGO_DENY_VERSION')}":
@@ -1041,6 +1088,19 @@ def cargo_checks(mode, toolchain, output, index):
     cases = list(COMMANDS[mode])
     if mode == "msrv":
         cases.extend(("published", "packaged"))
+    workspace, locks = ROOT, index["locks"]
+    if mode == "historical":
+        # Only a pristine, pinned base can supply these two checks. A missing
+        # dispatch lock fails lock-integrity, not an independent base build.
+        try:
+            workspace = historical_workspace(output)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            status = "missing_evidence" if isinstance(error, FileNotFoundError) else "incomplete"
+            for case in (*cases, "lock-integrity"):
+                yield case, status, f"historical graph unavailable: {error}", None
+            return
+        index["historical"] = HISTORICAL
+        locks = HISTORICAL["locks"]
     version = tool_error = None
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
@@ -1048,20 +1108,25 @@ def cargo_checks(mode, toolchain, output, index):
             # Only the published consumer starts independently of both locks.
             # The packaged consumer first builds an archive with --locked.
             lock = "fuzz/Cargo.lock" if mode == "fuzz" or case == "fuzz" else "Cargo.lock"
-            if case != "published" and (lock not in index["locks"] or not (ROOT / lock).is_file()):
+            if case != "published" and (lock not in locks or not (workspace / lock).is_file()):
                 yield case, "missing_evidence", f"missing or unreadable lockfile: {lock}", None
                 continue
             if time.monotonic() >= deadline:
                 yield case, "incomplete", "Cargo probe budget exhausted", None
                 continue
-            if case == "packaged" and (not os.getenv("PACKAGE_TOOLCHAIN")
+            if case == "packaged" and (os.getenv("PACKAGE_TOOLCHAIN") != PACKAGE_TOOLCHAIN
                                        or os.environ.get("PACKAGER_STATUS", "success") != "success"):
                 yield case, "incomplete", "release packager unavailable", None
                 continue
             if "tools" not in index and tool_error is None:
                 try:
+                    if mode in FLOORS or mode == "release":
+                        package = tomllib.loads((workspace / "Cargo.toml").read_text())["workspace"]["package"]
+                        if mode == "msrv" and package.get("rust-version") != FLOORS[mode]:
+                            raise ValueError("proposed workspace floor differs from the consumer lane")
+                        version = package["version"]
                     index["tools"] = tool_info(mode, toolchain)
-                except (OSError, subprocess.SubprocessError, ValueError) as error:
+                except (KeyError, OSError, subprocess.SubprocessError, ValueError) as error:
                     tool_error = f"prerequisite unavailable: {error}"
             if tool_error:
                 yield case, "incomplete", tool_error, None
@@ -1069,14 +1134,12 @@ def cargo_checks(mode, toolchain, output, index):
             detail = {"commands": []}
             scratch = base / case if case in ("published", "packaged") else base
             try:
-                if version is None and case in ("cli", "core-package", "packaged"):
-                    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
                 if case == "cli":
                     detail["matched_workspace_versions"] = cli_core(ROOT / "Cargo.lock", version)
                 if mode == "msrv" and case in ("published", "packaged"):
                     consumer_checks(case, detail, scratch, toolchain, output, version, deadline)
                 else:
-                    cargo(detail, scratch, toolchain, COMMANDS[mode][case], deadline)
+                    cargo(detail, scratch, toolchain, COMMANDS[mode][case], deadline, cwd=workspace)
                 if case == "cli":
                     manifest = tomllib.loads((ROOT / "crates/tirith/Cargo.toml").read_text())
                     detail["binaries"] = {b["name"]: sha256(base / "target/release" / b["name"])
@@ -1089,6 +1152,11 @@ def cargo_checks(mode, toolchain, output, index):
                 yield case, "failed", scrub(str(error), base), detail
             else:
                 yield case, "passed", "completed recorded Cargo commands", detail
+    if mode == "historical":
+        historical = lock_integrity(workspace, HISTORICAL["locks"])
+        if historical[0] != "passed":
+            yield "lock-integrity", *historical
+            return
     yield "lock-integrity", *lock_integrity(ROOT, index["locks"])
 
 

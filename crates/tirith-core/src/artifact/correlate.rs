@@ -614,10 +614,9 @@ mod tests {
     // hash or an empty / v1 DB.
     mod hash_lookup {
         use super::*;
-        use crate::threatdb::Confidence;
-        use crate::threatdb::{ThreatDb, ThreatDbFormat, ThreatDbWriter, ThreatSource};
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
+        use crate::threatdb::{
+            test_signing_key, Confidence, ThreatDb, ThreatDbFormat, ThreatDbWriter, ThreatSource,
+        };
 
         /// A deterministic 32-byte digest from a seed (matches the threatdb test
         /// helper), plus its lowercase-hex form for an inspection's `sha256` field.
@@ -633,7 +632,7 @@ mod tests {
         /// generated fresh and discarded; `from_bytes` does not verify against the
         /// embedded production key, so a self-signed DB loads for the read path.
         fn malicious_db() -> ThreatDb {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = test_signing_key();
             let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
             writer.add_artifact_sha256(
                 sha(0xAA),
@@ -657,7 +656,7 @@ mod tests {
 
         /// An EMPTY signed v2 DB (no hash records) — a present DB that knows nothing.
         fn empty_db() -> ThreatDb {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = test_signing_key();
             let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
             let bytes = writer
                 .build_format(ThreatDbFormat::V2, &key)

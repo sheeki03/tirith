@@ -931,7 +931,7 @@ fn run_inner(request: Request, network: RuntimeThreatNetwork, hook: Option<Agent
         if max_sev != Some(tirith_core::verdict::Severity::Critical) {
             let decision = tirith_core::pending::PendingDecision {
                 id: String::new(),
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: tirith_core::utc::rfc3339(jiff::Timestamp::now()),
                 source: tirith_core::pending::PendingSource::Deferred,
                 rule_ids: effective
                     .findings

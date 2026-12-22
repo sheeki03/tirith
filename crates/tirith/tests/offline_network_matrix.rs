@@ -135,8 +135,8 @@ fn cache_file(dir: &Path, kind: &str, key: &str) -> PathBuf {
 }
 
 fn envelope(value: Value) -> Vec<u8> {
-    serde_json::to_vec(&json!({"fetched_at": chrono::Utc::now().timestamp(), "value": value}))
-        .unwrap()
+    let fetched_at = tirith_core::utc::unix_seconds(jiff::Timestamp::now());
+    serde_json::to_vec(&json!({"fetched_at": fetched_at, "value": value})).unwrap()
 }
 
 fn advisory() -> Vec<u8> {

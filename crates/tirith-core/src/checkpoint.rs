@@ -5,6 +5,7 @@
 //! (metadata), `files/` (contents, named by SHA-256), `manifest.json`
 //! (path → SHA-256 for restore).
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -355,7 +356,7 @@ pub fn create_with_config(
         return Err("no files to checkpoint".to_string());
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::utc::rfc3339(Timestamp::now());
     let meta = CheckpointMeta {
         id: id.clone(),
         created_at: now,
@@ -408,13 +409,19 @@ pub fn create_with_config(
     Ok(meta)
 }
 
-/// List all checkpoints, newest first.
+/// List checkpoints newest first, retaining unorderable entries at the end.
 pub fn list() -> Result<Vec<CheckpointListEntry>, String> {
-    let base_dir = secure_checkpoints_dir()?;
+    let entries = list_by_time(&secure_checkpoints_dir()?)?;
+    if let Some((None, _)) = entries.last() {
+        eprintln!("tirith: checkpoint list: invalid or unsupported creation times are listed last");
+    }
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+}
 
+fn list_by_time(base_dir: &Path) -> Result<Vec<(Option<Timestamp>, CheckpointListEntry)>, String> {
     let mut entries = Vec::new();
 
-    for entry in fs::read_dir(&base_dir).map_err(|e| format!("read dir: {e}"))? {
+    for entry in fs::read_dir(base_dir).map_err(|e| format!("read dir: {e}"))? {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -448,16 +455,18 @@ pub fn list() -> Result<Vec<CheckpointListEntry>, String> {
                 continue;
             }
         };
-        entries.push(CheckpointListEntry {
+        let created = crate::utc::parse_rfc3339(&meta.created_at).ok();
+        let entry = CheckpointListEntry {
             id: directory_id,
             created_at: meta.created_at,
             trigger_command: meta.trigger_command,
             file_count: meta.file_count,
             total_bytes: meta.total_bytes,
-        });
+        };
+        entries.push((created, entry));
     }
 
-    entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    entries.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
     Ok(entries)
 }
 
@@ -1378,26 +1387,33 @@ pub fn purge(config: &CheckpointConfig) -> Result<PurgeResult, String> {
     require_pro()?;
     let base_dir = secure_checkpoints_dir()?;
 
-    let mut all = list()?;
+    let mut all = list_by_time(&base_dir)?;
+    // Unknown times sort last for display, but that is not evidence they
+    // are the oldest. Refuse before any age, count or byte-limit deletion.
+    if let Some((None, entry)) = all.last() {
+        return Err(format!(
+            "cannot purge: checkpoint {} has an invalid or unsupported creation timestamp",
+            entry.id
+        ));
+    }
     let mut removed_count: usize = 0;
     let mut freed_bytes: u64 = 0;
 
-    let now = chrono::Utc::now();
-    let max_age = chrono::Duration::days(config.max_age_days as i64);
-    all.retain(|e| {
-        if let Ok(created) = chrono::DateTime::parse_from_rfc3339(&e.created_at) {
-            let age = now.signed_duration_since(created);
-            if age > max_age {
-                match remove_bound_checkpoint_dir(&base_dir, &e.id) {
-                    Ok(()) => {
-                        freed_bytes = freed_bytes.saturating_add(e.total_bytes);
-                        removed_count = removed_count.saturating_add(1);
-                        return false;
-                    }
-                    Err(err) => {
-                        eprintln!("tirith: checkpoint purge: failed to remove {}: {err}", e.id);
-                        return true;
-                    }
+    let now = Timestamp::now();
+    let max_age = SignedDuration::from_hours(i64::from(config.max_age_days) * 24);
+    all.retain(|(created, entry)| {
+        if created.is_some_and(|time| now.duration_since(time) > max_age) {
+            match remove_bound_checkpoint_dir(&base_dir, &entry.id) {
+                Ok(()) => {
+                    freed_bytes = freed_bytes.saturating_add(entry.total_bytes);
+                    removed_count = removed_count.saturating_add(1);
+                    return false;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "tirith: checkpoint purge: failed to remove {}: {err}",
+                        entry.id
+                    );
                 }
             }
         }
@@ -1405,7 +1421,7 @@ pub fn purge(config: &CheckpointConfig) -> Result<PurgeResult, String> {
     });
 
     while all.len() > config.max_count {
-        if let Some(oldest) = all.pop() {
+        if let Some((_, oldest)) = all.pop() {
             match remove_bound_checkpoint_dir(&base_dir, &oldest.id) {
                 Ok(()) => {
                     freed_bytes = freed_bytes.saturating_add(oldest.total_bytes);
@@ -1424,11 +1440,11 @@ pub fn purge(config: &CheckpointConfig) -> Result<PurgeResult, String> {
         }
     }
 
-    let mut total = all
-        .iter()
-        .fold(0_u64, |sum, entry| sum.saturating_add(entry.total_bytes));
+    let mut total = all.iter().fold(0_u64, |sum, (_, entry)| {
+        sum.saturating_add(entry.total_bytes)
+    });
     while config.max_total_bytes > 0 && total > config.max_total_bytes && !all.is_empty() {
-        if let Some(oldest) = all.pop() {
+        if let Some((_, oldest)) = all.pop() {
             match remove_bound_checkpoint_dir(&base_dir, &oldest.id) {
                 Ok(()) => {
                     total = total.saturating_sub(oldest.total_bytes);
@@ -2044,6 +2060,82 @@ mod tests {
         assert_eq!(config.max_count, 50);
         assert_eq!(config.max_age_days, 30);
         assert_eq!(config.max_total_bytes, 500 * 1024 * 1024);
+    }
+
+    fn isolated_checkpoint_store(state: &GlobalStateGuard) -> PathBuf {
+        // Check before securing the directory: even that step can chmod it.
+        assert!(
+            try_checkpoints_dir().is_some_and(|dir| dir.starts_with(&state.roots().root)),
+            "refusing to exercise retention outside the isolated state root"
+        );
+        secure_checkpoints_dir().unwrap()
+    }
+
+    fn checkpoint_at(base: &Path, label: &str) -> PathBuf {
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = base.join(&id);
+        fs::create_dir(&path).unwrap();
+        let meta = serde_json::json!({
+            "id": id, "created_at": label, "paths": [], "file_count": 1, "total_bytes": 8
+        });
+        fs::write(path.join("meta.json"), meta.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn retention_orders_fractional_and_mixed_offset_checkpoints_by_instant() {
+        let state = GlobalStateGuard::new().unwrap();
+        let base = isolated_checkpoint_store(&state);
+        let later = "2026-12-20T08:00:00.100+00:00";
+        let whole = checkpoint_at(&base, "2026-12-20T08:00:00+00:00");
+        let newest = checkpoint_at(&base, later);
+        let config = CheckpointConfig {
+            max_count: 1,
+            max_age_days: 365_000,
+            max_total_bytes: 0,
+        };
+        assert_eq!(purge(&config).unwrap().removed_count, 1);
+        assert!(!whole.exists());
+        assert!(newest.exists());
+
+        let whole_z = "2026-12-20T08:00:00Z";
+        let just_before = "2026-12-20T10:00:00.099999999+02:00";
+        let z = checkpoint_at(&base, whole_z);
+        let offset = checkpoint_at(&base, just_before);
+        assert!(list()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.created_at.as_str())
+            .eq([later, just_before, whole_z]));
+        let result = purge(&CheckpointConfig {
+            max_count: 3,
+            max_total_bytes: 8,
+            ..config
+        })
+        .unwrap();
+        assert_eq!((result.removed_count, result.freed_bytes), (2, 16));
+        assert!(!z.exists() && !offset.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn unorderable_checkpoint_stays_listed_and_stops_purge_before_deletion() {
+        let state = GlobalStateGuard::new().unwrap();
+        let base = isolated_checkpoint_store(&state);
+        let old = checkpoint_at(&base, "2000-01-01T00:00:00Z");
+        let label = "2016-12-31T18:59:60-05:00";
+        let historic = checkpoint_at(&base, label);
+        let entries = list().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].created_at, label);
+        let error = purge(&CheckpointConfig {
+            max_count: 0,
+            max_age_days: 0,
+            max_total_bytes: 1,
+        })
+        .unwrap_err();
+        assert!(error.contains("unsupported creation timestamp"), "{error}");
+        assert!(old.exists() && historic.exists());
     }
 
     #[cfg(unix)]
@@ -3255,7 +3347,7 @@ mod tests {
             // meta.json WITHOUT a capture_root key (legacy shape).
             let meta = serde_json::json!({
                 "id": id,
-                "created_at": chrono::Utc::now().to_rfc3339(),
+                "created_at": crate::utc::rfc3339(Timestamp::now()),
                 "trigger_command": "rm -rf .",
                 "paths": [name],
                 "total_bytes": content.len(),
@@ -3339,10 +3431,10 @@ mod tests {
         let old_files = old_cp.join("files");
         fs::create_dir_all(&old_files).unwrap();
 
-        let old_time = chrono::Utc::now() - chrono::Duration::days(60);
+        let old_time = Timestamp::now() - SignedDuration::from_hours(60 * 24);
         let meta_json = serde_json::json!({
             "id": old_id,
-            "created_at": old_time.to_rfc3339(),
+            "created_at": crate::utc::rfc3339(old_time),
             "trigger_command": "rm -rf old",
             "paths": ["/tmp/old"],
             "total_bytes": 8,

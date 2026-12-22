@@ -45,7 +45,7 @@ def job(**outputs):
         key: value if isinstance(value, str) else json.dumps(value) for key, value in outputs.items()}}
 
 
-def observations(sha, pins, performance, latency):
+def observations(sha, pins, performance, latency, health):
     ids = itertools.count(100)
     checksums = json.loads(pins["checksums"])
 
@@ -82,10 +82,11 @@ def observations(sha, pins, performance, latency):
     def probe(lane, *cases):
         return dict(run_attempt=ATTEMPT, cases=[f"{lane}/{case}" for case in cases], upload=receipt())
 
-    msrv = ["workspace-default", "workspace-all", "published", "packaged", "lock-integrity"]
     probes = job(policy=probe("policy", "parity", "reviews"),
                  deny=probe("deny-1.97.0", "workspace", "fuzz", "lock-integrity"),
-                 msrv_183=probe("msrv-1.83.0", *msrv), msrv_189=probe("msrv-1.89.0", *msrv),
+                 msrv_183=dict(probe("historical-1.83.0", *health["COMMANDS"]["historical"], "lock-integrity"),
+                               historical=health["HISTORICAL"]),
+                 msrv_189=probe("msrv-1.89.0", *health["COMMANDS"]["msrv"], "published", "packaged", "lock-integrity"),
                  development=probe("development-stable", "clippy", "lock-integrity"),
                  release=probe("release-1.97.0", "cli", "core-package", "lock-integrity"),
                  fuzz=probe("fuzz-nightly-2026-06-01", "compile-bins", "lock-integrity"))
@@ -143,6 +144,7 @@ class CandidateDispatch(unittest.TestCase):
         # The release producer controls also import body/job on Ubuntu 22.04.
         import tomllib
         cls.targets = [row["name"] for row in tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text())["bin"]]
+        cls.health = runpy.run_path(str(Path(__file__).with_name("dependency-health.py")))
         cls.release_legs = runpy.run_path(str(ROOT / ".github/scripts/release-candidate-evidence.py"))["RELEASE_LEGS"]
         fixtures = runpy.run_path(str(ROOT / "scripts/test-verify-shell-latency.py"))
         cls.latency, cls.fixture = fixtures["M"], fixtures["Fixture"]
@@ -201,7 +203,7 @@ class CandidateDispatch(unittest.TestCase):
         workspace = self.step("workspace", CHECKOUT_SHA=self.head, GITHUB_SHA=self.head, GITHUB_WORKFLOW_SHA=self.head)
         pin = self.step("pin", cwd=files)
         pins = dict(line.split("=", 1) for line in (workspace + pin).splitlines())
-        self.needs, self.receipt = observations(self.sha, pins, performance, self.latency)
+        self.needs, self.receipt = observations(self.sha, pins, performance, self.latency, self.health)
 
     def record(self, accepted=True, **changes):
         results = json.dumps(self.needs)
@@ -417,7 +419,8 @@ class CandidateDispatch(unittest.TestCase):
         for name in list(data["identity"]["checksums"]):
             self.reject(data["identity"]["checksums"], name)
         self.reject(data["identity"]["checksums"], ".github/workflows/fuzz.yml", digest("wrong workflow"))
-        for row in (data["probes"]["deny"], data["consoles"]["macOS"], data["inventory_base"], *data["decisions"].values(),
+        for row in (data["probes"]["deny"], data["probes"]["msrv_183"], data["probes"]["msrv_189"],
+                    data["consoles"]["macOS"], data["inventory_base"], *data["decisions"].values(),
                     data["native"]["Windows"], data["latency"]["linux_bash"], data["ceilings"]):
             self.reject(row, "run_attempt", "1")
         self.reject(data, "roundtrip_attempt", "1")
@@ -440,6 +443,38 @@ class CandidateDispatch(unittest.TestCase):
         self.reject(deny, "cases", [deny["cases"][0]] * len(deny["cases"]))
         for check in ("engine", "allocations"):
             self.reject(data["ceilings"], check, "failure")
+
+    def test_historical_comparator_requires_exact_source_and_both_retained_locks(self):
+        lane = self.collect()["probes"]["msrv_183"]
+        self.reject(lane, "historical")
+        self.reject(lane, "upload")
+        historical = lane["historical"]
+        self.reject(historical, "source_sha")
+        self.reject(historical, "source_sha", self.latency.RELEASE_SHA)
+        for path in self.health["HISTORICAL"]["locks"]:
+            with self.subTest(path=path):
+                pin = historical["locks"][path]
+                self.reject(historical["locks"], path)
+                self.reject(pin, "path", pin["path"].removeprefix("historical."))
+                self.reject(pin, "sha256", digest(path))
+
+    def test_unsupported_scopes_cannot_qualify_as_historical_or_candidate_cases(self):
+        probes = self.collect(False)["probes"]
+        lane, candidate = probes["msrv_183"], probes["msrv_189"]
+        historical = lane["historical"]
+        exclusions = historical["exclusions"]
+        self.reject(historical, "exclusions")
+        self.reject(historical, "exclusions", exclusions[::-1])
+        for row in exclusions:
+            with self.subTest(case=row["case_id"]):
+                self.reject(row, "status", "passed")
+                self.reject(row, "reason", "not selected")
+                self.reject(lane, "cases", [*lane["cases"], "historical-1.83.0/" + row["case_id"]])
+        self.reject(lane, "cases", [case.replace("msrv-1.89.0", "msrv-1.83.0") for case in candidate["cases"]])
+        self.reject(probes, "msrv_189", dict(candidate, historical=historical))
+        self.reject(candidate, "cases", [case.replace("/packaged", "/candidate-packaged-fresh")
+                                         for case in candidate["cases"]])
+        self.reject(candidate, "upload", lane["upload"])
 
     def test_smoke_needs_no_observer_or_database_and_cannot_downgrade_release(self):
         inputs = dict(PROTECTED_REF="true", DEDICATED_LINUX="false", MACOS_PIN="",
@@ -731,6 +766,7 @@ class CandidateDispatch(unittest.TestCase):
         self.reject(decisions, "status", "incomplete")
         self.reject(decisions, "callers")
         self.reject(decisions, "callers", "failed")
+        self.reject(decisions, "callers", "incomplete")
         for key in ("decisions_sha256", "callers_sha256"):
             self.reject(decisions, key)
             self.reject(decisions, key, "0" * 64)

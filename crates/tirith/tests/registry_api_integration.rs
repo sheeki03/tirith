@@ -161,30 +161,43 @@ fn npm_exact_version_uses_only_selected_release_scripts() {
 fn npm_unreadable_exact_publication_does_not_borrow_the_latest_age() {
     let _global = isolate_registry_state();
     let mut server = mockito::Server::new();
-    let body = r#"{
-        "name": "probe",
-        "dist-tags": { "latest": "2.0.0" },
-        "time": {
-            "created": "2015-01-01T00:00:00Z",
-            "1.0.0": "2020-02-30T00:00:00Z",
-            "2.0.0": "2024-01-01T00:00:00Z"
-        },
-        "versions": { "1.0.0": {}, "2.0.0": {} }
-    }"#;
-    let _mock = server.mock("GET", "/probe").with_body(body).create();
     let client = HttpRegistryClient::with_base_url_for_test(&server.url());
-    let (signals, _) = tirith_core::registry_api::gather_api_signals_exact(
-        &client,
-        Ecosystem::Npm,
-        "probe",
-        "1.0.0",
-    );
-    let ApiSignals::Available { provenance } = signals else {
-        panic!("a missing publication date must not discard the release");
-    };
-    assert_eq!(provenance.latest_version.as_deref(), Some("1.0.0"));
-    assert!(provenance.package_age_days.is_some());
-    assert_eq!(provenance.latest_version_age_days, None);
+    for (name, publication) in [
+        ("invalid", "2020-02-30T00:00:00Z"),
+        ("leap", "2016-12-31T23:59:60Z"),
+    ] {
+        let path = format!("/{name}");
+        let body = serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "2.0.0" },
+            "time": {
+                "created": "2015-01-01T00:00:00Z",
+                "1.0.0": publication,
+                "2.0.0": "2024-01-01T00:00:00Z"
+            },
+            "versions": { "1.0.0": {}, "2.0.0": {} }
+        });
+        let _mock = server
+            .mock("GET", path.as_str())
+            .with_body(body.to_string())
+            .create();
+        let (signals, _) = tirith_core::registry_api::gather_api_signals_exact(
+            &client,
+            Ecosystem::Npm,
+            name,
+            "1.0.0",
+        );
+        let ApiSignals::Available { provenance } = signals else {
+            panic!("an unreadable publication date must not discard the release: {name}");
+        };
+        assert_eq!(
+            provenance.latest_version.as_deref(),
+            Some("1.0.0"),
+            "{name}"
+        );
+        assert!(provenance.package_age_days.is_some(), "{name}");
+        assert_eq!(provenance.latest_version_age_days, None, "{name}");
+    }
 }
 
 #[test]
@@ -427,6 +440,10 @@ fn pypi_incomplete_history_does_not_make_a_readable_release_the_first() {
         ),
         ("missing", "[{}]"),
         ("empty", "[]"),
+        (
+            "leap",
+            r#"[{"upload_time_iso_8601":"2016-12-31T23:59:60Z"}]"#,
+        ),
     ] {
         let path = format!("/pypi/{name}/json");
         let body = format!(
@@ -701,14 +718,9 @@ fn online_score_folds_in_api_factors_end_to_end() {
     let _global = isolate_registry_state();
     // A brand-new crate with low downloads, no repo, and a version spike.
     let mut server = mockito::Server::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     // created 3 days ago — "very new".
-    let created = chrono::DateTime::from_timestamp((now - 3 * 86_400) as i64, 0)
-        .unwrap()
-        .to_rfc3339();
+    let created_at = jiff::Timestamp::now().as_second() - 3 * 86_400;
+    let created = tirith_core::utc::rfc3339(jiff::Timestamp::from_second(created_at).unwrap());
     let body = format!(
         r#"{{
             "crate": {{

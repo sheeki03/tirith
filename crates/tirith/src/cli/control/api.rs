@@ -534,7 +534,7 @@ fn route_for_project(service: &Service, request: &http::Request) -> Result<Value
             let patterns = read_patterns(service);
             let mut report = tirith_core::history_aggregate::summarize(
                 &service.history,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 7,
                 tirith_core::audit::logging_enabled(),
             )?;
@@ -746,9 +746,10 @@ fn route_for_project(service: &Service, request: &http::Request) -> Result<Value
             };
             let mut result = profile::status_projection(&status, &compiled)?;
             if let Some(review) = mutations.impact_review(&status.operation_id)? {
-                result["impact_observation"] =
-                    serde_json::to_value(review.historical_evidence_status(chrono::Utc::now())?)
-                        .map_err(|_| "cannot project historical evidence status")?;
+                result["impact_observation"] = serde_json::to_value(
+                    review.historical_evidence_status(jiff::Timestamp::now())?,
+                )
+                .map_err(|_| "cannot project historical evidence status")?;
                 result["impact_review"] =
                     serde_json::to_value(review).map_err(|_| "cannot project reviewed impact")?;
                 if serde_json::to_vec_pretty(&result)

@@ -490,7 +490,7 @@ pub fn create_at(
             std::io::Error::other("OS entropy unavailable; refusing to plant a predictable canary")
         })?,
         kind: kind.as_str().to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: crate::utc::rfc3339(jiff::Timestamp::now()),
         callback_url,
     };
     // Lock across the append so a concurrent prune/rotate can't drop this entry.
@@ -664,7 +664,7 @@ pub fn rotate_at(store: &Path, id: &str) -> std::io::Result<Option<CanaryEntry>>
                             "OS entropy unavailable; refusing to rotate to a predictable canary",
                         )),
                     };
-                entry.created_at = chrono::Utc::now().to_rfc3339();
+                entry.created_at = crate::utc::rfc3339(jiff::Timestamp::now());
                 updated = Some(entry.clone());
                 out_lines.push(serde_json::to_string(&entry).map_err(std::io::Error::other)?);
             }
@@ -874,7 +874,7 @@ pub fn fire_callback(hit: &CanaryHit, context: &str) {
     let kind = hit.kind.clone();
     let id = hit.id.clone();
     let context = context.to_string();
-    let detected_at = chrono::Utc::now().to_rfc3339();
+    let detected_at = crate::utc::rfc3339(jiff::Timestamp::now());
 
     // Keep an `id` copy on this side of the move so a spawn failure can still be
     // audited (the closure consumes `id`).

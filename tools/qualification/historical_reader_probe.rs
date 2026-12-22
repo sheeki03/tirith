@@ -3,7 +3,7 @@
 //! exchange is an allowlist of disposable records, never a home, shell receipt,
 //! operation journal, signing secret or installed binary. This cannot qualify
 //! an in-place downgrade. A recovery run reopens the original, unchanged bundle
-//! with its originating reader after a proposed-reader refusal.
+//! with its originating reader after the proposed reader checks those bytes.
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -208,12 +208,11 @@ impl Probe {
         );
         let clock = "2015-01-01T00:00:00Z".parse().unwrap();
         for (_, value) in LEGACY {
-            use tirith_core::trust_grants::{expiry, Expiry};
-            match expiry(Some(value), clock) {
-                Expiry::Active(_) => assert_ne!(graph, "proposed"),
-                Expiry::Invalid => assert_eq!(graph, "proposed"),
-                _ => panic!("legacy expiry changed meaning"),
-            }
+            use tirith_core::trust_grants::{expiry, expiry_value, Expiry};
+            let Expiry::Active(deadline) = expiry_value(Some(&json!(value)), clock) else {
+                panic!("legacy deadline missing before expiry");
+            };
+            assert_eq!(expiry(Some(value), deadline), Expiry::Expired);
         }
         probe
     }
@@ -495,7 +494,7 @@ const ACTIVE: &str = "12345678-1234-4234-9234-123456789abc";
 const REVOKED: &str = "12345678-1234-4234-9234-123456789abd";
 const REVOCATION: &str = "2015-01-03T01:00:00+01:00";
 
-fn write_grants(state: &GlobalStateGuard, legacy: bool) {
+fn write_grants(state: &GlobalStateGuard) {
     let mut store = TrustGrantStore::default();
     let active = grant(ACTIVE, "mirror.example.invalid", Some(DEADLINE));
     let mut revoked = grant(REVOKED, "docs.example.invalid", None);
@@ -514,19 +513,17 @@ fn write_grants(state: &GlobalStateGuard, legacy: bool) {
         &cwd.join("impact.json"),
         &serde_json::to_vec(&report).unwrap(),
     );
-    if legacy {
-        let mut original = TrustGrantStore::default();
-        for ((file, deadline), id) in LEGACY.into_iter().zip([ACTIVE, REVOKED]) {
-            let record = grant(id, "legacy.example.invalid", Some(deadline));
-            original.insert(&record).unwrap();
-            let report = review(&baseline, &[record], "2015-01-02T00:00:00Z");
-            put(&cwd.join(file), &serde_json::to_vec(&report).unwrap());
-        }
-        put(
-            &cwd.join("legacy-grants.json"),
-            &serde_json::to_vec(&original).unwrap(),
-        );
+    let mut original = TrustGrantStore::default();
+    for ((file, deadline), id) in LEGACY.into_iter().zip([ACTIVE, REVOKED]) {
+        let record = grant(id, "legacy.example.invalid", Some(deadline));
+        original.insert(&record).unwrap();
+        let report = review(&baseline, &[record], "2015-01-02T00:00:00Z");
+        put(&cwd.join(file), &serde_json::to_vec(&report).unwrap());
     }
+    put(
+        &cwd.join("legacy-grants.json"),
+        &serde_json::to_vec(&original).unwrap(),
+    );
 }
 
 fn observe_grants(state: &GlobalStateGuard) {
@@ -600,7 +597,7 @@ fn observe_grants(state: &GlobalStateGuard) {
     assert_eq!(serde_json::to_vec(&report).unwrap(), bytes);
 }
 
-fn observe_legacy(state: &GlobalStateGuard, graph: &str) {
+fn observe_legacy(state: &GlobalStateGuard) {
     let cwd = &state.roots().cwd;
     let store = TrustGrantStore::parse(&read(&cwd.join("legacy-grants.json"))).unwrap();
     let now = "2015-01-02T00:00:00Z".parse().unwrap();
@@ -611,25 +608,15 @@ fn observe_legacy(state: &GlobalStateGuard, graph: &str) {
         let wire: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wire["exceptions"][0]["expires_at"], deadline);
         assert_eq!(wire["exceptions"][0]["permanent"], false);
-        let report = serde_json::from_slice::<ImpactReport>(&bytes);
-        let status = grant.status(None, None, now);
-        if graph == "proposed" {
-            assert_eq!(status.state, GrantState::Invalid);
-            assert_eq!(status.reason, "invalid_expiry");
-            assert!(report.is_err_and(|e| e.to_string().contains("invalid RFC 3339 timestamp")));
-        } else {
-            assert_eq!(status.state, GrantState::Effective);
-            let report = report.unwrap();
-            report.validate_stored().unwrap();
-            let at = report.exceptions[0].expires_at.unwrap();
-            assert_eq!(grant.status(None, None, at).state, GrantState::Expired);
-            assert_eq!(serde_json::to_vec(&report).unwrap(), bytes);
-        }
+        let report: ImpactReport = serde_json::from_slice(&bytes).unwrap();
+        report.validate_stored().unwrap();
+        assert_eq!(grant.status(None, None, now).state, GrantState::Effective);
+        assert_eq!(report.exceptions[0].before, GrantState::Effective);
+        let at = report.exceptions[0].expires_at.unwrap();
+        assert_eq!(grant.status(None, None, at).state, GrantState::Expired);
+        assert_eq!(serde_json::to_vec(&report).unwrap(), bytes);
     }
-    assert_eq!(
-        store.applicable(None, now).len(),
-        if graph == "proposed" { 0 } else { 2 }
-    );
+    assert_eq!(store.applicable(None, now).len(), LEGACY.len());
 }
 
 // Real v2 signing/verification and durable replay, with no execution boundary
@@ -763,7 +750,7 @@ fn generate(probe: &Probe, state: &GlobalStateGuard) {
         &config.join("policy.yaml"),
         serde_yaml::to_string(&raw).unwrap().as_bytes(),
     );
-    write_grants(state, probe.graph != "proposed");
+    write_grants(state);
     let (secret, public) = generate_keypair().unwrap();
     put(&config.join("audit-signing.key"), &secret);
     put(&config.join("audit-signing.pub"), &public);
@@ -796,7 +783,7 @@ fn generate(probe: &Probe, state: &GlobalStateGuard) {
     task(state, true);
 }
 
-fn observe(probe: &Probe, state: &GlobalStateGuard, legacy: bool) {
+fn observe(probe: &Probe, state: &GlobalStateGuard) {
     let effective = probe.json(state, &["policy", "effective", "--runtime", "--json"], 0);
     assert_eq!(effective["scope"], "user");
     assert_eq!(effective["policy"]["paranoia"], 2);
@@ -805,9 +792,7 @@ fn observe(probe: &Probe, state: &GlobalStateGuard, legacy: bool) {
         "example_widget"
     );
     observe_grants(state);
-    if legacy {
-        observe_legacy(state, probe.graph);
-    }
+    observe_legacy(state);
     let warnings = probe.json(state, &["warnings", "--json"], 0);
     assert_eq!(warnings["session_id"], SESSION);
     assert_eq!(warnings["total_warnings"], 2);
@@ -857,7 +842,7 @@ fn observe(probe: &Probe, state: &GlobalStateGuard, legacy: bool) {
 
 // Never enumerate or trust names from the other writer. Read only these files
 // into a new isolated home and check their exact bytes after all readers exit.
-fn records(state: &GlobalStateGuard, legacy: bool) -> BTreeMap<&'static str, PathBuf> {
+fn records(state: &GlobalStateGuard) -> BTreeMap<&'static str, PathBuf> {
     let config = policy::config_dir().unwrap();
     let data = policy::data_dir().unwrap();
     let cwd = &state.roots().cwd;
@@ -883,24 +868,23 @@ fn records(state: &GlobalStateGuard, legacy: bool) -> BTreeMap<&'static str, Pat
     ]);
     #[cfg(unix)]
     paths.insert("seen.json", cwd.join("replay/seen.json"));
-    if legacy {
-        paths.insert("legacy-grants.json", cwd.join("legacy-grants.json"));
-        for (file, _) in LEGACY {
-            paths.insert(file, cwd.join(file));
-        }
+    paths.insert("legacy-grants.json", cwd.join("legacy-grants.json"));
+    for (file, _) in LEGACY {
+        paths.insert(file, cwd.join(file));
     }
     paths
 }
 
-fn index(probe: &Probe, source: &str) -> Value {
+fn index(probe: &Probe, source: &str) -> (Value, String) {
     let directory = probe.root.join(source);
     private_directory(&directory);
-    let index = document(&directory.join("index.json"));
+    let bytes = read(&directory.join("index.json"));
+    let index: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(index["schema"], 1);
     assert_eq!(index["graph"], source);
     assert_eq!(index["contract"], contract(source));
     assert!(index["cli_sha256"].as_str().is_some_and(|v| v.len() == 64));
-    index
+    (index, sha256_hex(&bytes))
 }
 
 #[test]
@@ -911,9 +895,8 @@ fn historical_writer() {
     let bundle = probe.root.join(probe.graph);
     mkdir(&bundle);
     generate(&probe, &state);
-    let legacy = probe.graph != "proposed";
     let mut hashes = BTreeMap::new();
-    for (name, path) in records(&state, legacy) {
+    for (name, path) in records(&state) {
         let bytes = read(&path);
         hashes.insert(name, sha256_hex(&bytes));
         put(&bundle.join(name), &bytes);
@@ -922,13 +905,12 @@ fn historical_writer() {
     let paired = decisions(&probe);
     let index = json!({"schema":1, "graph":probe.graph, "cli_sha256":probe.sha256,
         "contract":contract(probe.graph), "decisions":paired, "records":hashes});
-    put(
-        &bundle.join("index.json"),
-        &serde_json::to_vec(&index).unwrap(),
-    );
+    let bytes = serde_json::to_vec(&index).unwrap();
+    put(&bundle.join("index.json"), &bytes);
     println!(
         "TIRITH_HISTORY {}",
         json!({"phase":"write","graph":probe.graph,"cli_sha256":probe.sha256,
+        "writer_index_sha256":sha256_hex(&bytes),
         "records":hashes.len(), "decisions":paired})
     );
 }
@@ -937,29 +919,25 @@ fn exchange(recover: bool) {
     let state = sandbox();
     let probe = Probe::new(&state);
     let source = graph("TIRITH_HISTORY_SOURCE");
-    let original = index(&probe, source);
-    let own = index(&probe, probe.graph);
-    assert_eq!(
-        own["cli_sha256"], probe.sha256,
-        "reader differs from its paired writer"
-    );
-    assert_eq!(original["decisions"], own["decisions"]);
+    let (original, witness) = index(&probe, source);
     let bundle = probe.root.join(source);
-    let witness = sha256_hex(&read(&bundle.join("index.json")));
-    let hold = probe.root.join(format!("{source}.recovery-required"));
+    let checked = probe.root.join(format!("{source}.proposal-checked"));
     if recover {
         assert_eq!(source, probe.graph, "recover with the original reader");
         assert_ne!(source, "proposed");
-        assert_eq!(read(&hold), witness.as_bytes());
+        assert_eq!(original["cli_sha256"], probe.sha256);
+        assert_eq!(read(&checked), witness.as_bytes());
     } else {
         assert_ne!(
             source, probe.graph,
             "a self round-trip is not historical evidence"
         );
         assert_ne!(original["cli_sha256"], probe.sha256);
+        let (own, _) = index(&probe, probe.graph);
+        assert_eq!(own["cli_sha256"], probe.sha256);
+        assert_eq!(original["decisions"], own["decisions"]);
     }
-    let legacy = source != "proposed";
-    let paths = records(&state, legacy);
+    let paths = records(&state);
     assert_eq!(original["records"].as_object().unwrap().len(), paths.len());
     // The older CLI is only ever given copies of common records. In
     // particular it must never see a format-5/6 shell receipt or a live home.
@@ -977,28 +955,23 @@ fn exchange(recover: bool) {
         }
         put(path, &bytes);
     }
-    observe(&probe, &state, legacy);
+    observe(&probe, &state);
     for (&name, path) in &paths {
         let bytes = read(&bundle.join(name));
         assert_eq!(original["records"][name], sha256_hex(&bytes));
         assert!(read(path) == bytes, "reader rewrote {name}");
     }
-    let incompatible = legacy && probe.graph == "proposed";
-    if incompatible {
-        // Do not repair, rewrite or delete the old record. Make recovery a
-        // separate, required observation against this exact snapshot.
-        if hold.try_exists().unwrap() {
-            assert_eq!(read(&hold), witness.as_bytes());
-        } else {
-            put(&hold, witness.as_bytes());
-        }
+    if probe.graph == "proposed" {
+        // The original reader must reopen this exact, unmodified bundle.
+        put(&checked, witness.as_bytes());
     }
     println!(
         "TIRITH_HISTORY {}",
         json!({"phase":if recover {"recover"} else {"read"},
         "writer":source,"reader":probe.graph,"writer_sha256":original["cli_sha256"],"reader_sha256":probe.sha256,
+        "writer_index_sha256":witness,
         "records":paths.len(),"signed_lines":2,"replay":if cfg!(unix) {"replayed"} else {"blocked_native"},
-        "legacy_deadlines":if incompatible {"recovery_required"} else if legacy {"preserved"} else {"not_written"},
+        "legacy_deadlines":"preserved",
         "live_downgrade":if downgrade {"refused_by_probe_contract_2"} else {"not_qualified"}})
     );
 }
@@ -1010,7 +983,7 @@ fn historical_reader() {
 }
 
 #[test]
-#[ignore = "requires a prior incompatible-reader observation on this bundle"]
+#[ignore = "requires a prior proposed-reader observation on this bundle"]
 fn historical_recovery() {
     exchange(true);
 }

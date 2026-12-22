@@ -521,7 +521,7 @@ fn decode_base64_windowed(
 /// recovered (repo-0267).
 fn try_decode_hex(run: &str, max_decoded: usize) -> Option<(Vec<u8>, bool)> {
     let bytes = run.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let hex_val = |b: u8| -> Option<u8> {
@@ -535,7 +535,7 @@ fn try_decode_hex(run: &str, max_decoded: usize) -> Option<(Vec<u8>, bool)> {
     let decoded_len = bytes.len() / 2;
     let capped_len = decoded_len.min(max_decoded);
     let mut out = Vec::with_capacity(capped_len.min(64 * 1024));
-    for pair in bytes.chunks_exact(2).take(capped_len) {
+    for pair in bytes.as_chunks::<2>().0.iter().take(capped_len) {
         let hi = hex_val(pair[0])?;
         let lo = hex_val(pair[1])?;
         out.push((hi << 4) | lo);

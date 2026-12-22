@@ -21,8 +21,9 @@ updates:
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"
 
-  # Propose lockfile changes, not wider manifest constraints. The locked
-  # Rust 1.83 CI job still has to pass for the complete resolved graph.
+  # Propose lockfile changes, not wider manifest constraints.
+  # The minimum version is Rust 1.89. The 1.83 comparison uses the
+  # unmodified historical revision and its own lockfile.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
@@ -35,18 +36,12 @@ updates:
         update-types: ["minor", "patch"]
     commit-message:
       prefix: "deps"
-    # Keep the MSRV-sensitive resolutions in Cargo.toml under manual review.
+    # Keep the explicit home cap in Cargo.toml under manual review.
     # Ignore version proposals only, not security updates.
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
       - dependency-name: "home"
-        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
-      - dependency-name: "time"
-        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
-      - dependency-name: "base64ct"
-        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
-      - dependency-name: "idna_adapter"
         update-types: ["version-update:semver-minor", "version-update:semver-patch"]
 
   # The nightly fuzz workspace resolves independently of the shipped crates.

@@ -257,7 +257,7 @@ pub fn mark_tainted_at(
     let entry = TaintEntry {
         path: key.to_string_lossy().into_owned(),
         origin: origin.into(),
-        marked_at: chrono::Utc::now().to_rfc3339(),
+        marked_at: crate::utc::rfc3339(jiff::Timestamp::now()),
         // repo-0344: the source URL can carry userinfo credentials, signed
         // query parameters, or bearer tokens. Strip them before the URL is
         // persisted and later shown in findings/terminal evidence.
@@ -364,7 +364,7 @@ fn unknown_taint_entry(path: &str) -> TaintEntry {
     TaintEntry {
         path: path.to_string(),
         origin: UNKNOWN_TAINT_ORIGIN.to_string(),
-        marked_at: chrono::Utc::now().to_rfc3339(),
+        marked_at: crate::utc::rfc3339(jiff::Timestamp::now()),
         source_url: None,
         source_repo: None,
     }

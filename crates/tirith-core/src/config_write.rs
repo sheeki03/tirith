@@ -367,7 +367,7 @@ impl ConfigWritePermit {
         }
         self.publish(contents, || {
             authorization
-                .authorize_effect_at(operation, chrono::Utc::now())
+                .authorize_effect_at(operation, jiff::Timestamp::now())
                 .map_err(|_| {
                     std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -411,7 +411,7 @@ impl ConfigWritePermit {
                 #[cfg(test)]
                 run_pre_publish_test_hook();
                 authorization
-                    .authorize_effect_at(operation, chrono::Utc::now())
+                    .authorize_effect_at(operation, jiff::Timestamp::now())
                     .map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
@@ -568,7 +568,7 @@ mod tests {
             &TaskAnalysisContext::default(),
         )
         .expect("prepare task authorization")
-        .consume_default(chrono::Utc::now())
+        .consume_default(jiff::Timestamp::now())
         .expect("consume task authorization")
     }
 
@@ -618,7 +618,7 @@ mod tests {
         let operation = config_operation(&envelope, write_permit.boundary_effects());
         let boundary_permit = TaskBoundaryPermit::<ConfigWriteBoundary>::for_test_with_deadline(
             &operation,
-            chrono::Utc::now() - chrono::TimeDelta::seconds(1),
+            jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1),
         );
 
         let error = write_permit

@@ -10,7 +10,6 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
-use rand_core::OsRng;
 
 use tirith_core::threatdb::{Confidence, Ecosystem, ThreatDbWriter, ThreatSource};
 use tirith_core::util::ContainedAtomicFile;
@@ -43,7 +42,9 @@ fn write_private_key(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Generate a fresh Ed25519 keypair: write the public key to assets (embedded
 /// via `include_bytes!`) and the base64 private key to the repo root (gitignored).
 fn generate_keypair() -> SigningKey {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut seed = ed25519_dalek::SecretKey::default();
+    getrandom::fill(&mut seed).expect("obtain OS randomness for the fixture signing key");
+    let signing_key = SigningKey::from_bytes(&seed);
 
     let pub_path = crate_root().join("assets/keys/threatdb-verify.pub");
     std::fs::write(&pub_path, signing_key.verifying_key().as_bytes())
@@ -51,7 +52,7 @@ fn generate_keypair() -> SigningKey {
     eprintln!("Wrote public key to {}", pub_path.display());
 
     use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(signing_key.to_bytes());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(signing_key.as_bytes());
     let key_path = repo_root().join("threatdb-signing.key");
     write_private_key(&key_path, b64.as_bytes())
         .unwrap_or_else(|e| panic!("Failed to write {}: {}", key_path.display(), e));

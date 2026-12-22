@@ -1362,7 +1362,7 @@ mod tests {
         let f = factors
             .iter()
             .find(|f| f.id == "api_latest_version_very_new")
-            .expect("a known release age still contributes to the score");
+            .expect("the reported release age still contributes to the score");
         assert_eq!(f.points, LATEST_VERSION_VERY_NEW_WEIGHT as i32);
         assert!(f.detail.contains("published 2 day(s) ago"));
         assert!(f.detail.contains("age is unknown"));

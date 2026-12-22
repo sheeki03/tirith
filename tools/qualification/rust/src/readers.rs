@@ -91,7 +91,7 @@ struct Phase {
     reader: String,
     build: Build,
     // Controller hash of the original writer's index.json, also the witness
-    // checked by the recovery harness after the proposed reader's refusal.
+    // checked by the recovery harness after the proposed reader's cross-read.
     writer_index_sha256: String,
     capture: Capture,
 }
@@ -260,7 +260,7 @@ fn exchange(plan: &Expectations, phases: &[Phase], root: &Path) -> Result<(), St
         if row.build != *reader || !input::valid_sha(index, 64) {
             return Err("mismatched reader launch".into());
         }
-        let records = if w == "proposed" { 12 } else { 15 };
+        let records = 15;
         let (test, expected) = if row.phase == "write" {
             if w != r
                 || bundles.values().any(|old| *old == index)
@@ -271,7 +271,7 @@ fn exchange(plan: &Expectations, phases: &[Phase], root: &Path) -> Result<(), St
             (
                 "historical_writer",
                 json!({"phase":"write","graph":w,"cli_sha256":writer.cli_sha256,
-                "records":records,"decisions":decisions}),
+                "writer_index_sha256":index,"records":records,"decisions":decisions}),
             )
         } else {
             if bundles.get(w) != Some(&index) || !bundles.contains_key(r) {
@@ -289,13 +289,6 @@ fn exchange(plan: &Expectations, phases: &[Phase], root: &Path) -> Result<(), St
                 }
                 _ => return Err("invalid read or recovery sequence".into()),
             };
-            let deadlines = if w == "proposed" {
-                "not_written"
-            } else if r == "proposed" {
-                "recovery_required"
-            } else {
-                "preserved"
-            };
             let downgrade = if w != "published" && r == "published" {
                 "refused_by_probe_contract_2"
             } else {
@@ -304,8 +297,9 @@ fn exchange(plan: &Expectations, phases: &[Phase], root: &Path) -> Result<(), St
             (
                 test,
                 json!({"phase":row.phase,"writer":w,"reader":r,"writer_sha256":writer.cli_sha256,
-                "reader_sha256":reader.cli_sha256,"records":records,"signed_lines":2,"replay":"replayed",
-                "legacy_deadlines":deadlines,"live_downgrade":downgrade}),
+                "reader_sha256":reader.cli_sha256,"writer_index_sha256":index,
+                "records":records,"signed_lines":2,"replay":"replayed",
+                "legacy_deadlines":"preserved","live_downgrade":downgrade}),
             )
         };
         if marker(&row.capture.stdout(root)?, test)? != expected {
@@ -389,30 +383,31 @@ mod tests {
                 "persisted_formats":{"shell_execution_receipt":formats}}}});
             proofs[name] = capture(root, &facts.to_string());
             let marker = json!({"phase":"write","graph":name,"cli_sha256":cli,
-                "records":if name=="proposed" {12} else {15},"decisions":writer_decisions()});
+                "writer_index_sha256":hash(name,"index"),"records":15,"decisions":writer_decisions()});
             phases.push(
                 json!({"phase":"write","writer":name,"reader":name,"build":graphs[name],
                 "writer_index_sha256":hash(name,"index"),"capture":history(root,"writer",&marker)}),
             );
         }
-        for (w, r, dates, downgrade) in [
-            ("published", "supported", "preserved", false),
-            ("published", "proposed", "recovery_required", false),
-            ("supported", "published", "preserved", true),
-            ("supported", "proposed", "recovery_required", false),
-            ("proposed", "published", "not_written", true),
-            ("proposed", "supported", "not_written", false),
-            ("published", "published", "preserved", false),
-            ("supported", "supported", "preserved", false),
+        for (w, r, downgrade) in [
+            ("published", "supported", false),
+            ("published", "proposed", false),
+            ("supported", "published", true),
+            ("supported", "proposed", false),
+            ("proposed", "published", true),
+            ("proposed", "supported", false),
+            ("published", "published", false),
+            ("supported", "supported", false),
         ] {
             let (phase, test) = if w == r {
                 ("recover", "recovery")
             } else {
                 ("read", "reader")
             };
-            let marker = json!({"phase":phase,"writer":w,"reader":r,"records":if w=="proposed" {12} else {15},
+            let marker = json!({"phase":phase,"writer":w,"reader":r,"records":15,
                 "writer_sha256":graphs[w]["cli_sha256"],"reader_sha256":graphs[r]["cli_sha256"],
-                "legacy_deadlines":dates,"signed_lines":2,"replay":"replayed",
+                "writer_index_sha256":hash(w,"index"),
+                "legacy_deadlines":"preserved","signed_lines":2,"replay":"replayed",
                 "live_downgrade":if downgrade {"refused_by_probe_contract_2"} else {"not_qualified"}});
             phases.push(
                 json!({"phase":phase,"writer":w,"reader":r,"build":graphs[r],
@@ -534,13 +529,23 @@ mod tests {
         let mut early = observed.clone();
         early["phases"].as_array_mut().unwrap().swap(4, 9);
         assert!(run(args(dir.path(), &plan, early)).is_err());
+        let mut substituted = observed.clone();
+        for phase in substituted["phases"].as_array_mut().unwrap() {
+            if phase["writer"] == "published" {
+                phase["writer_index_sha256"] = json!("e".repeat(64));
+            }
+        }
+        assert_eq!(
+            run(args(dir.path(), &plan, substituted)).unwrap_err(),
+            "mismatched historical observation"
+        );
         let mut replaced = observed;
         replaced["phases"][9]["writer_index_sha256"] = json!("e".repeat(64));
         assert!(run(args(dir.path(), &plan, replaced)).is_err());
     }
 
     #[test]
-    fn transcript_must_bind_cli_audit_replay_and_refusal() {
+    fn transcript_must_bind_cli_audit_replay_and_preserved_deadlines() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         let (plan, observed) = fixture(root);
@@ -557,7 +562,9 @@ mod tests {
             ),
             ("signed_lines", json!(1)),
             ("replay", json!("blocked_native")),
-            ("legacy_deadlines", json!("preserved")),
+            ("records", json!(12)),
+            ("legacy_deadlines", json!("recovery_required")),
+            ("legacy_deadlines", json!("not_written")),
             ("live_downgrade", json!("allowed")),
         ] {
             let mut changed = observed.clone();

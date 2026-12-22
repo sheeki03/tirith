@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tirith_core::policy::{Policy, PolicyDiagnosticCapture};
@@ -12,6 +12,7 @@ use tirith_core::redact::CompiledCustomPatterns;
 use tirith_core::trust_grants::{
     self, Expiry, GrantScope, GrantState, ProjectIdentity, TrustGrant, TrustGrantStore,
 };
+use tirith_core::utc;
 
 use super::setup::change_plan::{
     Edit, JobState, MutationService, OperationKind, OperationStatus, PlanRequest, RequestedChange,
@@ -316,6 +317,17 @@ fn run(json_output: bool, operation: impl FnOnce(&mut Context) -> Result<Value, 
     }
 }
 
+fn human_expiry(row: &Value) -> &str {
+    if row["state_reason"] == "invalid_expiry" {
+        return "invalid or unsupported (inactive)";
+    }
+    match row["expires_at"].as_str() {
+        Some(deadline) => deadline,
+        None if row["state"] == "invalid" => "unavailable (inactive)",
+        None => "permanent",
+    }
+}
+
 fn show_human(value: &Value) {
     if let Some(rows) = value.get("grants").and_then(Value::as_array) {
         if rows.is_empty() {
@@ -333,7 +345,7 @@ fn show_human(value: &Value) {
             eprintln!(
                 "  {}; expiry={}",
                 row["state_reason"].as_str().unwrap_or("unknown"),
-                row["expires_at"].as_str().unwrap_or("permanent")
+                human_expiry(row)
             );
             if row["requires_migration"] == true {
                 eprintln!("  Legacy grant has no stable ID; use tirith trust migrate --scope user before editing expiry.");
@@ -442,6 +454,17 @@ fn same_rule(left: Option<&str>, right: Option<&str>) -> bool {
         (None, None) => true,
         _ => false,
     }
+}
+
+fn matching_grant_error(reason: &str) -> String {
+    let issue = match reason {
+        "invalid_record_timestamp" => "invalid or unsupported creation timestamp",
+        "invalid_expiry" => {
+            return "cannot change a matching grant (invalid or unsupported expiry); review trust-grants.json and use tirith trust expiry or tirith trust revoke with its grant ID before retrying".into();
+        }
+        _ => reason,
+    };
+    format!("cannot change a matching grant ({issue}); review and repair the affected record in trust-grants.json before retrying")
 }
 
 /// `trust remove` selection: no `--rule` selects every rule of the pattern;
@@ -573,7 +596,11 @@ struct Row {
 
 impl Row {
     fn project(&self, context: &Context) -> Value {
-        json!({"id":self.id,"pattern":self.pattern.as_deref().map(|v| context.redact(v)),"rule_id":self.rule_id.as_deref().map(|v| context.redact(v)),"source":self.source,"scope":self.scope,"project_root":self.project_root.as_deref().map(|v| context.redact(v)),"expires_at":self.expires_at.as_deref().filter(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok()),"state":self.state,"state_reason":self.state_reason,"requires_migration":self.requires_migration,"broad":self.broad,"reason":self.reason.as_deref().map(|v| context.redact(v)),"remedy":self.projected_remedy(context)})
+        let expires_at = self
+            .expires_at
+            .as_deref()
+            .filter(|value| value.parse::<utc::GrantDeadline>().is_ok());
+        json!({"id":self.id,"pattern":self.pattern.as_deref().map(|v| context.redact(v)),"rule_id":self.rule_id.as_deref().map(|v| context.redact(v)),"source":self.source,"scope":self.scope,"project_root":self.project_root.as_deref().map(|v| context.redact(v)),"expires_at":expires_at,"state":self.state,"state_reason":self.state_reason,"requires_migration":self.requires_migration,"broad":self.broad,"reason":self.reason.as_deref().map(|v| context.redact(v)),"remedy":self.projected_remedy(context)})
     }
     /// The remedy as printed. Output is redacted, so a remedy that embeds a
     /// pattern holding redacted text (`http://user:pw@host/*`) would name an
@@ -612,7 +639,7 @@ fn grant_row(grant: &TrustGrant, context: &Context) -> Row {
     let status = grant.status(
         context.project.as_ref(),
         Some(&context.snapshot.policy),
-        Utc::now(),
+        Timestamp::now(),
     );
     let (scope, project_root) = match &grant.scope {
         GrantScope::User => ("user", None),
@@ -800,7 +827,7 @@ fn legacy_row(value: &Value, source: &'static str, scope: &'static str, policy: 
             (GrantState::Invalid, "invalid_pattern_or_rule")
         }
     } else {
-        match trust_grants::expiry_value(value.get("ttl_expires"), Utc::now()) {
+        match trust_grants::expiry_value(value.get("ttl_expires"), Timestamp::now()) {
             Expiry::Invalid => (GrantState::Invalid, "invalid_expiry"),
             Expiry::Expired => (GrantState::Expired, "deadline_reached"),
             _ if scope == "repo" => (
@@ -833,9 +860,8 @@ fn legacy_row(value: &Value, source: &'static str, scope: &'static str, policy: 
         expires_at,
         state,
         state_reason,
-        // `trust migrate` keeps an invalid entry where it is, so pointing an
-        // invalid row at migration would loop.
-        requires_migration: source == "legacy_user" && state != GrantState::Invalid,
+        // Only effective user entries receive a stable ID during migration.
+        requires_migration: source == "legacy_user" && state == GrantState::Effective,
         reason: value
             .get("reason")
             .and_then(Value::as_str)
@@ -1117,7 +1143,7 @@ fn add_value(
     } else {
         Some(trust_grants::expiry_from_ttl(
             ttl.unwrap_or("30d"),
-            Utc::now(),
+            Timestamp::now(),
         )?)
     };
     if scope == "repo" {
@@ -1131,7 +1157,7 @@ fn add_value(
             !(entry["pattern"].as_str() == Some(pattern)
                 && entry.get("rule_id").and_then(Value::as_str) == rule)
         });
-        entries.push(json!({"pattern":pattern,"rule_id":rule,"ttl_expires":expiry,"added":Utc::now().to_rfc3339(),"source":"cli","reason":reason}));
+        entries.push(json!({"pattern":pattern,"rule_id":rule,"ttl_expires":expiry,"added":utc::rfc3339(Timestamp::now()),"source":"cli","reason":reason}));
         let operation_id = perform(
             context,
             OperationKind::AddTrust,
@@ -1157,27 +1183,44 @@ fn add_value(
         let (path, _) = legacy_path(context, "user")?;
         if let Some(text) = read_text(&path)? {
             let document = legacy_document(Some(&text))?;
-            if document["entries"].as_array().unwrap().iter().any(|entry| {
-                entry["pattern"].as_str() == Some(pattern)
-                    && same_rule(entry.get("rule_id").and_then(Value::as_str), rule)
-            }) {
-                return Err("a matching legacy grant exists; run tirith trust migrate --scope user, then update its stable grant ID".into());
+            let mut conflict = None;
+            for entry in document["entries"].as_array().unwrap() {
+                if entry["pattern"].as_str() != Some(pattern)
+                    || !same_rule(entry["rule_id"].as_str(), rule)
+                {
+                    continue;
+                }
+                // An invalid duplicate stays behind even if another match
+                // migrates. Never promise an ID for a row migration skips.
+                let row = legacy_row(entry, "legacy_user", "user", &context.snapshot.policy);
+                match row.state {
+                    GrantState::Invalid => {
+                        let issue = if row.state_reason == "invalid_expiry" {
+                            "an invalid or unsupported expiry"
+                        } else {
+                            "an invalid pattern or rule"
+                        };
+                        return Err(format!("a matching legacy grant has {issue}; review and repair the entry in trust.json before retrying"));
+                    }
+                    GrantState::Expired => {
+                        conflict.get_or_insert("a matching legacy grant has expired; run tirith trust migrate --scope user to drop expired entries, then retry");
+                    }
+                    _ => {
+                        conflict = Some("a matching legacy grant exists; run tirith trust migrate --scope user, then update its stable grant ID");
+                    }
+                }
+            }
+            if let Some(message) = conflict {
+                return Err(message.into());
             }
         }
     }
     let (path, before, mut store) = read_store(&context.config)?;
-    let matches: Vec<(usize, TrustGrant)> = store
-        .records()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, grant)| grant.ok().map(|grant| (index, grant)))
-        .filter(|(_, grant)| {
-            grant.pattern == pattern
-                && same_rule(grant.rule_id.as_deref(), rule)
-                && grant.scope == grant_scope
-                && grant.revoked_at.is_none()
+    let matches = store
+        .matching_unrevoked(pattern, |scope, own| {
+            scope == &grant_scope && same_rule(own, rule)
         })
-        .collect();
+        .map_err(matching_grant_error)?;
     if matches.len() > 1 {
         return Err(
             "multiple matching grants exist; update or revoke each identified grant explicitly"
@@ -1195,7 +1238,7 @@ fn add_value(
             pattern: pattern.into(),
             rule_id: rule.map(str::to_string),
             scope: grant_scope,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc::rfc3339(Timestamp::now()),
             expires_at: expiry,
             revoked_at: None,
             reason: reason.map(str::to_string),
@@ -1216,7 +1259,7 @@ fn add_value(
     context.refresh();
     let current = store.find(&id)?.1;
     Ok(
-        json!({"schema_version":1,"kind":"trust_change","state":current.status(context.project.as_ref(),Some(&context.snapshot.policy),Utc::now()).state,"grant_id":id,"operation_id":operation_id,"remaining_grants":remaining(context,pattern,rule)?,"note":"Trust is an eligible exception; other policy blockers may still apply. Older clients ignore the new grant store."}),
+        json!({"schema_version":1,"kind":"trust_change","state":current.status(context.project.as_ref(),Some(&context.snapshot.policy),Timestamp::now()).state,"grant_id":id,"operation_id":operation_id,"remaining_grants":remaining(context,pattern,rule)?,"note":"Trust is an eligible exception; other policy blockers may still apply. Older clients ignore the new grant store."}),
     )
 }
 
@@ -1244,7 +1287,10 @@ fn change_expiry_value(
     grant.expires_at = if permanent {
         None
     } else {
-        Some(trust_grants::expiry_from_ttl(ttl.unwrap(), Utc::now())?)
+        Some(trust_grants::expiry_from_ttl(
+            ttl.unwrap(),
+            Timestamp::now(),
+        )?)
     };
     store.replace(index, &grant)?;
     let operation_id = perform(
@@ -1259,7 +1305,7 @@ fn change_expiry_value(
     )?;
     context.refresh();
     Ok(
-        json!({"schema_version":1,"kind":"trust_expiry_change","state":grant.status(context.project.as_ref(),Some(&context.snapshot.policy),Utc::now()).state,"grant_id":grant.id,"expires_at":grant.expires_at,"operation_id":operation_id,"remaining_grants":remaining(context,&grant.pattern,grant.rule_id.as_deref())?}),
+        json!({"schema_version":1,"kind":"trust_expiry_change","state":grant.status(context.project.as_ref(),Some(&context.snapshot.policy),Timestamp::now()).state,"grant_id":grant.id,"expires_at":grant.expires_at,"operation_id":operation_id,"remaining_grants":remaining(context,&grant.pattern,grant.rule_id.as_deref())?}),
     )
 }
 
@@ -1276,7 +1322,7 @@ fn revoke_value(context: &mut Context, id: &str) -> Result<Value, String> {
             json!({"schema_version":1,"kind":"trust_revocation","state":"revoked","no_op":true,"grant_id":grant.id,"remaining_grants":remaining(context,&grant.pattern,grant.rule_id.as_deref())?}),
         );
     }
-    grant.revoked_at = Some(Utc::now().to_rfc3339());
+    grant.revoked_at = Some(utc::rfc3339(Timestamp::now()));
     store.replace(index, &grant)?;
     fit_revocations(&mut store, &[index]);
     let operation_id = perform(
@@ -1307,60 +1353,56 @@ fn migrate_value(context: &mut Context, scope: &str) -> Result<Value, String> {
     let (legacy_path, legacy_root) = legacy_path(context, scope)?;
     let legacy_before = read_text(&legacy_path)?;
     let mut legacy = legacy_document(legacy_before.as_deref())?;
-    let (path, before, mut store) = read_store(&context.config)?;
-    let mut migrated = Vec::new();
-    let mut retained = Vec::new();
+    let (path, before, store) = read_store(&context.config)?;
+    let mut imports = Vec::new();
     // Every entry left behind is reported, with its remedy when it has one,
     // so a dead 0.4.x `host/*` grant is not left in place silently.
     let mut skipped = Vec::new();
     let mut invalid_retained = 0usize;
     let mut overridden_retained = 0usize;
     let mut expired_dropped = 0usize;
-    for value in legacy["entries"].as_array().unwrap() {
+    legacy["entries"].as_array_mut().unwrap().retain(|value| {
         let row = legacy_row(value, "legacy_user", "user", &context.snapshot.policy);
-        if matches!(row.state, GrantState::Invalid | GrantState::Overridden) {
-            skipped.push(row.project(context));
-        }
         match row.state {
-            GrantState::Invalid => {
-                invalid_retained += 1;
-                retained.push(value.clone());
-                continue;
+            GrantState::Effective => {
+                imports.push(TrustGrant {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    pattern: row.pattern.unwrap(),
+                    rule_id: row.rule_id,
+                    scope: GrantScope::User,
+                    created_at: utc::rfc3339(Timestamp::now()),
+                    expires_at: row.expires_at,
+                    revoked_at: None,
+                    reason: row.reason,
+                });
+                false
             }
-            // Enforcement already ignores an expired legacy entry; dropping it
-            // keeps applicability identical and never re-issues it as a grant.
             GrantState::Expired => {
                 expired_dropped += 1;
-                continue;
+                false
             }
-            // A blocklisted entry stays in the legacy store exactly as 0.4.2
-            // sees it, instead of becoming a newly created grant.
-            GrantState::Overridden => {
-                overridden_retained += 1;
-                retained.push(value.clone());
-                continue;
+            _ => {
+                if row.state == GrantState::Overridden {
+                    overridden_retained += 1;
+                } else {
+                    invalid_retained += 1;
+                }
+                skipped.push(row.project(context));
+                true
             }
-            _ => {}
         }
-        let grant = TrustGrant {
-            id: uuid::Uuid::new_v4().to_string(),
-            pattern: row.pattern.unwrap(),
-            rule_id: row.rule_id,
-            scope: GrantScope::User,
-            created_at: Utc::now().to_rfc3339(),
-            expires_at: row.expires_at,
-            revoked_at: None,
-            reason: row.reason,
-        };
-        store.insert(&grant)?;
-        migrated.push(grant.id);
-    }
+    });
+    // A prior reader may still honor an unreadable matching grant. Refuse
+    // before planning either edit, without comparing imports to each other.
+    let store = store
+        .with_migrated_users(&imports)
+        .map_err(matching_grant_error)?;
+    let migrated: Vec<_> = imports.into_iter().map(|grant| grant.id).collect();
     if migrated.is_empty() && expired_dropped == 0 {
         return Ok(
             json!({"schema_version":1,"kind":"trust_migration","state":"unchanged","no_op":true,"migrated_ids":migrated,"invalid_retained":invalid_retained,"overridden_retained":overridden_retained,"expired_dropped":0,"skipped":skipped}),
         );
     }
-    legacy["entries"] = Value::Array(retained);
     // Remove legacy applicability before activating the new envelope. An
     // interrupted migration can temporarily narrow trust, never globalize
     // or extend a project/expiring grant. The journal supports recovery.
@@ -1388,28 +1430,24 @@ pub fn remove(pattern: &str, rule: Option<&str>, scope: &str) -> i32 {
         let mut removed = 0usize;
         if scope != "repo" {
             let (path, before, mut store) = read_store(&context.config)?;
-            let mut revoked = Vec::new();
-            for (index, decoded) in store.records().into_iter().enumerate() {
-                let Ok(mut grant) = decoded else {
-                    continue;
-                };
-                let scope_matches = match (&grant.scope, scope) {
-                    (GrantScope::User, "user") => true,
-                    (GrantScope::Project { project }, "project") => {
-                        Some(project) == context.project.as_ref()
-                    }
-                    _ => false,
-                };
-                if scope_matches
-                    && grant.pattern == pattern
-                    && removal_rule_matches(grant.rule_id.as_deref(), rule)
-                    && grant.revoked_at.is_none()
-                {
-                    grant.revoked_at = Some(Utc::now().to_rfc3339());
-                    store.replace(index, &grant)?;
-                    revoked.push(index);
-                    removed += 1;
-                }
+            let matches = store
+                .matching_unrevoked(pattern, |grant_scope, own| {
+                    removal_rule_matches(own, rule)
+                        && match (grant_scope, scope) {
+                            (GrantScope::User, "user") => true,
+                            (GrantScope::Project { project }, "project") => {
+                                Some(project) == context.project.as_ref()
+                            }
+                            _ => false,
+                        }
+                })
+                .map_err(matching_grant_error)?;
+            let mut revoked = Vec::with_capacity(matches.len());
+            for (index, mut grant) in matches {
+                grant.revoked_at = Some(utc::rfc3339(Timestamp::now()));
+                store.replace(index, &grant)?;
+                revoked.push(index);
+                removed += 1;
             }
             if removed > 0 {
                 fit_revocations(&mut store, &revoked);
@@ -1452,7 +1490,7 @@ pub fn remove(pattern: &str, rule: Option<&str>, scope: &str) -> i32 {
 
 /// Revoked records stay as tombstones this long, so a retried `trust revoke`
 /// or `trust explain <id>` still resolves them; later `trust gc` prunes them.
-const REVOKED_RETENTION_DAYS: i64 = 30;
+const REVOKED_RETENTION_DAYS: u32 = 30;
 /// `trust gc` compacts the grant store to at most this size (three quarters
 /// of the read cap) by also pruning the oldest younger tombstones.
 const STORE_COMPACT_BYTES: usize = trust_grants::STORE_READ_CAP as usize / 4 * 3;
@@ -1464,10 +1502,10 @@ const STORE_COMPACT_BYTES: usize = trust_grants::STORE_READ_CAP as usize / 4 * 3
 /// undecodable records are never pruned.
 fn prune_grants(
     store: &TrustGrantStore,
-    now: chrono::DateTime<Utc>,
+    now: Timestamp,
     selected: impl Fn(&TrustGrant) -> bool,
 ) -> (Vec<Value>, usize) {
-    let retention = chrono::Duration::days(REVOKED_RETENTION_DAYS);
+    let now = utc::GrantDeadline::from(now);
     let mut keep = Vec::new();
     let mut tombstones = Vec::new();
     let mut pruned = 0usize;
@@ -1486,13 +1524,12 @@ fn prune_grants(
         let revoked = grant
             .revoked_at
             .as_deref()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&Utc));
+            .and_then(|value| value.parse::<utc::GrantDeadline>().ok());
         match revoked {
             Some(revoked)
                 if revoked
-                    .checked_add_signed(retention)
-                    .is_none_or(|end| end <= now) =>
+                    .checked_add_elapsed_days(REVOKED_RETENTION_DAYS)
+                    .is_some_and(|end| end <= now) =>
             {
                 pruned += 1;
             }
@@ -1539,7 +1576,7 @@ pub fn gc(scope: &str, json_output: bool) -> i32 {
         let mut pruned = 0usize;
         if scope != "repo" {
             let (path, before, mut store) = read_store(&context.config)?;
-            let (keep, count) = prune_grants(&store, Utc::now(), |grant| {
+            let (keep, count) = prune_grants(&store, Timestamp::now(), |grant| {
                 scope == "all"
                     || match (&grant.scope, scope) {
                         (GrantScope::User, "user") => true,
@@ -1579,7 +1616,7 @@ pub fn gc(scope: &str, json_output: bool) -> i32 {
             let len = entries.len();
             entries.retain(|entry| {
                 !matches!(
-                    trust_grants::expiry_value(entry.get("ttl_expires"), Utc::now()),
+                    trust_grants::expiry_value(entry.get("ttl_expires"), Timestamp::now()),
                     Expiry::Expired
                 )
             });
@@ -1604,6 +1641,7 @@ pub fn gc(scope: &str, json_output: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use tirith_test_support::GlobalStateGuard;
 
     fn saved() -> TrustGrantStore {
@@ -1696,9 +1734,9 @@ mod tests {
             pattern: "https://mirror.example/revoked".into(),
             rule_id: Some("shortened_url".into()),
             scope: GrantScope::User,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc::rfc3339(Timestamp::now()),
             expires_at: None,
-            revoked_at: Some(Utc::now().to_rfc3339()),
+            revoked_at: Some(utc::rfc3339(Timestamp::now())),
             reason: None,
         };
         let write = |grant: &TrustGrant| {
@@ -1805,8 +1843,14 @@ mod tests {
         assert!(original.expires_at.is_none());
         assert_eq!(change_expiry(&original.id, Some("1h"), false, true), 0);
         assert_eq!(saved().grants.len(), 1);
-        assert_eq!(saved().decode(0).unwrap().id, original.id);
-        assert!(saved().decode(0).unwrap().expires_at.is_some());
+        let timed = saved().decode(0).unwrap();
+        assert_eq!(timed.id, original.id);
+        assert!(timed.expires_at.is_some());
+        assert_eq!(
+            change_expiry(&original.id, Some("99999999999999h"), false, true),
+            1
+        );
+        assert_eq!(saved().decode(0).unwrap(), timed);
         assert_eq!(
             add(
                 target,
@@ -1848,10 +1892,246 @@ mod tests {
             .iter()
             .any(|row| row["pattern"] == "mirror.example" && row["rule_id"].is_null()));
         assert!(!saved()
-            .applicable(None, Utc::now())
+            .applicable(None, Timestamp::now())
             .iter()
             .any(|grant| grant.id == original.id));
         assert_eq!(change_expiry(&original.id, Some("1d"), false, true), 1);
+    }
+
+    #[test]
+    fn prior_grant_ttl_shortening_refuses_unsupported_creation_before_writing() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let config = tirith_core::policy::config_dir().unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let path = config.join(trust_grants::STORE_FILE);
+        let target = "https://mirror.example/install.sh";
+        let mut prior = user_grant(target, Some("shortened_url"));
+        let live = user_grant(target, Some("pipe_to_interpreter"));
+        let shorten = |rule| {
+            add_value(
+                &mut Context::capture().unwrap(),
+                target,
+                Some(rule),
+                Some("1h"),
+                false,
+                false,
+                false,
+                None,
+                "user",
+            )
+        };
+        for created in ["2016-12-31T23:59:61Z", "9999-12-31T23:59:59-00:01", "bad"] {
+            prior.created_at = created.into();
+            let before = serde_json::to_vec(&json!({
+                "schema_version": trust_grants::STORE_VERSION, "grants": [prior, live]
+            }))
+            .unwrap();
+            std::fs::write(&path, &before).unwrap();
+            let error = shorten("SHORTENED_URL").unwrap_err();
+            assert!(error.contains("invalid or unsupported creation timestamp"));
+            assert!(!error.contains(target));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!tirith_core::policy::state_dir()
+                .unwrap()
+                .join("operations")
+                .exists());
+        }
+        let changed = shorten("PIPE_TO_INTERPRETER").unwrap();
+        assert_eq!(changed["grant_id"], live.id);
+        let store = saved();
+        assert_eq!(store.grants.len(), 2);
+        assert_eq!(store.grants[0], json!(prior));
+        assert!(store.find(&live.id).unwrap().1.expires_at.is_some());
+
+        for created in ["2016-12-31T23:59:60Z", "9999-12-31T23:59:59Z"] {
+            prior.created_at = created.into();
+            write_grants(&[prior.clone(), live.clone()]);
+            let changed = shorten("SHORTENED_URL").unwrap();
+            assert_eq!(changed["grant_id"], prior.id);
+            let store = saved();
+            let timed = store.find(&prior.id).unwrap().1;
+            assert_eq!(timed.created_at, created);
+            assert!(timed.expires_at.is_some());
+            assert_eq!(store.grants[1], json!(live));
+        }
+    }
+
+    #[test]
+    fn ambiguous_matching_grant_prevents_partial_removal_or_migration() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let config = tirith_core::policy::config_dir().unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let target = "https://mirror.example/install.sh";
+        let legacy = json!({"version":1,"entries":[
+            {"pattern":"https://mirror.example/earlier"},
+            {"pattern":target,"ttl_expires":"2099-01-01T00:00:00Z"},
+            {"pattern":target,"ttl_expires":"2099-02-01T00:00:00Z"}
+        ]})
+        .to_string();
+        let path = config.join(trust_grants::STORE_FILE);
+        let legacy_path = config.join("trust.json");
+        std::fs::write(&legacy_path, &legacy).unwrap();
+        let journal = tirith_core::policy::state_dir().unwrap().join("operations");
+        for (prior, issue) in [
+            (
+                TrustGrant {
+                    created_at: "9999-12-31T23:59:59-00:01".into(),
+                    ..user_grant(target, None)
+                },
+                "invalid or unsupported creation timestamp",
+            ),
+            (
+                TrustGrant {
+                    expires_at: Some("9999-12-31T23:59:61Z".into()),
+                    ..user_grant(target, None)
+                },
+                "invalid or unsupported expiry",
+            ),
+        ] {
+            let grants = json!({"schema_version":trust_grants::STORE_VERSION,"grants":[
+                {"pattern":"unrelated.example","scope":{"kind":"user"}},
+                user_grant(target, None), prior
+            ]})
+            .to_string();
+            std::fs::write(&path, &grants).unwrap();
+            let error = migrate_value(&mut Context::capture().unwrap(), "user").unwrap_err();
+            assert!(error.contains(issue), "{error}");
+            assert!(!error.contains(target));
+            assert_eq!(remove(target, None, "user"), 1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), grants);
+            assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy);
+            assert!(!journal.exists());
+        }
+    }
+
+    #[test]
+    fn unsupported_operator_expiry_allows_only_explicit_id_repair_or_revocation() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let invalid = |target| TrustGrant {
+            expires_at: Some("9999-12-31T23:59:61Z".into()),
+            ..user_grant(target, Some("shortened_url"))
+        };
+        let repair = invalid("https://mirror.example/repair");
+        let revoke = invalid("https://mirror.example/revoke");
+        write_grants(&[repair.clone(), revoke.clone()]);
+        let mut context = Context::capture().unwrap();
+        let error = add_value(
+            &mut context,
+            &repair.pattern,
+            Some("SHORTENED_URL"),
+            None,
+            true,
+            false,
+            false,
+            None,
+            "user",
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid or unsupported expiry"));
+        assert!(saved().applicable(None, Timestamp::now()).is_empty());
+        change_expiry_value(&mut context, &repair.id, Some("1h"), false).unwrap();
+        revoke_value(&mut context, &revoke.id).unwrap();
+        let store = saved();
+        assert_eq!(store.applicable(None, Timestamp::now())[0].id, repair.id);
+        assert!(store.find(&revoke.id).unwrap().1.revoked_at.is_some());
+    }
+
+    #[test]
+    fn unsupported_legacy_expiry_requires_repair_instead_of_repeated_migration() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let config = tirith_core::policy::config_dir().unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let target = "https://mirror.example/private";
+        let deadline = "9999-12-31T23:59:61Z";
+        let invalid = json!({"pattern":target,"rule_id":"SHORTENED_URL",
+            "ttl_expires":deadline,"future":{"preserve":true}});
+        let legacy = json!({"version":1,"entries":[invalid]}).to_string();
+        let path = config.join("trust.json");
+        std::fs::write(&path, &legacy).unwrap();
+        let add = || {
+            add_value(
+                &mut Context::capture().unwrap(),
+                target,
+                Some("shortened_url"),
+                Some("1h"),
+                false,
+                false,
+                false,
+                None,
+                "user",
+            )
+            .unwrap_err()
+        };
+        let error = add();
+        assert!(error.contains("invalid or unsupported expiry"));
+        assert!(error.contains("repair") && error.contains("trust.json"));
+        for private in [target, deadline, "SHORTENED_URL", "migrate", "grant ID"] {
+            assert!(!error.contains(private), "{error}");
+        }
+        let result = migrate_value(&mut Context::capture().unwrap(), "user").unwrap();
+        assert_eq!(result["state"], "unchanged");
+        assert_eq!(result["migrated_ids"], json!([]));
+        assert_eq!(result["skipped"][0]["state_reason"], "invalid_expiry");
+        assert_eq!(result["skipped"][0]["requires_migration"], false);
+        assert_eq!(add(), error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        assert!(!config.join(trust_grants::STORE_FILE).exists());
+        assert!(!tirith_core::policy::state_dir()
+            .unwrap()
+            .join("operations")
+            .exists());
+
+        // A migratable first match must not hide the invalid duplicate.
+        let mixed = json!({"version":1,"entries":[
+            {"pattern":target,"rule_id":"shortened_url"}, invalid
+        ]});
+        std::fs::write(&path, mixed.to_string()).unwrap();
+        assert_eq!(add(), error);
+    }
+
+    #[test]
+    fn migration_keeps_repeated_user_identities_and_ignores_unrelated_invalid_records() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let config = tirith_core::policy::config_dir().unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let target = "https://mirror.example/repeated";
+        let deadlines = ["2099-01-01T00:00:00Z", "2099-02-01T01:00:00+01:00"];
+        let rules = ["shortened_url", "SHORTENED_URL"];
+        let unknown = json!({"future":{"preserve":true}});
+        let legacy = json!({"version":1,"entries":[
+            {"pattern":target,"rule_id":rules[0],"ttl_expires":deadlines[0]},
+            unknown,
+            {"pattern":target,"rule_id":rules[1],"ttl_expires":deadlines[1]}
+        ]});
+        let path = config.join("trust.json");
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let revoked = TrustGrant {
+            expires_at: Some("9999-12-31T23:59:61Z".into()),
+            revoked_at: Some("2026-01-01T00:00:00Z".into()),
+            ..user_grant(target, Some(rules[0]))
+        };
+        let records = json!([
+            {"pattern":target,"rule_id":"other","scope":{"kind":"user"}},
+            {"pattern":target,"scope":{"kind":"user"}},
+            revoked
+        ]);
+        let original = json!({"schema_version":trust_grants::STORE_VERSION,"grants":records});
+        std::fs::write(config.join(trust_grants::STORE_FILE), original.to_string()).unwrap();
+        let result = migrate_value(&mut Context::capture().unwrap(), "user").unwrap();
+        let ids = result["migrated_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        let store = saved();
+        assert_eq!(&store.grants[..3], records.as_array().unwrap());
+        for (index, id) in ids.iter().enumerate() {
+            let (position, grant) = store.find(id.as_str().unwrap()).unwrap();
+            assert_eq!(position, 3 + index);
+            assert_eq!(grant.pattern, target);
+            assert_eq!(grant.rule_id.as_deref(), Some(rules[index]));
+            assert_eq!(grant.expires_at.as_deref(), Some(deadlines[index]));
+        }
+        let retained: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(retained["entries"], json!([unknown]));
     }
 
     #[test]
@@ -1942,8 +2222,21 @@ mod tests {
         let _state = GlobalStateGuard::new().unwrap();
         let config = tirith_core::policy::config_dir().unwrap();
         std::fs::create_dir_all(&config).unwrap();
-        let values = [json!("bad"), json!(42), json!(false), json!({})];
-        let entries: Vec<_> = values.into_iter().enumerate().map(|(i, expiry)| json!({"pattern":format!("https://mirror.example/{i}"),"ttl_expires":expiry})).collect();
+        let values = [
+            json!("bad"),
+            json!(42),
+            json!(false),
+            json!({}),
+            json!("2099-01-01T00:00:00"),
+            json!("2099-01-01T00:00:00Z[UTC]"),
+            json!("2099-01-01T00:00:61Z"),
+            json!("9999-12-31T23:59:59+24:00"),
+        ];
+        let entries: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(i, expiry)| json!({"pattern":format!("https://mirror.example/{i}"),"ttl_expires":expiry}))
+            .collect();
         std::fs::write(
             config.join("trust.json"),
             serde_json::to_vec(&json!({"version":1,"entries":entries})).unwrap(),
@@ -1952,8 +2245,124 @@ mod tests {
         let context = Context::capture().unwrap();
         assert!(context.snapshot.policy.allowlist.is_empty());
         let records = rows(&context, "user").unwrap();
-        assert_eq!(records.len(), 4);
-        assert!(records.iter().all(|row| row.state == GrantState::Invalid));
+        assert_eq!(records.len(), values.len());
+        for row in records {
+            assert_eq!(row.state, GrantState::Invalid);
+            let projected = row.project(&context);
+            assert!(projected["expires_at"].is_null());
+            assert_eq!(projected["state_reason"], "invalid_expiry");
+            assert_eq!(
+                human_expiry(&projected),
+                "invalid or unsupported (inactive)"
+            );
+        }
+    }
+
+    #[test]
+    fn listed_deadlines_distinguish_unsupported_permanent_and_timed_grants() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let unsupported = "9999-12-31T23:59:61Z";
+        let timed = "2099-01-01T00:00:00Z";
+        let expired = "2016-12-31T23:59:60Z";
+        write_grants(&[
+            TrustGrant {
+                expires_at: Some(unsupported.into()),
+                ..user_grant("https://mirror.example/invalid", None)
+            },
+            user_grant("https://mirror.example/permanent", None),
+            TrustGrant {
+                expires_at: Some(timed.into()),
+                ..user_grant("https://mirror.example/timed", None)
+            },
+            TrustGrant {
+                expires_at: Some(expired.into()),
+                ..user_grant("https://mirror.example/expired", None)
+            },
+        ]);
+        let listed = list_value(&mut Context::capture().unwrap(), None, true, "user").unwrap();
+        let grants = listed["grants"].as_array().unwrap();
+        assert_eq!(grants[0]["state"], "invalid");
+        assert_eq!(grants[0]["state_reason"], "invalid_expiry");
+        assert!(grants[0]["expires_at"].is_null());
+        assert!(!listed.to_string().contains(unsupported));
+        assert_eq!(
+            human_expiry(&grants[0]),
+            "invalid or unsupported (inactive)"
+        );
+        assert_eq!(human_expiry(&grants[1]), "permanent");
+        assert_eq!(human_expiry(&grants[2]), timed);
+        assert_eq!(grants[3]["state"], "expired");
+        assert_eq!(human_expiry(&grants[3]), expired);
+    }
+
+    #[test]
+    fn leap_and_terminal_deadlines_survive_reporting_migration_and_pattern_edits() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let unrelated = user_grant("https://mirror.example/untouched", None);
+        write_grants(std::slice::from_ref(&unrelated));
+        let cases = [
+            (
+                "https://mirror.example/leap",
+                "2099-12-31T18:59:60.1250-05:00",
+            ),
+            ("https://mirror.example/limit", "9999-12-31T23:59:59Z"),
+        ];
+        let entries = cases.map(|(pattern, deadline)| {
+            json!({"pattern":pattern,"rule_id":"shortened_url","ttl_expires":deadline})
+        });
+        let config = tirith_core::policy::config_dir().unwrap();
+        std::fs::write(
+            config.join("trust.json"),
+            serde_json::to_vec(&json!({"version":1,"entries":entries})).unwrap(),
+        )
+        .unwrap();
+        let mut context = Context::capture().unwrap();
+        for (pattern, deadline) in cases {
+            let explained = explain_value(&mut context, pattern, "user").unwrap();
+            let row = &explained["matching_effective_grants"][0];
+            assert_eq!(row["requires_migration"], true);
+            assert_eq!(human_expiry(row), deadline);
+        }
+
+        let migrated = migrate_value(&mut context, "user").unwrap();
+        let ids = migrated["migrated_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), cases.len());
+        context.refresh();
+        let mut expected = saved();
+        assert_eq!(expected.grants[0], json!(unrelated));
+        for ((pattern, deadline), id) in cases.into_iter().zip(ids) {
+            let (index, mut grant) = expected.find(id.as_str().unwrap()).unwrap();
+            assert_eq!(grant.pattern, pattern);
+            assert_eq!(grant.expires_at.as_deref(), Some(deadline));
+            let listed = list_value(&mut context, None, false, "user").unwrap();
+            let row = &listed["grants"][index];
+            assert_eq!(row["id"], *id);
+            assert_eq!(row["state"], "effective");
+            assert_eq!(human_expiry(row), deadline);
+            let next = listed["next_expiry"].as_str().unwrap();
+            assert_eq!(
+                next.parse::<utc::GrantDeadline>().unwrap(),
+                deadline.parse::<utc::GrantDeadline>().unwrap()
+            );
+
+            // Clearing the earlier deadline makes the terminal instant the next one.
+            let changed = add_value(
+                &mut context,
+                pattern,
+                Some("SHORTENED_URL"),
+                None,
+                true,
+                false,
+                false,
+                None,
+                "user",
+            )
+            .unwrap();
+            assert_eq!(changed["grant_id"], *id);
+            grant.expires_at = None;
+            expected.grants[index] = json!(grant);
+            assert_eq!(saved().grants, expected.grants);
+        }
     }
 
     #[test]
@@ -1961,7 +2370,7 @@ mod tests {
         let _state = GlobalStateGuard::new().unwrap();
         let config = tirith_core::policy::config_dir().unwrap();
         std::fs::create_dir_all(&config).unwrap();
-        let expiry = trust_grants::expiry_from_ttl("7d", Utc::now()).unwrap();
+        let expiry = trust_grants::expiry_from_ttl("7d", Timestamp::now()).unwrap();
         std::fs::write(config.join("trust.json"), serde_json::to_vec(&json!({"version":1,"entries":[{"pattern":"https://mirror.example/x","rule_id":"shortened_url","ttl_expires":expiry},{"pattern":"https://invalid.example/x","ttl_expires":false}]})).unwrap()).unwrap();
         assert_eq!(migrate("user", true), 0);
         let legacy: Value =
@@ -1988,7 +2397,7 @@ mod tests {
             pattern: "https://mirror.example/private".into(),
             rule_id: Some("secret_rule".into()),
             scope: GrantScope::User,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc::rfc3339(Timestamp::now()),
             expires_at: None,
             revoked_at: None,
             reason: Some("private reason".into()),
@@ -2015,9 +2424,9 @@ mod tests {
             pattern: "https://mirror.example/private".into(),
             rule_id: Some("shortened_url".into()),
             scope: GrantScope::Project { project },
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc::rfc3339(Timestamp::now()),
             expires_at: None,
-            revoked_at: Some(Utc::now().to_rfc3339()),
+            revoked_at: Some(utc::rfc3339(Timestamp::now())),
             reason: None,
         };
         let broader = TrustGrant {
@@ -2059,7 +2468,7 @@ mod tests {
             pattern: pattern.into(),
             rule_id: rule.map(str::to_string),
             scope: GrantScope::User,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc::rfc3339(Timestamp::now()),
             expires_at: None,
             revoked_at: None,
             reason: None,
@@ -2282,7 +2691,7 @@ mod tests {
             "blocklist:\n  - blocked.example\n",
         )
         .unwrap();
-        let active = trust_grants::expiry_from_ttl("7d", Utc::now()).unwrap();
+        let active = trust_grants::expiry_from_ttl("7d", Timestamp::now()).unwrap();
         let blocked = json!({"pattern":"https://blocked.example/x","rule_id":"shortened_url"});
         std::fs::write(
             config.join("trust.json"),
@@ -2546,10 +2955,76 @@ mod tests {
     }
 
     #[test]
+    fn gc_honors_exact_stored_deadlines_and_retention_near_the_date_limit() {
+        let store = TrustGrantStore::parse(
+            br#"{"schema_version":1,"grants":[
+                {"id":"00000000-0000-4000-8000-000000000001","scope":{"kind":"user"},
+                 "pattern":"https://mirror.example/timed","created_at":"9999-12-01T00:00:00+00:00",
+                 "expires_at":"9999-12-29T05:30:00.123456789+05:30"},
+                {"id":"00000000-0000-4000-8000-000000000002","scope":{"kind":"user"},
+                 "pattern":"https://mirror.example/revoked","created_at":"9999-11-01T00:00:00Z",
+                 "revoked_at":"9999-12-01T00:00:00+00:00"}
+            ]}"#,
+        )
+        .unwrap();
+        let deadline = utc::parse_rfc3339("9999-12-29T00:00:00.123456789Z").unwrap();
+        let before = deadline - SignedDuration::from_nanos(1);
+        assert_eq!(store.applicable(None, before).len(), 1);
+        assert_eq!(prune_grants(&store, before, |_| true).0, store.grants);
+        assert!(store.applicable(None, deadline).is_empty());
+        // The revocation is only 28 days old, even though adding 30 days to
+        // its timestamp would exceed the representable date range.
+        let (kept, pruned) = prune_grants(&store, deadline, |_| true);
+        assert_eq!(pruned, 1);
+        assert_eq!(kept, store.grants[1..]);
+    }
+
+    #[test]
+    fn gc_keeps_leap_revocations_until_the_exact_elapsed_retention_boundary() {
+        let mut revoked = user_grant("https://mirror.example/revoked", None);
+        revoked.revoked_at = Some("2017-01-01T05:29:60.1250+05:30".into());
+        let mut last = user_grant("https://mirror.example/last", None);
+        last.revoked_at = Some("9999-12-31T23:59:59Z".into());
+        let mut store = TrustGrantStore::default();
+        store.insert(&revoked).unwrap();
+        store.insert(&last).unwrap();
+        let end = utc::parse_rfc3339("2017-01-30T23:59:59.125Z").unwrap();
+        let tick = SignedDuration::from_nanos(1);
+        let (kept, count) = prune_grants(&store, end - tick, |_| true);
+        assert_eq!(count, 0);
+        assert_eq!(kept, store.grants);
+        for now in [end, end + tick, Timestamp::MAX] {
+            let (kept, count) = prune_grants(&store, now, |_| true);
+            assert_eq!(count, 1);
+            assert_eq!(kept, [json!(last)]);
+        }
+    }
+
+    #[test]
+    fn compaction_orders_actual_revocations_not_their_retention_deadlines() {
+        let mut store = TrustGrantStore::default();
+        for revoked in [
+            "2016-12-31T23:59:60Z",
+            "2017-01-01T00:00:00Z",
+            "2016-12-31T23:59:59.999999999Z",
+        ] {
+            let mut grant = user_grant("https://mirror.example/previous", None);
+            grant.created_at = "2016-01-01T00:00:00Z".into();
+            grant.revoked_at = Some(revoked.into());
+            grant.reason = Some("x".repeat(STORE_COMPACT_BYTES / 3));
+            store.insert(&grant).unwrap();
+        }
+        let now = utc::parse_rfc3339("2017-01-01T00:00:01Z").unwrap();
+        let (kept, count) = prune_grants(&store, now, |_| true);
+        assert_eq!(count, 1);
+        assert_eq!(kept, store.grants[..2]);
+    }
+
+    #[test]
     fn gc_prunes_old_revocations_and_keeps_recent_tombstones_and_active_grants() {
         let _state = GlobalStateGuard::new().unwrap();
-        let now = Utc::now();
-        let ago = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339();
+        let now = Timestamp::now();
+        let ago = |days: u32| utc::rfc3339(now - SignedDuration::from_hours(24 * i64::from(days)));
         let active = user_grant("https://mirror.example/active", Some("shortened_url"));
         let recent = TrustGrant {
             revoked_at: Some(ago(1)),
@@ -2583,7 +3058,7 @@ mod tests {
     #[test]
     fn near_cap_store_is_compacted_by_gc_and_never_written_past_the_read_cap() {
         let _state = GlobalStateGuard::new().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let active = user_grant("https://mirror.example/active", Some("shortened_url"));
         let mut grants = vec![active.clone()];
         let mut serialized = 0usize;
@@ -2591,7 +3066,7 @@ mod tests {
         while serialized <= trust_grants::STORE_READ_CAP as usize - 2_000 {
             minutes += 1;
             let grant = TrustGrant {
-                revoked_at: Some((now - chrono::Duration::minutes(minutes)).to_rfc3339()),
+                revoked_at: Some(utc::rfc3339(now - SignedDuration::from_mins(minutes))),
                 reason: Some("x".repeat(400)),
                 ..user_grant(
                     &format!("https://mirror.example/{minutes}"),

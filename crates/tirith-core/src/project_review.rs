@@ -155,7 +155,7 @@ impl ProjectReview {
             witnesses: Vec::new(),
             inspected_bytes: 0,
             read_work_bytes: 0,
-            captured_at: chrono::Utc::now().to_rfc3339(),
+            captured_at: crate::utc::rfc3339(jiff::Timestamp::now()),
             captured: Instant::now(),
             default_selection,
             threat_db_available: db.is_some(),

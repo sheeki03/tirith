@@ -18249,13 +18249,8 @@ fn incident_report_writes_markdown_and_redacts() {
     // into the isolated audit log at <XDG_DATA_HOME>/tirith/log.jsonl.
     let log_dir = state.path().join("tirith");
     std::fs::create_dir_all(&log_dir).expect("create log dir");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let ts = chrono::DateTime::from_timestamp(now as i64, 0)
-        .unwrap()
-        .to_rfc3339();
+    let now = jiff::Timestamp::now().as_second();
+    let ts = tirith_core::utc::rfc3339(jiff::Timestamp::from_second(now).unwrap());
     // command_redacted deliberately carries an un-scrubbed AWS-key-shaped value.
     let secret = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY";
     let row = format!(
@@ -24923,7 +24918,7 @@ fn artifact_receipt_fixture(
     );
     object.insert(
         "timestamp".into(),
-        serde_json::json!(chrono::Utc::now().to_rfc3339()),
+        tirith_core::utc::rfc3339(jiff::Timestamp::now()).into(),
     );
     if let Some(serde_json::Value::Array(hashes)) = object.get_mut("artifact_sha256") {
         hashes.sort_by(|a, b| a.as_str().cmp(&b.as_str()));

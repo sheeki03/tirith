@@ -436,7 +436,7 @@ pub use crate::util::hex as hex_encode;
 /// non-hex char or odd length.
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -730,8 +730,8 @@ impl Card {
         if sig_bytes.len() != SIGNATURE_LEN {
             return Err(VerifyFailure::MalformedSignature);
         }
-        let signature =
-            Signature::from_slice(&sig_bytes).map_err(|_| VerifyFailure::MalformedSignature)?;
+        let signature = Signature::try_from(sig_bytes.as_slice())
+            .map_err(|_| VerifyFailure::MalformedSignature)?;
         let verifying_key =
             VerifyingKey::from_bytes(pubkey).map_err(|_| VerifyFailure::MalformedSignature)?;
         let payload = self
@@ -744,8 +744,8 @@ impl Card {
 
     /// True when `expires` is today or later (inclusive). Malformed expiry →
     /// `Err(UnparseableExpiry)`.
-    pub fn not_expired(&self, today: chrono::NaiveDate) -> Result<bool, VerifyFailure> {
-        let exp = chrono::NaiveDate::parse_from_str(self.expires.trim(), "%Y-%m-%d")
+    pub fn not_expired(&self, today: jiff::civil::Date) -> Result<bool, VerifyFailure> {
+        let exp = crate::utc::parse_date(self.expires.trim())
             .map_err(|_| VerifyFailure::UnparseableExpiry)?;
         Ok(today <= exp)
     }
@@ -755,7 +755,7 @@ impl Card {
     pub fn verify_against_trusted(
         &self,
         trusted_keys_dir: &Path,
-        today: chrono::NaiveDate,
+        today: jiff::civil::Date,
     ) -> Result<(), VerifyFailure> {
         self.validate_schema_semantics()
             .map_err(|error| match error {
@@ -1285,7 +1285,7 @@ pub fn evaluate_card(
     card: &Card,
     cmd: &str,
     trusted_keys_dir: &Path,
-    today: chrono::NaiveDate,
+    today: jiff::civil::Date,
 ) -> CardOutcome {
     match card.verify_against_trusted(trusted_keys_dir, today) {
         Ok(()) => {
@@ -1316,7 +1316,7 @@ pub fn evaluate_card_for_shell(
     cmd: &str,
     shell: &str,
     trusted_keys_dir: &Path,
-    today: chrono::NaiveDate,
+    today: jiff::civil::Date,
 ) -> CardOutcome {
     match card.verify_against_trusted(trusted_keys_dir, today) {
         Ok(()) if card.command_matches_for_shell(cmd, shell) => CardOutcome::Verified,
@@ -1405,8 +1405,8 @@ pub fn generate_keypair() -> Result<([u8; SECRET_KEY_LEN], [u8; PUBLIC_KEY_LEN])
 mod tests {
     use super::*;
 
-    fn today() -> chrono::NaiveDate {
-        chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap()
+    fn today() -> jiff::civil::Date {
+        jiff::civil::date(2026, 5, 28)
     }
 
     fn sample_card() -> Card {
@@ -1592,6 +1592,20 @@ mod tests {
         assert_ne!(findings[0].rule_id, RuleId::CommandCardVerified);
         assert_eq!(findings[0].severity, Severity::Info);
         assert!(findings[0].description.contains("untrusted key"));
+    }
+
+    #[test]
+    fn expiry_includes_the_named_day_and_rejects_a_time_of_day() {
+        let mut card = sample_card();
+        card.expires = " 2026-05-28 ".into();
+        assert_eq!(card.not_expired(today()), Ok(true));
+        assert_eq!(card.not_expired(jiff::civil::date(2026, 5, 29)), Ok(false));
+
+        card.expires = "2026-05-28T12:00:00".into();
+        assert_eq!(
+            card.not_expired(today()),
+            Err(VerifyFailure::UnparseableExpiry)
+        );
     }
 
     #[test]
@@ -2521,7 +2535,7 @@ mod tests {
         );
         let trusted = tempfile::tempdir().unwrap();
         assert_eq!(
-            card.verify_against_trusted(trusted.path(), chrono::Utc::now().date_naive()),
+            card.verify_against_trusted(trusted.path(), crate::utc::date(jiff::Timestamp::now())),
             Err(VerifyFailure::InvalidBindings),
             "semantic validation must run before a malformed v2 card is reported as trusted"
         );

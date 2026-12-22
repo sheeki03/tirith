@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use fs2::FileExt as _;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest as _, Sha256};
@@ -29,6 +30,7 @@ use crate::escalation::CallerContext;
 use crate::event_buffer::EventPrototype;
 use crate::policy::Policy;
 use crate::tokenize::ShellType;
+use crate::utc;
 use crate::verdict::{Action, Verdict};
 
 mod shell_receipt;
@@ -1266,7 +1268,7 @@ pub fn prepare_execution(
         }
         let (legacy_session, legacy_identity, legacy_projection_sha256) = if strict_missing {
             let (mut session, identity) = read_strict_session(&state_path, session_id)?;
-            validate_session_state(&mut session, session_id)?;
+            validate_session_state(&mut session, session_id)?.require_supported()?;
             let projection = serde_json::to_vec(&session)
                 .map_err(|error| format!("serialize projected legacy session: {error}"))?;
             let (projected_identity, projection_sha256) = if identity.is_some() {
@@ -2447,8 +2449,7 @@ fn open_and_lock_secure(path: &Path, deadline: Instant) -> Result<File, SecureLo
     let current_identity =
         path_identity(path, "execution lock").map_err(SecureLockError::Rejected)?;
     if opened_identity != current_identity {
-        // Use the fs2 trait explicitly: std::fs::File::unlock is only stable
-        // starting in Rust 1.89, while this crate supports Rust 1.83.
+        // Pair the fs2 lock with its own unlock, even when std has a namesake.
         let _ = fs2::FileExt::unlock(&file);
         return Err(SecureLockError::Rejected(
             "execution lock path was replaced while acquiring it".to_string(),
@@ -3152,7 +3153,7 @@ fn correlation_signature_references_only_live_events(
         } else {
             let timestamp = part.strip_prefix("t:").unwrap_or(part);
             timestamp.len() <= 64
-                && chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+                && utc::parse_rfc3339(timestamp).is_ok()
                 && events.iter().any(|event| event.timestamp == timestamp)
         };
         if !live {
@@ -3242,10 +3243,52 @@ fn privacy_project_legacy_session(session: &mut crate::session_warnings::Session
     }
 }
 
+/// A read-only correlation can still establish independent hits when one
+/// historical instant is unrepresentable. Never import or rewrite that state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum SessionTimes {
+    Supported,
+    Unsupported,
+}
+
+impl SessionTimes {
+    pub(crate) fn require_supported(self) -> Result<(), String> {
+        match self {
+            Self::Supported => Ok(()),
+            Self::Unsupported => Err("execution session has an unsupported timestamp".into()),
+        }
+    }
+}
+
+pub(crate) fn session_times(
+    session: &crate::session_warnings::SessionWarnings,
+) -> Result<SessionTimes, String> {
+    let warnings = session
+        .events
+        .iter()
+        .map(|event| (&event.timestamp, "strict warning event"));
+    let typed = session
+        .typed_events
+        .iter()
+        .map(|event| (&event.timestamp, "typed event"));
+    let mut times = SessionTimes::Supported;
+    for (timestamp, kind) in warnings.chain(typed) {
+        match utc::parse_rfc3339_detailed(timestamp) {
+            Ok(_) => {}
+            Err(utc::Rfc3339Error::Unsupported) => times = SessionTimes::Unsupported,
+            Err(utc::Rfc3339Error::Malformed) => {
+                return Err(format!("{kind} has an invalid timestamp"));
+            }
+        }
+    }
+    Ok(times)
+}
+
 pub(crate) fn validate_session_state(
     session: &mut crate::session_warnings::SessionWarnings,
     expected_session_id: &str,
-) -> Result<(), String> {
+) -> Result<SessionTimes, String> {
     if session.session_id != expected_session_id {
         return Err("execution session state belongs to a different session".to_string());
     }
@@ -3264,7 +3307,7 @@ pub(crate) fn validate_session_state(
             .collect();
         event.domains.sort();
         event.domains.dedup();
-        validate_warning_event(event)?;
+        validate_warning_fields(event)?;
     }
     let mut typed_sequences = std::collections::HashSet::new();
     let mut typed_ids = std::collections::HashSet::new();
@@ -3281,7 +3324,7 @@ pub(crate) fn validate_session_state(
     typed_ids.clear();
     let mut max_sequence = 0u64;
     for event in &session.typed_events {
-        validate_event_identity(event)?;
+        validate_typed_event_fields(event)?;
         if !typed_sequences.insert(event.sequence) || !typed_ids.insert(event.event_id.clone()) {
             return Err(
                 "execution session migration produced duplicate event identity".to_string(),
@@ -3299,7 +3342,9 @@ pub(crate) fn validate_session_state(
     {
         return Err("execution session has a non-monotonic next event sequence".to_string());
     }
-    Ok(())
+    // Only a structurally valid, fully projected snapshot can supply partial
+    // evidence. Malformed dates remain an ordinary invalid-state error.
+    session_times(session)
 }
 
 fn validate_execution_ledger(
@@ -3466,12 +3511,16 @@ fn validate_execution_ledger(
 }
 
 fn validate_event_identity(event: &crate::event_buffer::TypedEvent) -> Result<(), String> {
+    utc::parse_rfc3339(&event.timestamp)
+        .map_err(|_| "typed event has an invalid timestamp".to_string())?;
+    validate_typed_event_fields(event)
+}
+
+fn validate_typed_event_fields(event: &crate::event_buffer::TypedEvent) -> Result<(), String> {
     validate_stable_id("event", &event.event_id)?;
     if event.sequence == 0 {
         return Err("typed event has a zero sequence".to_string());
     }
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
-        .map_err(|_| "typed event has an invalid timestamp".to_string())?;
     if event.timestamp.len() > 64
         || event.rule_id.is_empty()
         || event.rule_id.len() > 128
@@ -3487,8 +3536,12 @@ fn validate_event_identity(event: &crate::event_buffer::TypedEvent) -> Result<()
 }
 
 fn validate_warning_event(event: &crate::session_warnings::WarningEvent) -> Result<(), String> {
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+    utc::parse_rfc3339(&event.timestamp)
         .map_err(|_| "strict warning event has an invalid timestamp".to_string())?;
+    validate_warning_fields(event)
+}
+
+fn validate_warning_fields(event: &crate::session_warnings::WarningEvent) -> Result<(), String> {
     if event.rule_id.is_empty()
         || event.rule_id.len() > 128
         || event.severity.len() > 32
@@ -3510,7 +3563,7 @@ fn validate_warning_event(event: &crate::session_warnings::WarningEvent) -> Resu
 fn validate_escalation_event(
     event: &crate::session_warnings::EscalationEvent,
 ) -> Result<(), String> {
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+    utc::parse_rfc3339(&event.timestamp)
         .map_err(|_| "strict escalation event has an invalid timestamp".to_string())?;
     if event.rule_id.is_empty()
         || event.rule_id.len() > 128
@@ -3736,7 +3789,7 @@ fn evaluate_against_session(
             &effective.findings,
             &strict_history,
             &policy.escalation,
-            chrono::Utc::now(),
+            Timestamp::now(),
             &urls,
         );
         if action != effective.action {
@@ -3770,7 +3823,8 @@ fn strict_correlation_hits(
     if prototypes.is_empty() {
         return Ok(Vec::new());
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = Timestamp::now();
+    let timestamp = utc::rfc3339(now);
     let history = || {
         ledger.legacy_typed_events.iter().chain(
             strict_history_records(ledger, rechecking).flat_map(|record| record.events.iter()),
@@ -3789,7 +3843,7 @@ fn strict_correlation_hits(
         candidates.push(prototype.materialize(
             String::new(),
             sequence,
-            now.clone(),
+            timestamp.clone(),
             crate::event_buffer::EventProvenance::Provisional,
         ));
         sequence = sequence
@@ -3799,7 +3853,7 @@ fn strict_correlation_hits(
     Ok(crate::event_buffer::correlate_with_history(
         history(),
         &candidates,
-        &now,
+        now,
     ))
 }
 
@@ -4111,15 +4165,15 @@ fn prune_expired_security_history(
     let now = unix_time_ms()?;
     let legacy_cutoff = now.saturating_sub(policy_history_retention_ms(&draft.correlation_policy));
     ledger.legacy_warning_events.retain(|event| {
-        chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+        utc::parse_rfc3339(&event.timestamp)
             .ok()
-            .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+            .and_then(|timestamp| u64::try_from(utc::unix_millis(timestamp)).ok())
             .is_some_and(|timestamp| timestamp >= legacy_cutoff)
     });
     ledger.legacy_typed_events.retain(|event| {
-        chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+        utc::parse_rfc3339(&event.timestamp)
             .ok()
-            .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+            .and_then(|timestamp| u64::try_from(utc::unix_millis(timestamp)).ok())
             .is_some_and(|timestamp| timestamp >= legacy_cutoff)
     });
     for record in ledger
@@ -4313,7 +4367,7 @@ fn materialize_draft_events(
         .collect();
     let mut next = next_free_sequence(&used, ledger.next_event_sequence)
         .ok_or_else(|| "typed-event sequence space is exhausted".to_string())?;
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = utc::rfc3339(Timestamp::now());
     let mut events = Vec::with_capacity(draft.provisional_events().len());
     for (index, prototype) in draft.provisional_events().iter().cloned().enumerate() {
         let sequence = next;
@@ -4341,7 +4395,7 @@ fn materialize_draft_history(
     Vec<crate::session_warnings::WarningEvent>,
     Vec<crate::session_warnings::EscalationEvent>,
 ) {
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = utc::rfc3339(Timestamp::now());
     let warning_events = draft
         .warning_prototypes
         .iter()
@@ -5897,7 +5951,7 @@ mod tests {
             crate::session_warnings::record_typed_event(
                 session_id,
                 crate::event_buffer::TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     crate::event_buffer::EventKind::Network,
                     "corrupt-state-presentation-write",
                 ),
@@ -5956,6 +6010,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unsupported_legacy_timestamp_refuses_strict_import_without_rewrite() {
+        isolated_state(|_| {
+            let session_id = "legacy_unsupported_time";
+            let mut legacy = crate::session_warnings::SessionWarnings::new(session_id);
+            legacy
+                .typed_events
+                .push_back(crate::event_buffer::TypedEvent::new(
+                    "2016-12-31T23:59:60Z",
+                    crate::event_buffer::EventKind::SecretWrite,
+                    "legacy_secret_write",
+                ));
+            let bytes = write_legacy_session(&legacy);
+            let path = crate::session_warnings::session_state_path(session_id).unwrap();
+            assert!(prepare_execution(
+                &allow_verdict(),
+                &Policy::default(),
+                "curl https://egress.example",
+                session_id,
+                CallerContext::Cli,
+                ShellType::Posix,
+                DEFAULT_DRAFT_TTL,
+                DEFAULT_GATE_LOCK_TIMEOUT,
+            )
+            .is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!strict_state_path(path.parent().unwrap(), session_id).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn semantically_invalid_legacy_history_is_not_laundered_before_strict_import() {
         isolated_state(|_| {
             use std::os::unix::fs::PermissionsExt as _;
@@ -5971,7 +6056,7 @@ mod tests {
             .expect("secure sessions directory");
 
             let mut session = crate::session_warnings::SessionWarnings::new(session_id);
-            let timestamp = chrono::Utc::now().to_rfc3339();
+            let timestamp = utc::rfc3339(Timestamp::now());
             let mut first = crate::event_buffer::TypedEvent::new(
                 &timestamp,
                 crate::event_buffer::EventKind::SecretWrite,
@@ -6504,7 +6589,7 @@ mod tests {
             legacy
                 .typed_events
                 .push_back(crate::event_buffer::TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     crate::event_buffer::EventKind::SecretWrite,
                     "legacy_secret_write",
                 ));
@@ -6555,7 +6640,7 @@ mod tests {
     #[test]
     fn repeated_session_validation_preserves_current_correlation_identity() {
         let session_id = "current_correlation_identity";
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = utc::rfc3339(Timestamp::now());
         let mut session = crate::session_warnings::SessionWarnings::new(session_id);
         let mut event = crate::event_buffer::TypedEvent::new(
             &timestamp,
@@ -6575,8 +6660,11 @@ mod tests {
             .surfaced_correlations
             .push_back(format!("{canary}|e:{event_id}:1"));
 
-        validate_session_state(&mut session, session_id).expect("first validation");
-        validate_session_state(&mut session, session_id).expect("repeat validation");
+        for _ in 0..2 {
+            validate_session_state(&mut session, session_id)
+                .and_then(SessionTimes::require_supported)
+                .expect("repeat validation");
+        }
 
         assert_eq!(session.typed_events[0].event_id, event_id);
         assert_eq!(session.surfaced_correlations.len(), 1);
@@ -6587,7 +6675,7 @@ mod tests {
     #[test]
     fn strict_shaped_presentation_event_id_is_regenerated_from_projected_source() {
         let session_id = "forged_strict_presentation_identity";
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = utc::rfc3339(Timestamp::now());
         let secret_digest = sha256_hex(b"test-only private identity fixture");
         let secret_prefix = &secret_digest[..32];
         let forged_id = format!("event-{secret_prefix}-0-1");
@@ -6606,7 +6694,9 @@ mod tests {
             .surfaced_correlations
             .push_back(format!("MassFileDeletion|e:{forged_id}:1"));
 
-        validate_session_state(&mut session, session_id).expect("project forged presentation id");
+        validate_session_state(&mut session, session_id)
+            .and_then(SessionTimes::require_supported)
+            .expect("project forged presentation id");
 
         assert_ne!(session.typed_events[0].event_id, forged_id);
         assert!(
@@ -6631,7 +6721,7 @@ mod tests {
             // EVM fixture. It remains unmistakably sensitive while keeping the
             // raw legacy record semantically importable.
             let short_canary = "AKIA00CANARYABCDEFGH";
-            let timestamp = chrono::Utc::now().to_rfc3339();
+            let timestamp = utc::rfc3339(Timestamp::now());
             let mut legacy = crate::session_warnings::SessionWarnings::new(session_id);
             legacy
                 .events
@@ -6841,7 +6931,7 @@ mod tests {
             legacy
                 .escalation_events
                 .push_back(crate::session_warnings::EscalationEvent {
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: utc::rfc3339(Timestamp::now()),
                     rule_id: rule_id.to_string(),
                     domain: None,
                 });

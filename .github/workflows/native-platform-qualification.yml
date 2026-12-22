@@ -65,14 +65,13 @@ jobs:
           # Read the inherited rust-version without resolving or building dependencies.
           $workspace = cargo metadata --locked --offline --no-deps --format-version=1 --manifest-path "$env:GITHUB_WORKSPACE/Cargo.toml" | ConvertFrom-Json -AsHashtable
           if ($LASTEXITCODE -ne 0) { throw 'Workspace metadata unavailable' }
-          $pins = @{ '1.83' = '1.83.0'; '1.89' = '1.89.0' }
-          $versions = foreach ($name in 'tirith', 'tirith-core', 'tirith-test-support') {
+          # Only dependency-health builds the historical 1.83.0 comparator.
+          $toolchain = '1.89.0'
+          foreach ($name in 'tirith', 'tirith-core', 'tirith-test-support') {
             $member = @($workspace.packages | Where-Object name -CEQ $name)
-            if ($member.Count -ne 1 -or !$pins.ContainsKey($member[0].rust_version)) { throw "Unrecognized compiler requirement: $name" }
-            $pins[$member[0].rust_version]
+            if ($member.Count -ne 1 -or $member[0].rust_version -cnotin @('1.89', $toolchain)) { throw "Expected Rust $toolchain for $name" }
           }
-          if (@($versions | Select-Object -Unique).Count -ne 1) { throw 'Inconsistent workspace compiler requirements' }
-          "toolchain=$($versions[0])" >> $env:GITHUB_OUTPUT
+          "toolchain=$toolchain" >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
           toolchain: ${{ steps.compiler.outputs.toolchain }}

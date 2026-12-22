@@ -28,13 +28,16 @@ For callers, inputs.targets maps each selected Cargo target to independent
 binary_sha256 and harness_sha256 pins. The entry harness hash covers the
 canonical target-to-harness map. Pin the runtime too for CLI consumers and
 the canonical pending list; passing a selection never qualifies the register.
-Each MSRV entry independently pins package_toolchain, the staged tirith-core
-package_sha256 and cli_package_sha256, even without a release entry. Select
-api_graph (supported or proposed) for the candidate, and pin both
-{published,packaged}_api_source_sha256 and {published,packaged}_api_lock_sha256
-from the reviewed consumers and their expected resolved locks. The published
-probe always uses consumer_supported.rs with the published feature. Release
-inputs pin binaries (the exact bin-name to SHA-256 map) and package_sha256.
+Historical inputs pin historical_source_sha, historical_lock_sha256 and
+historical_fuzz_lock_sha256 in addition to the dispatch revision's graphs.
+The historical 1.83.0 workspace is not a candidate consumer lane.
+Each 1.89.0 MSRV entry independently pins package_toolchain, the staged
+tirith-core package_sha256 and cli_package_sha256, even without a release
+entry. Set api_graph to proposed and pin both {published,packaged}_api_source_sha256
+and {published,packaged}_api_lock_sha256 from the reviewed consumers and their
+expected resolved locks. Only the published probe uses consumer_supported.rs
+with the published feature; the staged probe uses consumer_proposed.rs.
+Release inputs pin binaries (the exact bin-name to SHA-256 map) and package_sha256.
 Archive and source pins must agree across all selected lanes and runs.
 The workflow's observe-msrv subcommand checks local pre-upload observations
 only; it does not issue an offline admission result or replace the receipt index.
@@ -314,13 +317,17 @@ def policy_reviews(parity, detail):
                 and day(note['review_by']) >= observed, 'invalid or expired policy review')
 
 
+def compiler_floor(mode, toolchain, tools):
+    require(set(tools) == {'rustc', 'cargo', 'target'} and HEALTH.matches_floor(mode, toolchain, tools),
+            'wrong dependency compiler floor')
+
+
 def msrv_subject(workspace, version, toolchain, tools, pins):
+    compiler_floor('msrv', toolchain, tools)
     graph = pins['api_graph']
-    require(graph in API_EDGES and (graph != 'proposed' or toolchain == '1.89.0')
-            and tools['rustc'].split()[:2] == ['rustc', toolchain]
-            and tools['cargo'].split()[:2] == ['cargo', toolchain]
-            and (pins['published_api_source_sha256'] == pins['packaged_api_source_sha256']) == (graph == 'supported'),
-            'wrong API consumer selection or compiler')
+    require(graph == 'proposed' and pins['package_toolchain'] == HEALTH.PACKAGE_TOOLCHAIN
+            and pins['published_api_source_sha256'] != pins['packaged_api_source_sha256'],
+            'wrong API consumer selection or packager')
     # The supported lock can include Jiff transitively. Only the reviewed
     # workspace core's own dependencies identify its public clock and YAML API.
     core, = (item for item in tomllib.loads(workspace.decode())['package'] if item['name'] == 'tirith-core')
@@ -395,6 +402,9 @@ def observe_msrv(argv):
         msrv_subject(read(root / 'workspace.Cargo.lock', workspace_sha, HEALTH.MAX_LOCK), version,
                      args.toolchain, doc['tools'], pins)
         lane = 'msrv-' + args.toolchain
+        checks = (*HEALTH.COMMANDS['msrv'], 'lock-integrity', 'published', 'packaged')
+        require('historical' not in doc and rows.keys() == {lane + '/' + name for name in checks},
+                'wrong candidate lane')
         for name in ('published', 'packaged'):
             row = rows[lane + '/' + name]
             require(row['status'] == 'passed' and row['mode'] == lane and row['evidence_location'] == name + '.json',
@@ -412,17 +422,21 @@ def dependency(root, doc, entry, rows):
     mode, _, toolchain = lane.partition('-')
     pins = entry['inputs']
     required = {'workflow_sha256', 'fuzz_lock_sha256'}
+    fixed = {}
+    fields = {'schema_version', 'records', 'harness_sha256', 'workflow_sha256', 'python', 'locks'}
     host = CONTRACTS.PLATFORMS[entry['target']]
     arch = entry['target'].partition('-')[0]
     system = {'linux': 'Linux', 'macos': 'Darwin', 'windows': 'Windows'}[host]
     machine = {'macos': 'arm64' if arch == 'aarch64' else arch, 'windows': 'AMD64'}.get(host, arch)
     require(entry['platform'] == f'{system}-{machine}', 'wrong dependency platform')
     if mode == 'policy':
+        fields.add('policy_sha256')
         required.update(('deny_sha256', 'audit_sha256'))
         require(lane == 'policy' and doc['policy_sha256'] == {'deny': pins['deny_sha256'], 'audit': pins['audit_sha256']}
                 and entry['toolchain'] == 'Python ' + doc['python'], 'wrong advisory policy inputs')
         checks = {'parity', 'reviews'}
     else:
+        fields.add('tools')
         tools = doc['tools']
         lines = tools['rustc'].splitlines()
         require(toolchain and entry['target'] == tools['target'] and entry['toolchain'] == lines[0]
@@ -434,17 +448,29 @@ def dependency(root, doc, entry, rows):
         checks = set(HEALTH.COMMANDS[mode]) | {'lock-integrity'}
         if mode == 'msrv':
             checks.update(('published', 'packaged'))
+        elif mode == 'historical':
+            compiler_floor(mode, toolchain, tools)
+            # The comparator is an additional input, never the dispatch subject
+            # or a substitute for either candidate lock in lock-integrity.json.
+            fields.add('historical')
+            history = HEALTH.HISTORICAL
+            require(doc['historical'] == history and history['source_sha'] != entry['source_sha'],
+                    'wrong historical workspace or exclusions')
+            fixed.update(historical_source_sha=history['source_sha'],
+                         historical_lock_sha256=history['locks']['Cargo.lock']['sha256'],
+                         historical_fuzz_lock_sha256=history['locks']['fuzz/Cargo.lock']['sha256'])
+            for lock in history['locks'].values():
+                read(root / lock['path'], lock['sha256'], digest_only=True)
     if mode == 'msrv':
-        require(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', pins['package_toolchain']), 'wrong candidate packager')
         require_pins({k: v for k, v in pins.items() if k not in ('package_toolchain', 'api_graph')},
                      required | {'package_sha256', 'cli_package_sha256', *API_SOURCES, *API_LOCKS})
     elif mode == 'release':
         require_pins({k: v for k, v in pins.items() if k != 'binaries'}, required | {'package_sha256'})
         require_pins(pins['binaries'], ('tirith', 'tirith-threatdb-compile', 'tirith-package-approval-authority'))
     else:
-        require_pins(pins, required)
-    metadata = 'policy_sha256' if mode == 'policy' else 'tools'
-    require(set(doc) == {'schema_version', 'records', 'harness_sha256', 'workflow_sha256', 'python', 'locks', metadata}
+        require(all(pins.get(k) == v for k, v in fixed.items()), 'wrong dependency floor inputs')
+        require_pins({k: v for k, v in pins.items() if k not in fixed}, required)
+    require(set(doc) == fields
             and rows.keys() == {lane + '/' + name for name in checks} and doc['harness_sha256'] == entry['harness_sha256']
             and doc['workflow_sha256'] == pins['workflow_sha256'], 'wrong dependency lane')
     locks = {'Cargo.lock': {'path': 'workspace.Cargo.lock', 'sha256': entry['lock_sha256']},
@@ -478,6 +504,8 @@ def dependency(root, doc, entry, rows):
         else:
             commands = passed_commands(detail)
             if name in HEALTH.COMMANDS[mode]:
+                if mode in HEALTH.FLOORS:
+                    require(set(detail) == {'commands'}, 'wrong locked workspace witness')
                 command = HEALTH.COMMANDS[mode][name].split()
                 argv = ['cargo-deny', *command[1:]] if mode == 'deny' else ['cargo', '+' + toolchain, *command]
                 require(len(commands) == 1 and commands[0]['argv'] == argv, 'wrong dependency command')

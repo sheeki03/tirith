@@ -2,7 +2,7 @@
 //! history is a precondition record; only the authenticated server commits CAS.
 use super::setup::{self, fs_helpers::FileUpdate};
 use super::team_shared::{error as err, network_allowed, now_ms};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,6 +17,7 @@ use tirith_core::policy_team_connection::{
     ConnectionWitness, SelectedConnection, TeamRecord, TeamRecordWitness,
 };
 use tirith_core::tokenize::ShellType;
+use tirith_core::utc;
 
 #[derive(clap::Subcommand)]
 pub enum Action {
@@ -260,7 +261,7 @@ impl Record {
                 r.validate_structure().map_err(err)?;
                 if r.yaml != self.candidate.yaml
                     || r.review_commitment != self.commitment
-                    || self.report.evaluated_at.timestamp_millis() != r.reviewed_unix_ms as i64
+                    || utc::unix_millis(self.report.evaluated_at) != r.reviewed_unix_ms as i64
                 {
                     return Err("publication differs from its reviewed impact".into());
                 }
@@ -520,9 +521,8 @@ impl TeamRolloutService {
             })
             .collect();
         let publisher = client.publisher_observation().map_err(err)?;
-        let now = Utc::now();
-        let reviewed_ms = now
-            .timestamp_millis()
+        let now = Timestamp::now();
+        let reviewed_ms = utc::unix_millis(now)
             .try_into()
             .map_err(|_| "invalid review clock")?;
         let report = policy_rollout::review_for_publisher(
@@ -674,10 +674,7 @@ impl TeamRolloutService {
             Err(error) => return Err(err(error)),
         }
         validate_review_time(
-            record
-                .report
-                .evaluated_at
-                .timestamp_millis()
+            utc::unix_millis(record.report.evaluated_at)
                 .try_into()
                 .map_err(|_| "invalid review clock")?,
             now_ms()?,
@@ -782,6 +779,6 @@ fn projection(record: &Record, observation: Option<&str>) -> Result<Value, Strin
     )
     .map_err(|_| "cannot project reviewed policy")?;
     Ok(
-        json!({"schema_version":1,"operation_id":record.operation_id,"review_id":record.review_id,"connection_id":record.connection_id,"authority_id":record.before.authority_id,"policy_id":record.before.policy_id,"expected_revision":record.before.revision,"kind":match record.intent{Intent::Publication(_)=>"publication",Intent::Rollback(_)=>"rollback"},"phase":record.phase,"impact_review":record.report,"historical_evidence":record.report.historical_evidence_status(Utc::now())?,"proposed_policy":policy,"last_operation_observation":record.observation,"current_observation":observation,"activation_required_on_each_client":true,"fleet_adoption_verified":false,"notice":"Review covers the supplied workflows and this operator's local restrictions. Publishing does not activate devices or approve exceptions. Stored reports are historical; refresh contacts the selected authority."}),
+        json!({"schema_version":1,"operation_id":record.operation_id,"review_id":record.review_id,"connection_id":record.connection_id,"authority_id":record.before.authority_id,"policy_id":record.before.policy_id,"expected_revision":record.before.revision,"kind":match record.intent{Intent::Publication(_)=>"publication",Intent::Rollback(_)=>"rollback"},"phase":record.phase,"impact_review":record.report,"historical_evidence":record.report.historical_evidence_status(Timestamp::now())?,"proposed_policy":policy,"last_operation_observation":record.observation,"current_observation":observation,"activation_required_on_each_client":true,"fleet_adoption_verified":false,"notice":"Review covers the supplied workflows and this operator's local restrictions. Publishing does not activate devices or approve exceptions. Stored reports are historical; refresh contacts the selected authority."}),
     )
 }

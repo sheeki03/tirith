@@ -6083,9 +6083,7 @@ gem 'toplevelgem'
     /// `eco_name` malicious at exactly `affected` (version-specific, not
     /// all-versions). Used to exercise the installed-METADATA path (A1e).
     fn threat_db_with_pypi_version(eco_name: &str, affected: &str) -> ThreatDb {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = crate::threatdb::ThreatDbWriter::new(1700000000, 5);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6174,8 +6172,6 @@ gem 'toplevelgem'
     #[test]
     fn package_json_npm_alias_target_is_assessed_end_to_end() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -6184,7 +6180,7 @@ gem 'toplevelgem'
         )
         .unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = crate::threatdb::ThreatDbWriter::new(1_700_000_000, 91);
         writer.add_package(
             Ecosystem::Npm,
@@ -6227,8 +6223,6 @@ gem 'toplevelgem'
     #[test]
     fn package_lock_npm_alias_without_leaf_name_is_assessed_end_to_end() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -6249,7 +6243,7 @@ gem 'toplevelgem'
         )
         .unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::threatdb::test_signing_key();
         let mut writer = crate::threatdb::ThreatDbWriter::new(1_700_000_000, 94);
         writer.add_package(
             Ecosystem::Npm,
