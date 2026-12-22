@@ -211,13 +211,13 @@ class MissingInputLocks(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        for parent in ("fuzz", ".cargo", ".github/workflows"):
+        for parent in ("fuzz", ".cargo", ".github/workflows", "tools/qualification/rust"):
             (root / parent).mkdir(parents=True)
         (root / ".github/workflows/dependency-health.yml").write_text("name: fixture\n")
         (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "1.2.3"\nrust-version = "{floor}"\n')
         for path in ("deny.toml", ".cargo/audit.toml"):
             (root / path).write_text(policy([]))
-        for path in HEALTH.LOCKS:
+        for path in (*HEALTH.LOCKS, HEALTH.VERIFIER_LOCK):
             (root / path).write_text(f"# {path}\nversion = 4\n")
         return root
 
@@ -360,15 +360,26 @@ esac
                 self.assertEqual(commands, [])
 
     def test_deny_checks_only_the_available_graph(self):
-        for missing, manifest, blocked, active in (
-            ("Cargo.lock", "fuzz/Cargo.toml", "workspace", "fuzz"),
-            ("fuzz/Cargo.lock", "Cargo.toml", "fuzz", "workspace"),
-        ):
-            with self.subTest(missing=missing):
-                statuses, commands = self.probe("deny", [missing])
-                self.assertEqual(statuses, {blocked: "missing_evidence", active: "passed"})
-                command, = commands
-                self.assertEqual(command[command.index("--manifest-path") + 1], manifest)
+        graphs = {"workspace": "Cargo", "fuzz": "fuzz/Cargo", "verifier": "tools/qualification/rust/Cargo"}
+        for blocked in ("workspace", "fuzz"):
+            with self.subTest(blocked=blocked):
+                statuses, commands = self.probe("deny", [graphs[blocked] + ".lock"])
+                self.assertEqual(statuses, {case: "missing_evidence" if case == blocked else "passed"
+                                            for case in graphs})
+                self.assertEqual([command[command.index("--manifest-path") + 1] for command in commands],
+                                 [path + ".toml" for case, path in graphs.items() if case != blocked])
+
+    def test_deny_requires_the_verifier_lock(self):
+        root = self.fixture()
+        (root / HEALTH.VERIFIER_LOCK).unlink()
+        result = subprocess.CompletedProcess([], 0, stdout=b"offline fixture")
+        with patch.object(HEALTH, "run_probe", return_value=result) as commands:
+            _, rows = self.observe(root, "deny")
+        self.assertEqual({case: row["status"] for case, row in rows.items()},
+                         {"workspace": "passed", "fuzz": "passed", "verifier": "missing_evidence",
+                          "lock-integrity": "passed"})
+        self.assertIn(HEALTH.VERIFIER_LOCK, rows["verifier"]["reason"])
+        self.assertEqual(commands.call_count, 2)
 
     def test_published_consumer_is_independent_but_packaging_requires_workspace_lock(self):
         statuses, commands = self.probe("msrv", ["Cargo.lock"], exit_code=1)

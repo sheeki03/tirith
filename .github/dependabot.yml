@@ -60,3 +60,20 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+
+  # The evidence verifier is a detached build tool with its own lock.
+  - package-ecosystem: "cargo"
+    directory: "/tools/qualification/rust"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    versioning-strategy: "lockfile-only"
+    groups:
+      verifier-cargo:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

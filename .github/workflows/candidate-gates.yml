@@ -372,7 +372,7 @@ jobs:
             require(.dependency_jobs == {observe:"success"} and
                     (.probes | exact(["policy","deny","msrv_183","msrv_189","development","release","fuzz"]) and
                       (.policy | probe("policy"; ["parity","reviews"])) and
-                      (.deny | probe("deny-1.97.0"; ["workspace","fuzz","lock-integrity"])) and
+                      (.deny | probe("deny-1.97.0"; ["workspace","fuzz","verifier","lock-integrity"])) and
                       (.msrv_183 | (.historical | historical) and (del(.historical) | probe("historical-1.83.0"; $locked))) and
                       (.msrv_189 | probe("msrv-1.89.0"; $locked + ["published","packaged"])) and
                       (.development | probe("development-stable"; ["clippy","lock-integrity"])) and

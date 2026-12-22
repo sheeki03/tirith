@@ -30,6 +30,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCKS = ("Cargo.lock", "fuzz/Cargo.lock")
+# The evidence verifier is a detached build tool. Only the deny lane reads its lock.
+VERIFIER_LOCK = "tools/qualification/rust/Cargo.lock"
 FLOORS = {"historical": "1.83.0", "msrv": "1.89.0"}
 PACKAGE_TOOLCHAIN = "1.97.0"
 # The workflow and both candidate locks still belong to the dispatch SHA.
@@ -79,6 +81,7 @@ COMMANDS = {
     "deny": {
         "workspace": "deny --locked --workspace --manifest-path Cargo.toml --config deny.toml check",
         "fuzz": "deny --locked --workspace --manifest-path fuzz/Cargo.toml --config deny.toml check",
+        "verifier": "deny --locked --workspace --manifest-path tools/qualification/rust/Cargo.toml --config deny.toml check",
     },
     "historical": WORKSPACE_CHECKS,
     "msrv": WORKSPACE_CHECKS,
@@ -1108,7 +1111,10 @@ def cargo_checks(mode, toolchain, output, index):
             # Only the published consumer starts independently of both locks.
             # The packaged consumer first builds an archive with --locked.
             lock = "fuzz/Cargo.lock" if mode == "fuzz" or case == "fuzz" else "Cargo.lock"
-            if case != "published" and (lock not in locks or not (workspace / lock).is_file()):
+            if case == "verifier":
+                lock = VERIFIER_LOCK
+            retained = lock in locks or case == "verifier"
+            if case != "published" and not (retained and (workspace / lock).is_file()):
                 yield case, "missing_evidence", f"missing or unreadable lockfile: {lock}", None
                 continue
             if time.monotonic() >= deadline:

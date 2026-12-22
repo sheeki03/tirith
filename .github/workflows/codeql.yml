@@ -78,14 +78,14 @@ jobs:
           output: ${{ runner.temp }}/codeql-local
           upload: never
           upload-database: false
-      - name: Retain only the analysis status in the run summary
+      - name: Retain only the analysis status and result count in the run summary
         if: always()
         env:
           LANGUAGE: ${{ matrix.language }}
           ANALYSIS: ${{ steps.analysis.outcome }}
         run: |
           set -euo pipefail
-          status=$ANALYSIS
+          status=$ANALYSIS results=unknown
           if [[ "$status" == success ]]; then
             shopt -s nullglob
             files=("$RUNNER_TEMP"/codeql-local/*.sarif)
@@ -94,8 +94,13 @@ jobs:
               all(.runs[]; .tool.driver.name == "CodeQL" and (.results | type == "array"))
             ' "${files[0]}" >/dev/null 2>&1; then
               status=invalid-output
+            else
+              results=$(jq '[.runs[].results[]] | length' "${files[0]}")
+              if (( results > 0 )); then
+                echo "::warning::Local CodeQL ($LANGUAGE) reported $results result(s). Nothing was uploaded; run the same query pack locally to read them."
+              fi
             fi
           fi
-          printf "Local CodeQL (%s): **%s** for \`%s\`, run %s, attempt %s. No upload; not main analysis evidence.\n" \
-            "$LANGUAGE" "$status" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+          printf "Local CodeQL (%s): **%s** for \`%s\`, run %s, attempt %s. Results: %s. No upload; not main analysis evidence.\n" \
+            "$LANGUAGE" "$status" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$results" >> "$GITHUB_STEP_SUMMARY"
           test "$status" = success

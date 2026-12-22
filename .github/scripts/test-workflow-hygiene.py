@@ -202,6 +202,36 @@ class WorkflowHygiene(unittest.TestCase):
                 with self.subTest(workflow=path.name, path=referenced):
                     self.assertTrue((ROOT / referenced).is_file(), "missing referenced file")
 
+    def test_every_tracked_lock_is_checked_or_excluded(self):
+        tracked = subprocess.run(["git", "ls-files", "*Cargo.lock"], cwd=ROOT, check=True,
+                                 capture_output=True, text=True).stdout.split()
+        # A one-off research probe that no workflow builds.
+        checked = set(tracked) - {"tools/rustsec-probe/Cargo.lock"}
+        ci = text(ROOT / ".github/workflows/ci.yml")
+        health = text(ROOT / ".github/scripts/dependency-health.py")
+        updates = text(ROOT / ".github/dependabot.yml")
+        for lock in sorted(checked):
+            with self.subTest(lock=lock):
+                folder = lock.removesuffix("Cargo.lock").rstrip("/")
+                manifest = f"{folder}/Cargo.toml" if folder else "Cargo.toml"
+                option = f" --manifest-path {manifest}" if folder else ""
+                self.assertIn(f"run: cargo deny --locked{option} check\n", ci)
+                self.assertIn(f"deny --locked --workspace --manifest-path {manifest} --config deny.toml check", health)
+                self.assertIn(f'- package-ecosystem: "cargo"\n    directory: "/{folder}"\n', updates)
+
+    def test_a_release_requires_the_dependency_gate(self):
+        release = text(ROOT / ".github/workflows/release.yml")
+        needs = re.search(r"^  release:\n(?:    .*\n)*?    needs: \[(.*)\]$", release, re.M)
+        self.assertIn("dependency-gate", needs.group(1).split(", "))
+        gate = re.search(r"^  dependency-gate:\n((?:    .*\n|\n)+)", release, re.M).group(1)
+        self.assertIn("mode: [policy, deny]", gate)
+        self.assertIn('dependency-health.py "$MODE"', gate)
+        self.assertNotIn("continue-on-error", gate)
+        version = re.search(r'CARGO_DENY_VERSION: "([0-9.]+)"', gate).group(1)
+        self.assertIn(f'CARGO_DENY_VERSION: "{version}"', text(ROOT / ".github/workflows/dependency-health.yml"))
+        self.assertIn(f'cargo install cargo-deny --version "={version}" --locked',
+                      text(ROOT / ".github/workflows/ci.yml"))
+
     def test_android_target_is_compiled_in_ci(self):
         # Issue #261: Android/Termux code (the arboard gate, the Bionic errno
         # accessor, the cfg(target_os = "android") clipboard test) only builds

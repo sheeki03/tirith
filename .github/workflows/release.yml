@@ -89,6 +89,43 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/fuzz.yml
 
+  # An advisory or review date can expire after the last check of main, so read
+  # both again for the tag. candidate-required-gates covers a manual dispatch.
+  dependency-gate:
+    name: Verify Dependency Policy (${{ matrix.mode }})
+    needs: release-authority
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [policy, deny]
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_DENY_VERSION: "0.20.2"
+      TOOLCHAIN: "1.97.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+      - name: Install locked cargo-deny locally to this job
+        if: matrix.mode == 'deny'
+        run: |
+          set -euo pipefail
+          cargo install cargo-deny --version "=$CARGO_DENY_VERSION" --locked --root "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Check every shipped, fuzz and verifier lock
+        env:
+          MODE: ${{ matrix.mode }}
+        run: >-
+          python3 -B .github/scripts/dependency-health.py "$MODE"
+          --toolchain "$TOOLCHAIN" --output "$RUNNER_TEMP/dependency-health"
+
   # Keep this independent of the protected tag graph in both directions.
   # A local reusable workflow comes from the caller's commit, not branch HEAD.
   candidate-fuzz-gate:
@@ -920,7 +957,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [fuzz-gate, release-validation, attest-packages, npm-package-validation, native-arm-runtime]
+    needs: [fuzz-gate, dependency-gate, release-validation, attest-packages, npm-package-validation, native-arm-runtime]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     environment: release

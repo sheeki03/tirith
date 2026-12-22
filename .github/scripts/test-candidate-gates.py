@@ -83,7 +83,7 @@ def observations(sha, pins, performance, latency, health):
         return dict(run_attempt=ATTEMPT, cases=[f"{lane}/{case}" for case in cases], upload=receipt())
 
     probes = job(policy=probe("policy", "parity", "reviews"),
-                 deny=probe("deny-1.97.0", "workspace", "fuzz", "lock-integrity"),
+                 deny=probe("deny-1.97.0", "workspace", "fuzz", "verifier", "lock-integrity"),
                  msrv_183=dict(probe("historical-1.83.0", *health["COMMANDS"]["historical"], "lock-integrity"),
                                historical=health["HISTORICAL"]),
                  msrv_189=probe("msrv-1.89.0", *health["COMMANDS"]["msrv"], "published", "packaged", "lock-integrity"),

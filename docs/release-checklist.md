@@ -527,7 +527,8 @@ required checks for events on which they never run.
 
 Only a push of a protected `vMAJOR.MINOR.PATCH` tag triggers publication.
 The tag run independently checks the default-branch tip, runs the tag-only
-enforcement test and `fuzz-gate`, repeats release validation and routes
+enforcement test, `fuzz-gate` and `dependency-gate` (advisories, licences and
+sources for every shipped, fuzz and verifier lock), repeats release validation and routes
 attestation and publication through the `release` environment. The tag jobs
 do not consume candidate artifacts or enforce the maintainer's candidate
 review. The installer

@@ -34,3 +34,8 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
+
+# Only crates.io. A new registry or a git dependency needs a review here first.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
