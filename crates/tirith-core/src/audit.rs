@@ -1,4 +1,5 @@
 pub mod health;
+pub mod repair;
 pub mod retention;
 mod verify;
 #[cfg(windows)]
@@ -587,6 +588,9 @@ fn append_to_audit_log_unobserved(
             _ => {}
         }
     }
+
+    #[cfg(unix)]
+    repair::create_log_for_folder_owner(&path);
 
     #[cfg(windows)]
     let file = windows::open_log(&path);
@@ -1250,6 +1254,8 @@ fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Res
     // times before giving up. Windows uses protected private CREATE_NEW files
     // with the same bounded collision handling.
     let (tmp, mut f) = open_head_tmp(&hp)?;
+    #[cfg(unix)]
+    repair::give_to_owner_of(&f, log_path);
 
     // Write + fsync the temp file so its bytes are durable before the rename.
     f.write_all(s.as_bytes())?;
@@ -3007,7 +3013,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn append_chain(log_path: &std::path::Path, actions: &[&str]) {
+    pub(super) fn append_chain(log_path: &std::path::Path, actions: &[&str]) {
         for a in actions {
             let _ = append_to_audit_log(&chain_test_entry(a), Some(log_path.to_path_buf()));
         }

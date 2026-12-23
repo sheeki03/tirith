@@ -104,15 +104,45 @@ fn validate_regular_single_link(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn harden_owned_file(file: &File, security: &OwnerOnlySecurity) -> io::Result<()> {
-    use windows_sys::Win32::Security::Authorization::{
-        GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
+/// Whether the file belongs to the account this process runs as. Reads only
+/// the owner; the file itself is not opened for writing.
+pub(super) fn is_owned_by_current_user(path: &Path) -> io::Result<bool> {
+    let mut encoded: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if encoded.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audit path contains NUL",
+        ));
+    }
+    encoded.push(0);
+    // SAFETY: `encoded` is NUL-terminated and outlives the call; the returned
+    // handle is checked before it is owned.
+    let handle = unsafe {
+        CreateFileW(
+            encoded.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
     };
-    use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle is valid and owned by nobody else.
+    let file = unsafe { File::from_raw_handle(handle) };
+    owned_by(&file, CurrentUserSid::load()?.sid)
+}
+
+fn owned_by(file: &File, user: windows_sys::Win32::Security::PSID) -> io::Result<bool> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
     let mut owner = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the out-pointers are valid, and `owner` points into `descriptor`,
+    // which is released only after the comparison.
     let result = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
@@ -129,7 +159,15 @@ fn harden_owned_file(file: &File, security: &OwnerOnlySecurity) -> io::Result<()
         return Err(io::Error::from_raw_os_error(result as i32));
     }
     let _descriptor = LocalSecurityDescriptor(descriptor);
-    if !owner_matches(owner, security._user.sid) {
+    Ok(owner_matches(owner, user))
+}
+
+fn harden_owned_file(file: &File, security: &OwnerOnlySecurity) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    if !owned_by(file, security._user.sid)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "audit file is not owned by the current user",

@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tirith_core::audit::health::{self, AppendFailureNotice};
+use tirith_core::audit::repair::{log_obstacle, LogObstacle};
 
 const NOTICE_BYTES: usize = 1024;
 const NOTICE_LOCK_WAIT: Duration = Duration::from_millis(25);
@@ -135,17 +136,27 @@ pub(crate) struct AuditHealth {
     source: &'static str,
     notice_availability: NoticeAvailability,
     failure_observation: Option<AppendFailureNotice>,
+    /// What about the log file stops recording right now, if that is visible.
+    log_obstacle: Option<LogObstacle>,
     coverage: &'static str,
     detects_all_losses: bool,
     claims_current_success: bool,
 }
 
 impl AuditHealth {
-    pub(crate) fn summary(&self) -> &'static str {
-        match self.state {
+    pub(crate) fn summary(&self) -> String {
+        let observed = match self.state {
             HealthState::FailureObserved => "A writer reported an earlier append failure; recorded history may be incomplete. This observation does not establish the current recording state.",
             HealthState::Disabled => "Logging is disabled; new checks are not being recorded by this process.",
             HealthState::Unknown => "No valid append-failure observation is available. Complete recording has not been established.",
+        };
+        match self.log_obstacle {
+            Some(obstacle) => format!(
+                "{} {} Recorded history may be incomplete.",
+                obstacle.explain(),
+                obstacle.remedy()
+            ),
+            None => observed.to_string(),
         }
     }
 
@@ -164,6 +175,7 @@ pub(crate) fn read() -> AuditHealth {
         source: "no_observation",
         notice_availability: NoticeAvailability::NotInspected,
         failure_observation: None,
+        log_obstacle: None,
         coverage: "instrumented_default_log_writers_only",
         detects_all_losses: false,
         claims_current_success: false,
@@ -172,6 +184,10 @@ pub(crate) fn read() -> AuditHealth {
         result.state = HealthState::Disabled;
         return result;
     }
+    // Judged from the file itself, so it is current and needs no saved notice.
+    result.log_obstacle = tirith_core::audit::audit_log_path()
+        .as_deref()
+        .and_then(log_obstacle);
     let Ok(paths) = locations() else {
         return result;
     };
