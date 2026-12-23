@@ -766,6 +766,14 @@ pub struct Policy {
     #[serde(default)]
     pub block_skill_installs: bool,
 
+    /// Wait until the drive has stored every audit-log entry before a command may
+    /// run. `false` (default) hands the entry to the operating system and only
+    /// fixes the order, so a power cut can lose the last entries but never
+    /// damages the log. Only macOS separates the two; other systems always wait.
+    /// A repository may turn this on, never off.
+    #[serde(default)]
+    pub audit_flush_to_disk: bool,
+
     /// **M9 ch6** — repo-hook/automation guard. When `true`, the exec hot path
     /// scans git/husky/lefthook/pre-commit hooks (+ `package.json` scripts,
     /// `.envrc`) when the leader is a hook-triggering command, surfacing
@@ -1622,6 +1630,7 @@ impl Default for Policy {
             env_guard_sensitive_vars: Vec::new(),
             exec_guard_enabled: false,
             block_skill_installs: false,
+            audit_flush_to_disk: false,
             hooks_guard_enabled: false,
             baseline_enabled: false,
             allowed_install_domains: Vec::new(),
@@ -1877,6 +1886,7 @@ impl Policy {
     pub fn discover_partial(cwd: Option<&str>) -> Self {
         let mut p = Self::discover_local(cwd);
         p.apply_runtime_overrides();
+        crate::audit::observe_flush_policy(p.audit_flush_to_disk);
         p
     }
 
@@ -1889,7 +1899,9 @@ impl Policy {
     pub fn discover(cwd: Option<&str>) -> Self {
         let mut p = Self::discover_resolved(cwd);
         p.apply_runtime_overrides();
-        refuse_bounded_runtime_if_needed(p)
+        let p = refuse_bounded_runtime_if_needed(p);
+        crate::audit::observe_flush_policy(p.audit_flush_to_disk);
+        p
     }
 
     /// Discover the EFFECTIVE policy OFFLINE — local resolution
@@ -1902,6 +1914,7 @@ impl Policy {
     pub fn discover_local_only(cwd: Option<&str>) -> Self {
         let mut p = Self::discover_local(cwd);
         p.apply_runtime_overrides();
+        crate::audit::observe_flush_policy(p.audit_flush_to_disk);
         p
     }
 
@@ -2400,6 +2413,7 @@ impl Policy {
             env_guard_sensitive_vars,
             exec_guard_enabled: _,
             block_skill_installs: _,
+            audit_flush_to_disk: _,
             hooks_guard_enabled: _,
             baseline_enabled: _,
             allowed_install_domains: _,
@@ -2471,6 +2485,9 @@ impl Policy {
         }
         if document.top_bool("block_skill_installs") == Some(true) {
             self.block_skill_installs = true;
+        }
+        if document.top_bool("audit_flush_to_disk") == Some(true) {
+            self.audit_flush_to_disk = true;
         }
         if document.top_bool("hooks_guard_enabled") == Some(true) {
             self.hooks_guard_enabled = true;
@@ -2577,8 +2594,8 @@ impl Policy {
     /// * `strict_warn` and the monotonic M8/M9 guard toggles
     ///   (`iac_require_plan_before_apply`, `env_guard_enabled`,
     ///   `exec_guard_enabled`, `hooks_guard_enabled`) and
-    ///   `block_skill_installs` — default `false`/off; a
-    ///   repo can only turn them ON, which adds rules.
+    ///   `block_skill_installs`, `audit_flush_to_disk` — default `false`/off; a
+    ///   repo can only turn them ON, which adds rules (or stricter storage).
     ///   `context_destructive_verbs`, `env_guard_sensitive_vars` only WIDEN the
     ///   destructive/sensitive sets. `sudo_require_reason`, `sudo_session_ttl`,
     ///   and `baseline_enabled` are reset because they respectively downgrade
@@ -3086,6 +3103,9 @@ impl Policy {
         if self.block_skill_installs {
             projection.insert("block_skill_installs".to_string(), serde_json::json!(true));
         }
+        if self.audit_flush_to_disk {
+            projection.insert("audit_flush_to_disk".to_string(), serde_json::json!(true));
+        }
         serde_json::Value::Object(projection)
     }
 
@@ -3124,6 +3144,8 @@ impl Policy {
             fail_mode: FailMode::Closed,
             allow_bypass_env: false,
             allow_bypass_env_noninteractive: false,
+            // The configured value is unknown, so keep the stricter storage.
+            audit_flush_to_disk: true,
             // `fail_mode` is consumed by several subsystem-specific callers but
             // is not, by itself, an engine verdict. Carry an unsuppressible
             // all-input rule so ordinary Exec/Paste/FileScan enforcement cannot
@@ -7803,6 +7825,7 @@ custom_rules:
             env_guard_sensitive_vars: vec!["MY_SECRET".into()],
             exec_guard_enabled: true,
             block_skill_installs: true,
+            audit_flush_to_disk: true,
             hooks_guard_enabled: true,
             baseline_enabled: true,
             // KEPT (C5a): the only variant is the hardened `Secure`, so a repo
@@ -7882,6 +7905,7 @@ custom_rules:
             env_guard_sensitive_vars,
             exec_guard_enabled,
             block_skill_installs,
+            audit_flush_to_disk,
             hooks_guard_enabled,
             baseline_enabled,
             gateway_profile,
@@ -8131,6 +8155,7 @@ custom_rules:
         );
         assert!(exec_guard_enabled, "KEPT: exec_guard_enabled");
         assert!(block_skill_installs, "KEPT: block_skill_installs");
+        assert!(audit_flush_to_disk, "KEPT: audit_flush_to_disk");
         assert!(hooks_guard_enabled, "KEPT: hooks_guard_enabled");
         assert_eq!(
             baseline_enabled, d.baseline_enabled,

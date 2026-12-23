@@ -152,14 +152,16 @@ fn publish_presence(path: &Path, record: &HookPresence) -> Result<(), String> {
         let identity = secure_regular_identity(&file, "hook load record temp file")?;
         file.write_all(&bytes)
             .map_err(|error| format!("write hook load record temp file: {error}"))?;
-        file.sync_all()
+        Flush::Order
+            .file(&file)
             .map_err(|error| format!("sync hook load record temp file: {error}"))?;
         fs::rename(&temporary, path)
             .map_err(|error| format!("publish hook load record: {error}"))?;
         if path_identity(path, "hook load record")? != identity {
             return Err("published hook load record does not identify its temp file".to_string());
         }
-        crate::util::fsync_parent_dir(path)
+        Flush::Order
+            .parent(path)
             .map_err(|error| format!("sync hook load record directory: {error}"))
     })();
     if result.is_err() {
@@ -189,7 +191,7 @@ fn cleanup_hook_presence_locked(directory: &Path) -> Result<(), String> {
             if stale_private_regular_file(&path, now, retention_ms) {
                 fs::remove_file(&path)
                     .map_err(|error| format!("remove stale hook load record temp file: {error}"))?;
-                crate::util::fsync_parent_dir(&path).map_err(|error| {
+                Flush::Order.parent(&path).map_err(|error| {
                     format!("sync stale hook load record temp-file removal: {error}")
                 })?;
             }
@@ -214,7 +216,8 @@ fn cleanup_hook_presence_locked(directory: &Path) -> Result<(), String> {
         if removable {
             fs::remove_file(&path)
                 .map_err(|error| format!("remove stale hook load record: {error}"))?;
-            crate::util::fsync_parent_dir(&path)
+            Flush::Order
+                .parent(&path)
                 .map_err(|error| format!("sync stale hook load record removal: {error}"))?;
         } else {
             retained = retained.saturating_add(1);

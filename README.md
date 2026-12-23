@@ -1322,7 +1322,7 @@ Other policy keys, all with safe defaults (`tirith policy init` writes the fully
 
 - `package_policy:` thresholds turn supply-chain signals into block or warn verdicts (`block_typosquat_distance`, `warn_low_downloads_below`, `block_newer_than_days`, `block_not_found`).
 - `agent_rules:` `allow:` / `deny:` match a command's caller origin (`{ kind, name }`); a `deny` match forces a block. `scan.trusted_mcp_servers` and `scan.mcp_allowed_tools` accept specific MCP servers and per-server tools.
-- Opt-in guards, default off: `env_guard_enabled`, `exec_guard_enabled`, `hooks_guard_enabled`, `baseline_enabled`, `block_skill_installs` (refuses every agent-skill install; skills are [checked before install](docs/troubleshooting.md#agent-skills) either way), plus `iac_require_plan_before_apply`, `sudo_require_reason`, and `allowed_install_domains`.
+- Opt-in guards, default off: `env_guard_enabled`, `exec_guard_enabled`, `hooks_guard_enabled`, `baseline_enabled`, `block_skill_installs` (refuses every agent-skill install; skills are [checked before install](docs/troubleshooting.md#agent-skills) either way), `audit_flush_to_disk` (macOS: [waits until each log entry is on the drive](SECURITY.md), other systems always do), plus `iac_require_plan_before_apply`, `sudo_require_reason`, and `allowed_install_domains`.
 
 Repo-scoped `.tirith/policy.yaml` files can only tighten, never weaken: a repo policy that tries to widen an allowlist, lower a severity, or disable a guard is neutralized, and `tirith policy effective` shows which fields were dropped. Only user-level and org-level (`TIRITH_POLICY_ROOT`) policies can relax a default.
 

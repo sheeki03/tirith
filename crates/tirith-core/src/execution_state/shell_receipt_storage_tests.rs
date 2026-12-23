@@ -1626,7 +1626,7 @@ fn preparation_rechecks_replaced_or_removed_anchor_after_slot_selection() {
         let mut changed = ledger.clone();
         changed.next_sequence += 1;
         let alternate = active_anchor_for_ledger(&changed).unwrap();
-        write_strict_anchor(&File::open(lock(OTHER)).unwrap(), &lock(OTHER), &alternate).unwrap();
+        write_strict_anchor(&File::open(lock(OTHER)).unwrap(), &lock(OTHER), &alternate, Flush::Order).unwrap();
         let error = recheck(replace).unwrap_err();
         assert!(error.contains("does not match the stable lock anchor"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), fs::read(strict_anchor_path(&lock(OTHER))).unwrap());

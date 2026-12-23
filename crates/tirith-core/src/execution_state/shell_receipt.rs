@@ -486,7 +486,7 @@ impl LockedReceipt {
         if !self.retry_closed {
             self.lock_file
                 .set_len(1)
-                .and_then(|()| self.lock_file.sync_all())
+                .and_then(|()| Flush::Order.file(&self.lock_file))
                 .map_err(|error| format!("persist shell receipt retry closure: {error}"))?;
             let (identity, length) =
                 secure_regular_identity_and_length(&self.lock_file, "shell receipt lock")?;
@@ -506,7 +506,8 @@ impl LockedReceipt {
     fn sync_terminal(&self) -> Result<(), String> {
         // The previous process could have died between rename and the
         // directory sync. A repeated terminal reply must also be durable.
-        crate::util::fsync_parent_dir(&self.receipt_path)
+        Flush::Order
+            .parent(&self.receipt_path)
             .map_err(|error| format!("sync recovered shell receipt: {error}"))
     }
 
@@ -1270,7 +1271,8 @@ fn publish_capability_anchor(
     writer
         .write_all(&bytes)
         .map_err(|error| format!("write shell hook capability anchor: {error}"))?;
-    file.sync_all()
+    Flush::Order
+        .file(file)
         .map_err(|error| format!("sync shell hook capability anchor: {error}"))?;
     if path_identity(path, "shell hook capability anchor")? != expected_identity
         || secure_regular_identity(file, "shell hook capability anchor")? != expected_identity
@@ -1308,7 +1310,8 @@ fn create_capability_anchor(
         return Err("shell hook capability anchor changed while locked".to_string());
     }
     publish_capability_anchor(path, &file, identity, prepared)?;
-    crate::util::fsync_parent_dir(path)
+    Flush::Order
+        .parent(path)
         .map_err(|error| format!("sync shell hook capability anchor directory: {error}"))?;
     Ok(file)
 }
@@ -1496,7 +1499,8 @@ fn publish_capability(path: &Path, capability: &ShellHookCapability) -> Result<(
         let identity = secure_regular_identity(&file, "shell hook capability temp file")?;
         file.write_all(&bytes)
             .map_err(|error| format!("write shell hook capability temp file: {error}"))?;
-        file.sync_all()
+        Flush::Order
+            .file(&file)
             .map_err(|error| format!("sync shell hook capability temp file: {error}"))?;
         fs::rename(&temporary, path)
             .map_err(|error| format!("publish shell hook capability: {error}"))?;
@@ -1505,7 +1509,8 @@ fn publish_capability(path: &Path, capability: &ShellHookCapability) -> Result<(
                 "published shell hook capability does not identify its temp file".to_string(),
             );
         }
-        crate::util::fsync_parent_dir(path)
+        Flush::Order
+            .parent(path)
             .map_err(|error| format!("sync shell hook capability directory: {error}"))
     })();
     if result.is_err() {
@@ -1659,7 +1664,8 @@ fn remove_capability_pair_locked(
         .map_err(|error| format!("remove stale shell hook capability: {error}"))?;
     fs::remove_file(anchor_path)
         .map_err(|error| format!("remove stale shell hook capability anchor: {error}"))?;
-    crate::util::fsync_parent_dir(anchor_path)
+    Flush::Order
+        .parent(anchor_path)
         .map_err(|error| format!("sync stale shell hook capability removal: {error}"))
 }
 
@@ -1671,7 +1677,8 @@ fn remove_orphan_capability_anchor(anchor_path: &Path, anchor: &File) -> Result<
     }
     fs::remove_file(anchor_path)
         .map_err(|error| format!("remove orphan shell hook capability anchor: {error}"))?;
-    crate::util::fsync_parent_dir(anchor_path)
+    Flush::Order
+        .parent(anchor_path)
         .map_err(|error| format!("sync orphan shell hook capability anchor removal: {error}"))
 }
 
@@ -1719,7 +1726,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
             }
             fs::remove_file(&path)
                 .map_err(|error| format!("remove orphan stale shell hook capability: {error}"))?;
-            crate::util::fsync_parent_dir(&path).map_err(|error| {
+            Flush::Order.parent(&path).map_err(|error| {
                 format!("sync orphan stale shell hook capability removal: {error}")
             })?;
             continue;
@@ -1839,7 +1846,7 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
             fs::remove_file(&path).map_err(|error| {
                 format!("remove stale shell hook capability temp file: {error}")
             })?;
-            crate::util::fsync_parent_dir(&path).map_err(|error| {
+            Flush::Order.parent(&path).map_err(|error| {
                 format!("sync stale shell hook capability temp-file removal: {error}")
             })?;
         }
@@ -2526,7 +2533,8 @@ fn ensure_secure_receipt_directory(directory: &Path) -> Result<(), String> {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(directory) {
-                Ok(()) => crate::util::fsync_parent_dir(directory)
+                Ok(()) => Flush::Order
+                    .parent(directory)
                     .map_err(|error| format!("durably create shell receipt directory: {error}"))?,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
@@ -2611,9 +2619,11 @@ fn open_receipt_registry_lock(directory: &Path) -> Result<ReceiptLock, String> {
         .open(&path)
     {
         Ok(file) => {
-            file.sync_all()
+            Flush::Order
+                .file(&file)
                 .map_err(|error| format!("sync shell receipt registry lock: {error}"))?;
-            crate::util::fsync_parent_dir(&path)
+            Flush::Order
+                .parent(&path)
                 .map_err(|error| format!("sync shell receipt registry lock directory: {error}"))?;
             file
         }
@@ -2995,19 +3005,15 @@ fn remove_receipt_artifacts_locked(
     }
     // JSON first: a crash can leave only an inert lock, which the existing
     // orphan cleanup removes later. Removing the lock first could expose a live
-    // privacy-unsafe receipt without serialization.
+    // privacy-unsafe receipt without serialization. After a power cut the pair or
+    // the lock alone can be back; the next cleanup removes it again.
     fs::remove_file(receipt_path)
         .map_err(|error| format!("remove privacy-unsafe shell receipt: {error}"))?;
-    crate::util::fsync_parent_dir(receipt_path)
-        .map_err(|error| format!("sync privacy-unsafe shell-receipt removal: {error}"))?;
     if path_identity(lock_path, "shell receipt cleanup lock")? != lock_identity {
         return Err("shell receipt lock changed during cleanup".to_string());
     }
     fs::remove_file(lock_path)
-        .map_err(|error| format!("remove privacy-unsafe shell receipt lock: {error}"))?;
-    crate::util::fsync_parent_dir(lock_path)
-        .map_err(|error| format!("sync privacy-unsafe shell-receipt lock removal: {error}"))?;
-    Ok(())
+        .map_err(|error| format!("remove privacy-unsafe shell receipt lock: {error}"))
 }
 
 #[cfg(not(unix))]
@@ -3100,7 +3106,8 @@ fn publish_receipt(
         let temporary_identity = secure_regular_identity(&file, "shell receipt temp file")?;
         file.write_all(&bytes)
             .map_err(|error| format!("write shell receipt temp file: {error}"))?;
-        file.sync_all()
+        Flush::Order
+            .file(&file)
             .map_err(|error| format!("sync shell receipt temp file: {error}"))?;
         if let Some(expected) = expected_identity {
             if path_identity(path, "shell receipt")? != expected {
@@ -3120,8 +3127,8 @@ fn publish_receipt(
         if path_identity(path, "shell receipt")? != temporary_identity {
             return Err("published shell receipt path does not identify its temp file".to_string());
         }
-        crate::util::fsync_parent_dir(path)
-            .map_err(|error| format!("sync shell receipt directory: {error}"))?;
+        // No directory flush. Another process sees the rename at once, and a
+        // receipt cannot outlive a restart: it names the running shell process.
         #[cfg(test)]
         test_io::publication(&receipt.state, None);
         Ok(())
@@ -3605,7 +3612,8 @@ pub(super) fn pending_execution_ids() -> Result<std::collections::HashSet<String
     }
     // A terminal rename can be visible before its publisher syncs the
     // directory. Stabilize it before dropping the last matching ledger proof.
-    crate::util::fsync_parent_dir(&registry)
+    Flush::Order
+        .parent(&registry)
         .map_err(|error| format!("sync shell receipt retention inventory: {error}"))?;
     Ok(pending)
 }
@@ -3790,7 +3798,8 @@ fn cleanup_receipt_orphans_locked(
         {
             fs::remove_file(&path)
                 .map_err(|error| format!("remove stale shell receipt temp file: {error}"))?;
-            crate::util::fsync_parent_dir(&path)
+            Flush::Order
+                .parent(&path)
                 .map_err(|error| format!("sync stale shell receipt temp removal: {error}"))?;
             continue;
         }
@@ -3824,7 +3833,8 @@ fn cleanup_receipt_orphans_locked(
         }
         fs::remove_file(&path)
             .map_err(|error| format!("remove orphan shell receipt lock: {error}"))?;
-        crate::util::fsync_parent_dir(&path)
+        Flush::Order
+            .parent(&path)
             .map_err(|error| format!("sync orphan shell receipt lock removal: {error}"))?;
         drop(lock);
     }
@@ -4492,6 +4502,7 @@ fn expire_acknowledged_clean_shell_transition(
                 identity,
                 active_slot,
                 &ledger,
+                Flush::Order,
                 PublishFailureInjection::default(),
             )
             .map_err(|error| error.to_string())?;
@@ -4499,7 +4510,8 @@ fn expire_acknowledged_clean_shell_transition(
             test_io::retirement();
         } else {
             // A previous attempt may have died just after anchor replacement.
-            crate::util::fsync_parent_dir(&path)
+            Flush::Order
+                .parent(&path)
                 .map_err(|error| format!("sync recovered shell retirement: {error}"))?;
         }
         drop(file);
@@ -5623,6 +5635,7 @@ mod tests {
             identity,
             active_slot,
             &ledger,
+            Flush::Order,
             PublishFailureInjection::default(),
         )
         .unwrap();

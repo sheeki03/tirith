@@ -87,6 +87,15 @@ The audit log lives at `$XDG_DATA_HOME/tirith/log.jsonl` (normally
 `~/.local/share/tirith/log.jsonl`, or the platform equivalent). Disable it with
 `TIRITH_LOG=0`.
 
+Every checked command is in the log before it may run. On macOS, Tirith hands
+the entry to the operating system in a fixed order and does not wait until the
+drive has stored it. A crash of Tirith or of the terminal loses nothing. A power
+cut or a system crash can lose the last entries, but it cannot damage the log or
+make it look truncated. If you need every entry on the drive before the command
+runs, use `audit_flush_to_disk: true`, which costs about 12 ms per command on a
+fast internal drive. Trust changes, `tirith run` approvals and capsule receipts
+always wait for the drive, and so does every entry on Linux and Windows.
+
 There is no unrelated phone-home behavior.
 
 ## Release verification

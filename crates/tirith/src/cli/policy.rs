@@ -1082,6 +1082,7 @@ const PERSONAL_CONTROL_FIELDS: &[&str] = &[
     "exec_guard_enabled",
     "hooks_guard_enabled",
     "block_skill_installs",
+    "audit_flush_to_disk",
     "baseline_enabled",
     "mcp_redact_injection",
     "fail_mode",

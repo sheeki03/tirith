@@ -6908,7 +6908,7 @@ Examples:
     },
     /// Change a typed personal setting (use reset to remove the override)
     Setting {
-        #[arg(value_parser = ["strict_warn", "allow_bypass_env", "allow_bypass_env_noninteractive", "scan_require_complete", "env_guard_enabled", "context_guard_enabled", "exec_guard_enabled", "hooks_guard_enabled", "block_skill_installs", "baseline_enabled", "mcp_redact_injection", "fail_mode", "paranoia", "rule_severity"])]
+        #[arg(value_parser = ["strict_warn", "allow_bypass_env", "allow_bypass_env_noninteractive", "scan_require_complete", "env_guard_enabled", "context_guard_enabled", "exec_guard_enabled", "hooks_guard_enabled", "block_skill_installs", "audit_flush_to_disk", "baseline_enabled", "mcp_redact_injection", "fail_mode", "paranoia", "rule_severity"])]
         name: String,
         value: String,
         #[arg(long)]

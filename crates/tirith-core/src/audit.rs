@@ -13,6 +13,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use base64::Engine as _;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use fs2::FileExt;
 use serde::{Serialize, Serializer};
 
 use crate::utc;
+use crate::util::Flush;
 use crate::verdict::Verdict;
 
 // Audit files are durable, attacker-influenceable inputs. Keep every read and
@@ -578,26 +580,56 @@ fn flush_audit_line(writer: &mut impl Write) -> std::io::Result<()> {
     writer.flush()
 }
 
-fn sync_audit_log(file: &fs::File) -> std::io::Result<()> {
+fn sync_audit_log(file: &fs::File, flush: Flush) -> std::io::Result<()> {
     #[cfg(test)]
     AppendFault::Sync.check()?;
-    file.sync_all()
+    flush.file(file)
+}
+
+const FLUSH_UNKNOWN: u8 = 0;
+const FLUSH_ORDER: u8 = 1;
+const FLUSH_DRIVE: u8 = 2;
+
+/// What the policies resolved so far say about waiting for the drive.
+static FLUSH_POLICY: AtomicU8 = AtomicU8::new(FLUSH_UNKNOWN);
+
+/// Remember `audit_flush_to_disk` of a policy that is about to be used. A
+/// long-running process serves several directories; one that asks for the drive
+/// decides for all of them, whatever is resolved later.
+pub(crate) fn observe_flush_policy(to_disk: bool) {
+    combine_flush_policy(&FLUSH_POLICY, to_disk);
+}
+
+fn combine_flush_policy(state: &AtomicU8, to_disk: bool) {
+    state.fetch_max(
+        if to_disk { FLUSH_DRIVE } else { FLUSH_ORDER },
+        Ordering::Relaxed,
+    );
+}
+
+/// Before any policy is known, wait for the drive.
+fn flush_policy(state: &AtomicU8) -> Flush {
+    match state.load(Ordering::Relaxed) {
+        FLUSH_ORDER => Flush::Order,
+        _ => Flush::Drive,
+    }
 }
 
 /// Serialize an AuditEntry and append it to the audit log (TIRITH_LOG check,
 /// path resolution, symlink guard, open/lock/write/sync/unlock). Never panics;
 /// a real write failure is reported as [`AuditWrite::Failed`].
 fn append_to_audit_log(entry: &AuditEntry, log_path: Option<PathBuf>) -> AuditWrite {
-    append_to_audit_log_inner(entry, log_path, None)
+    append_to_audit_log_inner(entry, log_path, None, Flush::Drive)
 }
 
 fn append_to_audit_log_inner(
     entry: &AuditEntry,
     log_path: Option<PathBuf>,
     trusted_receipt_detail: Option<TrustedReceiptDetail<'_>>,
+    flush: Flush,
 ) -> AuditWrite {
     let path = log_path.or_else(default_log_path);
-    let result = append_to_audit_log_unobserved(entry, path.clone(), trusted_receipt_detail);
+    let result = append_to_audit_log_unobserved(entry, path.clone(), trusted_receipt_detail, flush);
     if let (AuditWrite::Failed(_), Some(path)) = (&result, path.as_ref()) {
         health::record_append_failure(path);
     }
@@ -608,6 +640,7 @@ fn append_to_audit_log_unobserved(
     entry: &AuditEntry,
     log_path: Option<PathBuf>,
     trusted_receipt_detail: Option<TrustedReceiptDetail<'_>>,
+    flush: Flush,
 ) -> AuditWrite {
     if !logging_enabled() {
         return AuditWrite::Skipped;
@@ -951,18 +984,18 @@ fn append_to_audit_log_unobserved(
         let _ = fs2::FileExt::unlock(&file);
         return AuditWrite::Failed(reason);
     }
-    // A failed `sync_all()` means the line is not durably on disk. The
-    // recorded-transaction promise is unmet, so report it as a write failure.
-    if let Err(e) = sync_audit_log(&file) {
+    // A failed flush means the line is not recorded as promised, so report it
+    // as a write failure.
+    if let Err(e) = sync_audit_log(&file, flush) {
         let reason = format!("sync failed: {e}");
         audit_diagnostic(format!("tirith: audit: {reason}"));
         let _ = fs2::FileExt::unlock(&file);
         return AuditWrite::Failed(reason);
     }
     // Refresh the head receipt (the truncation anchor) while still under the lock.
-    // The log line is already durable; if the receipt cannot be made durable too,
-    // a later crash could leave verify reporting a false truncation, so treat a
-    // receipt-durability failure as a write failure rather than reporting success.
+    // The line is flushed first, so the head on disk is never ahead of the log: a
+    // power cut can lose the last entries, but it cannot look like a truncation.
+    // A head that cannot be flushed is a write failure, not a success.
     if let Some(self_hash) = line_hash(&line) {
         if let Err(e) = write_head(
             &path,
@@ -974,6 +1007,7 @@ fn append_to_audit_log_unobserved(
                 // `signing_enabled`; the constructor leaves it None.
                 sig: None,
             },
+            flush,
         ) {
             let reason = format!("head receipt write failed: {e}");
             audit_diagnostic(format!("tirith: audit: {reason}"));
@@ -1257,19 +1291,25 @@ fn head_canonical_unsigned(receipt: &HeadReceipt) -> Option<String> {
     Some(canonical_json_string(&v))
 }
 
-/// Refresh the per-log head receipt durably. We already hold the log's exclusive
-/// lock, so there is no concurrent writer. The receipt is the truncation anchor;
+/// Refresh the per-log head receipt. We already hold the log's exclusive lock, so
+/// there is no concurrent writer. The receipt is the truncation anchor;
 /// if the log line is durable but the receipt is lost or rolled back by more than
 /// one entry, `verify_audit_log` reports a false truncation. So the temp file is
-/// fsynced before the atomic rename, and the parent directory is fsynced after,
-/// before this returns. `Err` means the receipt is NOT durably on disk.
+/// flushed before the atomic rename, and the parent directory is flushed after,
+/// before this returns: with [`Flush::Order`] the next entry cannot reach the disk
+/// before this receipt, with [`Flush::Drive`] the receipt is stored already.
+/// `Err` means that promise was not met.
 ///
 /// F5: for a SIGNED log (`receipt.signing_enabled`), the receipt is itself signed
 /// with the audit signing key (over its canonical JSON, own `sig` excluded) before
 /// it is written. That binds `signing_enabled`, `head_hash`, and `count` under a
 /// signature an attacker without the private key cannot forge, so flipping
 /// `signing_enabled` to false (the strip-all downgrade) invalidates the head.
-fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Result<()> {
+fn write_head(
+    log_path: &std::path::Path,
+    receipt: &HeadReceipt,
+    flush: Flush,
+) -> std::io::Result<()> {
     let hp = head_path(log_path);
 
     // Sign the receipt itself when the log is signed. Signing here MUST succeed:
@@ -1306,8 +1346,8 @@ fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Res
     // with the same bounded collision handling.
     let (tmp, mut f) = open_head_tmp(&hp)?;
 
-    // Write + fsync the temp file so its bytes are durable before the rename.
-    let staged = f.write_all(s.as_bytes()).and_then(|()| f.sync_all());
+    // Write + flush the temp file so its bytes are stored before the rename.
+    let staged = f.write_all(s.as_bytes()).and_then(|()| flush.file(&f));
     drop(f);
     let published = staged.and_then(|()| {
         #[cfg(test)]
@@ -1318,7 +1358,7 @@ fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Res
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    crate::util::fsync_parent_dir(&hp)
+    flush.parent(&hp)
 }
 
 /// Open the head-receipt temp file for [`write_head`], hardened against a planted
@@ -1921,7 +1961,13 @@ fn log_verdict_with_raw_inner(
         sig: None,
     };
 
-    let line = match append_to_audit_log(&entry, log_path) {
+    // An entry that authorizes a launch by itself always waits for the drive.
+    let flush = if require_write {
+        Flush::Drive
+    } else {
+        flush_policy(&FLUSH_POLICY)
+    };
+    let line = match append_to_audit_log_inner(&entry, log_path, None, flush) {
         AuditWrite::Written(l) => l,
         AuditWrite::Skipped if require_write => {
             return Err("required audit append was disabled or has no destination".to_string())
@@ -2005,7 +2051,7 @@ pub fn log_hook_event_for_session(
     };
 
     // Best-effort: a write failure here is not surfaced to the user.
-    let _ = append_to_audit_log(&entry, None);
+    let _ = append_to_audit_log_inner(&entry, None, None, flush_policy(&FLUSH_POLICY));
 }
 
 /// Persist one recordable owned-boundary assessment in the tamper-evident
@@ -2195,6 +2241,7 @@ pub(crate) fn log_capsule_run_receipt(
         &entry,
         None,
         Some(TrustedReceiptDetail::CapsuleRun(&trusted_detail)),
+        Flush::Drive,
     ) {
         AuditWrite::Written(line) => ReceiptAnchor::Recorded {
             signed: line_is_signed(&line),
@@ -3121,6 +3168,22 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_that_asks_for_the_drive_decides_for_the_whole_process() {
+        let state = AtomicU8::new(FLUSH_UNKNOWN);
+        assert_eq!(flush_policy(&state), Flush::Drive, "no policy known yet");
+        combine_flush_policy(&state, false);
+        assert_eq!(flush_policy(&state), Flush::Order);
+        combine_flush_policy(&state, true);
+        assert_eq!(flush_policy(&state), Flush::Drive);
+        combine_flush_policy(&state, false);
+        assert_eq!(
+            flush_policy(&state),
+            Flush::Drive,
+            "a later policy cannot weaken it"
+        );
+    }
+
+    #[test]
     fn canonical_json_sorts_keys_and_ignores_sig() {
         let v: serde_json::Value =
             serde_json::from_str(r#"{"b":1,"a":{"z":2,"y":[3,2,1]}}"#).unwrap();
@@ -3272,6 +3335,7 @@ mod tests {
                 signing_enabled: false,
                 sig: None,
             },
+            Flush::Drive,
         )
         .expect("rewrite head receipt");
 
@@ -3309,6 +3373,7 @@ mod tests {
                 signing_enabled: false,
                 sig: None,
             },
+            Flush::Drive,
         )
         .expect("rewrite head receipt");
 
@@ -3346,6 +3411,7 @@ mod tests {
                 signing_enabled: false,
                 sig: None,
             },
+            Flush::Drive,
         )
         .expect("rewrite head receipt");
 

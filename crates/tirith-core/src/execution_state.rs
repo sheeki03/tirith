@@ -31,6 +31,8 @@ use crate::event_buffer::EventPrototype;
 use crate::policy::Policy;
 use crate::tokenize::ShellType;
 use crate::utc;
+#[cfg(unix)]
+use crate::util::Flush;
 use crate::verdict::{Action, Verdict};
 
 mod shell_receipt;
@@ -1697,6 +1699,7 @@ impl DeferredExecution {
                 strict_identity,
                 active_slot,
                 &ledger,
+                Flush::Drive,
                 PublishFailureInjection::default(),
             )
             .map_err(|error| error.to_string())?;
@@ -1876,6 +1879,7 @@ impl DeferredExecution {
                     strict_identity,
                     active_slot,
                     &ledger,
+                    Flush::Drive,
                     failures,
                 );
                 if let Err(error) = publication {
@@ -1973,6 +1977,7 @@ pub struct ExecutionGate {
     strict_identity: FileIdentity,
     active_slot: usize,
     ledger: ExecutionLedger,
+    flush: Flush,
     draft: ExecutionDraft,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     promotion_timeout: Duration,
@@ -2054,6 +2059,7 @@ impl ExecutionGate {
                 strict_identity,
                 active_slot,
                 ledger,
+                flush: Flush::Drive,
                 draft,
                 promotion_timeout: timeout,
                 deadline,
@@ -2111,10 +2117,13 @@ impl ExecutionGate {
         Ok(outcome)
     }
 
+    /// The receipt that leads here names the running shell process, which a power
+    /// cut ends too. The ledger therefore needs its order on disk, not the wait.
     pub(crate) fn promote_shell_unresolved(
-        self,
+        mut self,
         evidence_id: impl Into<String>,
     ) -> Result<PromotionOutcome, String> {
+        self.flush = Flush::Order;
         let evidence = self.draft.shell_boundary_evidence(evidence_id)?;
         self.promote(evidence, PublishFailureInjection::default())
             .map(|(outcome, _)| outcome)
@@ -2210,6 +2219,7 @@ impl ExecutionGate {
                 self.strict_identity,
                 self.active_slot,
                 &self.ledger,
+                self.flush,
                 failures,
             )
             .map_err(|error| error.to_string())?;
@@ -2710,6 +2720,7 @@ fn write_strict_anchor(
     lock_file: &File,
     lock_path: &Path,
     anchor: &StrictAnchor,
+    flush: Flush,
 ) -> Result<(), String> {
     let frame = match anchor {
         StrictAnchor::Active {
@@ -2749,11 +2760,14 @@ fn write_strict_anchor(
     let anchor_path = strict_anchor_path(lock_path);
     #[cfg(test)]
     shell_receipt::test_io::boundary("anchor-before");
-    crate::util::write_file_atomic_0600(&anchor_path, frame.as_bytes())
+    crate::util::replace_file_0600(&anchor_path, frame.as_bytes(), flush)
         .map_err(|error| format!("atomically publish execution anchor: {error}"))?;
     #[cfg(test)]
     shell_receipt::test_io::boundary("anchor-replaced");
-    crate::util::fsync_parent_dir(&anchor_path)
+    // The next generation overwrites the other slot. Its bytes must not reach the
+    // disk before this binding does.
+    flush
+        .parent(&anchor_path)
         .map_err(|error| format!("durably publish execution lock anchor: {error}"))?;
     #[cfg(test)]
     shell_receipt::test_io::boundary("anchor-synced");
@@ -2792,7 +2806,7 @@ fn bind_strict_anchor(
             Some(LegacyLockMarker::Active(_)) | None => {}
         },
     }
-    write_strict_anchor(lock_file, lock_path, expected)
+    write_strict_anchor(lock_file, lock_path, expected, Flush::Drive)
 }
 
 #[cfg(unix)]
@@ -4603,7 +4617,7 @@ fn retire_legacy_unsafe_strict_state_if_needed(
         }
     };
     if !matches!(anchor, Some(StrictAnchor::PrivacyRetired { .. })) {
-        write_strict_anchor(lock_file, lock_path, &tombstone)?;
+        write_strict_anchor(lock_file, lock_path, &tombstone, Flush::Drive)?;
     }
     if path_identity(lock_path, "legacy-retirement execution lock")? != lock_identity {
         return Err("execution lock changed during legacy-state retirement".to_string());
@@ -4959,6 +4973,7 @@ fn write_strict_state(
     expected_identity: FileIdentity,
     active_slot: usize,
     ledger: &ExecutionLedger,
+    flush: Flush,
     failures: PublishFailureInjection,
 ) -> Result<usize, StrictPublicationError> {
     if path_identity(path, "strict execution state")
@@ -5006,7 +5021,7 @@ fn write_strict_state(
             "injected post-write strict execution sync failure",
         ))
     } else {
-        file.sync_all()
+        flush.file(file)
     };
     if let Err(error) = commit_sync {
         // Best-effort invalidate the unacknowledged generation. Even if this
@@ -5046,7 +5061,7 @@ fn write_strict_state(
             "derive committed strict execution anchor: {error}"
         ))
     })?;
-    write_strict_anchor(lock_file, lock_path, &anchor).map_err(|error| {
+    write_strict_anchor(lock_file, lock_path, &anchor, flush).map_err(|error| {
         // Slot data is already fsync'd. Atomic sidecar replacement guarantees
         // readers see either the prior binding or this generation, but a
         // publication/directory-sync error means this caller cannot know which
@@ -7195,6 +7210,7 @@ mod tests {
                 &lock,
                 &lock_path,
                 &active_anchor_for_ledger(&ledger).expect("legacy strong anchor"),
+                Flush::Drive,
             )
             .expect("publish authenticated legacy anchor");
             drop(lock);
@@ -7414,7 +7430,7 @@ mod tests {
                 strict_device: strict_identity.device,
                 strict_inode: strict_identity.inode,
             };
-            write_strict_anchor(&lock, &lock_path, &tombstone)
+            write_strict_anchor(&lock, &lock_path, &tombstone, Flush::Drive)
                 .expect("atomically publish crash-point tombstone");
             drop(lock);
             assert!(strict_path.exists(), "fixture must stop before unlink");
@@ -7470,7 +7486,8 @@ mod tests {
             };
             let lock = open_and_lock_secure(&lock_path, Instant::now() + Duration::from_secs(1))
                 .expect("lock replacement fixture");
-            write_strict_anchor(&lock, &lock_path, &tombstone).expect("publish tombstone");
+            write_strict_anchor(&lock, &lock_path, &tombstone, Flush::Drive)
+                .expect("publish tombstone");
             drop(lock);
 
             let replacement = fs::read(&strict_path).expect("legacy replacement bytes");

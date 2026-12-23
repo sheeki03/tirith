@@ -69,6 +69,13 @@ The policy key `block_skill_installs` is optional and defaults to `false`.
 Tirith 0.5.0 does not know the key, so it does not enforce it. Upgrade every
 machine that has to follow it.
 
+**Audit log on macOS:** Tirith 0.5.0 waits until the drive has stored every audit
+entry. The next minor release writes the entries in the same order but does not
+wait, because that wait was most of the delay before a command. After a power cut
+the last entries can be missing. Set the optional policy key
+`audit_flush_to_disk: true` to keep the wait. It defaults to `false`, a repository
+policy can only turn it on, and 0.5.0 ignores it. Linux and Windows still wait.
+
 ### Time and YAML migration
 
 **Not published yet.** The next minor release requires Rust **1.89.0** for
