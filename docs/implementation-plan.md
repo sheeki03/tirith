@@ -1,6 +1,6 @@
 # Tirith implementation plan and decision register
 
-**Local work committed up to 2026-12-23 UTC · nothing pushed · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
+**Local work committed and pushed for hosted checks on 2026-12-23 UTC · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
@@ -88,10 +88,10 @@ Still open, and still blocking a successor release:
 |---|---|
 | 1. Two small corrections | Done. The Linux test sets `SHELL` (`55b00ef5`). Four commands on the OpenSSF trial refuse unrelated options before the subcommand (`07c4b322`). |
 | 2. Full-size archive runs | Done on `07c4b322`; see [DB-01/02](#4-threatdb-recovery). |
-| 3. Full contract replay with PowerShell | Open. |
-| 4. [`scripts/check.sh`](../scripts/check.sh) from start to finish | Open. |
-| 5. Fresh library and CLI consumers on Rust 1.89, packaged by 1.97.0 | Open. |
-| 6. Checksums for the retained logs of `7051e317` | Open. |
+| 3. Full contract replay with PowerShell | Done on `21b94eae`: 316 decisions, four killed mutants and all 242 callers, none skipped. The first attempt was `inconclusive`, because the mutation runner did not copy the new list of skill sources; that commit corrects it. |
+| 4. [`scripts/check.sh`](../scripts/check.sh) from start to finish | Done on `21b94eae`. All checks passed. |
+| 5. Fresh library and CLI consumers on Rust 1.89, packaged by 1.97.0 | Done on `21b94eae`. The published and the packaged pair both built, and the repository's locks did not change. |
+| 6. Checksums for the retained logs of `7051e317` | Done, and for the logs of these runs. |
 | 7. A new reviewer for the final difference | Done, in two parts: [the next minor line](#second-review-of-the-next-minor-line) and [skill protection](#second-independent-review). |
 
 **Only the owner can decide:**
@@ -156,7 +156,7 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 
 ## Current checkpoint
 
-**2026-12-23 UTC · local work committed, nothing pushed · release held.** Signed **v0.5.0** remains the shipping reference. The [tenth branch attempt](#tenth-hosted-attempt) passed 26 of 27 jobs, including all three workspaces and both Windows console jobs. Cargo Deny failed. The [main-based integration](#receipt-and-installation-diagnostic), the observation branch and the [five-file #295 correction](#1-release-strategy) are distinct, unshipped subjects. The three lanes left after that observation are committed locally and have only the [local attempt](#local-attempt-after-the-pause). The next minor line and [skill protection](#12-agent-skill-protection) have only their own local results. **The 0.5.x line keeps Rust 1.83.** The [next-minor branch](#next-minor-branch) requires 1.89 and is local.
+**2026-12-23 UTC · local work committed and pushed for hosted checks · release held.** Signed **v0.5.0** remains the shipping reference. The [tenth branch attempt](#tenth-hosted-attempt) passed 26 of 27 jobs, including all three workspaces and both Windows console jobs. Cargo Deny failed. The [main-based integration](#receipt-and-installation-diagnostic), the observation branch and the [five-file #295 correction](#1-release-strategy) are distinct, unshipped subjects. The three lanes left after that observation are committed locally and have only the [local attempt](#local-attempt-after-the-pause). The next minor line and [skill protection](#12-agent-skill-protection) have their own [local results](#results-after-the-second-review--2026-12-23-utc). **The 0.5.x line keeps Rust 1.83.** The [next-minor branch](#next-minor-branch) requires 1.89.
 
 Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
 
@@ -1446,6 +1446,10 @@ Local results on the corrected code. They qualify nothing.
 | The second reviewer's scripts, old and new build | Every reported case gives a finding or a question. A hostile catalog caused no request to another server, instead of 3,001. Memory peaked at 88 MB instead of 403 MB |
 | Skill rules on 20 genuine skill repositories, about 11,170 files, release build | No finding |
 | 2,346 files from popular npm packages, read as skill scripts | One question, as before: a tool that does run code it unpacks |
+| macOS ARM64 workspace on `c231a08c`, with PowerShell | 10,869 tests: **10,777 passed, five failed, 87 ignored**. The five are the `protected_framing` cases that need a terminal without the session's `rm` wrapper. They pass on Linux |
+| Linux ARM64 workspace on `c231a08c`, in Docker | 10,959 tests: **10,869 passed, three failed, 87 ignored**. Two `tmpfs_acl` cases need a kernel option that Docker's kernel lacks. `adversarial_iac_inputs_are_analyzed_in_linear_time` used 5.18 of 5 allowed seconds under full load and passed six times out of six alone. No commit here changes the code it measures |
+| Contract replay, check script and fresh consumers | See the [local steps](#next-steps-and-owner-decisions) |
+| Repository checks on `c231a08c` | 51 passed |
 | Time for one check, release build, median | `ls -la` 22 ms, `npm test` 21 ms, a skill script 29 ms, 400 file names 32 ms, a wide pattern 78 ms (slowest 355 ms) |
 
 ### Known limits
@@ -1464,5 +1468,7 @@ Local results on the corrected code. They qualify nothing.
 
 ### What is left
 
-- Run the workspace suite, the contract replay and the hosted checks on the corrected code.
+- Record the hosted results for Windows, Linux x86_64, macOS and Android. The reported malware targets Windows, which no local run covers.
+- Try the hooks in a live VS Code and Copilot CLI.
+- Decide on the release with the [other owner decisions](#next-steps-and-owner-decisions).
 - Add new hosts and repositories to the reviewed list as reports confirm them. Entries are added by hand.
