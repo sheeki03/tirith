@@ -1397,7 +1397,7 @@ fn inspect_posix_acl(
             ));
         }
         let value = &value[..size as usize];
-        if value.len() < 4 || (value.len() - 4) % 8 != 0 {
+        if value.len() < 4 || !(value.len() - 4).is_multiple_of(8) {
             return Err(format!("path carries a malformed {label} attribute"));
         }
         let version = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
@@ -1406,7 +1406,7 @@ fn inspect_posix_acl(
                 "path carries an unsupported {label} version {version}"
             ));
         }
-        for entry in value[4..].chunks_exact(8) {
+        for entry in value[4..].as_chunks::<8>().0 {
             let tag = u16::from_le_bytes([entry[0], entry[1]]);
             let perm = u16::from_le_bytes([entry[2], entry[3]]);
             let id = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
