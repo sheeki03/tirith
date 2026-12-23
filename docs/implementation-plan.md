@@ -13,7 +13,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 ### Start here
 
 1. Read this [handoff](#handoff-pause), the [checkpoint](#current-checkpoint) and the [queue](#10-execution-order-and-working-procedure).
-2. Identify the subject before reading any result. The last hosted observations are `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` on Rust 1.83 and the [eleventh hosted attempt](#eleventh-hosted-attempt) on Rust 1.89. The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
+2. Identify the subject before reading any result. The last hosted observations are `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` on Rust 1.83 and `85f8b9160a7cd4e3e60d2d6561112452f46f0cfc` on Rust 1.89, the [twelfth hosted attempt](#twelfth-hosted-attempt). The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
 3. The checkout currently on `release/v0.4.1` is historical. Do not use it as the development subject, and do not transfer its tests to 0.5 work.
 4. Keep dirty local work separate from frozen evidence. Uncommitted files are not a candidate SHA.
 
@@ -27,8 +27,8 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Last hosted observation | `qualification/observe-69dd51042d` at `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` | [Tenth branch attempt](#tenth-hosted-attempt). Frozen. Release held. |
 | Isolated Go/OpenSSF trial | `trial/registry-183-13fd94d610` at `07c4b32215c76ccaabb7f77e9af4dbd50d9f8d45` | Review-only reader and archive work. Local commit, not hosted. Not a client database. |
 | Separate #295 patch | Five-file correction from `6f406e88` | Local 31 checks only. Not CI-08 admission. |
-| Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted. |
-| Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. Hosted in the [eleventh hosted attempt](#eleventh-hosted-attempt). |
+| Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted on its own, only with skill protection on top in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
+| Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. All 27 jobs passed in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
 | Isolated Rust 1.89 proposal | `a524f5c9..a7a72ff5` | Source of the new graph. Superseded by the next minor line. |
 
 ### Frozen evidence already collected
@@ -64,7 +64,7 @@ Done enough to hand over, not enough to release:
 - Independent local replay of the frozen observation commit passed the selected decision, mutation and caller controls.
 - The three lanes left at the pause are finished, reviewed and committed locally. The [local attempt](#local-attempt-after-the-pause) records their failures too.
 - The [next minor line](#next-minor-branch) passes the advisory gate on all three locks with no exception. Its workspace tests ran on macOS and Linux ARM64, with failures that are listed there.
-- The next minor line with skill protection passed 25 of 27 jobs in the [eleventh hosted attempt](#eleventh-hosted-attempt). The two failures are corrected.
+- The next minor line with skill protection passed all 27 jobs in the [twelfth hosted attempt](#twelfth-hosted-attempt).
 - All three ThreatDB sources pass [test-key trials](#4-threatdb-recovery), alone and combined.
 - [Agent skill protection](#12-agent-skill-protection) is built and was reviewed twice, by different reviewers. Every reported problem is corrected or listed as a limit.
 - The private review brief exists and stays unsent.
@@ -72,7 +72,7 @@ Done enough to hand over, not enough to release:
 
 Still open, and still blocking a successor release:
 
-- A hosted run of the next minor line and skill protection in which every job passes. The [eleventh hosted attempt](#eleventh-hosted-attempt) passed 25 of 27. Android has no device run.
+- The same hosted result on the exact release candidate. The [twelfth hosted attempt](#twelfth-hosted-attempt) passed on a branch. Android has no device run.
 - Adoption of new ThreatDB pins, after review of the [current trials](#4-threatdb-recovery). Accepted pins are unchanged.
 - A macOS resource collector. The timing gate requires one, and [none exists](release-checklist.md#performance-scope).
 - Checked publication and rollback before any branch-protection change.
@@ -157,7 +157,7 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 
 ## Current checkpoint
 
-**2026-12-23 UTC · local work committed and pushed for hosted checks · release held.** Signed **v0.5.0** remains the shipping reference. The [tenth branch attempt](#tenth-hosted-attempt) passed 26 of 27 jobs, including all three workspaces and both Windows console jobs. Cargo Deny failed. The [main-based integration](#receipt-and-installation-diagnostic), the observation branch and the [five-file #295 correction](#1-release-strategy) are distinct, unshipped subjects. The three lanes left after that observation are committed locally and have only the [local attempt](#local-attempt-after-the-pause). The next minor line and [skill protection](#12-agent-skill-protection) have their own [local results](#results-after-the-second-review--2026-12-23-utc). **The 0.5.x line keeps Rust 1.83.** The [next-minor branch](#next-minor-branch) requires 1.89.
+**2026-12-23 UTC · pushed branch passed all 27 hosted jobs · release held.** Signed **v0.5.0** remains the shipping reference. The [tenth branch attempt](#tenth-hosted-attempt) passed 26 of 27 jobs, including all three workspaces and both Windows console jobs. Cargo Deny failed. The [main-based integration](#receipt-and-installation-diagnostic), the observation branch and the [five-file #295 correction](#1-release-strategy) are distinct, unshipped subjects. The three lanes left after that observation are committed locally and have only the [local attempt](#local-attempt-after-the-pause). The next minor line and [skill protection](#12-agent-skill-protection) have their own [local results](#results-after-the-second-review--2026-12-23-utc) and passed all 27 jobs in the [twelfth hosted attempt](#twelfth-hosted-attempt). **The 0.5.x line keeps Rust 1.83.** The [next-minor branch](#next-minor-branch) requires 1.89.
 
 Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
 
@@ -465,7 +465,7 @@ PowerShell was not available in either run. Tests that need it can return early,
 | PowerShell console on Windows and macOS | Passed |
 | Android | Compiled and linked. No device run |
 
-**The two failures.** Both are corrected and need a second run.
+**The two failures.** Both are corrected, and the [twelfth hosted attempt](#twelfth-hosted-attempt) confirmed it.
 
 - `shipped_partial_record_reviews_are_complete` edits an embedded JSON file. The Windows checkout had changed its line endings, so the edit found nothing. Commit `0eac7306` keeps this file and the list of skill sources byte-identical on every platform. Tirith read both files correctly in either form.
 - Clippy 1.100.1 asked for two newer standard functions in Linux-only code. Local runs used 1.99.1 on macOS, which does not compile that code. Commit `3edcb0a2` follows both lints.
@@ -475,10 +475,27 @@ PowerShell was not available in either run. Tests that need it can return early,
 - None is in the skill code. 162 are in tests.
 - Three of the other 60 are on lines that this branch changes: a session ID printed for Tirith's own hook, an error that is redacted first, and a webhook that is parsed only after its signature is verified. No correction is needed.
 - The nine Windows pointer results follow a successful system call. The nonce result starts as zeros and is filled with random bytes on the next line.
-- The other 47 say that a secret may reach the output. Most name the function that finds secrets for redaction as the source. They were **not** checked one by one.
+- The other 47 say that a secret may reach the output. In 42 the source is the call in `redact_supported_secrets`, and the value that flows on is its cleaned text. The other five print a shortened session ID, a folder, fixed error codes, a count and a file path. This settles these results. It does not prove that every message is redacted.
 - The workflow result concerns a checkout of an ancestor of `main` with read-only rights.
 
 The upload job needs a protected `main`, so the repository has no stored CodeQL analysis.
+
+### Twelfth hosted attempt
+
+**2026-12-23 UTC · Rust 1.89 · hosted, not qualifying.** Subject `85f8b9160a7cd4e3e60d2d6561112452f46f0cfc` on `qualification/rust-20261223-85f8b9`: the previous subject with its two corrections. [The run](https://github.com/sheeki03/tirith/actions/runs/51275193778) passed **all 27 jobs**, the first attempt in this register to do so.
+
+| Job | Result |
+|---|---|
+| Linux x86_64 workspace | 10,911 passed, none failed, 88 ignored |
+| macOS workspace | 10,792 passed, none failed, 88 ignored |
+| Windows workspace | 9,176 passed, none failed, 18 ignored |
+| Rust 1.89.0 workspace, Linux | 10,948 passed, none failed, 88 ignored |
+| Clippy, Cargo Deny, contracts, PowerShell consoles | Passed |
+| Android | Compiled and linked. No device run |
+
+[CodeQL](https://github.com/sheeki03/tirith/actions/runs/51275193810) again gave 220 and one results. Later commits on `owner/skill-protection-7051e317` change only this file.
+
+**What this does not establish.** Every contract index is still in bootstrap mode, and the 26 rows are pending. No timing cohort, Android device, installed Scoop or live editor was involved. A branch run is not evidence for `main`, a release candidate or a shipping artifact.
 
 ### Earlier control results
 
@@ -1269,7 +1286,7 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | 29 | 01, 05, 27 | blocked · D | SEC-02–04, CI-05/07. Four settings confirmed. A test-only caller rehearsed checked publication, rollback, a v1-only refresh, replayed receipts and four failures after acceptance on an unprotected [file remote](#lanes-finished-after-the-pause). The publisher refuses a protected `main`, so [`CODEOWNERS`](../.github/CODEOWNERS) only requests reviews. Hold enforcement until a live checked route is proven; confirm tag and review authority separately. | [Release controls](../.github/scripts/check-release-controls.py), [rehearsal](../.github/scripts/test-threatdb-publication-transaction.py), [read-back](#current-checkpoint) | No additional settings change or automation bypass. |
 | 30 | — | active · M | The historical index was rebuilt from committed inputs and still reports `missing_evidence` for exact-head revalidation. Prepare the independent review handoff only on the frozen subject under section 11. | [Evidence index](../scripts/security-evidence-index.py), [ledger validator](security/remediation/validate_ledger.py) | Preserve history; withhold closure and handoff. |
 | 31 | 22, 27 | blocked · M | The floor and public types are [decided](#6-dependency-and-toolchain-track) for the next minor line. Timestamp fields other than trust grants no longer read leap seconds or the last hours of 9999; [the recovery](compatibility.md#time-and-yaml-migration) needs a rehearsal on real state. Contract 2 also bars live downgrade to the published contract-1 reader. Require CI-08/09 and a tested recovery path. | [Candidate gates](../.github/workflows/candidate-gates.yml), [reader rules](compatibility.md#persisted-state-and-rollback), `test-release-compatibility.py` | No floor, API or format cutover by default. |
-| 32 | — | active · M | SKILL-01–06. Catch malicious agent skills before install, on disk and when run. Blocking every skill install is a separate choice, off by default. Built in five commits, `e0ebc50b` to `f5ce6a58`, and reviewed twice. Hosted skill tests passed on Windows, Linux and macOS in the [eleventh hosted attempt](#eleventh-hosted-attempt). Repeat them on the release candidate; the [section](#12-agent-skill-protection) lists the limits. | [Skill protection](#12-agent-skill-protection), `skill_protection`, `onboard_choice` | Turn off the new rules by severity; the option is a single policy field. |
+| 32 | — | active · M | SKILL-01–06. Catch malicious agent skills before install, on disk and when run. Blocking every skill install is a separate choice, off by default. Built in five commits, `e0ebc50b` to `f5ce6a58`, and reviewed twice. Hosted skill tests passed on Windows, Linux and macOS in the [twelfth hosted attempt](#twelfth-hosted-attempt). Repeat them on the release candidate; the [section](#12-agent-skill-protection) lists the limits. | [Skill protection](#12-agent-skill-protection), `skill_protection`, `onboard_choice` | Turn off the new rules by severity; the option is a single policy field. |
 
 **Integration rules**
 
@@ -1482,7 +1499,7 @@ Local results on the corrected code. They qualify nothing.
 | Linux ARM64 workspace on `c231a08c`, in Docker | 10,959 tests: **10,869 passed, three failed, 87 ignored**. Two `tmpfs_acl` cases need a kernel option that Docker's kernel lacks. `adversarial_iac_inputs_are_analyzed_in_linear_time` used 5.18 of 5 allowed seconds under full load and passed six times out of six alone. No commit here changes the code it measures |
 | Contract replay, check script and fresh consumers | See the [local steps](#next-steps-and-owner-decisions) |
 | Repository checks on `c231a08c` | 51 passed |
-| Hosted jobs | See the [eleventh hosted attempt](#eleventh-hosted-attempt) |
+| Hosted jobs | All 27 passed in the [twelfth hosted attempt](#twelfth-hosted-attempt) |
 | Time for one check, release build, median | `ls -la` 22 ms, `npm test` 21 ms, a skill script 29 ms, 400 file names 32 ms, a wide pattern 78 ms (slowest 355 ms) |
 
 ### Known limits
@@ -1501,8 +1518,6 @@ Local results on the corrected code. They qualify nothing.
 
 ### What is left
 
-- Repeat the hosted run with the two corrections from the [eleventh hosted attempt](#eleventh-hosted-attempt).
-- Go through the 47 older CodeQL results about secrets in output.
 - Try the hooks in a live VS Code and Copilot CLI.
 - Decide on the release with the [other owner decisions](#next-steps-and-owner-decisions).
 - Add new hosts and repositories to the reviewed list as reports confirm them. Entries are added by hand.
