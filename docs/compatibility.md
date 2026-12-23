@@ -18,7 +18,10 @@ shape. This is distinct from an invalid or unsupported schema version.
 
 `audit_aggregator::filter_records` is removed. Call `try_filter_records` and
 handle its error: an unreadable bound or stored timestamp means the answer is
-unknown, not that there are no records.
+unknown. The removed function compared such values as text. For the same
+reason `tirith audit export` and `tirith audit report` now exit 1 for a bound
+such as `2026-01` or `2026-01-05T00:00:00`. Write a date (`2026-01-05`) or a
+timestamp with an offset (`2026-01-05T00:00:00Z`).
 
 `ThreatDbWriter::build`, `build_format` and `write_to` take a
 `SigningKey` from `ed25519-dalek` 3, not 2. The key and signature bytes are the
@@ -54,6 +57,17 @@ clear](troubleshooting.md#clearing-a-library-search-path) from a list with
 empty components. Only the former avoids that assignment's loader finding.
 A [numeric curl operand](troubleshooting.md#numeric-curl-destinations-and-ports)
 can be a second host, not a port. Keep findings for each destination.
+
+**Agent skills:** `tirith check` can return `requires_approval: true` with exit 2
+for a command that installs an agent skill or runs a skill's script, with no
+approval rule in your policy. The fallback is `block`. A caller that already
+denies on `requires_approval: true` needs no change. Six rule IDs are new:
+`skill_known_malicious`, `skill_hidden_code`, `skill_bundled_modules`,
+`skill_runs_on_install`, `skill_unverified` and `skill_install_blocked`.
+
+The policy key `block_skill_installs` is optional and defaults to `false`.
+Tirith 0.5.0 does not know the key, so it does not enforce it. Upgrade every
+machine that has to follow it.
 
 ### Time and YAML migration
 
@@ -365,8 +379,9 @@ deferral; a Critical finding still exits 1.
 
 An exit code alone is not execution permission. Since 0.5.0, `tirith check`
 JSON (schema 3 and 4) always carries a boolean `requires_approval`. It is
-`true` for an active approval-rule gate, `WarnAck`, or a required
-strict-warning acknowledgement, and it can accompany exit 0 or exit 2. A
+`true` for an active approval-rule gate, `WarnAck`, a required strict-warning
+acknowledgement or, in the next minor version, an open question about an
+[agent skill](troubleshooting.md#agent-skills). It can accompany exit 0 or exit 2. A
 caller that executes commands must deny on `requires_approval: true` instead
 of branching on the exit code alone. The shipped agent adapters do so, and
 they treat a missing or non-boolean value as a checker error.

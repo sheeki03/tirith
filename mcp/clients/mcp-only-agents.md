@@ -57,7 +57,8 @@ applies the same rules; only the host's deny shape differs (a JSON decision, a
   denied with interactive-shell guidance elsewhere. Any other value blocks and
   names the valid values (`allow`, `ask`, `deny`).
 - `requires_approval: true` on exit 0 or 2 (a policy `approval_rules` match,
-  or `strict_warn`): always deny, regardless of `TIRITH_HOOK_WARN_ACTION` and
+  `strict_warn`, or an [agent skill](../../docs/troubleshooting.md#agent-skills)
+  that needs a decision): always deny, regardless of `TIRITH_HOOK_WARN_ACTION` and
   `TIRITH_FAIL_OPEN`. Agent hooks have no channel to collect approval or
   acknowledgement; retry the command from a Tirith-protected interactive shell.
 - Exit 3 (mandatory warning acknowledgement): always deny.

@@ -156,7 +156,7 @@ Nothing. Zero output. You forget tirith is running.
 
 ## What it catches
 
-**245 detection rules across 35 categories.**
+**251 detection rules across 35 categories.**
 
 | Category | What it stops |
 |----------|--------------|
@@ -531,6 +531,16 @@ Two policy fields govern what is accepted. Both are keyed by an opaque `mcp:v1:.
 - **Prompt injection** (skill activation triggers, permission bypass attempts, safety dismissal, identity reassignment, cross-tool override instructions). Each file is scanned both raw and deobfuscated (invisible characters, confusables, inter-character spacing, leetspeak, short base64 / hex), so a seed hidden behind encoding still fires
 - **Invisible Unicode**: zero-width characters (including Mongolian Vowel Separator), bidi controls, soft hyphens, Unicode tags, Hangul fillers, invisible whitespace encoding, math alphanumeric confusables
 - **MCP config issues**: insecure HTTP connections, raw IP servers, shell metacharacters in args, duplicate server names, wildcard tool access
+
+### Agent skills
+
+A skill is a folder of instructions and scripts that a coding agent installs and follows. Tirith reads one as data, and never runs it, at three moments: before `npx skills add`, `gh skill install` and similar commands, during `tirith scan`, and before one of its scripts runs.
+
+- **Blocked**: a script that unpacks a long encoded string and runs it, and any site, repository or file on the reviewed list of malicious sources
+- **Asked**: a skill that ships its own `node_modules`, tells the agent to run a script on installation, or cannot be read in full. An agent that cannot ask is refused
+- **Optional, off by default**: `tirith policy setting block_skill_installs true` refuses every skill install
+
+No finding does not mean that a skill is safe. See [agent skills](docs/troubleshooting.md#agent-skills) for the limits.
 
 ### CI / repo supply-chain scanning
 
@@ -1312,7 +1322,7 @@ Other policy keys, all with safe defaults (`tirith policy init` writes the fully
 
 - `package_policy:` thresholds turn supply-chain signals into block or warn verdicts (`block_typosquat_distance`, `warn_low_downloads_below`, `block_newer_than_days`, `block_not_found`).
 - `agent_rules:` `allow:` / `deny:` match a command's caller origin (`{ kind, name }`); a `deny` match forces a block. `scan.trusted_mcp_servers` and `scan.mcp_allowed_tools` accept specific MCP servers and per-server tools.
-- Opt-in guards, default off: `env_guard_enabled`, `exec_guard_enabled`, `hooks_guard_enabled`, `baseline_enabled`, plus `iac_require_plan_before_apply`, `sudo_require_reason`, and `allowed_install_domains`.
+- Opt-in guards, default off: `env_guard_enabled`, `exec_guard_enabled`, `hooks_guard_enabled`, `baseline_enabled`, `block_skill_installs` (refuses every agent-skill install; skills are [checked before install](docs/troubleshooting.md#agent-skills) either way), plus `iac_require_plan_before_apply`, `sudo_require_reason`, and `allowed_install_domains`.
 
 Repo-scoped `.tirith/policy.yaml` files can only tighten, never weaken: a repo policy that tries to widen an allowlist, lower a severity, or disable a guard is neutralized, and `tirith policy effective` shows which fields were dropped. Only user-level and org-level (`TIRITH_POLICY_ROOT`) policies can relax a default.
 
@@ -1408,7 +1418,7 @@ Feature guides:
 
 ## License
 
-**Core security coverage ships in the open-source tree.** All 245 detection rules and the MCP server are available from source. The repository still contains legacy licensing and policy-server code paths, so avoid assuming that every runtime path is already tier-free.
+**Core security coverage ships in the open-source tree.** All 251 detection rules and the MCP server are available from source. The repository still contains legacy licensing and policy-server code paths, so avoid assuming that every runtime path is already tier-free.
 
 tirith is dual-licensed:
 

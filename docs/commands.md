@@ -53,7 +53,7 @@ project review, interruptions, upgrade and removal.
 | Command | What it does |
 |---------|-------------|
 | `tirith init` | Print the shell hook for your profile (`--prompt-status` adds the prompt snippet) |
-| `tirith onboard` | Guided first-run wizard: detect the environment and recommend the personal Balanced profile, or a legacy template with `--team` / `--ai-agent-heavy` (`--apply`) |
+| `tirith onboard` | Guided first-run wizard: detect the environment and recommend the personal Balanced profile, or a legacy template with `--team` / `--ai-agent-heavy` (`--apply`). Also offers to block every agent-skill install, off by default |
 | `tirith setup <tool>` | One-command setup for 19 named hosts: claude-code, cline, codex, copilot-cli, continue, cursor, fx, gemini-cli, grok-build, kiro, omp, openclaw, opencode, openhands, pi-cli, prime-agent, roo-code, vscode, and windsurf (`--scope`, `--with-mcp`, `--install-zshenv`, `--dry-run`, `--update-configs`, `--force`). Upgrading Tirith does not rewrite installed adapters: `tirith doctor` marks outdated ones STALE, and `tirith setup <host> --scope <scope> --force` refreshes each one |
 | `tirith setup recommended` | Apply one personal shell/profile plan (`--scope user --shell bash --profile balanced`); `--agent claude-code` also configures the Claude Code Bash hook in the same undoable plan (macOS and Linux); `--dry-run` writes nothing and `--plan-only` saves a review for later apply |
 | `tirith setup shell` | Set up, repair (`--force`) or remove owned startup blocks (`--remove`) for an explicit `--shell`; activation and verified blocking are separate |

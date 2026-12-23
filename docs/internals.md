@@ -997,6 +997,12 @@ signed source-integrity contract. Neither observing nor publishing adopts a pin.
 The existing watcher still proposes updates for review. A failed observation
 prevents the publication run from claiming a complete fresh observation.
 
+`--skill-sources` adds the reviewed sources of malicious agent skills. Hosts go
+into both database formats. Repositories and file hashes need v2, which is not
+published yet. The compiler reads the file that the binary also embeds, with the
+same validation. Hosts and repositories reuse the `exfil_endpoint` label, because
+an older client ignores a label it does not know.
+
 The source transaction still exposes inputs only after all required sources
 validate. The compiler retains its signed baseline, unique-record minimums,
 per-source and per-section drop gates, and atomic signed generation commit point.

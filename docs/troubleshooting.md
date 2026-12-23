@@ -533,6 +533,67 @@ the reason and any independent findings. Policy can make this warning block.
   upload configured, logged records can be sent on a later online run;
   skipped webhooks are not queued.
 
+## Agent skills
+
+An agent skill is a folder of instructions and scripts that a coding agent
+follows. Tirith checks one at three moments: before an installer such as
+`npx skills add` or `gh skill install` runs, when `tirith scan` finds a folder
+with a `SKILL.md`, and when a command is about to run a file inside one.
+
+| Rule | Meaning | Default result |
+| --- | --- | --- |
+| `skill_known_malicious` | The site, GitHub repository or file is on the reviewed list of malicious sources, or the skill's instructions or scripts hold an address of one | Block |
+| `skill_hidden_code` | A script unpacks a long encoded string and runs it as code | Block. Ask when the string is short, or when nothing visible runs it |
+| `skill_bundled_modules` | The skill ships its own `node_modules`, where a reader rarely looks | Ask |
+| `skill_runs_on_install` | The instructions tell the agent to run a script on installation | Ask |
+| `skill_unverified` | Tirith could not read all of the skill | Ask |
+| `skill_install_blocked` | `block_skill_installs` is on | Block |
+
+**"Skill could not be checked".** The message says why: Tirith is offline, the
+repository is private, the skill is too large or slow to download, the source is
+not one Tirith can read, part of it comes from another repository, its archive
+is built in a way that installers read differently, or the command
+(`npx skills update`) does not name one.
+Look at the skill yourself before you continue. An agent that cannot show you
+the question refuses the command. A scan has nobody to ask and reports a
+warning. To accept every unread skill without a question, set the rule's
+severity to `LOW`:
+`tirith policy setting rule_severity LOW --rule skill_unverified`.
+
+**Accept a listed source.** An `allowlist` entry excuses a source on the list of
+malicious ones only when the entry names that site or repository itself. An
+entry for `github.com` does not.
+
+**Block every install.** `tirith policy setting block_skill_installs true`, also
+offered by `tirith onboard --apply` and the dashboard's Protection page. It is
+off by default, and `false` turns it off again.
+
+**Check that it works.**
+`tirith check -- npx skills add https://malicious-skill-test.invalid` must be
+blocked. The name is reserved for this test and cannot exist.
+
+The check downloads from the source in the command, as the installer would, with
+a five-second limit, and never runs what it receives. Its limits:
+
+- No finding does not mean that a skill is safe. A script that downloads its
+  payload when it runs contains nothing to recognize.
+- A site can send Tirith one file and the installer another. Run
+  `tirith scan` on the installed folder when you do not trust the site.
+- GitHub answers sixty questions an hour without a token. After that Tirith
+  reads a repository's archive without the file list to compare it with. It
+  still sees what the top folder's `.gitattributes` leaves out of the archive,
+  but not what one in a lower folder leaves out.
+- Encoded text is recognized by the ways that scripts usually unpack it. Code
+  with its own decoder, or in a compiled program, can pass.
+- A folder that you copy or clone into place is not an install command. The scan
+  and the check before a script runs still apply.
+- Before a run, Tirith reads the script and the local files that it loads. It
+  reads the rest of the skill only when the skill is inside a folder named
+  `skills`, for at most one second and 1,500 files. A command that builds the
+  script's name while it runs is not followed.
+- Every skill that a site or repository offers is read, also when you install
+  one of them, so a question can concern a skill you did not name.
+
 ## Long scripts and analysis limits
 
 tirith analyzes a checked command completely up to fixed limits: 1 MiB of shell

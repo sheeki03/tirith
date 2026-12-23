@@ -268,6 +268,13 @@ block the merge window itself.
   playbook.
 - [Time and YAML migration](#time-and-yaml-migration): mandatory for this
   Rust 1.89.0 candidate, including the rollback rehearsal.
+- **Agent skill sources:** the binary ships
+  [the reviewed list](../crates/tirith-core/assets/data/malicious_skill_sources.txt)
+  as it is on the release commit. Review new reports before the tag. Add exact
+  hosts, repositories and file hashes only, never a shared hosting domain or a
+  name pattern. The ThreatDB job reads the same file, so hosts added later
+  reach installed clients without a release. Repositories and file hashes do not,
+  until the v2 database is published.
 
 ### Time and YAML migration
 

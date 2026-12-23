@@ -56,7 +56,8 @@ Available settings:
 
 - on/off: warning acknowledgement, interactive and noninteractive bypass,
   complete scan coverage, environment, context, executable, repository-hook and
-  baseline checks, and MCP injection redaction;
+  baseline checks, blocking every agent-skill install, and MCP injection
+  redaction;
 - open/closed handling of internal failures;
 - sensitivity levels 1 to 4 (`paranoia`);
 - the severity of one canonical rule (`rule_severity --rule RULE`).

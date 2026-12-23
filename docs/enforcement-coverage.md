@@ -614,6 +614,20 @@ a verified interactive shell are not evidence that Codex stopped a native
 tool. Verify the actual route with both a successful control and a refused
 probe that produces no execution or forwarding.
 
+### Agent skills
+
+`tirith check`, the daemon, the gateway, `tirith fix`, `tirith commands run` and
+the MCP `tirith_check_command` tool read a skill before a recognized installer
+runs. A clean result means that the static rules found nothing. It does not
+approve the skill. Tirith reads what the source sends to Tirith; the installer
+makes its own request later and can receive something else. `tirith scan` and the
+check before a script runs read the copy that is on disk.
+
+Not covered: an agent that does not send its commands through Tirith, a folder
+copied or cloned into place until it is scanned or run, a script that downloads
+its payload when it runs, and Git hosts other than GitHub, for which Tirith asks.
+The [troubleshooting guide](troubleshooting.md#agent-skills) lists the other limits.
+
 ## What 0.5.0 does not do
 
 Named explicitly so no reader has to infer it from silence.

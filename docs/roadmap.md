@@ -200,8 +200,10 @@ managed configurations or other hosts.
 
 ### Still open after 0.5.0
 
-- Replace the deprecated `serde_yaml` 0.9 (its `unsafe-libyaml` dependency is
-  flagged unmaintained, RUSTSEC-2024-0449; no vulnerability is reported).
+- Publish the next minor version. Its [Rust 1.89 line](implementation-plan.md#next-minor-branch)
+  replaces the deprecated `serde_yaml` 0.9 (RUSTSEC-2024-0449) and needs no
+  advisory exception. It also adds [agent skill protection](implementation-plan.md#12-agent-skill-protection).
+  Hosted qualification and the release decision are open.
 - Complete production ThreatDB signing/feed rollout on released artifacts.
 - **Android (#261):** CI cross-compiles for `aarch64-linux-android`; it does
   not run on a device. Physical Android/Termux qualification is pending.

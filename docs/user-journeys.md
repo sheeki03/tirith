@@ -206,6 +206,23 @@ settings already run the Tirith hook but the script is missing, recommended
 setup refuses; run `tirith setup claude-code` to restore it first. Reload
 Claude Code after applying, then verify the hook.
 
+### Install an agent skill
+
+Tirith reads a skill before `npx skills add`, `gh skill install` and similar
+commands install it. To look at one yourself first:
+
+```sh
+tirith check -- npx skills add example-org/skills
+tirith scan ./path/to/skill
+```
+
+Tirith blocks a skill that hides code or comes from a known malicious source, and
+asks when it cannot read everything. An agent cannot answer that question, so it
+is refused there; run the command in your own terminal if you trust the source.
+To refuse every skill install, run
+`tirith policy setting block_skill_installs true`. See
+[agent skills](troubleshooting.md#agent-skills).
+
 ## Inspect a project
 
 Run from the project you want to review:
