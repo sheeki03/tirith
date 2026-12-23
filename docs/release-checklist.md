@@ -111,6 +111,11 @@ approval for the protected `main` run and confirm all
    entire driver process tree, including detached work, and return a bound
    report and digest for each resource replay. See the `--resource-observer`
    contract in [the measurement driver](../scripts/measure-shell-latency.py).
+   The repository has [a collector for macOS](../scripts/shell-resource-observer-macos.py).
+   Review it, then install it under the path above. It needs `/usr/bin/clang`
+   and no administrator rights. It cannot follow `/bin/zsh`, because Apple's
+   programs refuse its library: put another zsh, such as Homebrew's, first on
+   the runner's `PATH`. It ends as incomplete when it cannot follow a program.
 4. Provision dedicated ephemeral Linux x86_64 runners labelled
    `tirith-latency-linux-x64`, restricted to this protected workflow.
    Install Bash, zsh, fish and `/usr/bin/strace` with `--kill-on-exit`
@@ -246,8 +251,9 @@ gate independently requires those labels and `TIRITH_LATENCY_DEDICATED_LINUX=tru
 Hosted Ubuntu is for smoke or standalone diagnostics only, never release evidence.
 
 Warm p95 must improve beyond calibrated noise with no measured
-regressions or missing metrics. The built-in resource observer is Linux-only;
-without complete macOS counters the selected gate cannot pass. Do not drop
+regressions or missing metrics. The driver's built-in observer is Linux-only;
+on macOS the installed collector supplies the counters, and without complete
+macOS counters the selected gate cannot pass. Do not drop
 that platform or change the scope to clear a failure. A standalone latency
 dispatch, smoke run, bootstrap driver or component ceiling cannot establish
 a release comparison or a general speedup.

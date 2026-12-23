@@ -289,6 +289,9 @@ jobs:
         id: npm_launcher
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: node tests/npm-launcher.mjs
+      - name: macOS latency resource collector counts known work
+        if: ${{ !cancelled() && matrix.name == 'macOS' && steps.checkout.outcome == 'success' }}
+        run: python3 -B scripts/test-shell-resource-observer-macos.py
       - name: Windows user installer release contract
         id: installer
         if: ${{ !cancelled() && matrix.name == 'Windows' && steps.checkout.outcome == 'success' }}
