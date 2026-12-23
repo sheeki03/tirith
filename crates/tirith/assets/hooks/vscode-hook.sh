@@ -50,8 +50,8 @@ PY_TELEMETRY
   return 0
 }
 
-# VS Code's own terminal tool is run_in_terminal.
-SHELL_TOOL_PATTERN="^(run_in_terminal|Bash|bash|shell|sh|zsh|terminal|Terminal|terminal_exec|terminalExec)$"
+# VS Code's own tools are run_in_terminal and create_and_run_task.
+SHELL_TOOL_PATTERN="^(run_in_terminal|create_and_run_task|Bash|bash|shell|sh|zsh|powershell|pwsh|terminal|Terminal|terminal_exec|terminalExec)$"
 
 deny() {
   "$TIRITH_PYTHON" -I -S -c "
@@ -80,21 +80,59 @@ INPUT=$(cat) || true  # guard: cat failure → empty string → deny path below
 # state line is "ok" only for a non-empty string command. A missing or blank
 # command is "none", and any other value is "invalid". A known shell tool is
 # denied below without a check unless its command is "ok".
+# A command arrives in tool_input.command, in tool_input.task (a new VS Code
+# task, whose arguments are put together here as VS Code does it), or as text
+# for a running shell in some field of a write_bash or write_powershell call.
 PARSED=$("$TIRITH_PYTHON" -I -S -c "
 import sys, json
+STRONG, WEAK = chr(39), chr(34)
+WRITERS = ('write_bash', 'write_powershell')
+def word(value):
+    if len(value) > 1 and value[0] in (STRONG, WEAK) and value[0] == value[-1]:
+        return value
+    quote = None
+    for ch in value:
+        if ch == quote:
+            quote = None
+        elif quote is None and ch in (STRONG, WEAK):
+            quote = ch
+        elif quote is None and ch == ' ':
+            return STRONG + value + STRONG
+    return value
+def task_line(task):
+    command, args = task.get('command'), task.get('args')
+    if command is None:
+        return None
+    parts = [command] + args if isinstance(args, list) else [command]
+    if args is not None and not isinstance(args, list):
+        return False
+    if not all(isinstance(part, str) for part in parts):
+        return False
+    return ' '.join(map(word, parts)) if args else command
 try:
     d = json.loads(sys.stdin.read())
-    event = d.get('hook_event_name', d.get('hookEventName', ''))
-    tool = d.get('tool_name', d.get('toolName', ''))
+    event = d.get('hook_event_name', d.get('hookEventName', '')) or ''
+    tool = d.get('tool_name', d.get('toolName', '')) or ''
     ti = d.get('tool_input', d.get('toolInput', {}))
-    cmd = ti.get('command') if isinstance(ti, dict) else None
-    ok = isinstance(cmd, str) and cmd.strip() != ''
+    found = []
+    if isinstance(ti, dict):
+        found.append(ti.get('command'))
+        if tool in WRITERS:
+            fields = [value for value in ti.values() if isinstance(value, str)]
+            found.append('\n'.join(fields).replace('{enter}', '\n'))
+        if isinstance(ti.get('task'), dict):
+            found.append(task_line(ti['task']))
+    elif ti is not None and tool in WRITERS + ('send_to_terminal',):
+        found.append(False)
+    found = [value for value in found if value is not None]
+    text = all(isinstance(value, str) for value in found)
+    cmd = '\n'.join(value for value in found if value.strip()) if text else ''
+    ok = cmd != ''
     # One line each, so a newline in a name cannot shift the fields below.
     print(str(event).replace('\r', ' ').replace('\n', ' '))
     print(str(tool).replace('\r', ' ').replace('\n', ' '))
-    blank = not isinstance(ti, dict) or cmd is None or isinstance(cmd, str)
-    print('ok' if ok else 'none' if blank else 'invalid')
-    print(cmd if ok else '')
+    print('ok' if ok else 'none' if text else 'invalid')
+    print(cmd)
 except Exception:
     print('')
     print('')
@@ -115,13 +153,15 @@ TOOL=$(echo "$PARSED" | sed -n '2p')
 COMMAND_STATE=$(echo "$PARSED" | sed -n '3p')
 COMMAND=$(echo "$PARSED" | tail -n +4)
 
-# Only intercept PreToolUse. A host can rename its tools or add one, such as
-# send_to_terminal, so any call that carries a command is checked. A blank one
-# from another tool only presses Enter.
-if [ "$EVENT" != "PreToolUse" ]; then
+# Only intercept PreToolUse, the one event this hook is registered for. A
+# payload that names no event or no tool is damaged, not exempt. A host can
+# rename its tools or add one, such as send_to_terminal, so any call that
+# carries a command is checked. A blank one from another tool only presses
+# Enter.
+if [ -n "$EVENT" ] && [ "$EVENT" != "PreToolUse" ]; then
   exit 0
 fi
-if [ "$COMMAND_STATE" = "none" ] && ! echo "$TOOL" | grep -qE "$SHELL_TOOL_PATTERN"; then
+if [ "$COMMAND_STATE" = "none" ] && [ -n "$TOOL" ] && ! echo "$TOOL" | grep -qE "$SHELL_TOOL_PATTERN"; then
   exit 0
 fi
 # A shell tool call without a string command cannot be checked; it is not a
@@ -132,7 +172,9 @@ if [ "$COMMAND_STATE" != "ok" ] || [ -z "$COMMAND" ]; then
   deny "tirith: no command found in hook input — blocked for safety"
 fi
 
-RESULT=$(TIRITH_INTEGRATION=vscode "$TIRITH_BIN" check --json --non-interactive --shell posix -- "$COMMAND" 2>/dev/null)
+CHECK_SHELL=posix
+case "$TOOL" in powershell|pwsh|write_powershell) CHECK_SHELL=powershell ;; esac
+RESULT=$(TIRITH_INTEGRATION=vscode "$TIRITH_BIN" check --json --non-interactive --shell "$CHECK_SHELL" -- "$COMMAND" 2>/dev/null)
 RC=$?  # No || true: we need the actual exit code. Without set -e, script continues safely.
 
 # Helper: describe warning findings (severity, title, rule id, short fix)

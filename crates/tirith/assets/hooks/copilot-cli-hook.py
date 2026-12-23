@@ -205,14 +205,19 @@ def _approval_reason(verdict, stdout):
     )
 
 
+SHELL_TOOLS = ("bash", "powershell")
+# These send text to a shell session that is already running.
+SHELL_INPUT_TOOLS = ("write_bash", "write_powershell")
+
+
 def _extract_command(data):
-    """Pull the bash command string out of Copilot's preToolUse stdin JSON.
+    """Pull the shell command out of Copilot's preToolUse stdin JSON.
 
     Copilot wire format: {timestamp, cwd, toolName, toolArgs}.
     `toolArgs` is a JSON-encoded *string* containing {"command": "..."}.
 
     Returns a (kind, value) tuple:
-      ("allow", None)   — not a shell tool call, silent allow
+      ("allow", None)   — nothing for a shell to run, silent allow
       ("deny", reason)  — shell tool call with malformed payload, fail-closed
       ("check", cmd)    — shell tool call with extractable command, scan it
 
@@ -224,7 +229,10 @@ def _extract_command(data):
     toolArgs slip through, which is the exact case this hook is meant to
     guard against.
     """
-    if data.get("toolName") not in ("bash", "powershell"):
+    tool = data.get("toolName")
+    if not isinstance(tool, str) or not tool:
+        return ("deny", "tirith: hook input names no tool — blocked for safety")
+    if tool not in SHELL_TOOLS + SHELL_INPUT_TOOLS:
         return ("allow", None)
     raw = data.get("toolArgs", "")
     if isinstance(raw, str):
@@ -238,6 +246,12 @@ def _extract_command(data):
         return ("deny", "tirith: unexpected toolArgs type for shell tool — blocked for safety")
     if not isinstance(args, dict):
         return ("deny", "tirith: toolArgs did not decode to an object — blocked for safety")
+    if tool in SHELL_INPUT_TOOLS:
+        # GitHub's tool reference does not name the field that holds the text,
+        # so check every text field. `{enter}` is how a call presses Enter.
+        text = "\n".join(value for value in args.values() if isinstance(value, str))
+        text = text.replace("{enter}", "\n")
+        return ("check", text) if text.strip() else ("allow", None)
     cmd = args.get("command")
     if isinstance(cmd, str) and cmd.strip():
         return ("check", cmd)
@@ -285,7 +299,7 @@ def main():
                 "--json",
                 "--non-interactive",
                 "--shell",
-                "powershell" if data["toolName"] == "powershell" else "posix",
+                "powershell" if data["toolName"].endswith("powershell") else "posix",
                 "--",
                 command,
             ],

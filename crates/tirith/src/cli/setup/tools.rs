@@ -466,14 +466,30 @@ pub fn setup_claude_code(opts: &SetupOpts) -> Result<(), String> {
         opts.dry_run,
     )?;
 
+    let settings_path = target.join("settings.json");
+    let hook_command = claude_hook_command(opts)?;
     if opts.update_configs {
+        // An older registration covers only `Bash`. Add what is missing and
+        // leave the entries that are there as they are.
+        let missing = match std::fs::read_to_string(&settings_path) {
+            Ok(settings) => super::claude_config::unregistered_shell_matchers(&settings)
+                .map_err(|error| format!("{}: {error}", settings_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(format!("read {}: {error}", settings_path.display())),
+        };
+        merge::merge_claude_matchers(
+            &settings_path,
+            &scope_root,
+            &missing,
+            &hook_command,
+            false,
+            opts.dry_run,
+        )?;
         eprintln!();
         eprintln!("tirith: Claude Code hook scripts refreshed");
         return Ok(());
     }
 
-    let settings_path = target.join("settings.json");
-    let hook_command = claude_hook_command(opts)?;
     merge::merge_claude_settings(
         &settings_path,
         &scope_root,
@@ -2652,6 +2668,23 @@ fn copilot_hook_command(quoted_python: &str) -> String {
     })
 }
 
+/// Copilot CLI's hook entry. It runs the `bash` command on Unix and the
+/// `powershell` command on Windows, and ignores the other one. A crash or any
+/// nonzero exit is a deny there, so a missing interpreter still blocks.
+fn copilot_hook_entry(python: &str, windows: bool) -> Value {
+    let (key, command) = if windows {
+        let python = super::shell_profile::shell_quote(python, "powershell");
+        (
+            "powershell",
+            format!("& {python} .github/hooks/copilot-cli-hook.py"),
+        )
+    } else {
+        let python = super::shell_profile::shell_quote(python, "bash");
+        ("bash", copilot_hook_command(&python))
+    };
+    json!({"type": "command", key: command, "timeoutSec": 30})
+}
+
 /// The command a host runs for a Python adapter: guarded on Unix, and the
 /// plain interpreter invocation where no POSIX shell is guaranteed.
 fn python_hook_command(
@@ -3495,20 +3528,8 @@ pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
 
     // Tirith owns this file entirely (no merge) — we rewrite on every setup.
     let config_path = hooks_dir.join("tirith-security.json");
-    let python = quoted_python_bin(opts)?;
-    let command = copilot_hook_command(&python);
-    let config = serde_json::json!({
-        "version": 1,
-        "hooks": {
-            "preToolUse": [
-                {
-                    "type": "command",
-                    "bash": command,
-                    "timeoutSec": 30
-                }
-            ]
-        }
-    });
+    let entry = copilot_hook_entry(require_absolute_python_bin(opts)?, cfg!(windows));
+    let config = json!({"version": 1, "hooks": {"preToolUse": [entry]}});
     let config_str =
         serde_json::to_string_pretty(&config).map_err(|e| format!("serialize: {e}"))?;
     write_owned_config(
@@ -7924,6 +7945,69 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_refresh_completes_an_older_registration() {
+        with_fake_env(false, |home, _cwd| {
+            let settings = home.join(".claude/settings.json");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            let mut opts = opts_for(Scope::User);
+            opts.update_configs = true;
+            opts.force = true;
+            let entries = || -> Value {
+                let text = std::fs::read_to_string(&settings).unwrap();
+                serde_json::from_str::<Value>(&text).unwrap()["hooks"]["PreToolUse"].clone()
+            };
+
+            // Without a Tirith handler there is nothing to complete.
+            setup_claude_code(&opts).unwrap();
+            assert!(!settings.exists());
+            let other =
+                json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}]);
+            std::fs::write(
+                &settings,
+                json!({"hooks": {"PreToolUse": other}}).to_string(),
+            )
+            .unwrap();
+            setup_claude_code(&opts).unwrap();
+            assert_eq!(entries(), other);
+
+            // The `Bash` entry of 0.5.0, with a setting of the operator's own.
+            let old = json!({"matcher": "Bash", "hooks": [{
+                "type": "command",
+                "command": "/usr/bin/python3 \"$HOME/.claude/hooks/tirith-check.py\"",
+                "timeout": 60,
+            }]});
+            std::fs::write(
+                &settings,
+                json!({"hooks": {"PreToolUse": [old]}}).to_string(),
+            )
+            .unwrap();
+            setup_claude_code(&opts).unwrap();
+            let expected = json!([old, {"matcher": "Monitor|PowerShell", "hooks": [{
+                "type": "command",
+                "command": claude_hook_command(&opts).unwrap(),
+            }]}]);
+            assert_eq!(entries(), expected);
+            setup_claude_code(&opts).unwrap();
+            assert_eq!(entries(), expected, "a second refresh changes nothing");
+        });
+    }
+
+    #[test]
+    fn copilot_runs_the_hook_with_the_shell_of_each_platform() {
+        let unix = copilot_hook_entry("/usr/bin/python3", false);
+        assert!(unix["bash"].is_string() && unix.get("powershell").is_none());
+        let windows = copilot_hook_entry(r"C:\Program Files\Python\python.exe", true);
+        assert_eq!(
+            windows,
+            json!({
+                "type": "command",
+                "powershell": r"& 'C:\Program Files\Python\python.exe' .github/hooks/copilot-cli-hook.py",
+                "timeoutSec": 30,
+            })
+        );
+    }
+
+    #[test]
     fn setup_copilot_cli_writes_both_files_in_project() {
         with_fake_env(true, |_home, cwd| {
             let cwd = cwd.expect("cwd set");
@@ -7951,14 +8035,17 @@ mod tests {
             assert_eq!(v["version"], 1);
             let entry = &v["hooks"]["preToolUse"][0];
             assert_eq!(entry["type"], "command");
-            let python = quoted_python_bin(&opts).unwrap();
             assert_eq!(
-                entry["bash"],
-                copilot_hook_command(&python),
+                *entry,
+                copilot_hook_entry(test_python_bin(), cfg!(windows)),
                 "the interpreter is pinned while Copilot's hook path stays repo-relative"
             );
+            #[cfg(unix)]
             assert_eq!(
-                hook_command_adapter(entry["bash"].as_str().unwrap(), &python),
+                hook_command_adapter(
+                    entry["bash"].as_str().unwrap(),
+                    &quoted_python_bin(&opts).unwrap()
+                ),
                 ".github/hooks/copilot-cli-hook.py"
             );
             assert_eq!(entry["timeoutSec"], 30);

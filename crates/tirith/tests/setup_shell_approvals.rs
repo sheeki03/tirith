@@ -732,7 +732,7 @@ fn installed_vscode_hook_denies_a_shell_tool_call_without_a_string_command() {
     fs::write(
         &recorder,
         format!(
-            "#!{}\nif [ \"$1\" = check ]; then\n  : > {}\n  printf '%s\\n' '{}'\nfi\nexit 0\n",
+            "#!{}\nif [ \"$1\" = check ]; then\n  printf '%s\\n' \"$@\" > {}\n  printf '%s\\n' '{}'\nfi\nexit 0\n",
             workspace.bash.display(),
             quote(&marker),
             json!({"action": "allow", "requires_approval": false, "findings": []}),
@@ -795,7 +795,31 @@ fn installed_vscode_hook_denies_a_shell_tool_call_without_a_string_command() {
         ("run_in_terminal", json!({"command": ""}), false),
         ("send_to_terminal", json!({"id": "x", "command": 7}), false),
         ("send_to_terminal", json!({"id": "x", "command": ""}), true),
+        ("send_to_terminal", json!("printf safe"), false),
         ("get_terminal_output", json!({"id": "x"}), true),
+        ("apply_patch", json!("*** Begin Patch"), true),
+        (
+            "create_and_run_task",
+            json!({"task": {"label": "x"}}),
+            false,
+        ),
+        (
+            "create_and_run_task",
+            json!({"task": {"command": 7}}),
+            false,
+        ),
+        (
+            "create_and_run_task",
+            json!({"task": {"command": "printf", "args": "safe"}}),
+            false,
+        ),
+        (
+            "create_and_run_task",
+            json!({"task": {"command": "printf", "args": [7]}}),
+            false,
+        ),
+        // An agent task is not a VS Code task.
+        ("task", json!({"task": "review the change"}), true),
     ] {
         let output = run(&call(tool, input), false);
         assert!(output.status.success(), "{tool}: {output:?}");
@@ -804,11 +828,68 @@ fn installed_vscode_hook_denies_a_shell_tool_call_without_a_string_command() {
         assert!(!marker.exists(), "{tool}: no command to check");
     }
 
-    // A real command is checked, whichever tool carries it.
-    for tool in ["Bash", "run_in_terminal", "send_to_terminal", "future_tool"] {
-        let payload = call(tool, json!({"command": CLEAN_COMMAND}));
+    // A real command is checked, whichever tool carries it and wherever.
+    let command = |text: &str| json!({"command": text});
+    let task = |line: &str, args: &[&str]| json!({"task": {"label": "x", "type": "shell", "command": line, "args": args}});
+    for (tool, input, shell, line) in [
+        ("Bash", command("printf safe"), "posix", "printf safe"),
+        (
+            "run_in_terminal",
+            command("printf safe"),
+            "posix",
+            "printf safe",
+        ),
+        (
+            "send_to_terminal",
+            command("printf safe"),
+            "posix",
+            "printf safe",
+        ),
+        (
+            "future_tool",
+            command("printf safe"),
+            "posix",
+            "printf safe",
+        ),
+        ("powershell", command("Get-Date"), "powershell", "Get-Date"),
+        (
+            "write_bash",
+            // Any of its texts may be the one that is typed.
+            json!({"shellId": "one", "input": "printf safe{enter}"}),
+            "posix",
+            "printf safe\n\none",
+        ),
+        // The words are joined as VS Code joins them.
+        ("create_and_run_task", task("a | b", &[]), "posix", "a | b"),
+        (
+            "create_and_run_task",
+            task("sh", &["-c", "a | b", "'c d'", "e;f"]),
+            "posix",
+            "sh -c 'a | b' 'c d' e;f",
+        ),
+        // A harmless second field does not hide the task.
+        (
+            "create_and_run_task",
+            json!({"command": "true", "task": {"command": "printf safe"}}),
+            "posix",
+            "true\nprintf safe",
+        ),
+    ] {
+        let output = run(&call(tool, input), false);
+        Host::Vscode.assert_permission(&output, true);
+        let seen = fs::read_to_string(&marker).expect("the checker did not run");
+        assert!(
+            seen.contains(&format!("--shell\n{shell}\n")),
+            "{tool}: {seen}"
+        );
+        assert!(seen.trim_end().ends_with(line.trim_end()), "{tool}: {seen}");
+        fs::remove_file(&marker).unwrap();
+    }
+    for field in ["hook_event_name", "tool_name"] {
+        let mut payload = call("Bash", command("printf safe"));
+        payload.as_object_mut().unwrap().remove(field);
         Host::Vscode.assert_permission(&run(&payload, false), true);
-        assert!(marker.exists(), "{tool}: the checker did not run");
+        assert!(marker.exists(), "{field}: the checker did not run");
         fs::remove_file(&marker).unwrap();
     }
 }

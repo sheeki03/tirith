@@ -626,9 +626,11 @@ def main():
     else:
         # Setup routes Bash, Monitor and PowerShell here. A host may route
         # other tools too: check any that carries a command, not only the
-        # names known today.
-        is_shell_pretool = event == "PreToolUse" and (
-            tool in ("Bash", "PowerShell")
+        # names known today. This hook is registered for one event, so a
+        # payload that names no event or no tool is damaged, not exempt.
+        is_shell_pretool = event in (None, "", "PreToolUse") and (
+            tool in (None, "", "Bash", "PowerShell")
+            or (tool == "Monitor" and not isinstance(tool_input, dict))
             or (isinstance(tool_input, dict) and "command" in tool_input)
         )
     if not is_shell_pretool:

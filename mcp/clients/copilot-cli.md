@@ -4,8 +4,9 @@
 
 GitHub Copilot CLI loads JSON hook configs from `.github/hooks/*.json` in
 its current working directory. Tirith installs a `preToolUse` hook that
-intercepts `bash` and `powershell` tool calls, runs `tirith check --json`, and returns a
-deny decision if a finding fires.
+intercepts `bash` and `powershell` tool calls, and the text that `write_bash`
+and `write_powershell` send to a shell that is already running. It runs
+`tirith check --json` and returns a deny decision if a finding fires.
 
 **Hook file:** `.github/hooks/copilot-cli-hook.py`
 
@@ -88,6 +89,16 @@ If you prefer to configure manually:
    and answers with a deny when it does not. This minimal form does not, so
    prefer the generated config.
 
+   Copilot CLI runs the `bash` command on Linux and macOS and the `powershell`
+   command on Windows. There, write this line instead of the `bash` one:
+
+   ```json
+   "powershell": "& 'C:\\path\\to\\python.exe' .github/hooks/copilot-cli-hook.py",
+   ```
+
+   Up to 0.5.0, setup wrote only the `bash` command, so the hook did not run on
+   Windows. Run `tirith setup copilot-cli --force` again there.
+
 ## Verification
 
 From the repository root:
@@ -115,9 +126,12 @@ Expected: runs normally with no interference.
 
 ## Decision logic
 
-The hook intercepts the Copilot CLI `preToolUse` event for `bash` and (on Windows) `powershell` tool
-calls. It extracts the command from the JSON-encoded `toolArgs` field,
-passes it to `tirith check --json`, and:
+The hook intercepts the Copilot CLI `preToolUse` event for `bash` and (on
+Windows) `powershell` tool calls, and for `write_bash` and `write_powershell`.
+It extracts the command from the JSON-encoded `toolArgs` field, passes it to
+`tirith check --json`, and decides as below. Text for a running shell is
+checked on its own: what an earlier call already typed is not part of it. A
+call without a tool name is denied.
 
 - Exit 0 from tirith: silent allow, unless the JSON has
   `requires_approval: true`, then deny.
@@ -160,9 +174,8 @@ installed hook that differs from the current embedded adapter.
 
 ## Notes
 
-- The hook only intercepts `toolName == "bash"`. Other Copilot tools
-  (`edit`, `view`, `create`, etc.) are not security-relevant for shell
-  command analysis and pass through silently.
+- Other Copilot tools (`edit`, `view`, `create`, `read_bash`, etc.) hand a
+  shell nothing to run and pass through silently.
 - Copilot CLI does not document a stderr surface for `preToolUse`; deny
   decisions go through stdout JSON only.
 - Automated setup validates Python once and records its absolute path while

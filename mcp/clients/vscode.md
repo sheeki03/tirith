@@ -65,6 +65,10 @@ The hook script contains paths from your machine and refuses commands when it
 cannot find Tirith. Do not commit `.vscode/hooks/` or the registration unless
 everyone who uses the repository runs setup.
 
+The hook is a POSIX shell script. It works on Linux, on macOS and in a remote or
+WSL window. It does not run natively on Windows, so there the agent's commands
+are not checked. Use WSL or a dev container.
+
 ## Manual Setup
 
 If you prefer to configure manually:
@@ -159,8 +163,12 @@ Expected: blocked by Tirith.
 
 ## Hook decision logic
 
-The `PreToolUse` hook handles shell tools (`Bash`, `shell`, `terminal`, and
-similar names), passes the command to `tirith check --json`, and answers with
+The `PreToolUse` hook handles `run_in_terminal`, shell tools with names such as
+`Bash`, `shell` and `terminal`, and every other call that carries a command. For
+`create_and_run_task` it puts the new task's command and arguments together as
+VS Code does. `run_task` starts a task that already exists and names it only by
+its label, so the hook **cannot check what that task runs**. The command goes to
+`tirith check --json`, and the hook answers with
 `hookSpecificOutput.permissionDecision` on stdout (exit 0; a clean allow is a
 silent exit 0):
 
