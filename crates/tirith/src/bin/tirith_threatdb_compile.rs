@@ -16,6 +16,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 
+use tirith_core::skills::known::{repository_url, SkillSources};
 use tirith_core::threatdb::go_review::{
     compare_versions as compare_go_versions, EndKind as RangeEndKind, Interval as OsvInterval,
 };
@@ -26,7 +27,7 @@ use tirith_core::threatdb::{
 use tirith_core::threatdb_feeds::{
     parse_curated_file_hashes, parse_digitalside_csv, parse_domain_blocklist,
     parse_exfil_endpoint_list, parse_phishtank_csv, parse_threatfox_zip, parse_tor_exit_list,
-    parse_urlhaus_csv, CuratedFileHashes, FileHashProvenance,
+    parse_urlhaus_csv, CuratedFileHash, CuratedFileHashes, FileHashProvenance,
 };
 use tirith_core::utc;
 use tirith_core::version_intent::VersionIntent;
@@ -122,6 +123,14 @@ struct Cli {
     /// ThreatSource::ExfilEndpoint. Optional — skipped if not supplied.
     #[arg(long)]
     exfil_endpoints: Option<PathBuf>,
+
+    /// Reviewed malicious agent-skill sources: `host NAME`, `repo OWNER/NAME`
+    /// (GitHub) or `sha256 HEX`, one per line, as in the list the client ships.
+    /// Hosts and repositories carry ThreatSource::ExfilEndpoint, the label for
+    /// Tirith's own reviewed entries, because clients ignore labels they do not
+    /// know. Repositories and hashes need the v2 format. Optional.
+    #[arg(long)]
+    skill_sources: Option<PathBuf>,
 
     /// Curated malicious file-hash companion feed. One record per line:
     /// `<sha256-hex>  tags=process_spawn,...  campaign=<id>  source=ossf|registry-yank`.
@@ -2685,6 +2694,17 @@ fn parse_exfil_endpoints_file(path: &Path) -> FeedResult<Vec<String>> {
     Ok(entries)
 }
 
+/// Parse the reviewed skill sources. Fail-closed like the feeds around it.
+fn parse_skill_sources_file(path: &Path) -> FeedResult<SkillSources> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sources = SkillSources::parse(&contents)?;
+    if sources.hosts.is_empty() && sources.repositories.is_empty() && sources.files.is_empty() {
+        return Err("skill-source list contains no records".to_string());
+    }
+    Ok(sources)
+}
+
 /// Read and parse the curated malicious file-hash companion feed. Fail-closed for
 /// the same reason as [`parse_exfil_endpoints_file`]: `--file-hashes <path>` means
 /// the operator INTENDED that feed, so an unreadable path must abort the build
@@ -3232,7 +3252,7 @@ fn expected_sources(
     typosquat_count: usize,
     artifact_sha256_count: usize,
     file_sha256_count: usize,
-    malicious_url_count: usize,
+    malicious_urls: &BTreeMap<String, ThreatSource>,
 ) -> Vec<SourceExpectation> {
     let mut expectations = Vec::new();
     for package in packages {
@@ -3249,7 +3269,9 @@ fn expected_sources(
     let ossf = source_counts_mut(&mut expectations, ThreatSource::OssfMalicious);
     ossf.artifact_sha256_count += artifact_sha256_count as u64;
     ossf.file_sha256_count += file_sha256_count as u64;
-    ossf.malicious_url_count += malicious_url_count as u64;
+    for source in malicious_urls.values() {
+        source_counts_mut(&mut expectations, *source).malicious_url_count += 1;
+    }
     expectations.retain(|expectation| expectation.counts.total() > 0);
     expectations
 }
@@ -3910,7 +3932,7 @@ fn validate_round_trip(
         }
         for url in expected.malicious_urls {
             if db.check_malicious_url(url).is_none() {
-                return Err("v2 round-trip lost an OSSF malicious URL".to_string());
+                return Err("v2 round-trip lost a malicious URL".to_string());
             }
         }
     }
@@ -5044,7 +5066,22 @@ fn main() {
         Vec::new()
     };
 
-    let curated_file_hashes = if let Some(ref path) = cli.file_hashes {
+    let skill_sources = if let Some(ref path) = cli.skill_sources {
+        eprintln!("  parsing skill sources from {}", path.display());
+        let sources = feed_error("skill-source", path, parse_skill_sources_file(path));
+        eprintln!(
+            "    {} hostnames, {} repositories, {} file hashes",
+            sources.hosts.len(),
+            sources.repositories.len(),
+            sources.files.len()
+        );
+        sources
+    } else {
+        SkillSources::default()
+    };
+    let skill_hosts: Vec<String> = skill_sources.hosts.iter().cloned().collect();
+
+    let mut curated_file_hashes = if let Some(ref path) = cli.file_hashes {
         eprintln!("  parsing curated file hashes from {}", path.display());
         let parsed = feed_error(
             "curated file-hash",
@@ -5061,6 +5098,20 @@ fn main() {
     } else {
         CuratedFileHashes::default()
     };
+    for sha256 in &skill_sources.files {
+        if !curated_file_hashes
+            .records
+            .iter()
+            .any(|record| record.sha256 == *sha256)
+        {
+            curated_file_hashes.records.push(CuratedFileHash {
+                sha256: *sha256,
+                behavior_tags: Vec::new(),
+                campaign: Some("agent-skill".to_string()),
+                provenance: FileHashProvenance::OssfMalicious,
+            });
+        }
+    }
 
     // All source-derived records are now in memory. Recompute the complete
     // source transaction once more so a mutation racing the initial validation
@@ -5084,13 +5135,14 @@ fn main() {
     // signed baseline afterward.
     let mut hostname_indicators = BTreeMap::new();
     let mut ip_indicators = BTreeMap::new();
-    let hostname_feeds: [(&[String], ThreatSource); 7] = [
+    let hostname_feeds: [(&[String], ThreatSource); 8] = [
         (&ossf_indicators.domains, ThreatSource::OssfMalicious),
         (&urlhaus_hosts, ThreatSource::Urlhaus),
         (&threatfox_hosts, ThreatSource::ThreatFoxIoc),
         (&phishing_army_hosts, ThreatSource::PhishingArmy),
         (&phishtank_hosts, ThreatSource::PhishTank),
         (&exfil_endpoint_hosts, ThreatSource::ExfilEndpoint),
+        (&skill_hosts, ThreatSource::ExfilEndpoint),
         (&digitalside_hosts, ThreatSource::DigitalSide),
     ];
     for (hosts, source) in hostname_feeds {
@@ -5458,15 +5510,23 @@ fn main() {
     }
     // Malicious URLs come ONLY from explicit indicator fields (never OSSF
     // `references`, which DB-A already excludes from the indicator model).
-    let mut v2_malicious_urls = BTreeSet::new();
+    let mut v2_malicious_urls = BTreeMap::new();
     for url in &ossf_indicators.urls {
         let normalized = url.trim();
         if !normalized.is_empty() {
-            v2_malicious_urls.insert(normalized.to_string());
+            v2_malicious_urls.insert(normalized.to_string(), ThreatSource::OssfMalicious);
         }
     }
-    for url in &v2_malicious_urls {
-        common_writer.add_malicious_url(url, ThreatSource::OssfMalicious);
+    // A repository is stored as its canonical URL, the form the client asks for.
+    for repository in &skill_sources.repositories {
+        if let Some((owner, name)) = repository.split_once('/') {
+            v2_malicious_urls
+                .entry(repository_url(owner, name))
+                .or_insert(ThreatSource::ExfilEndpoint);
+        }
+    }
+    for (url, source) in &v2_malicious_urls {
+        common_writer.add_malicious_url(url, *source);
     }
 
     // pr173-0024: the OpenSSF `iocs.ips` / `iocs.domains` were collected but
@@ -5524,7 +5584,7 @@ fn main() {
         expected_v1_typosquat_count,
         0,
         0,
-        0,
+        &BTreeMap::new(),
     );
     let v2_source_expectations = expected_sources(
         &v2_packages,
@@ -5533,10 +5593,10 @@ fn main() {
         expected_v2_typosquat_count,
         v2_artifact_count,
         v2_file_hash_count,
-        v2_url_count,
+        &v2_malicious_urls,
     );
     let v2_artifact_hashes: Vec<[u8; 32]> = v2_artifact_hashes.into_iter().collect();
-    let v2_malicious_urls: Vec<String> = v2_malicious_urls.into_iter().collect();
+    let v2_malicious_urls: Vec<String> = v2_malicious_urls.into_keys().collect();
 
     let mut v1_writer = common_writer.clone();
     add_packages(&mut v1_writer, &v1_packages);
@@ -9079,6 +9139,8 @@ mod tests {
         std::fs::write(&empty, b"# no records\n").unwrap();
         assert!(parse_blocklist_file(&empty).is_err());
         assert!(parse_exfil_endpoints_file(&empty).is_err());
+        assert!(parse_skill_sources_file(&empty).is_err());
+        assert!(parse_skill_sources_file(&missing).is_err());
         assert!(parse_tor_exit_file(&empty).is_err());
 
         let hashes = dir.path().join("hashes.txt");

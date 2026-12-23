@@ -369,6 +369,9 @@ jobs:
           if [ -n "${EXFIL_ENDPOINTS_PATH:-}" ] && [ -f "$EXFIL_ENDPOINTS_PATH" ]; then
             EXFIL_ARGS+=(--exfil-endpoints "$EXFIL_ENDPOINTS_PATH")
           fi
+          # The reviewed skill sources in this repository. Clients ship the copy
+          # that was current at their release; the database carries later entries.
+          SKILL_ARGS=(--skill-sources crates/tirith-core/assets/data/malicious_skill_sources.txt)
           # Compile the v2 asset ONLY when ENABLE_THREATDB_V2 is on. With the kill switch
           # off this remains a v1-only run and every later v2 step is skipped. With
           # it on, both formats and their generation pointer are one validated
@@ -419,6 +422,7 @@ jobs:
             --cisa-kev /tmp/tirith-threatdb-sources/cisa-kev.json \
             --typosquats /tmp/tirith-threatdb-sources/typosquats/typosquats.csv \
             "${EXFIL_ARGS[@]}" \
+            "${SKILL_ARGS[@]}" \
             --sequence "${BUILD_SEQUENCE}" \
             --sign-key-env TIRITH_THREATDB_SIGNING_KEY \
             --output "tirith-threatdb-${RUN_ID}-${RUN_ATTEMPT}.dat" \

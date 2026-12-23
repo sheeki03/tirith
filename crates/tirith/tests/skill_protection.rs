@@ -287,6 +287,52 @@ fn an_installed_bad_skill_is_caught_by_a_scan_and_before_it_runs() {
     assert_eq!(check(&state, true, "node tools/a.mjs")["action"], "allow");
 }
 
+/// The signed database carries later entries to clients that already shipped.
+#[test]
+fn the_database_compiler_carries_reviewed_skill_sources() {
+    use base64::Engine;
+    use tirith_core::skills::known::repository_url;
+    use tirith_core::threatdb::ThreatDb;
+    let folder = tempfile::tempdir().unwrap();
+    let digest = "ab".repeat(32);
+    std::fs::write(
+        folder.path().join("list.txt"),
+        format!("# reviewed\nhost skills.example\nrepo example-org/bad-kit\nsha256 {digest}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.path().join("test.key"),
+        base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+    )
+    .unwrap();
+    let compile = |list: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tirith-threatdb-compile"))
+            .current_dir(folder.path())
+            .env_clear()
+            .args(["--skill-sources", list, "--sign-key-file", "test.key"])
+            .args(["--output", "v1.dat", "--output-v2", "v2.dat"])
+            .output()
+            .unwrap()
+    };
+    let built = compile("list.txt");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let load = |name| ThreatDb::from_bytes(std::fs::read(folder.path().join(name)).unwrap(), 0);
+    let (v1, v2) = (load("v1.dat").unwrap(), load("v2.dat").unwrap());
+    let url = repository_url("Example-Org", "bad-kit");
+    assert!(v1.check_hostname("skills.example").is_some());
+    assert!(v1.check_malicious_url(&url).is_none(), "v1 has no URLs");
+    assert!(v2.check_hostname("skills.example").is_some());
+    assert!(v2.check_malicious_url(&url).is_some());
+    assert!(v2.check_file_sha256(&[0xab; 32]).is_some());
+
+    std::fs::write(folder.path().join("typo.txt"), "hosts skills.example\n").unwrap();
+    assert!(!compile("typo.txt").status.success());
+}
+
 #[test]
 fn blocking_every_install_is_off_until_someone_turns_it_on() {
     let state = state();
