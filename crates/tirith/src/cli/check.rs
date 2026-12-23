@@ -1280,7 +1280,9 @@ fn receipt_stderr() -> impl std::io::Write {
 }
 
 fn receipt_diagnostic(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(receipt_stderr(), "tirith: {message}");
+    // One write, so another process cannot put its text inside the line.
+    let line = format!("tirith: {message}\n");
+    let _ = receipt_stderr().write_all(line.as_bytes());
 }
 
 fn discard_receipt_best_effort(token: &str, channel: ShellReceiptChannel) -> bool {
