@@ -31,7 +31,6 @@ use crate::event_buffer::EventPrototype;
 use crate::policy::Policy;
 use crate::tokenize::ShellType;
 use crate::utc;
-#[cfg(unix)]
 use crate::util::Flush;
 use crate::verdict::{Action, Verdict};
 
