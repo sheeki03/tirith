@@ -1245,6 +1245,69 @@ fn bash_enter_mode_delivers_and_blocks() {
     assert_bash_consume_gate(&bash, "enter");
 }
 
+/// Bash delivers a command at the next prompt. A `PROMPT_COMMAND` entry before
+/// the hook therefore runs between the check and the command, which then needs a
+/// fresh decision: for the real directory and under the policy of that moment.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn bash_enter_decides_again_after_an_earlier_prompt_command() {
+    let Some(bash) = modern_bash() else {
+        eprintln!("skipping: no modern bash (>= 5) found");
+        return;
+    };
+    for (change, refusal) in [
+        (
+            r#"ln -sfn v2 "$W/cur"; cd "$W/cur""#,
+            "different working directory",
+        ),
+        (
+            r#"mkdir -p "$XDG_CONFIG_HOME/tirith"; printf 'blocklist: ["echo"]\n' > "$XDG_CONFIG_HOME/tirith/policy.yaml""#,
+            "decision changed",
+        ),
+    ] {
+        let mut env = IsolatedEnv::new();
+        env.set("TIRITH_BASH_MODE", "enter");
+        for folder in ["v1", "v2"] {
+            std::fs::create_dir(env.workdir.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink("v1", env.workdir.join("cur")).unwrap();
+        let startup = env.workdir.join("startup.bash");
+        let script = format!(
+            r#"W='{workdir}'
+PS1='TIRITH_PTY> '
+cd "$W/cur"
+source '{hook}'
+change() {{
+    if [[ -e "$W/armed" ]]; then rm "$W/armed"; {change}; fi
+}}
+PROMPT_COMMAND="change;$PROMPT_COMMAND"
+"#,
+            workdir = env.workdir.display(),
+            hook = embedded_hook("bash-hook.bash").display(),
+        );
+        std::fs::write(&startup, script).unwrap();
+        let startup = startup.to_str().unwrap();
+        let mut shell = PtySession::spawn(&env, &bash, &["--noprofile", "--rcfile", startup, "-i"]);
+        shell.expect("TIRITH_PTY> ");
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        shell.clear_buffer();
+
+        let effects = env.workdir.join("effects");
+        shell.send_line(r#"echo first >> "$W/effects""#);
+        assert_eq!(wait_for_marker(&effects, "first", MARKER_MAX), "first\n");
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        shell.clear_buffer();
+
+        std::fs::write(env.workdir.join("armed"), "").unwrap();
+        shell.send_line(r#"echo second >> "$W/effects""#);
+        shell.expect(refusal);
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        shell.close();
+        assert!(!env.workdir.join("armed").exists(), "the change happened");
+        assert_eq!(std::fs::read_to_string(&effects).unwrap(), "first\n");
+    }
+}
+
 /// Switching Readline from emacs to vi after hook installation must not expose
 /// an unguarded Enter key in either vi insertion or command mode.
 #[test]

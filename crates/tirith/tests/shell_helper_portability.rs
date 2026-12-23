@@ -1090,10 +1090,19 @@ for ((i=0; i<40; i++)); do
 done
 [[ $(ls "$TMPDIR" | wc -l) -eq 80 && $(umask) == 0000 && $- != *C* ]] || exit 74
 rm -f "$TMPDIR"/tmp*
-# Without its special meaning the variable makes every name `tmpaaaaaaaa`.
-unset SRANDOM; SRANDOM=0
+# Variables of the user do not reach the names, whatever their attributes.
+readonly letters=x mix=x
+declare -i suffix
+_tirith_new_capture_file first second && [[ "$first" != "$second" ]] || exit 85
+rm -f "$first" "$second"
+# Nor do they collide when nothing adds chance any more.
+unset SRANDOM RANDOM
+_tirith_new_capture_file first second && [[ "$first" != "$second" ]] || exit 86
+rm -f "$first" "$second"
+# With this value every name of this shell is the same one.
+SRANDOM=$(( ((-74 * $$ - 74) % 65537 + 65537) % 65537 ))
+_tirith_new_capture_file first && name="$first" && rm -f "$name" || exit 87
 builtin printf kept >"$HOME/victim"
-name="$TMPDIR/tmpaaaaaaaa"
 for kind in file link dangling fifo directory; do
     case $kind in
         file) builtin printf kept >"$name" ;;

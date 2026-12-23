@@ -217,6 +217,8 @@ _TIRITH_STTY_BIN="$(_tirith_resolve_helper stty /bin/stty /usr/bin/stty)" || _TI
 # option and the user's $RANDOM sequence out of the interactive shell.
 # SRANDOM (Bash 5.1) is the system's random source; older versions use RANDOM,
 # and a guessed name can only make this fail, never open somebody else's file.
+# The mix still gives new names in a shell that has unset both. The private
+# names cannot meet a readonly or integer variable of the user.
 # An existing name is skipped before the open, so a FIFO cannot block it.
 # Keep comments out of the subshell: Bash 3.2 reads their quotes as syntax.
 _tirith_new_capture_file() {
@@ -227,13 +229,14 @@ _tirith_new_capture_file() {
   [[ $# -ne 2 ]] || wanted=2
   batch="$(
     builtin umask 077 && builtin set -C || exit 1
-    letters=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+    _tirith_letters=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+    _tirith_mix=$$
     for ((i=0; i<wanted; i++)); do
       for ((try=0; try<8; try++)); do
         file="$prefix"
         while [[ ${#file} -lt $((${#prefix} + 8)) ]]; do
-          suffix="${SRANDOM:-$RANDOM}"
-          file+="${letters:suffix % 62:1}"
+          _tirith_mix=$(((_tirith_mix * 75 + 74 + ${SRANDOM:-${RANDOM:-0}}) % 65537))
+          file+="${_tirith_letters:_tirith_mix % 62:1}"
         done
         [[ -e "$file" || -L "$file" ]] && continue
         { builtin : > "$file"; } 2>/dev/null || continue
@@ -2158,8 +2161,8 @@ _tirith_prompt_hook_untraced() {
       return 1
     fi
     if [[ "$pending_receipt" == committed ]]; then
-      # The check spent the receipt for this command in this directory. Another
-      # PROMPT_COMMAND entry can run in between, so compare what it can change.
+      # The check spent the receipt for this command in this directory, and only
+      # because this hook comes first in PROMPT_COMMAND. Compare what is cheap.
       if [[ "$PWD" != "$pending_cwd" ]] || ! _tirith_receipt_parent_context_is_valid; then
         _tirith_output "tirith: directory changed after receipt commit; command not executed with conservative unresolved line-acceptance evidence"
         return 1
@@ -2185,6 +2188,14 @@ _tirith_prompt_hook_untraced() {
     fi
     builtin eval -- "$pending_eval"
   fi
+}
+
+# Whether nothing of the user's runs between the check and the delivery. Another
+# PROMPT_COMMAND entry before the hook could change the directory, the policy or
+# a link, so the decision must then be made again at delivery, in a second start.
+_tirith_prompt_hook_is_first() {
+  local first="${PROMPT_COMMAND[*]:0:1}"
+  [[ "$first" =~ ^[[:space:]]*_tirith_prompt_hook[[:space:]]*(\;|$) ]]
 }
 
 _tirith_prompt_hook() {
@@ -2645,7 +2656,9 @@ if [[ "$_TIRITH_BASH_MODE" == "enter" ]] && [[ $- == *i* ]]; then
       else
         # `_TIRITH_RECEIPT_COMMIT` lets an allowed command without any message
         # consume its receipt inside this call. An older binary ignores it.
-        _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+        local commit_here=0
+        _tirith_prompt_hook_is_first && commit_here=1
+        _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT="$commit_here" _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
           _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
           _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
           _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \

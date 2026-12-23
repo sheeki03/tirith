@@ -170,8 +170,9 @@ tirith: secure preflight capture unavailable; command blocked
 
 **Cause.** The hook creates a scratch capture file BEFORE it runs the tirith
 binary, and fails closed when that fails. zsh creates it itself and falls back to
-`mktemp`; the other shells always use `mktemp`. With a full or read-only `TMPDIR`
-neither works, so the block happens without the binary ever being consulted.
+`mktemp`, Bash creates it itself, and fish uses `mktemp`. With a full or read-only
+`TMPDIR` none of them works, so the block happens without the binary ever being
+consulted.
 
 - zsh: `_tirith_accept_line` (the accept-line widget) and `_tirith_bracketed_paste`
   (the bracketed-paste widget) in `crates/tirith/assets/shell/lib/zsh-hook.zsh`.

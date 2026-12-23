@@ -81,8 +81,13 @@ receipt and the hook consumes it in a second start. Ctrl-C and a closing
 terminal take effect only after the durable writes, so they leave no unfinished
 receipt. A check that is killed outright gives no answer, and the hook runs
 nothing. An older hook does not ask,
-and an older binary ignores the request. Bash always uses two starts, because it
-delivers the command after the check has ended.
+and an older binary ignores the request.
+
+Bash delivers the command from `PROMPT_COMMAND`, after the check has ended. It
+therefore asks for one start only while Tirith's entry comes first there. When
+another entry runs before it, that entry could change the directory or the
+policy, so the hook makes the decision again at delivery. Load Tirith last in the
+startup file to keep its entry first.
 
 An acceptance-boundary or Bash line-start
 observation is still recorded as conservative
