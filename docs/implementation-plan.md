@@ -1,6 +1,6 @@
 # Tirith implementation plan and decision register
 
-**Local work committed and pushed for hosted checks on 2026-12-23 UTC · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
+**Local work committed and pushed for hosted checks on 2026-12-23 UTC · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection) and the local [speed work](#speed-work-on-the-next-minor-line) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
@@ -29,6 +29,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Separate #295 patch | Five-file correction from `6f406e88` | Local 31 checks only. Not CI-08 admission. |
 | Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted on its own, only with skill protection on top in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
 | Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. All 27 jobs passed in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
+| Speed work | `owner/latency-b6d15a24` | On top of skill protection. [Six changes and one correction](#speed-work-on-the-next-minor-line) to the time per command, tested at `880b829f`. Local only, not hosted. |
 | Isolated Rust 1.89 proposal | `a524f5c9..a7a72ff5` | Source of the new graph. Superseded by the next minor line. |
 
 ### Frozen evidence already collected
@@ -68,7 +69,7 @@ Done enough to hand over, not enough to release:
 - All three ThreatDB sources pass [test-key trials](#4-threatdb-recovery), alone and combined.
 - [Agent skill protection](#12-agent-skill-protection) is built and was reviewed twice, by different reviewers. Every reported problem is corrected or listed as a limit.
 - The private review brief exists and stays unsent.
-- Earlier latency work reduced some isolated costs. No qualified end-to-end speedup exists. The 50 ms warm p95 objective is unmet.
+- The [speed work](#speed-work-on-the-next-minor-line) of 2026-12-23 made ordinary commands much faster in local measurements. No qualified speedup exists, because the full cohorts and the macOS resource collector are missing.
 
 Still open, and still blocking a successor release:
 
@@ -99,6 +100,7 @@ Still open, and still blocking a successor release:
 
 | Decision | Recommendation and reason |
 |---|---|
+| Push of the [speed work](#speed-work-on-the-next-minor-line) | Decided on 2026-12-23: build it. A push for hosted checks still needs approval. |
 | Release on Rust 1.89 | Yes, as the next minor line. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
 | Exception for RUSTSEC-2026-0491 | Do not extend it. It is valid up to and including **2026-12-26** and exists only on the Rust 1.83 integration branch. The next minor line does not need it. |
 | New ThreatDB pins | Review the [finished trials](#4-threatdb-recovery) first, then observe the sources again. |
@@ -447,7 +449,7 @@ PowerShell was not available in either run. Tests that need it can return early,
 - The contract replay, `scripts/check.sh` and the fresh-consumer lane did not run on `7051e317` itself. They ran later, on the commits on top of it; see the [local steps](#next-steps-and-owner-decisions).
 - VS Code, Copilot CLI and Kiro were not tried in a live app.
 - The checked publisher still has no live caller. The verifier cannot tell whether a receipt is from the latest attempt of a run; that needs the live route.
-- The 50 ms warm p95 objective is still unmet, and no macOS resource collector exists.
+- The 50 ms warm p95 objective was unmet on this branch; see the later [speed work](#speed-work-on-the-next-minor-line). No macOS resource collector exists.
 
 ### Eleventh hosted attempt
 
@@ -723,7 +725,7 @@ Startup overhead p50 was **slightly worse than the prior build**. The single cus
 
 - Earlier A/A samples were noisy and two signed comparisons had slower startup. A load-sensitive PTY fixture, translated LF instead of Enter, wrong offline profile names and an incorrect expectation of silence on a skipped policy fetch invalidated attempts. Preserve input flushing and diagnostics. Earlier startup teardown failed; the nine later natural exits are separate.
 - **Excluded allocation attempt:** Cargo reused the comparator in both arms sharing one target directory. Only the separate-output pairs above count. Earlier Linux resource observation failed on decorated PTYs and unlinked files. A corrected smoke does not replace full macOS resource observations.
-- **Cost attribution:** an isolated immutable-data worker added startup, authentication and IPC cost over direct warm matching. Reject deployment. **Durability decision:** interruption cases still require separate consume, ledger and ACK writes. Earlier provider diagnostics reduced mixed requests/clients from 12/12 to 9/1 and cold complete work from 5/5 to 4/1; warm and offline hits stayed at zero. Counts are not service timings.
+- **Cost attribution:** an isolated immutable-data worker added startup, authentication and IPC cost over direct warm matching. Reject deployment. **Durability decision:** interruption cases still require separate consume, ledger and ACK writes. Since 2026-12-23 these writes keep their order on macOS [without waiting for the drive](#speed-work-on-the-next-minor-line). Earlier provider diagnostics reduced mixed requests/clients from 12/12 to 9/1 and cold complete work from 5/5 to 4/1; warm and offline hits stayed at zero. Counts are not service timings.
 
 #### Network and source recovery
 
@@ -746,7 +748,7 @@ Start from the reviewed upstream revision in a clean checkout. Select one item f
 | Area | Pre-freeze status | Required decision or stop condition |
 |---|---|---|
 | [1. Release](#1-release-strategy) | Separate compatible #295 patch tested locally, not shipped. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
-| [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. The later receipt-metadata change has no timing result. | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
+| [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. So are the local measurements of the [speed work](#speed-work-on-the-next-minor-line). | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
 | [3. Rust contracts](#3-rust-only-security-contracts) | Independent local review, 26 formally pending. | Require the accepted prior inventory, each decision and obligation witness, and native evidence beyond finite bounds. |
 | [4. ThreatDB](#4-threatdb-recovery) | All three sources passed test-key trials; adoption needs owner approval. Archive rehearsal passed offline only. | Revalidate actual inputs and readers before adoption. Retain the accepted pins until then. Three Go records stay partial. |
 | [5. Repository controls](#5-security-operations-and-repository-controls) | Four settings observed; enforcement blocked. Publication rehearsed by a test-only caller with synthetic receipts and an unprotected `main`. | Prove a live checked route with minimal authority. No blanket automation exemption or further administration. |
@@ -782,7 +784,7 @@ Scope the correction, not the mandatory gates. Resolve affected dispositions fir
 
 ## 2. Shell latency and modular execution
 
-**What is known.** [#285](https://github.com/sheeki03/tirith/issues/285) contains reporter observations, not a reproducible current baseline. The [hook client](../crates/tirith/src/cli/check.rs) excludes `--approval-check` from the ordinary daemon path. Receipt preparation and consumption each request full analysis, fresh policy and applicable inline enrichment. [Engine microbenchmarks](../crates/tirith-core/benches/perf.rs) exclude process startup, shell helpers and durable state. Do not subtract those numbers from interactive measurements to estimate savings.
+**What is known.** [#285](https://github.com/sheeki03/tirith/issues/285) contains reporter observations, not a reproducible current baseline. The [hook client](../crates/tirith/src/cli/check.rs) excludes `--approval-check` from the ordinary daemon path. Receipt preparation and consumption each request full analysis, fresh policy and applicable inline enrichment; for an allowed command in zsh and fish, one process now does both. [Engine microbenchmarks](../crates/tirith-core/benches/perf.rs) exclude process startup, shell helpers and durable state. Do not subtract those numbers from interactive measurements to estimate savings.
 
 ### Measurement contract
 
@@ -858,10 +860,59 @@ Test both selected and skipped paths:
 | PERF-04 | Measure helper launches; consolidate framing work only if exact byte count, final newline, stdout/stderr separation, private ownership and direct-parent identity survive. | Real PTY, missing helper, malformed frame, changed buffer, interrupted capture, duplicate delivery and fish terminal-mode controls. |
 | PERF-05 | Profile the [receipt registry](../crates/tirith-core/src/execution_state/shell_receipt.rs) under pressure. Separate optional orphan maintenance from exact capacity accounting only if lock order and identity checks remain intact. | Capacity at limit and over limit, parallel writers, interrupted publication, lost response and no deletion of live evidence. |
 | PERF-06 | Resolve one complete trusted policy per evaluation; remove redundant copies and compilation. Build DSL context only for applicable rules. Do not reuse mutable inputs between preparation and consumption. | Change policy, trust, cwd, inherited state, custom rules and database between stages. Recheck or refuse; never reuse authorization. |
-| PERF-07 · retain writes | Preserve the current durability protocol. Keep Consuming durable before ledger mutation and terminal evidence non-replayable. | Crash before/after each persistence boundary, uncertain result, retry, reconciliation and ACK. See *Durability decision*. |
+| PERF-07 · retain writes and order | Preserve the current durability protocol. Keep Consuming ahead of ledger mutation and terminal evidence non-replayable. On macOS a write barrier keeps this order; only the wait for the drive is gone, by [owner decision](#speed-work-on-the-next-minor-line). | Crash before/after each persistence boundary, uncertain result, retry, reconciliation and ACK. See *Durability decision*. |
 | PERF-08 · reject deployment | The [opt-in isolated trial](../crates/tirith-core/tests/immutable_worker_cost.rs) measured a helper for immutable rule data. Do not install a background service. | See *Cost attribution*. Reconsider only with a material improvement over warm matching, an authenticated boundary and refusal-preserving fallback. No persistent final verdicts. |
 
 Use [shell conformance](shell-hook-conformance.md), the existing receipt state tests and both golden and cross-cutting Tier-1 safeguards. A faster path that no longer blocks its negative control is a failed run, not an improvement.
+
+### Speed work on the next minor line
+
+**2026-12-23 UTC · local only, not qualified.** Branch `owner/latency-b6d15a24`, on top of [skill protection](#12-agent-skill-protection). A profile of one ordinary zsh command showed where the time went: about half was waiting for the drive, the rest was starting two Tirith processes, each reading the whole threat database, and starting small helper programs.
+
+**Owner decision, 2026-12-23.** On macOS, Tirith no longer waits for the drive on every command. It still makes every write, in the same order. macOS keeps that order with a write barrier, so a power cut can lose the last entries but cannot leave a damaged or reordered state. A receipt names the running shell, which a power cut ends, so a lost entry cannot allow a second use. Organizations that need each audit entry on the drive before the command runs set `audit_flush_to_disk: true`. This replaces the earlier rule that every write waits. Linux and Windows are unchanged.
+
+| Commit | Change | What stays the same |
+|---|---|---|
+| `0c37cf8e` | Write barrier instead of a full flush on macOS, and the `audit_flush_to_disk` setting. A repository policy can turn it on, not off. | Every record, its order and each interruption case. |
+| `e1e190cb` | The zsh hook creates, reads and removes its two capture files itself. | Exact byte count, final newline, private ownership. The helper programs remain the fallback. |
+| `696b3b6b` | Large secret and wallet patterns are built only for text that can match. | What they detect. |
+| `5037ca19` | The threat database opens at the first lookup, not at every start. No new file format was needed. | Its signature and full check whenever it is used. A damaged database is now reported at the first lookup, by `tirith doctor` and by `tirith threat-db status`. |
+| `926f6009` | AppKit and SystemConfiguration load only for the clipboard or a DNS lookup. | DNS and clipboard behavior. A test keeps the program free of other start-up libraries. |
+| `4fb7c608` | In zsh and fish, an allowed command without any message starts Tirith once. The check makes the second, fresh decision and consumes its own receipt. | Both decisions, every durable step, and the second start for warnings, approvals and any failure. Bash keeps two starts, because it delivers the command after the check has ended. |
+
+**Independent review.** One new reviewer tried to break the one-start commit in real zsh and fish terminals. They found no way to run a blocked, warned, approved or acknowledged command through it. Commit `880b829f` corrects what they found:
+
+- The second decision could reuse the first one's threat database and cloud contexts. A database that arrived during a long checkpoint was missed. Both are now compared again first.
+- A signal during the commit left an unfinished receipt that no shell could recover. Ctrl-C did this in earlier versions too. Terminal signals now wait for the durable writes.
+- With `setopt errreturn`, the new zsh file handling refused every command.
+
+The signal and `errreturn` corrections have tests that fail without them. The database comparison has a unit test, and the reviewer's case was replayed by hand: committed before, refused after. The cloud contexts use the existing invalidation and have no test of this path.
+
+**Local result.** Apple M4, macOS, commit `880b829f`, a signed 12 MB threat database, default audit log. From Enter to the command's first effect in a real terminal, with [the interactive driver](../crates/tirith/tests/shell_latency.rs). Two sessions per shell and version with ten warm commands each, versions alternating, other programs running (load 5–17).
+
+| Warm command, median / p95 in ms | Signed v0.5.0 | Before this work | After |
+|---|---:|---:|---:|
+| zsh | 289 / 340 | 181 / 197 | **31 / 33** |
+| fish | 283 / 304 | 184 / 193 | **50 / 53** |
+| bash, enter mode | 308 / 317 | 215 / 232 | **87 / 92** |
+
+An earlier round on `4fb7c608` under a load of 17–34 gave medians of 43, 56 and 129 ms. `audit_flush_to_disk: true` adds about 12 ms.
+
+| Check on `880b829f` | Result |
+|---|---|
+| macOS ARM64 workspace | 10,794 passed, seven failed, 87 ignored. All seven are `protected_framing` cases, which the local session's `rm` wrapper breaks |
+| Linux ARM64 workspace, in Docker | 10,884 passed, two failed, 87 ignored. Both are the `tmpfs_acl` cases that need a kernel option. All `protected_framing` cases passed |
+| Contract replay, macOS ARM64 | All 242 callers passed and all four mutants were killed. Bootstrap mode, so the indexes stay `incomplete` |
+| Clippy 1.100.1 on macOS and Linux, repository checks | Passed |
+| Windows, Linux x86_64, Android | Not run. They need a push |
+
+**Limits.** This is a diagnostic, not a qualified cohort and not a speed claim. The sample is far below the [protocol](#measurement-contract), the machine was not dedicated, and no resources were observed. Linux and Windows were not timed. In this sample only zsh meets the 50 ms p95 objective, and no shell meets the 20 ms median objective.
+
+**Open.**
+
+- Bash still starts Tirith twice and four small helper programs per command, because it delivers the command after the check and has no built-in way to delete a file. It can count the bytes itself instead of starting `wc`.
+- Hooks show a check's message only for a warning or a refusal. A notice for an allowed command, such as ignored fields of a repository policy, is not shown. This was so before.
+- A Tirith process that is killed outright during the commit still leaves an unfinished receipt. Cleanup keeps such receipts on purpose, and 256 of them stop further commands. Decide whether a receipt of an ended shell may be removed.
 
 ## 3. Rust-only security contracts
 
@@ -1266,8 +1317,8 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | 09 | — | active · M | #288. Separate shell, host and routed coverage. Limit Codex guidance to aligned sessions; warnings observed on the wire only. The README no longer lists Codex among agents that use the hooked interactive shell. | [Coverage limits](enforcement-coverage.md), [host results](#installed-host-observations) | Withdraw unsupported claims. |
 | 10 | 07; 18 for #295 | blocked · M | Scope emergencies independently. The five-file #295 patch has 31 local passes, not CI-08 admission. Resolve affected dispositions and scoped gates. | [Candidate dispatch](../.github/scripts/test-candidate-gates.py), [patch boundary](#1-release-strategy) | Exclude breaking changes; no tag until scoped gates pass. |
 | 11 | 03, 27 | active · A | PERF-02 then PERF-03 separately. Paired allocation counts fell or tied; require protected timing improvement with unchanged decisions, obligations, diagnostics and audit. | `golden_fixtures`, `c19_cross_cutting`, `shell_false_positive_regressions`, [paired measurements](#signed-050-comparison) | Restore eager evaluation; isolate presentation changes. |
-| 12 | 03, 27 | active · A | PERF-04. The [startup trial](#shell-startup-and-upgrade-diagnostic) removed one launch but did not establish a faster terminal. Retain exact framing, delivery, drift and failure checks. | [Stage profiler](../scripts/profile-protected-shell.py), `shell_helper_portability`, `shell_conformance` | Keep capture and helper boundaries on failure. |
-| 13 | 03, 27 | active · B | PERF-05/06. Populated preparation cost fell in isolation. The locked-anchor reader makes two metadata queries per validation instead of four. Its drift, pressure and two-process controls passed on the [next-minor branch](#next-minor-branch). Repeat on the frozen source; measure time only in qualified cohorts. PERF-07: retain writes. PERF-08: reject the service. | `locked_capability_anchor_refuses_length_drift_even_for_valid_json`, `receipt_registry_microprofile`, `policy_integration`, `immutable_worker_cost`, [comparisons](#receipt-and-installation-diagnostic) | Retain exact accounting, durable writes and fresh checks. Revert the reader alone. |
+| 12 | 03, 27 | active · A | PERF-04. The [startup trial](#shell-startup-and-upgrade-diagnostic) removed one launch but did not establish a faster terminal. The [speed work](#speed-work-on-the-next-minor-line) removed the zsh helper programs and, for zsh and fish, the second Tirith start. Retain exact framing, delivery, drift and failure checks. | [Stage profiler](../scripts/profile-protected-shell.py), `shell_helper_portability`, `shell_conformance` | Keep capture and helper boundaries on failure. |
+| 13 | 03, 27 | active · B | PERF-05/06. Populated preparation cost fell in isolation. The locked-anchor reader makes two metadata queries per validation instead of four. Its drift, pressure and two-process controls passed on the [next-minor branch](#next-minor-branch). Repeat on the frozen source; measure time only in qualified cohorts. PERF-07: retain writes and their order; see the [owner decision](#speed-work-on-the-next-minor-line). PERF-08: reject the service. | `locked_capability_anchor_refuses_length_drift_even_for_valid_json`, `receipt_registry_microprofile`, `policy_integration`, `immutable_worker_cost`, [comparisons](#receipt-and-installation-diagnostic) | Retain exact accounting, durable writes and fresh checks. Revert the reader alone. |
 | 14 | 27 | active · B | #281, INV-05/06/14/19. Require fresh sessions or authenticated recovery. Repeat the verified sibling race and write-failure controls on the frozen source. | `two_processes_consume_one_armed_receipt_exactly_once`, `local_audit_write_matrix_preserves_online_and_offline_preflight_decisions`, [native cases](#pre-freeze-observations) | Refuse uncertain recovery; require a fresh shell. |
 | 15 | 27 | active · M | #293, INV-13/15. Repeat the static wheel result with native facts, coverage gaps, caller action and positive controls. Do not execute artifacts. | [native_context](../crates/tirith/tests/native_context.rs), [earlier observations](#earlier-control-results) | Isolate classifier change; no package exception. |
 | 16 | 27 | active · M | Separate credential detector: distinguish delimiters from complete synthetic key material through callers. | [key_material](../crates/tirith/tests/key_material.rs), [earlier observations](#earlier-control-results) | Revert detector change alone; retain material controls. |
