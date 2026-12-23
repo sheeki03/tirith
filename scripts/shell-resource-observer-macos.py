@@ -127,6 +127,10 @@ REPLACE(o_flock, flock); REPLACE(o_fcntl, fcntl); REPLACE(u_fcntl, n_fcntl);
 static pid_t o_setsid(void) { pid_t id = setsid(); if (id > 0) note('D', 0, id, 0, 0); return id; }
 REPLACE(o_setsid, setsid);
 
+/* A child that starts no program announces itself in no other way. */
+static pid_t o_fork(void) { pid_t id = fork(); if (id > 0) note('F', 0, id, 0, 0); return id; }
+REPLACE(o_fork, fork);
+
 /* The child gets the library again even when its environment was cleared. */
 static char **environment(char *const given[]) {
     size_t count = 0; while (given && given[count]) count++;
@@ -195,11 +199,15 @@ static int o_execve(const char *file, char *const argv[], char *const envp[]) {
 }
 REPLACE(o_execve, execve);
 
+static int64_t spent(const struct rusage *use) {
+    return ((int64_t)use->ru_utime.tv_sec + use->ru_stime.tv_sec) * 1000000000
+         + ((int64_t)use->ru_utime.tv_usec + use->ru_stime.tv_usec) * 1000;
+}
+/* The totals include the children this process has waited for. */
 static void ended(void) {
-    struct rusage own; getrusage(RUSAGE_SELF, &own);
-    int64_t cpu = ((int64_t)own.ru_utime.tv_sec + own.ru_stime.tv_sec) * 1000000000
-                + ((int64_t)own.ru_utime.tv_usec + own.ru_stime.tv_usec) * 1000;
-    note('E', 0, getppid(), cpu, own.ru_maxrss);
+    struct rusage own, waited; getrusage(RUSAGE_SELF, &own); getrusage(RUSAGE_CHILDREN, &waited);
+    note('E', 0, getppid(), spent(&own) + spent(&waited),
+         own.ru_maxrss > waited.ru_maxrss ? own.ru_maxrss : waited.ru_maxrss);
 }
 static void o__exit(int status) { ended(); _exit(status); }
 REPLACE(o__exit, _exit);
@@ -260,10 +268,11 @@ def count(data):
     launches, leaders, started = 0, set(), collections.Counter()
     expected = collections.defaultdict(list)
     writes = locks = waited = detached_cpu = detached_rss = 0
-    orphans, ends = set(), {}
+    orphans, ends, parents = set(), {}, {}
     for kind, leaf, pid, other, value, extra in RECORD.iter_unpack(data):
         if kind == b"S":
             started[pid] += 1
+            parents[pid] = other
             if other == 1:
                 orphans.add(pid)
         elif kind == b"L":
@@ -281,6 +290,8 @@ def count(data):
             raise Incomplete("time between two attempts to take a lock is unknown")
         elif kind == b"D":
             leaders.add(other)
+        elif kind == b"F":
+            parents.setdefault(other, pid)
         elif kind == b"E":
             ends[pid] = (value, extra)
             if other == 1:
@@ -297,6 +308,11 @@ def count(data):
     unannounced = [pid for pid in started if pid not in expected]
     if len(unannounced) != 1 or started[unannounced[0]] != 1:
         raise Incomplete("a program reported back that nobody was seen to start")
+    for pid, parent in parents.items():
+        # Killed, or now a program that cannot report. Its parent waited for it
+        # and reports in its place.
+        if pid not in ends and parent not in ends:
+            raise Incomplete("a program ended without its totals, and so did its parent")
     for pid in orphans:
         if pid not in ends:
             raise Incomplete("a detached program ended without its totals")
@@ -307,7 +323,7 @@ def count(data):
         raise Incomplete("the driver, a shell, a session and a lock are expected")
     return {"process_launches": launches, "filesystem_writes": writes, "lock_acquisitions": locks,
             "lock_wait_ns": waited, "detached_processes": len(leaders | orphans)}, \
-        detached_cpu, detached_rss, set(started)
+        detached_cpu, detached_rss, set(started) | set(parents)
 
 
 def build(folder):

@@ -23,6 +23,7 @@ PROGRAM = r'''
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ PROGRAM = r'''
 #include <sys/file.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 static char *self;
 static int start(char *const args[], char *const env[]) {
@@ -51,6 +53,8 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(name, "session")) return setsid() < 0;
     if (!strcmp(name, "late")) { setsid(); sleep(20); return 0; }
+    if (!strcmp(name, "burn")) { while (clock() < CLOCKS_PER_SEC * 4 / 10); return 0; }
+    if (!strcmp(name, "big")) { size_t n = 150 << 20; memset(malloc(n), 1, n); kill(getpid(), SIGKILL); }
     char *child[] = {self, "child", NULL}, *session[] = {self, "session", NULL}, *none[] = {NULL};
     int fd = open("data", O_CREAT | O_RDWR | O_TRUNC, 0600), lock = open("lock", O_CREAT | O_RDWR, 0600);
     if (write(fd, "a", 1) != 1 || flock(lock, LOCK_EX) || flock(lock, LOCK_UN)) return 1;
@@ -91,6 +95,15 @@ int main(int argc, char **argv) {
         pid_t pid = fork();
         if (!pid) { if (!fork()) { while (getppid() != 1) usleep(1000); execv(self, child); } _exit(0); }
         waitpid(pid, NULL, 0); usleep(300000);
+    } else if (!strcmp(name, "orphan_child")) {
+        /* A detached process that waits for a child of its own. */
+        char *burn[] = {self, "burn", NULL}; pid_t pid = fork();
+        if (!pid) { if (!fork()) { while (getppid() != 1) usleep(1000); _exit(start(burn, none)); } _exit(0); }
+        waitpid(pid, NULL, 0); usleep(900000);
+    } else if (!strcmp(name, "killed")) {
+        char *big[] = {self, "big", NULL}; start(big, none);
+    } else if (!strcmp(name, "fork_running")) {
+        if (!fork()) { sleep(20); _exit(0); }
     } else if (!strcmp(name, "still_running")) {
         char *late[] = {self, "late", NULL}; if (!fork()) execv(self, late); usleep(300000);
     } else if (!strcmp(name, "fails")) return 7;
@@ -139,6 +152,14 @@ class Collector(unittest.TestCase):
         self.assertEqual(self.counts("starts"), (7, 1, 1, 1))
         self.assertEqual(self.counts("orphan"), (4, 1, 1, 2))
 
+    def test_work_of_a_child_is_counted_whoever_waits_for_it(self):
+        _, counters, problem = self.run_case("orphan_child")
+        self.assertIsNone(problem)
+        self.assertGreater(counters["cpu_ns"], 350_000_000)
+        _, counters, problem = self.run_case("killed")
+        self.assertIsNone(problem)
+        self.assertGreater(counters["peak_rss_bytes"], 140 << 20)
+
     def test_the_wait_for_a_lock_is_measured(self):
         status, counters, problem = self.run_case("locks")
         self.assertEqual((status, problem), (0, None))
@@ -149,7 +170,7 @@ class Collector(unittest.TestCase):
     def test_work_it_cannot_follow_is_never_reported(self):
         for name, reason in (("refused_lock", "between two attempts"), ("apple_shell", "refuses the library"),
                              ("leaf_to_file", "refuses the library"), ("system", "refuses the library"),
-                             ("still_running", "still running")):
+                             ("still_running", "still running"), ("fork_running", "still running")):
             status, counters, problem = self.run_case(name)
             self.assertEqual((status, counters), (0, None), name)
             self.assertIn(reason, problem, name)
