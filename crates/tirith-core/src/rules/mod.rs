@@ -14,6 +14,7 @@ pub mod exfil;
 pub mod hostname;
 pub mod iac;
 pub mod install;
+mod markup;
 pub mod mcpdrift;
 pub mod output;
 pub mod paste_provenance;

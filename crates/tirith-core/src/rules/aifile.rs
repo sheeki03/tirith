@@ -12,6 +12,7 @@
 //! Detection is pure parsing — no network. Every function is total (malformed
 //! file → no findings, never a panic). DOCX/PPTX/ODT are out of scope.
 
+use super::markup;
 use std::path::Path;
 
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
@@ -486,10 +487,14 @@ fn scan_output(output: &serde_json::Value) -> (Option<(usize, Vec<String>)>, Opt
         Some("an application/javascript output MIME bundle (executable content)")
     } else if !html.is_empty() {
         let lower = html.to_ascii_lowercase();
-        active_html_reasons(&lower).into_iter().next().or_else(|| {
-            html_has_css_hiding(&lower)
-                .then_some("content hidden via CSS (display:none / visibility:hidden / opacity:0)")
-        })
+        active_reasons(&markup::active_markup(&html), &lower)
+            .into_iter()
+            .next()
+            .or_else(|| {
+                html_has_css_hiding(&lower).then_some(
+                    "content hidden via CSS (display:none / visibility:hidden / opacity:0)",
+                )
+            })
     } else {
         None
     };
@@ -1381,23 +1386,37 @@ fn check_svg(input: &str, findings: &mut Vec<Finding>) {
     // early return is needed.
     let lower = input.to_ascii_lowercase();
 
-    check_svg_active_content(input, &lower, findings);
-    check_svg_external_reference(input, &lower, findings);
+    let read = markup::active_markup(input);
+    check_svg_active_content(input, &lower, &read, findings);
+    check_svg_external_reference(input, &lower, &read, findings);
 }
 
 /// `svg_script_embedded` — an SVG carrying executable content: a `<script>`
 /// element, an inline `on*` event handler, or a `javascript:` URI. The SVG-as-
 /// attack-vector shape (stored XSS via an uploaded "image").
-fn check_svg_active_content(input: &str, lower: &str, findings: &mut Vec<Finding>) {
-    // Reasons classified by the shared `active_html_reasons` helper; per-reason
-    // evidence-snippet extraction stays here.
-    let reasons = active_html_reasons(lower);
+fn check_svg_active_content(
+    input: &str,
+    lower: &str,
+    read: &markup::ActiveMarkup,
+    findings: &mut Vec<Finding>,
+) {
+    // Reasons classified by the shared helpers; per-reason evidence-snippet
+    // extraction stays here.
+    let plain = active_html_reasons(lower);
+    let reasons = active_reasons(read, lower);
     if reasons.is_empty() {
         return;
     }
 
-    let mut evidence: Vec<Evidence> = Vec::new();
-    for reason in &reasons {
+    let mut evidence: Vec<Evidence> = read
+        .found
+        .iter()
+        .filter(|(reason, _)| !plain.contains(reason))
+        .map(|(_, shown)| Evidence::Text {
+            detail: format!("as a viewer reads it: {}", truncate(shown, 120)),
+        })
+        .collect();
+    for reason in &plain {
         match *reason {
             "an embedded <script> element" => {
                 if let Some(snippet) = first_match_snippet(input, lower, "<script") {
@@ -1453,7 +1472,12 @@ fn check_svg_active_content(input: &str, lower: &str, findings: &mut Vec<Finding
 /// `svg_external_reference` — an SVG that pulls in remote content (a remote
 /// `xlink:href`/`href`) or declares an XXE external entity (`<!ENTITY … SYSTEM
 /// "…">`). A tracking/cloaking channel, or a local-file-disclosure (XXE) vector.
-fn check_svg_external_reference(input: &str, lower: &str, findings: &mut Vec<Finding>) {
+fn check_svg_external_reference(
+    input: &str,
+    lower: &str,
+    read: &markup::ActiveMarkup,
+    findings: &mut Vec<Finding>,
+) {
     use once_cell::sync::Lazy;
     use regex::Regex;
 
@@ -1491,6 +1515,9 @@ fn check_svg_external_reference(input: &str, lower: &str, findings: &mut Vec<Fin
         // Defensive: an entity form the regex above missed.
         reason = Some("an external-entity declaration (XXE)");
         detail = Some("external entity referencing a local file".to_string());
+    } else if let Some(reference) = &read.remote_reference {
+        reason = Some("a remote href / xlink:href");
+        detail = Some(format!("remote reference: {}", truncate(reference, 120)));
     }
 
     let Some(reason) = reason else {
@@ -1527,15 +1554,29 @@ fn check_svg_external_reference(input: &str, lower: &str, findings: &mut Vec<Fin
 fn active_html_reasons(lower: &str) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if lower.contains("<script") {
-        reasons.push("an embedded <script> element");
+        reasons.push(markup::SCRIPT_ELEMENT);
     }
     if has_inline_event_handler(lower) {
-        reasons.push("an inline event-handler attribute (on*)");
+        reasons.push(markup::EVENT_HANDLER);
     }
     if lower.contains("javascript:") {
-        reasons.push("a javascript: URI");
+        reasons.push(markup::SCRIPT_URI);
     }
     reasons
+}
+
+/// [`active_html_reasons`] plus what only shows when the markup is read as a
+/// viewer reads it (`&#106;avascript:`, `<svg/onload=…>`), in the same order.
+fn active_reasons(read: &markup::ActiveMarkup, lower: &str) -> Vec<&'static str> {
+    let plain = active_html_reasons(lower);
+    [
+        markup::SCRIPT_ELEMENT,
+        markup::EVENT_HANDLER,
+        markup::SCRIPT_URI,
+    ]
+    .into_iter()
+    .filter(|reason| plain.contains(reason) || read.found.iter().any(|(found, _)| found == reason))
+    .collect()
 }
 
 /// Whether `lower` (already-lowercased) has an inline HTML event-handler
