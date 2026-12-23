@@ -28,6 +28,7 @@ mod shell_profile;
 pub(crate) mod shell_service;
 mod tools;
 mod yaml_edit;
+pub(crate) use claude_config::unregistered_shell_matchers as unregistered_claude_shell_matchers;
 pub(crate) use shell_profile::shell_quote;
 #[cfg(unix)]
 pub(crate) use tools::pre_tool_use_wrapper;

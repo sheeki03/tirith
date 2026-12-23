@@ -30,6 +30,60 @@ fn bash_matcher() -> String {
     SHELL_MATCHERS[0].into()
 }
 
+/// Whether Claude Code applies a hook entry with this `matcher` to `tool`. A
+/// matcher made only of names is a list of exact names, anything else is a
+/// regular expression, and an absent or empty one matches every tool.
+fn matcher_covers(matcher: Option<&Value>, tool: &str) -> bool {
+    match matcher {
+        None => true,
+        Some(Value::String(names)) => {
+            let listed = |c: char| c.is_ascii_alphanumeric() || "_|, ".contains(c);
+            if names.is_empty() || names == "*" {
+                true
+            } else if names.chars().all(listed) {
+                names.split(['|', ',']).any(|name| name.trim() == tool)
+            } else {
+                regex::Regex::new(names).is_ok_and(|names| names.is_match(tool))
+            }
+        }
+        Some(_) => false,
+    }
+}
+
+/// The [`SHELL_MATCHERS`] entries with a tool that no registered Tirith handler
+/// covers. Empty when Tirith is not registered in these settings at all:
+/// completing a registration must not add one that someone removed.
+pub(crate) fn unregistered_shell_matchers(settings: &str) -> Result<Vec<&'static str>, String> {
+    let settings = document(Some(settings))?;
+    let ours: Vec<&Value> = settings
+        .pointer("/hooks/PreToolUse")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["hooks"].as_array().is_some_and(|handlers| {
+                handlers.iter().any(|handler| {
+                    handler["command"]
+                        .as_str()
+                        .is_some_and(|command| command.contains(MARKER))
+                })
+            })
+        })
+        .collect();
+    if ours.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(SHELL_MATCHERS
+        .into_iter()
+        .filter(|matcher| {
+            !matcher.split('|').all(|tool| {
+                ours.iter()
+                    .any(|entry| matcher_covers(entry.get("matcher"), tool))
+            })
+        })
+        .collect())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnedClaudeHandler {
@@ -546,6 +600,51 @@ impl PreparedClaude {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unregistered_shell_tools_are_found_only_beside_a_tirith_handler() {
+        let settings = |entries: Value| json!({"hooks": {"PreToolUse": entries}}).to_string();
+        let ours = json!([{"type": "command", "command": COMMAND}]);
+        let other = json!([{"type": "command", "command": "other"}]);
+        for (entries, missing) in [
+            (
+                json!([{"matcher": "Bash", "hooks": ours}]),
+                vec!["Monitor|PowerShell"],
+            ),
+            (
+                json!([{"matcher": "Bash|Monitor", "hooks": ours}]),
+                vec!["Monitor|PowerShell"],
+            ),
+            (
+                json!([{"matcher": "Monitor|PowerShell", "hooks": ours}]),
+                vec!["Bash"],
+            ),
+            (
+                json!([{"matcher": "Bash", "hooks": ours}, {"matcher": "*", "hooks": other}]),
+                vec!["Monitor|PowerShell"],
+            ),
+            (
+                json!([{"matcher": "Bash|Monitor|PowerShell", "hooks": ours}]),
+                vec![],
+            ),
+            (json!([{"matcher": "*", "hooks": ours}]), vec![]),
+            (json!([{"hooks": ours}]), vec![]),
+            (
+                json!([{"matcher": "^(Bash|Mon.*|Power.*)$", "hooks": ours}]),
+                vec![],
+            ),
+            (json!([{"matcher": "Bash", "hooks": other}]), vec![]),
+        ] {
+            let text = settings(entries);
+            assert_eq!(
+                unregistered_shell_matchers(&text).unwrap(),
+                missing,
+                "{text}"
+            );
+        }
+        assert!(unregistered_shell_matchers("{}").unwrap().is_empty());
+        assert!(unregistered_shell_matchers("not json").is_err());
+    }
+
     const COMMAND: &str = "TIRITH_BIN='/fixture/tirith' '/fixture/python3' '/fixture/.claude/hooks/tirith-check.py' || exit 2";
     #[test]
     fn preserves_unknown_settings_and_other_hooks_across_apply_and_undo() {

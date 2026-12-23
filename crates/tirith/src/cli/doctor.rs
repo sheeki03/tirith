@@ -999,7 +999,7 @@ fn gather_agent_adapters_with(
         }
         let current = read_hook_text(&path).is_some_and(|installed| {
             rendered_adapter_matches(Some(tool), &installed, template, placeholders)
-        });
+        }) && !(tool == "claude-code" && claude_registration_is_partial(&path));
         let path = path.display().to_string();
         let state = if current {
             AdapterState::Current
@@ -1024,6 +1024,24 @@ fn gather_agent_adapters_with(
         }
     }
     reports
+}
+
+/// Whether the settings beside this Claude Code hook register it for only some
+/// of the shell tools, as setup did up to 0.5.0. The script alone cannot show it.
+fn claude_registration_is_partial(hook: &std::path::Path) -> bool {
+    let Some(settings) = hook
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|dir| dir.join("settings.json"))
+    else {
+        return false;
+    };
+    std::fs::metadata(&settings)
+        .is_ok_and(|file| file.is_file() && file.len() <= MAX_DOCTOR_HOOK_BYTES)
+        && std::fs::read_to_string(&settings).is_ok_and(|text| {
+            crate::cli::setup::unregistered_claude_shell_matchers(&text)
+                .is_ok_and(|missing| !missing.is_empty())
+        })
 }
 
 fn gather_agent_adapters() -> Vec<AgentAdapterReport> {
@@ -4113,6 +4131,39 @@ mod tests {
                     reports.iter().all(|report| report.tool != absent),
                     "{absent}: {reports:?}"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn a_claude_adapter_registered_for_some_shell_tools_is_stale() {
+        with_fake_env(false, |home, _cwd| {
+            write_executable(
+                &home.join(".claude/hooks/tirith-check.py"),
+                crate::assets::TIRITH_CHECK_PY,
+            );
+            let state = || {
+                let reports = gather_agent_adapters_with(home, None);
+                let claude = reports.iter().find(|report| report.tool == "claude-code");
+                claude.expect("adapter reported").state
+            };
+            let entry = |matcher: &str| {
+                serde_json::json!({"matcher": matcher, "hooks": [{
+                    "type": "command",
+                    "command": "python3 \"$HOME/.claude/hooks/tirith-check.py\"",
+                }]})
+            };
+            for (entries, expected) in [
+                (vec![], AdapterState::Current),
+                (vec![entry("Bash")], AdapterState::Stale),
+                (
+                    vec![entry("Bash"), entry("Monitor|PowerShell")],
+                    AdapterState::Current,
+                ),
+            ] {
+                let settings = serde_json::json!({"hooks": {"PreToolUse": entries}});
+                std::fs::write(home.join(".claude/settings.json"), settings.to_string()).unwrap();
+                assert_eq!(state(), expected, "{settings}");
             }
         });
     }

@@ -1218,7 +1218,26 @@ pub fn merge_claude_settings(
     force: bool,
     dry_run: bool,
 ) -> Result<(), String> {
-    for matcher in super::claude_config::SHELL_MATCHERS {
+    merge_claude_matchers(
+        path,
+        scope_root,
+        &super::claude_config::SHELL_MATCHERS,
+        hook_command,
+        force,
+        dry_run,
+    )
+}
+
+/// Register the Claude Code hook for some of the shell tool entries only.
+pub(super) fn merge_claude_matchers(
+    path: &Path,
+    scope_root: &Path,
+    matchers: &[&str],
+    hook_command: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<(), String> {
+    for matcher in matchers {
         merge_hook_settings_inner(
             path,
             scope_root,
