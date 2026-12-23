@@ -89,6 +89,15 @@ for _tirith_helper in "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN";
 done
 unset _tirith_helper
 
+# zsh can create, read and remove the capture files itself, which saves four
+# process starts per command. Load only these three calls, before any command can
+# change the module path. The pinned helpers stay the fallback for every failure.
+_TIRITH_V3_BUILTINS=0
+if builtin zmodload -F zsh/system b:sysopen b:sysread 2>/dev/null \
+   && builtin zmodload -F zsh/files b:zf_rm 2>/dev/null; then
+  _TIRITH_V3_BUILTINS=1
+fi
+
 # Negotiate only the protocol and the public session ID here. Zsh preserves
 # NUL; a final marker protects the exact LF from command substitution.
 builtin unset _tirith_probe
@@ -239,6 +248,45 @@ _tirith_receipt_discard_or_retain() {
   return 1
 }
 
+# A command may unload a module or disable a call later. Look before each use:
+# zsh reports a missing builtin even when its error output is redirected.
+_tirith_v3_has_builtins() {
+  [[ "${_TIRITH_V3_BUILTINS:-0}" == 1 ]] \
+    && (( ${+builtins[sysopen]} && ${+builtins[sysread]} && ${+builtins[zf_rm]} ))
+}
+
+# Create one private empty file per destination name and assign its path. Unique
+# creation refuses an existing name or symlink, like mktemp. On any failure this
+# leaves no file behind and the caller uses the pinned helpers.
+_tirith_v3_builtin_capture_files() {
+  builtin setopt localoptions casematch noksharrays noxtrace noallexport nomultibyte
+  local -h +x prefix="$1" characters=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+  local -h +x bytes="" suffix file character
+  local -h +x capture_fd="" i=0
+  local -ha +x captures=()
+  shift
+  builtin sysread -s $(( 8 * $# )) bytes </dev/urandom 2>/dev/null || return 1
+  (( ${#bytes} == 8 * $# )) || return 1
+  while (( ${#captures[@]} < $# )); do
+    suffix=""
+    while (( ${#suffix} < 8 )); do
+      (( ++i ))
+      character="${bytes[i]}"
+      suffix+="${characters[#character % 62 + 1]}"
+    done
+    file="$prefix$suffix"
+    capture_fd=""
+    builtin sysopen -w -o creat,excl,nofollow -m 600 -u capture_fd -- "$file" 2>/dev/null || break
+    captures+=("$file")
+    exec {capture_fd}>&- || break
+    [[ -f "$file" && ! -L "$file" && -O "$file" && ! -s "$file" && -r "$file" && -w "$file" ]] || break
+    builtin printf -v "${@[${#captures[@]}]}" '%s' "$file" || break
+    (( ${#captures[@]} < $# )) || return 0
+  done
+  (( ! ${#captures[@]} )) || _tirith_v3_remove_capture_files "${captures[@]}" >/dev/null 2>&1
+  return 1
+}
+
 # Print one private pathname, or assign one or two caller-local destinations.
 # One umask subshell owns both mktemps. Zsh preserves NUL, so each response
 # has an exact boundary and the final marker preserves even trailing LFs.
@@ -249,6 +297,14 @@ _tirith_v3_new_capture_file() {
   [[ "$base" == /* && "$base" != *[$'\r\n']* && -d "$base" ]] || return 1
   local -h +x prefix="${base%/}/tmp"
   (( $# != 2 )) || wanted=2
+  if _tirith_v3_has_builtins; then
+    if (( ! $# )); then
+      _tirith_v3_builtin_capture_files "$prefix" batch \
+        && builtin print -r -- "$batch" && return 0
+    elif _tirith_v3_builtin_capture_files "$prefix" "$@"; then
+      return 0
+    fi
+  fi
   batch="$(
     builtin umask 077 || exit 1
     for ((i=0; i<wanted; i++)); do
@@ -292,7 +348,9 @@ _tirith_v3_new_capture_file() {
 
 _tirith_v3_remove_capture_files() {
   [[ "$_TIRITH_RM_BIN" == /* && "$#" -gt 0 ]] || return 1
-  command "$_TIRITH_RM_BIN" -f -- "$@" || return 1
+  if ! _tirith_v3_has_builtins || ! builtin zf_rm -f -- "$@" 2>/dev/null; then
+    command "$_TIRITH_RM_BIN" -f -- "$@" || return 1
+  fi
   local file
   for file in "$@"; do
     [[ ! -e "$file" && ! -L "$file" ]] || return 1
@@ -308,11 +366,36 @@ _tirith_v3_cleanup_registration_files() {
   (( ! ${#captures} )) || _tirith_v3_remove_capture_files "${captures[@]}" >/dev/null 2>&1
 }
 
-# Match wc's two ASCII fields and one final LF at both registration and
-# submission. The marker preserves trailing LFs; a failed wc cannot add it.
+# Whether a file holds exactly $2 line feeds and $3 bytes, at both registration
+# and submission. zsh reads at most one byte more than expected. Without its own
+# read, match wc's two ASCII fields and one final LF: the marker preserves
+# trailing LFs, and a failed wc cannot add it.
 _tirith_v3_counts_match() {
-  builtin setopt localoptions extendedglob
+  builtin setopt localoptions extendedglob noxtrace noallexport
   local -h +x counts
+  if _tirith_v3_has_builtins; then
+    builtin setopt nomultibyte
+    local -h +x chunk capture_fd="" read_status=0
+    counts=""
+    if builtin sysopen -r -o nofollow -u capture_fd -- "$1" 2>/dev/null; then
+      while (( ${#counts} <= $3 )); do
+        chunk=""
+        builtin sysread -i "$capture_fd" -s $(( $3 + 1 - ${#counts} )) chunk 2>/dev/null
+        read_status=$?
+        (( read_status == 0 )) || break
+        counts+="$chunk"
+      done
+      exec {capture_fd}>&-
+      # Status 5 is the end of the file. Anything else but a surplus byte is a
+      # failed read, which the helper below repeats.
+      if (( read_status == 5 || ${#counts} > $3 )); then
+        (( ${#counts} == $3 )) || return 1
+        counts="${counts//[^$'\n']/}"
+        (( ${#counts} == $2 ))
+        return
+      fi
+    fi
+  fi
   counts="$(LC_ALL=C command "$_TIRITH_WC_BIN" -lc 2>/dev/null <"$1" && builtin printf .)" || return 1
   [[ "$counts" == [$' \t']#"$2"[$' \t']##"$3"[$' \t']#$'\n.' ]]
 }

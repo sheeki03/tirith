@@ -31,7 +31,11 @@ CERT = LATENCY.CERT
 require = LATENCY.require
 ZSH = Path("/bin/zsh")
 FRAME = b"TIRITH_EXECUTION_RECEIPT=" + b"a" * 64 + b"\n"
-LINE_MODES = ("wc_pair", "wc_single")
+LINE_MODES = ("wc_pair", "wc_single", "zsh_calls")
+# The two capture handoffs and the removal of one line. zsh_calls creates both
+# files in one step, as the hook does, and starts no program for any of them.
+HELPER_STAGES = ("mktemp_err", "mktemp_out", "rm")
+ZSH_STAGES = ("create_pair", "pair_handoff", "zsh_rm")
 CONTROLS = (*LINE_MODES, "env_wc")
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -47,7 +51,12 @@ source "$TIRITH_CERTIFY_HOOK_DIR/zsh-hook.zsh" --tirith-executable "$TIRITH_CERT
    $_TIRITH_RECEIPT_SHELL_PID == $$ && $_TIRITH_BIN == "$TIRITH_CERTIFY_BINARY" &&
    $_TIRITH_MKTEMP_BIN == /usr/bin/mktemp && $_TIRITH_RM_BIN == /bin/rm &&
    $_TIRITH_WC_BIN == /usr/bin/wc ]] || exit 11
-[[ $1 == wc_pair || $1 == wc_single ]] || exit 11
+[[ $1 == wc_pair || $1 == wc_single || $1 == zsh_calls ]] || exit 11
+if [[ $1 == zsh_calls ]]; then
+  [[ $_TIRITH_V3_BUILTINS == 1 ]] || exit 11
+else
+  _TIRITH_V3_BUILTINS=0
+fi
 '''
 
 # Only fixed markers go to stdout. mktemp without a template need not use
@@ -83,7 +92,15 @@ FRAMING = r'''
 counts() {
   local result
   local -a fields
-  if [[ $1 == wc_pair ]]; then
+  if [[ $1 == zsh_calls ]]; then
+    if _tirith_v3_counts_match "$outfile" 1 90; then
+      lines=1 bytes=90
+    elif _tirith_v3_counts_match "$outfile" 0 0; then
+      lines=0 bytes=0
+    else
+      exit 27
+    fi
+  elif [[ $1 == wc_pair ]]; then
     bytes=$(LC_ALL=C command "$_TIRITH_WC_BIN" -c <"$outfile" 2>/dev/null) || exit 15
     bytes="${bytes//[[:space:]]/}"
     lines=$(LC_ALL=C command "$_TIRITH_WC_BIN" -l <"$outfile" 2>/dev/null) || exit 16
@@ -120,10 +137,16 @@ measure_line() {
   _tirith_comment_reading
   mark begin
   mark signal
-  errfile="$(_tirith_v3_new_capture_file)" || exit 19
-  capture_mark mktemp_err "$errfile"
-  outfile="$(_tirith_v3_new_capture_file)" || exit 20
-  capture_mark mktemp_out "$outfile"
+  if [[ $3 == zsh_calls ]]; then
+    _tirith_v3_new_capture_file errfile outfile || exit 19
+    capture_mark create_pair "$errfile"
+    capture_mark pair_handoff "$outfile"
+  else
+    errfile="$(_tirith_v3_new_capture_file)" || exit 19
+    capture_mark mktemp_err "$errfile"
+    outfile="$(_tirith_v3_new_capture_file)" || exit 20
+    capture_mark mktemp_out "$outfile"
+  fi
   _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
     _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
     _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
@@ -142,7 +165,7 @@ measure_line() {
   fi
   mark "${3}_frame"
   _tirith_v3_remove_capture_files "$outfile" "$errfile" || exit 23
-  mark rm
+  if [[ $3 == zsh_calls ]]; then mark zsh_rm; else mark rm; fi
   if [[ $kind == allow ]]; then
     _tirith_receipt_call consume "$token" "$receipt_cwd" "$buf" || exit 24
   fi
@@ -163,7 +186,7 @@ while true; do
   mark ready
   case $request in
     allow|block) measure_line "$request" "$((++serial))" "$1" ;;
-    wc_pair|wc_single|env_wc) helper_only "$request" ;;
+    wc_pair|wc_single|zsh_calls|env_wc) helper_only "$request" ;;
     finish) exit 0 ;;
     *) exit 28 ;;
   esac
@@ -327,21 +350,22 @@ def measure(clock, captures, root, pid, samples, retained, framing):
     serial = 0
     refusals = set()
     frame_stage = framing + "_frame"
+    first, second, removal = ZSH_STAGES if framing == "zsh_calls" else HELPER_STAGES
 
     def line(blocked=False):
         nonlocal serial
         serial += 1
         clock.step("begin", "block" if blocked else "allow")
         row = {"signal": clock.step("signal")}
-        row["mktemp_err"], err = captures.take(clock, "mktemp_err")
-        row["mktemp_out"], out = captures.take(clock, "mktemp_out")
+        row[first], err = captures.take(clock, first)
+        row[second], out = captures.take(clock, second)
         row["check"] = clock.step("check")
         stdout, stderr = captures.read(out, len(FRAME)), captures.read(err, 65536)
         stem = inspect_frame(stdout, stderr, blocked)
         row[frame_stage] = clock.step(frame_stage)
         require(captures.read(out, len(FRAME)) == stdout and captures.read(err, 65536) == stderr,
                 "capture changed during framing")
-        row["rm"] = clock.step("rm")
+        row[removal] = clock.step(removal)
         captures.removed()
         elapsed = clock.step("ready")
         digest = hashlib.sha256(_command(serial, blocked).encode()).hexdigest()
@@ -393,6 +417,7 @@ def audit(root, session, samples, retained):
 # descendants. Only the inert env_wc comparison calls env explicitly.
 IMAGES = {"signal": (), "mktemp_err": ("mktemp",), "mktemp_out": ("mktemp",),
           "check": ("tirith_check",), "wc_pair_frame": ("wc", "wc"), "wc_single_frame": ("wc",), "rm": ("rm",),
+          "create_pair": (), "pair_handoff": (), "zsh_calls_frame": (), "zsh_rm": (), "zsh_calls": (),
           "consume_ack": ("tirith_consume",), "wc_pair": ("wc", "wc"),
           "wc_single": ("wc",), "env_wc": ("env", "wc")}
 
@@ -460,7 +485,8 @@ def main(argv=None):
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--candidate-hooks", type=Path, required=True)
     parser.add_argument("--framing", choices=LINE_MODES, default="wc_pair",
-                        help="scripted protected lines: wc_pair (legacy, default) or wc_single (candidate)")
+                        help="scripted protected lines: wc_pair (legacy, default), wc_single, "
+                             "or zsh_calls (the hook's own path since the next minor release)")
     parser.add_argument("--samples", type=int, default=10, help="warm lines per level, 1 to 100")
     parser.add_argument("--retained", type=int, default=8, help="real discarded receipts to retain, 1 to 255")
     args = parser.parse_args(argv)

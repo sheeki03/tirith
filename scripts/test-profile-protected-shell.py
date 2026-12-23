@@ -19,8 +19,12 @@ SPEC.loader.exec_module(STAGES)
 class Frames(unittest.TestCase):
     def test_native_wc_variants_and_byte_observer_agree(self):
         native = STAGES.CERT.owner_runtime()
-        script = STAGES.FRAMING + STAGES.HELPERS + r'''
+        hook = (Path(STAGES.__file__).parents[1] / "crates/tirith/assets/shell/lib/zsh-hook.zsh").read_text()
+        functions = "".join("%s() {%s\n}\n" % (name, hook.split("\n%s() {" % name, 1)[1].split("\n}\n", 1)[0])
+                            for name in ("_tirith_v3_has_builtins", "_tirith_v3_counts_match"))
+        script = STAGES.FRAMING + STAGES.HELPERS + functions + r'''
  _TIRITH_WC_BIN=/usr/bin/wc
+ zmodload -F zsh/system b:sysopen b:sysread && zmodload -F zsh/files b:zf_rm && _TIRITH_V3_BUILTINS=1 || exit 1
  helper_only "$1"
 '''
         good = STAGES.FRAME
@@ -35,7 +39,7 @@ class Frames(unittest.TestCase):
                 else:
                     with self.assertRaises(STAGES.LATENCY.Refused):
                         STAGES.inspect_frame(data, b"", False)
-                for variant in ("wc_pair", "wc_single", "env_wc"):
+                for variant in ("wc_pair", "wc_single", "zsh_calls", "env_wc"):
                     with self.subTest(variant=variant, data=data):
                         argv = [STAGES.ZSH, "-dfc", script, "fixture", variant]
                         job = native.Job("wc", argv, root, env, timeout=5)
@@ -45,7 +49,8 @@ class Frames(unittest.TestCase):
                         if data == good:
                             self.assertEqual(result["exit"], 0)
                         else:
-                            self.assertIn(result["exit"], (17, 18), "must fail in frame validation")
+                            self.assertIn(result["exit"], (27,) if variant == "zsh_calls" and len(data) != len(good)
+                                          else (17, 18, 27), "must fail in frame validation")
 
     def test_wrong_stream_or_empty_refusal_is_not_an_observation(self):
         for stdout, stderr, blocked in ((b"", b"", True), (STAGES.FRAME, b"BLOCKED", True),
@@ -78,6 +83,11 @@ class Frames(unittest.TestCase):
             self.assertEqual(summary["executable_invocations"]["wc"], count)
             self.assertEqual(summary["executable_invocations"]["tirith_consume"], 1)
             self.assertNotIn("env", summary["executable_invocations"])
+
+    def test_zsh_calls_start_only_tirith(self):
+        summary = STAGES.summarize([{"create_pair": 1, "pair_handoff": 1, "check": 7, "zsh_calls_frame": 1,
+                                      "zsh_rm": 1, "consume_ack": 8}])
+        self.assertEqual(summary["executable_invocations"], {"tirith_check": 1, "tirith_consume": 1})
 
     def test_env_replaces_its_image_without_a_second_process(self):
         summary = STAGES.summarize([{"wc_pair": 31, "wc_single": 17, "env_wc": 23},

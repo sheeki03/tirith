@@ -591,8 +591,26 @@ fn receipt_checks_require_one_exact_pinned_line_and_byte_count() {
         ("count_failed", "discard"),
         ("count_interrupted", "discard"),
     ];
-    let samples = cases.map(|(sample, _)| sample).join(" ");
-    for (family, shell) in shells().into_iter().filter(|(name, _)| *name != "bash") {
+    // The first eight faults are in Tirith's own answer. zsh has to find them with
+    // its own read as well. The others are faults of the `wc` program.
+    let runs = shells()
+        .into_iter()
+        .filter(|(name, _)| *name != "bash")
+        .flat_map(|(family, shell)| {
+            let mut runs = vec![(family, shell.clone(), false)];
+            if family == "zsh" {
+                runs.push((family, shell, true));
+            }
+            runs
+        });
+    for (family, shell, own_calls) in runs {
+        let cases = if own_calls { &cases[..8] } else { &cases[..] };
+        let samples = cases
+            .iter()
+            .map(|(sample, _)| *sample)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let builtins = u8::from(own_calls);
         let root = fixture();
         let bin = count_fixture(
             root.path(),
@@ -674,6 +692,8 @@ builtin true
                 r#"PATH={bin}; export TMPDIR="$HOME"
 source {hook}
 PATH=/missing-after-source
+[[ $_TIRITH_V3_BUILTINS == 1 ]] || exit 74
+_TIRITH_V3_BUILTINS={builtins}
 _TIRITH_RECEIPT_PROTOCOL=3
 IFS='T:190'
 setopt shwordsplit globsubst pipefail nocasematch
@@ -698,8 +718,10 @@ done
         );
         let mut calls = Vec::new();
         let mut editor = Vec::new();
-        for (sample, operation) in cases {
-            calls.push(format!("wc:{sample}:-lc"));
+        for &(sample, operation) in cases {
+            if !own_calls {
+                calls.push(format!("wc:{sample}:-lc"));
+            }
             if !operation.is_empty() {
                 calls.push(format!("{operation}:{sample}"));
             }
@@ -896,7 +918,9 @@ _tirith_check_command
                 )
             } else {
                 format!(
+                    // A zsh without these modules has only the helper programs.
                     r#"PATH={bin}; export TMPDIR="$HOME" TIRITH_OFFLINE=1 SAMPLE={sample}
+zmodload zsh/parameter && module_path=(/missing) || exit 75
 source {hook} --tirith-executable {native}
 builtin printf 'STATUS:%s:%s\n' "$_TIRITH_RECEIPT_PROTOCOL" "$TIRITH_STATUS"
 PATH=/missing-after-source
@@ -1188,6 +1212,15 @@ source "$HOME/$FAMILY-hook.$FAMILY"
 set +x
 [[ $- == *a* ]] || exit 68
 set +a
+# zsh makes, reads and removes the capture files itself. The fault cases below
+# belong to the helper programs, which stay its fallback.
+if [[ $FAMILY == zsh ]]; then
+    case $SAMPLE in
+        native|allow|legacy|recover) ;;
+        no_module) zmodload -u zsh/system zsh/files || exit 67 ;;
+        *) _TIRITH_V3_BUILTINS=0 ;;
+    esac
+fi
 if [[ $SAMPLE == allow ]]; then source "$HOME/$FAMILY-hook.$FAMILY"; fi
 if [[ $SAMPLE == legacy ]]; then [[ $_TIRITH_RECEIPT_PROTOCOL == 0 ]] || exit 69
 else [[ $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 70; fi
@@ -1320,7 +1353,10 @@ command "$HOME/good bin/ordinary"
                 "{context}: traced receipt"
             );
         }
-        let delivered = matches!(sample, "native" | "allow" | "legacy");
+        let delivered = matches!(
+            sample,
+            "native" | "allow" | "legacy" | "no_module" | "helpers"
+        );
         assert_eq!(
             output.stdout,
             if delivered {
@@ -1373,6 +1409,7 @@ command "$HOME/good bin/ordinary"
                     "sh mktemp mktemp sh check wc rm:2 consume"
                 }
                 ("fish", false) => "sh mktemp mktemp check wc rm:2 consume",
+                ("zsh", false) => "check consume",
                 (_, false) => "mktemp mktemp check wc rm:2 consume",
                 _ => unreachable!(),
             };
@@ -1421,6 +1458,21 @@ command "$HOME/good bin/ordinary"
                     _ => "check consume reconcile discard reconcile",
                 };
                 assert_eq!(operations.join(" "), expected, "{family} {sample}");
+            }
+        }
+    }
+
+    /// A command can unload a zsh module. The next check then uses the pinned
+    /// helpers, exactly like a zsh that has no such module.
+    #[test]
+    fn zsh_without_its_own_calls_uses_the_pinned_helpers() {
+        for (family, shell) in enter_shells().filter(|(family, _)| *family == "zsh") {
+            for sample in ["no_module", "helpers"] {
+                assert_eq!(
+                    submit(family, &shell, sample).join(" "),
+                    "mktemp mktemp check wc rm:2 consume",
+                    "{sample}"
+                );
             }
         }
     }
