@@ -65,6 +65,7 @@ shared open.feishu.cn
 shared pastebin.com
 shared pinggy.link
 shared plus.googleapis.com
+shared ptb.discord.com
 shared pythonanywhere.com
 shared r2.dev
 shared railway.app

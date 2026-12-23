@@ -609,15 +609,7 @@ impl OssfIndicators {
         });
         self.ips.retain(|raw| {
             // An unreadable address stays: the build stops on it later.
-            let shared = services.cover(raw)
-                || raw.parse::<Ipv4Addr>().is_ok_and(|ip| {
-                    ip.is_private()
-                        || ip.is_loopback()
-                        || ip.is_link_local()
-                        || ip.is_unspecified()
-                        || ip.is_multicast()
-                        || ip.is_broadcast()
-                });
+            let shared = services.cover(raw) || is_local_address(raw);
             if shared {
                 withheld.insert(raw.clone());
             }
@@ -626,7 +618,9 @@ impl OssfIndicators {
         self.urls.retain(|raw| {
             let shared = url::Url::parse(raw.trim()).is_ok_and(|url| {
                 url.host_str().is_some_and(|host| {
-                    services.is_utility(host) || (url.path() == "/" && services.cover(host))
+                    services.is_utility(host)
+                        || is_local_address(host)
+                        || (url.path() == "/" && services.cover(host))
                 })
             });
             if shared {
@@ -645,6 +639,18 @@ impl OssfIndicators {
         self.domains.extend(other.domains);
         self.urls.extend(other.urls);
     }
+}
+
+/// An address that names no machine on the internet.
+fn is_local_address(raw: &str) -> bool {
+    raw.parse::<Ipv4Addr>().is_ok_and(|ip| {
+        ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+    })
 }
 
 /// Decode a 64-char hex SHA-256 string into 32 bytes; `None` for anything that
@@ -1884,7 +1890,10 @@ impl SharedServices {
     }
 
     fn is_utility(&self, host: &str) -> bool {
-        canonical_threat_hostname(host).is_some_and(|host| self.utility.contains(host.as_str()))
+        // An address has no canonical host name and is listed as it is written.
+        self.utility.contains(host)
+            || canonical_threat_hostname(host)
+                .is_some_and(|host| self.utility.contains(host.as_str()))
     }
 }
 
@@ -8906,11 +8915,18 @@ mod tests {
         };
         indicators.domains.extend(list(&kept_domains));
         indicators.urls.extend(list(&kept_urls));
+        let harmless = [
+            "https://1.1.1.1/dns-query",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/x.sh",
+        ];
+        indicators.urls.extend(list(&harmless));
         let withheld = indicators.withhold_shared_services();
+        assert!(harmless.iter().all(|url| withheld.contains(*url)));
         assert_eq!(indicators.domains, kept_domains);
         assert_eq!(indicators.ips, ["203.0.113.9"]);
         assert_eq!(indicators.urls, kept_urls);
-        assert_eq!(withheld.len(), 11, "{withheld:?}");
+        assert_eq!(withheld.len(), 11 + harmless.len(), "{withheld:?}");
     }
 
     #[test]
