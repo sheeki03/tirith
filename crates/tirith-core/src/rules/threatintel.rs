@@ -899,13 +899,18 @@ pub fn check(
     extracted: &[ExtractedUrl],
     db: Option<&ThreatDb>,
 ) -> Vec<Finding> {
-    let db = match db {
-        Some(d) => d,
-        None => return Vec::new(), // fail-open: no DB → no findings
-    };
+    check_with(input, shell, extracted, || db)
+}
 
-    let mut findings = Vec::new();
-
+/// [`check`] with a database that is only asked for when the input names a
+/// package, an address or an IP. Opening it means verifying the signature of
+/// the whole file, which takes longer than analyzing an ordinary command.
+pub(crate) fn check_with<'db>(
+    input: &str,
+    shell: ShellType,
+    extracted: &[ExtractedUrl],
+    db: impl FnOnce() -> Option<&'db ThreatDb>,
+) -> Vec<Finding> {
     let mut executable_segments = Vec::new();
     collect_executable_segments(input, shell, 0, false, &mut executable_segments);
     let mut packages = Vec::new();
@@ -916,6 +921,25 @@ pub fn check(
         truncated |= extracted.truncated && !best_effort;
         packages.extend(extracted.packages);
     }
+    // IP literals in command tokens (ssh/scp/nc and friends).
+    let argument_ips: Vec<std::net::Ipv4Addr> = executable_segments
+        .iter()
+        .flat_map(|(segment, segment_shell, _)| {
+            segment
+                .args
+                .iter()
+                .filter_map(|arg| extract_ipv4_from_token_for_shell(arg, *segment_shell))
+        })
+        .collect();
+
+    if !truncated && packages.is_empty() && extracted.is_empty() && argument_ips.is_empty() {
+        return Vec::new();
+    }
+    let Some(db) = db() else {
+        return Vec::new(); // fail-open: no DB → no findings
+    };
+
+    let mut findings = Vec::new();
     // A partial package list must not read as a complete assessment. Emitted
     // before the per-package findings so the disclosure survives even when
     // every retained package is clean.
@@ -1142,35 +1166,26 @@ pub fn check(
         }
     }
 
-    // IP literals in command tokens (ssh/scp/nc and friends).
-    for (seg, segment_shell, _) in &executable_segments {
-        for arg in &seg.args {
-            if let Some(ip) = extract_ipv4_from_token_for_shell(arg, *segment_shell) {
-                if checked_ips.insert(ip) {
-                    if let Some(m) = db.check_ip(ip) {
-                        let (rule_id, severity, threat_type) = ip_rule_for_source(m.source);
-                        findings.push(Finding {
-                            rule_id,
-                            severity,
-                            title: format!("Threat intelligence IP match: {}", ip),
-                            description: format!(
-                                "IP address {} is flagged by {}.",
-                                ip,
-                                m.source.label()
-                            ),
-                            evidence: vec![Evidence::ThreatIntel {
-                                source: m.source.label().to_string(),
-                                threat_type: threat_type.to_string(),
-                                confidence: m.confidence,
-                                reference: m.reference_url,
-                            }],
-                            human_view: None,
-                            agent_view: None,
-                            mitre_id: None,
-                            custom_rule_id: None,
-                        });
-                    }
-                }
+    for ip in argument_ips {
+        if checked_ips.insert(ip) {
+            if let Some(m) = db.check_ip(ip) {
+                let (rule_id, severity, threat_type) = ip_rule_for_source(m.source);
+                findings.push(Finding {
+                    rule_id,
+                    severity,
+                    title: format!("Threat intelligence IP match: {}", ip),
+                    description: format!("IP address {} is flagged by {}.", ip, m.source.label()),
+                    evidence: vec![Evidence::ThreatIntel {
+                        source: m.source.label().to_string(),
+                        threat_type: threat_type.to_string(),
+                        confidence: m.confidence,
+                        reference: m.reference_url,
+                    }],
+                    human_view: None,
+                    agent_view: None,
+                    mitre_id: None,
+                    custom_rule_id: None,
+                });
             }
         }
     }
@@ -2409,6 +2424,43 @@ mod tests {
         assert!(
             extract_ipv4_from_token_for_shell(r#""'203.0.113.50'""#, ShellType::Posix).is_none()
         );
+    }
+
+    /// The database is opened exactly when the input holds something to look up.
+    #[test]
+    fn only_an_input_with_something_to_look_up_asks_for_the_db() {
+        let asked = |input: &str, shell: ShellType| {
+            let asked = std::cell::Cell::new(false);
+            let extracted = crate::extract::extract_urls(input, shell);
+            check_with(input, shell, &extracted, || {
+                asked.set(true);
+                None
+            });
+            asked.get()
+        };
+        for input in [
+            "ls -la",
+            "git status --short",
+            "cargo test --workspace",
+            "sudo rm -rf ./build && echo done",
+            "sh -c 'cat notes.txt | sort'",
+            "npm install",
+        ] {
+            assert!(!asked(input, ShellType::Posix), "{input}");
+        }
+        for input in [
+            "npm install left-pad",
+            "sudo sh -c 'pip install requests==2.0'",
+            "curl https://example.com/a",
+            "docker run alpine:3",
+            "ssh root@192.0.2.7",
+            "sh -c 'nc 192.0.2.7 80'",
+            "cargo add serde",
+        ] {
+            assert!(asked(input, ShellType::Posix), "{input}");
+        }
+        assert!(!asked("Get-ChildItem", ShellType::PowerShell));
+        assert!(asked("npm install left-pad", ShellType::PowerShell));
     }
 
     #[test]

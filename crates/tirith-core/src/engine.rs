@@ -543,12 +543,12 @@ impl DslBacking {
 
 /// Classify a host against the LOCAL signed threat-DB + built-in known-domains
 /// table (no network). Malicious wins over known.
-fn host_reputation(
+fn host_reputation<'db>(
     host: &str,
-    threat_db: Option<&crate::threatdb::ThreatDb>,
+    threat_db: impl Fn() -> Option<&'db crate::threatdb::ThreatDb>,
 ) -> crate::custom_rule_dsl::Reputation {
     use crate::custom_rule_dsl::Reputation;
-    if threat_db.and_then(|db| db.check_hostname(host)).is_some() {
+    if threat_db().and_then(|db| db.check_hostname(host)).is_some() {
         Reputation::Malicious
     } else if crate::data::is_known_domain(host) {
         Reputation::Known
@@ -563,15 +563,15 @@ fn host_reputation(
 /// known-popular → `Known`; else → `Unknown`. The full version intent is kept so
 /// an unsupported comparator can never collapse into a clean popular-package
 /// result. Malicious wins over known.
-fn package_reputation(
+fn package_reputation<'db>(
     eco: crate::threatdb::Ecosystem,
     name: &str,
     intent: &crate::version_intent::VersionIntent,
-    threat_db: Option<&crate::threatdb::ThreatDb>,
+    threat_db: impl Fn() -> Option<&'db crate::threatdb::ThreatDb>,
 ) -> crate::custom_rule_dsl::PkgReputation {
     use crate::custom_rule_dsl::PkgReputation;
     use crate::threatdb::PackageThreatAssessment;
-    let Some(db) = threat_db else {
+    let Some(db) = threat_db() else {
         return PkgReputation::NoDb;
     };
     match db.assess_package(eco, name, intent) {
@@ -598,6 +598,20 @@ pub fn build_dsl_backing(
     scan_context: ScanContext,
     extracted: &[extract::ExtractedUrl],
     threat_db: Option<&crate::threatdb::ThreatDb>,
+) -> DslBacking {
+    build_dsl_backing_with(analyzed_input, shell, scan_context, extracted, &|| {
+        threat_db
+    })
+}
+
+/// [`build_dsl_backing`] with a database that is only asked for when there is
+/// a host or a package to look up.
+fn build_dsl_backing_with<'db>(
+    analyzed_input: &str,
+    shell: ShellType,
+    scan_context: ScanContext,
+    extracted: &[extract::ExtractedUrl],
+    threat_db: &dyn Fn() -> Option<&'db crate::threatdb::ThreatDb>,
 ) -> DslBacking {
     // Command facts (pipeline/sudo) are meaningful only for a command line.
     let (pipeline_targets, uses_sudo) = if scan_context == ScanContext::FileScan {
@@ -3626,9 +3640,14 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
         }
     }
 
+    // Opened by the first lookup, and one snapshot for the whole analysis.
     // Fail-open: None when the DB is unavailable.
-    let threat_db: Option<std::sync::Arc<crate::threatdb::ThreatDb>> =
-        crate::threatdb::ThreatDb::cached();
+    let threat_db_snapshot = std::cell::OnceCell::new();
+    let threat_db = || {
+        threat_db_snapshot
+            .get_or_init(crate::threatdb::ThreatDb::cached)
+            .as_deref()
+    };
 
     let tier2_ms = tier2_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -3883,12 +3902,8 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
         }
 
         // Threat intel: local DB lookup, no network on the hot path.
-        let threat_findings = crate::rules::threatintel::check(
-            analyzed_input,
-            ctx.shell,
-            &extracted,
-            threat_db.as_deref(),
-        );
+        let threat_findings =
+            crate::rules::threatintel::check_with(analyzed_input, ctx.shell, &extracted, threat_db);
         findings.extend(threat_findings);
         findings.extend(crate::skills::url_findings(&extracted));
 
@@ -4233,12 +4248,12 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
         if crate::rules::custom::any_dsl_rules(compiled) {
             // Normalize Windows separators just as `tirith rule test` does.
             let file_path_str = crate::util::normalize_path_separators(ctx.file_path.as_deref());
-            let backing = build_dsl_backing(
+            let backing = build_dsl_backing_with(
                 analyzed_input,
                 ctx.shell,
                 ctx.scan_context,
                 &extracted,
-                threat_db.as_deref(),
+                &threat_db,
             );
             let dsl_ctx = backing.as_eval_context(ctx.cwd.as_deref(), file_path_str.as_deref());
             findings.extend(crate::rules::custom::check_dsl(
