@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `block_skill_installs` refuses every agent-skill install and update. It is **off by default**. Turn it on in `tirith onboard --apply`, on the dashboard's Protection page, or with `tirith policy setting block_skill_installs true`. A repository policy can turn it on but not off.
 - `audit_flush_to_disk` makes Tirith wait until the drive has stored each audit entry before a command runs. It is **off by default** and matters only on macOS; other systems always wait. A repository policy can turn it on but not off.
 - `tirith agent codex-pre-tool-use` checks a Codex Bash tool call [offline](docs/troubleshooting.md#offline-checks-and-incomplete-package-lookups) without running it (#288). It can deny the call or leave the decision to Codex, never grant permission. Ordinary warnings defer by default with a JSON `systemMessage` and a notice on stderr; host display is not guaranteed. This is a [manual, opt-in host hook](mcp/clients/codex.md#opt-in-to-the-native-bash-hook). Neither the adapter nor `tirith setup codex` registers it or changes Codex's hook failure policy.
+- `tirith setup copilot-cli --scope user` installs the Copilot CLI hook for every folder. Copilot skips a project's hooks until you trust the folder, so `copilot -p --allow-all-tools` in a new clone ran commands without Tirith. Project setup now says so. `tirith doctor` lists both.
 
 ### Changed
 

@@ -2652,8 +2652,8 @@ fn missing_python_exit_2() -> String {
 
 /// Copilot CLI's hook command. Copilot reads the decision from stdout JSON,
 /// not from the exit code, so a missing interpreter answers with a deny.
-fn copilot_hook_command(quoted_python: &str) -> String {
-    python_hook_command(quoted_python, ".github/hooks/copilot-cli-hook.py", || {
+fn copilot_hook_command(quoted_python: &str, quoted_script: &str) -> String {
+    python_hook_command(quoted_python, quoted_script, || {
         format!(
             "printf '%s\\n' {}; exit 0",
             super::shell_profile::shell_quote(
@@ -2671,16 +2671,25 @@ fn copilot_hook_command(quoted_python: &str) -> String {
 /// Copilot CLI's hook entry. It runs the `bash` command on Unix and the
 /// `powershell` command on Windows, and ignores the other one. A crash or any
 /// nonzero exit is a deny there, so a missing interpreter still blocks.
-fn copilot_hook_entry(python: &str, windows: bool) -> Value {
-    let (key, command) = if windows {
-        let python = super::shell_profile::shell_quote(python, "powershell");
-        (
-            "powershell",
-            format!("& {python} .github/hooks/copilot-cli-hook.py"),
-        )
+///
+/// `script` is the adapter as Copilot reaches it: relative to the repository
+/// root, where Copilot runs a hook, or absolute for the user's own hooks.
+fn copilot_hook_entry(python: &str, script: &str, windows: bool) -> Value {
+    let (key, shell) = if windows {
+        ("powershell", "powershell")
     } else {
-        let python = super::shell_profile::shell_quote(python, "bash");
-        ("bash", copilot_hook_command(&python))
+        ("bash", "bash")
+    };
+    let python = super::shell_profile::shell_quote(python, shell);
+    let script = if script == COPILOT_PROJECT_SCRIPT {
+        script.to_string()
+    } else {
+        super::shell_profile::shell_quote(script, shell)
+    };
+    let command = if windows {
+        format!("& {python} {script}")
+    } else {
+        copilot_hook_command(&python, &script)
     };
     json!({"type": "command", key: command, "timeoutSec": 30})
 }
@@ -3504,23 +3513,54 @@ pub fn setup_windsurf(opts: &SetupOpts) -> Result<(), String> {
     Ok(())
 }
 
+/// The project adapter as its hook command names it.
+const COPILOT_PROJECT_SCRIPT: &str = ".github/hooks/copilot-cli-hook.py";
+
+/// Copilot CLI's own directory: `$COPILOT_HOME`, or `~/.copilot`.
+pub(crate) fn copilot_home(home: &Path) -> PathBuf {
+    std::env::var_os("COPILOT_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".copilot"))
+}
+
 pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
-    // Copilot CLI loads .github/hooks/*.json from the cwd with no walk-up;
-    // require a git repo so doctor detection has a stable root.
-    let repo_root = tirith_core::policy::find_repo_root(None).ok_or_else(|| {
-        "tirith setup copilot-cli requires being run inside a git repository — \
-         Copilot CLI loads hooks from the repo root"
-            .to_string()
-    })?;
+    // A repository's hooks run only in a folder the user trusts. The hooks in
+    // Copilot's own directory run everywhere.
+    let (root, hooks_dir) = match opts.scope {
+        Scope::Project => {
+            let root = tirith_core::policy::find_repo_root(None).ok_or_else(|| {
+                "tirith setup copilot-cli requires being run inside a git repository, because \
+                 Copilot CLI loads a project's hooks from the repo root. To protect every \
+                 folder, use --scope user"
+                    .to_string()
+            })?;
+            let hooks_dir = root.join(".github").join("hooks");
+            (root, hooks_dir)
+        }
+        Scope::User => {
+            let home =
+                home::home_dir().ok_or_else(|| "could not determine home directory".to_string())?;
+            let copilot = copilot_home(&home);
+            let root = if copilot.starts_with(&home) {
+                home
+            } else {
+                copilot.clone()
+            };
+            (root, copilot.join("hooks"))
+        }
+    };
 
-    fs_helpers::validate_target_dir(&repo_root, Some(&repo_root))?;
-
-    let hooks_dir = repo_root.join(".github").join("hooks");
+    fs_helpers::validate_target_dir(&root, Some(&root))?;
 
     let hook_path = hooks_dir.join("copilot-cli-hook.py");
+    let script = match opts.scope {
+        Scope::Project => COPILOT_PROJECT_SCRIPT.to_string(),
+        Scope::User => path_to_utf8(&hook_path, "Copilot CLI hook")?,
+    };
     fs_helpers::write_hook_script(
         &hook_path,
-        &repo_root,
+        &root,
         crate::assets::COPILOT_HOOK_PY,
         opts.force,
         opts.dry_run,
@@ -3528,17 +3568,11 @@ pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
 
     // Tirith owns this file entirely (no merge) — we rewrite on every setup.
     let config_path = hooks_dir.join("tirith-security.json");
-    let entry = copilot_hook_entry(require_absolute_python_bin(opts)?, cfg!(windows));
+    let entry = copilot_hook_entry(require_absolute_python_bin(opts)?, &script, cfg!(windows));
     let config = json!({"version": 1, "hooks": {"preToolUse": [entry]}});
     let config_str =
         serde_json::to_string_pretty(&config).map_err(|e| format!("serialize: {e}"))?;
-    write_owned_config(
-        &config_path,
-        &repo_root,
-        &config_str,
-        opts.force,
-        opts.dry_run,
-    )?;
+    write_owned_config(&config_path, &root, &config_str, opts.force, opts.dry_run)?;
 
     if opts.update_configs {
         eprintln!();
@@ -3555,11 +3589,19 @@ pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
     eprintln!();
     eprintln!("tirith: Copilot CLI setup complete");
     eprintln!("  Hook config: {}", config_path.display());
-    eprintln!("  IMPORTANT: Copilot CLI loads hooks from the current working directory.");
-    eprintln!(
-        "  Always launch `copilot` from the repository root ({}) so the hook is loaded.",
-        repo_root.display()
-    );
+    match opts.scope {
+        Scope::Project => {
+            eprintln!(
+                "  IMPORTANT: Copilot CLI skips this hook until you trust the folder ({}).",
+                root.display()
+            );
+            eprintln!(
+                "  With `copilot -p` it runs commands there without asking about trust. To protect"
+            );
+            eprintln!("  every folder, run: tirith setup copilot-cli --scope user");
+        }
+        Scope::User => eprintln!("  Copilot CLI runs this hook in every folder."),
+    }
     eprintln!("  Run `tirith doctor` to verify your configuration.");
     Ok(())
 }
@@ -6497,7 +6539,10 @@ mod tests {
                 "kiro",
                 python_hook_command(&quoted_gone, "adapter.py", missing_python_exit_2),
             ),
-            ("copilot-cli", copilot_hook_command(&quoted_gone)),
+            (
+                "copilot-cli",
+                copilot_hook_command(&quoted_gone, COPILOT_PROJECT_SCRIPT),
+            ),
         ] {
             let (code, stdout, stderr) =
                 run_generated_hook(&["/bin/sh", "-c", &command], root.path(), false, "{}");
@@ -7994,9 +8039,13 @@ mod tests {
 
     #[test]
     fn copilot_runs_the_hook_with_the_shell_of_each_platform() {
-        let unix = copilot_hook_entry("/usr/bin/python3", false);
+        let unix = copilot_hook_entry("/usr/bin/python3", COPILOT_PROJECT_SCRIPT, false);
         assert!(unix["bash"].is_string() && unix.get("powershell").is_none());
-        let windows = copilot_hook_entry(r"C:\Program Files\Python\python.exe", true);
+        let windows = copilot_hook_entry(
+            r"C:\Program Files\Python\python.exe",
+            COPILOT_PROJECT_SCRIPT,
+            true,
+        );
         assert_eq!(
             windows,
             json!({
@@ -8037,7 +8086,7 @@ mod tests {
             assert_eq!(entry["type"], "command");
             assert_eq!(
                 *entry,
-                copilot_hook_entry(test_python_bin(), cfg!(windows)),
+                copilot_hook_entry(test_python_bin(), COPILOT_PROJECT_SCRIPT, cfg!(windows)),
                 "the interpreter is pinned while Copilot's hook path stays repo-relative"
             );
             #[cfg(unix)]
@@ -8051,7 +8100,29 @@ mod tests {
             assert_eq!(entry["timeoutSec"], 30);
             assert!(
                 entry.get("cwd").is_none(),
-                "no cwd field — Copilot loads relative to its own cwd"
+                "no cwd field: Copilot runs a hook in the repository root"
+            );
+        });
+    }
+
+    #[test]
+    fn setup_copilot_cli_user_scope_covers_every_folder() {
+        with_fake_env(false, |home, _cwd| {
+            setup_copilot_cli(&opts_for(Scope::User)).unwrap();
+
+            let hook = home.join(".copilot/hooks/copilot-cli-hook.py");
+            assert!(hook.exists());
+            let raw =
+                std::fs::read_to_string(home.join(".copilot/hooks/tirith-security.json")).unwrap();
+            let config: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                config["hooks"]["preToolUse"],
+                json!([copilot_hook_entry(
+                    test_python_bin(),
+                    hook.to_str().unwrap(),
+                    cfg!(windows)
+                )]),
+                "the hook names its script by its full path"
             );
         });
     }

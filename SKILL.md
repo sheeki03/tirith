@@ -159,7 +159,7 @@ and malicious tool calls:
 tirith setup claude-code --with-mcp   # blocking PreToolUse; project/user
 tirith setup cline                    # POSIX/Windows PreToolUse + MCP; user
 tirith setup codex                    # MCP gateway; optional --install-zshenv
-tirith setup copilot-cli              # blocking hook; project/repo root
+tirith setup copilot-cli --scope user # blocking hook; project/user
 tirith setup continue                 # MCP only; project
 tirith setup cursor                   # hook + gateway; project/user
 tirith setup fx                       # MCP only; trusted user profile

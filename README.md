@@ -905,7 +905,7 @@ released in 0.4.0:
 | Claude Code | `tirith setup claude-code --with-mcp` | Blocking `PreToolUse`; MCP optional | Project default or user |
 | Cline | `tirith setup cline` | Blocking `PreToolUse` on POSIX and PowerShell, plus MCP; host runs the tool if the hook process fails | User only; hooks must be enabled in Cline |
 | OpenAI Codex | `tirith setup codex` | MCP gateway; optional non-interactive zsh guard with `--install-zshenv` | User only |
-| GitHub Copilot CLI | `tirith setup copilot-cli` | Blocking `preToolUse` hook | Project only; launch from repo root |
+| GitHub Copilot CLI | `tirith setup copilot-cli --scope user` | Blocking `preToolUse` hook | Project default or user; Copilot skips a project hook until you trust the folder |
 | Continue | `tirith setup continue` | MCP only | Project only |
 | Cursor | `tirith setup cursor` | `beforeShellExecution` hook plus MCP gateway; optional zsh guard | Project default or user |
 | Vercel Labs fx | `tirith setup fx` | MCP only | Trusted user profile only |

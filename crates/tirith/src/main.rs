@@ -1434,7 +1434,7 @@ Examples:
   tirith setup opencode
   tirith setup fx
   tirith setup prime-agent
-  tirith setup copilot-cli
+  tirith setup copilot-cli --scope user
   tirith setup kiro --scope user
   tirith setup claude-code --dry-run")]
     Setup {

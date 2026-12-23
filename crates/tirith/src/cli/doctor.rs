@@ -386,15 +386,24 @@ fn detect_ai_tools_with(
         });
     }
 
-    // Copilot CLI: only when the managed file is at the repo root, to avoid
-    // matching on every GitHub repo.
-    if tirith_core::policy::find_repo_root(None)
-        .map(|r| r.join(".github/hooks/tirith-security.json").exists())
-        .unwrap_or(false)
+    // Copilot CLI: only when a managed file is there, to avoid matching on
+    // every GitHub repo. The user's own hook covers every folder.
+    let copilot_scope = if crate::cli::setup::copilot_home(home)
+        .join("hooks/tirith-security.json")
+        .exists()
     {
+        Some("user")
+    } else if tirith_core::policy::find_repo_root(None)
+        .is_some_and(|root| root.join(".github/hooks/tirith-security.json").exists())
+    {
+        Some("project")
+    } else {
+        None
+    };
+    if copilot_scope.is_some() {
         tools.push(DetectedTool {
             name: "copilot-cli",
-            configured_scope: Some("project"),
+            configured_scope: copilot_scope,
             hook_state: HookInstallState::Effective,
         });
     }
@@ -756,6 +765,12 @@ fn agent_adapter_candidates(
             "user",
             home.join(".cursor/hooks/tirith-hook.sh"),
             (assets::CURSOR_HOOK_SH, SHELL_HOOK_PLACEHOLDERS),
+        ),
+        candidate(
+            "copilot-cli",
+            "user",
+            crate::cli::setup::copilot_home(home).join("hooks/copilot-cli-hook.py"),
+            (assets::COPILOT_HOOK_PY, VERBATIM),
         ),
         candidate(
             "windsurf",
