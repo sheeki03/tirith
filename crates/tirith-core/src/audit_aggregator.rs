@@ -360,21 +360,21 @@ fn parse_ts(ts: &str) -> Option<jiff::Timestamp> {
     crate::utc::parse_rfc3339(ts).ok()
 }
 
-#[derive(Clone, Copy)]
-enum AuditBound<'a> {
-    Date(&'a str),
+enum AuditBound {
+    /// Always `YYYY-MM-DD`: it is compared with the start of a timestamp as text.
+    Date(String),
     Instant(jiff::Timestamp),
 }
 
-fn parse_bound<'a>(value: Option<&'a str>, flag: &str) -> Result<Option<AuditBound<'a>>, String> {
+fn parse_bound(value: Option<&str>, flag: &str) -> Result<Option<AuditBound>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
     if let Some(ts) = parse_ts(value) {
         return Ok(Some(AuditBound::Instant(ts)));
     }
-    if crate::utc::parse_date(value).is_ok() {
-        return Ok(Some(AuditBound::Date(value)));
+    if let Ok(day) = crate::utc::parse_date(value) {
+        return Ok(Some(AuditBound::Date(day.to_string())));
     }
     Err(format!(
         "invalid {flag} bound: expected YYYY-MM-DD or an RFC 3339 timestamp; \
@@ -425,8 +425,8 @@ pub fn try_filter_records(
         {
             continue;
         }
-        if matches!(since, Some(AuditBound::Date(day)) if r.timestamp.as_str() < day)
-            || matches!(until, Some(AuditBound::Date(day)) if r.timestamp.as_str() > day)
+        if matches!(&since, Some(AuditBound::Date(day)) if r.timestamp < *day)
+            || matches!(&until, Some(AuditBound::Date(day)) if r.timestamp > *day)
         {
             continue;
         }
@@ -1185,6 +1185,35 @@ mod tests {
             compute_stats(&filtered).time_range,
             Some((first.into(), last.into()))
         );
+    }
+
+    #[test]
+    fn a_date_bound_without_leading_zeros_means_the_same_day() {
+        let mut records = sample_records();
+        for (record, timestamp) in records.iter_mut().zip([
+            "2026-01-02T00:00:00Z",
+            "2026-01-10T00:00:00Z",
+            "2026-02-03T00:00:00Z",
+        ]) {
+            record.timestamp = timestamp.into();
+        }
+        let days = |since: Option<&str>, until: Option<&str>| {
+            let filter = AuditFilter {
+                since: since.map(String::from),
+                until: until.map(String::from),
+                ..Default::default()
+            };
+            let kept = try_filter_records(&records, &filter).unwrap();
+            kept.into_iter()
+                .map(|record| record.timestamp[..10].to_string())
+                .collect::<Vec<_>>()
+        };
+        for since in ["2026-1-5", "2026-01-05"] {
+            assert_eq!(days(Some(since), None), ["2026-01-10", "2026-02-03"]);
+        }
+        for until in ["2026-1-31", "2026-01-31"] {
+            assert_eq!(days(None, Some(until)), ["2026-01-02", "2026-01-10"]);
+        }
     }
 
     #[test]
