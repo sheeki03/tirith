@@ -1,19 +1,19 @@
 # Tirith implementation plan and decision register
 
-**Local implementation resumed · release held · 2026-12-22 UTC.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [31-item queue](#10-execution-order-and-working-procedure) and [freeze protocol](#freeze-and-evidence-protocol). A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
+**Local work committed up to 2026-12-23 UTC · nothing pushed · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
-This is the decision register for the 11 areas below, not the [published roadmap](roadmap.md), a vulnerability count or a replacement for the [release checklist](release-checklist.md).
+This is the decision register for the 12 areas below, not the [published roadmap](roadmap.md), a vulnerability count or a replacement for the [release checklist](release-checklist.md).
 
 ## Handoff pause
 
-**2026-12-22 UTC.** The owner resumed local implementation. The three paused lanes are finished and committed locally; see the [local attempt](#local-attempt-after-the-pause). Nothing was pushed. Release, publication, repository administration and external review distribution remain held. The next person should treat this file as the working register, not as a release candidate or an invitation to merge outside proposals.
+**2026-12-22 UTC.** The owner resumed local implementation, and on 2026-12-23 approved the [local steps](#next-steps-and-owner-decisions) and a push. The three paused lanes are finished and committed locally; see the [local attempt](#local-attempt-after-the-pause). Two larger pieces followed: the [next minor line](#next-minor-branch) on Rust 1.89, with corrections from an adversarial review, and [agent skill protection](#12-agent-skill-protection). Release, publication, repository administration and external review distribution remain held. The next person should treat this file as the working register, not as a release candidate or an invitation to merge outside proposals.
 
 ### Start here
 
 1. Read this [handoff](#handoff-pause), the [checkpoint](#current-checkpoint) and the [queue](#10-execution-order-and-working-procedure).
-2. Identify the subject before reading any result. The last hosted observation is `2ad6e2a5a94312fe0d37d9b890d6896cbf389084`. The last locally tested main-based commit is `8dcc998bfabe3090983ecdf207108f55d003ee18`. Neither is a shipping artifact.
+2. Identify the subject before reading any result. The last hosted observation is `2ad6e2a5a94312fe0d37d9b890d6896cbf389084`. The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
 3. The checkout currently on `release/v0.4.1` is historical. Do not use it as the development subject, and do not transfer its tests to 0.5 work.
 4. Keep dirty local work separate from frozen evidence. Uncommitted files are not a candidate SHA.
 
@@ -22,12 +22,14 @@ This is the decision register for the 11 areas below, not the [published roadmap
 | Subject | Identity | What it is |
 |---|---|---|
 | Shipping | Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3` | The only published reference. |
-| Reviewed upstream | `main` at `ff8ede81938ec2550e8db4e5ce5675ea02531571` | Baseline for new work. Re-fetch before treating it as current. |
+| Reviewed upstream | `main` at `ff8ede81938ec2550e8db4e5ce5675ea02531571` | Baseline for new work. On 2026-12-23 `main` was two commits ahead, at `adbb5a689104a0339cc056d87bd86a77f68cccab`. Both change only `threatdb-manifest.json`, and the local branches merge with it without a conflict. Re-fetch before treating it as current. |
 | Main-based integration | `owner/next-ff8ede8193`, tested at `8dcc998bfabe3090983ecdf207108f55d003ee18` | Local owner work. Later commits change documentation, the detached [evidence verifier's](../tools/qualification/rust/Cargo.toml) lock and its CI check, not the product workspace. Not hosted. |
 | Last hosted observation | `qualification/observe-69dd51042d` at `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` | [Tenth branch attempt](#tenth-hosted-attempt). Frozen. Release held. |
-| Isolated Go/OpenSSF trial | `trial/registry-183-13fd94d610` at `3c8524f3a8f3bdd256333fff51f379325eebbb73` | Review-only reader and archive work. Local commit, not hosted. Not a client database. |
+| Isolated Go/OpenSSF trial | `trial/registry-183-13fd94d610` at `07c4b32215c76ccaabb7f77e9af4dbd50d9f8d45` | Review-only reader and archive work. Local commit, not hosted. Not a client database. |
 | Separate #295 patch | Five-file correction from `6f406e88` | Local 31 checks only. Not CI-08 admission. |
-| Isolated Rust 1.89 proposal | Separate graph | Not a floor change. |
+| Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted. |
+| Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. |
+| Isolated Rust 1.89 proposal | `a524f5c9..a7a72ff5` | Source of the new graph. Superseded by the next minor line. |
 
 ### Frozen evidence already collected
 
@@ -44,14 +46,14 @@ These results bind only their named subject. Do not move them onto a later dirty
 
 ### Lanes finished after the pause
 
-Each lane had one independent review and one round of corrections. None is hosted. The [handoff before these commits](#execution-record) stays in history.
+The receipt, publication and archive lanes each had one independent review and one round of corrections. The dependency lane was first reviewed later, with the [next-minor branch](#next-minor-branch). No review record is retained for these four lanes. None is hosted. The [handoff before these commits](#execution-record) stays in history.
 
 | Lane | Commit | Established locally | Not established |
 |---|---|---|---|
 | Receipt metadata | `150dfc1d` | A validation makes two anchor descriptor queries instead of four. Path, lock, process, size and durable-write checks remain. A locked anchor whose length changes during the read is now refused; the unlocked status query does not use that check. | No latency result. The test counter sees identity checks, not every raw metadata call, so it does not measure the earlier 20 queries. |
-| Publication rehearsal | `800398f8` | The [offline verifier](../.github/scripts/checked-publication.rs) now has a caller inside the real publisher. Four phases on a disposable file remote refused 52 faulty attempts with no write, then published and rolled back. | Receipts are synthetic. No checked live route exists, so branch enforcement stays held. |
+| Publication rehearsal | `800398f8` | A **test-only** subclass of the real publisher calls the [offline verifier](../.github/scripts/checked-publication.rs). Four phases on a disposable file remote refused 52 faulty attempts with no write, then published and rolled back. | The live publisher and its workflow do not call the verifier. The rehearsal used an unprotected `main`, because the publisher refuses a protected one before it reaches this gate. Receipts and the cold client are synthetic. Branch enforcement stays held. |
 | Dependencies | `8dcc998b` | Four advisories cleared in both locks on the 1.83 graph. | The advisory gate still fails; see [the current result](#6-dependency-and-toolchain-track). No 1.89 build used the new lock. |
-| OpenSSF archive | `3c8524f3` on the trial | The compiler builds and replays a review-only archive offline. Two builds gave the same digest. An independent reader matched it. | `missing_trial_proofs`, no production projection and no attribution decision. v1, v2, pins and `NOTICE` are unchanged. |
+| OpenSSF archive | `3c8524f3`, then `07c4b322` on the trial | The compiler builds and replays a review-only archive offline. Two builds gave the same digest. An independent reader matched it. | `missing_trial_proofs` and no production projection. Pins are unchanged. Ordinary v1 and v2 output was compared on a sample only; see [DB-01/02](#4-threatdb-recovery). |
 
 ### What is done, and what is not
 
@@ -61,18 +63,47 @@ Done enough to hand over, not enough to release:
 - The tenth hosted observation is recorded, including the Cargo Deny failure and the inconclusive first local mutation launch.
 - Independent local replay of the frozen observation commit passed the selected decision, mutation and caller controls.
 - The three lanes left at the pause are finished, reviewed and committed locally. The [local attempt](#local-attempt-after-the-pause) records their failures too.
+- The [next minor line](#next-minor-branch) passes the advisory gate on all three locks with no exception. Its workspace tests ran on macOS and Linux ARM64, with failures that are listed there.
+- All three ThreatDB sources pass [test-key trials](#4-threatdb-recovery), alone and combined.
+- [Agent skill protection](#12-agent-skill-protection) is built and was reviewed twice, by different reviewers. Every reported problem is corrected or listed as a limit.
 - The private review brief exists and stays unsent.
 - Earlier latency work reduced some isolated costs. No qualified end-to-end speedup exists. The 50 ms warm p95 objective is unmet.
 
 Still open, and still blocking a successor release:
 
-- Passing dependency gate, fresh Rust 1.83 consumers, and a separate decision on the 1.89 floor.
-- Current ThreatDB trials. Three Go intervals still cannot enter production v1 or v2. Attribution remains unresolved. Accepted pins and notices are unchanged.
+- Hosted Windows, Linux x86_64 and Android checks of the next minor line and of skill protection.
+- Adoption of new ThreatDB pins, after review of the [current trials](#4-threatdb-recovery). Accepted pins are unchanged.
+- A macOS resource collector. The timing gate requires one, and [none exists](release-checklist.md#performance-scope).
 - Checked publication and rollback before any branch-protection change.
 - Independently accepted inventory on prior `main`. All 26 pending contract rows stay pending.
 - Installed Scoop, physical Android, affected KDE/KIO, and native Windows editing confirmation.
 - Dedicated full timing cohorts with resource observations, including macOS.
 - Confidential dispositions. They stay outside this file.
+
+### Next steps and owner decisions
+
+**2026-12-23 UTC.** The owner approved the local steps, and a push in separate commits.
+
+| Local step | State |
+|---|---|
+| 1. Two small corrections | Done. The Linux test sets `SHELL` (`55b00ef5`). Four commands on the OpenSSF trial refuse unrelated options before the subcommand (`07c4b322`). |
+| 2. Full-size archive runs | Done on `07c4b322`; see [DB-01/02](#4-threatdb-recovery). |
+| 3. Full contract replay with PowerShell | Open. |
+| 4. [`scripts/check.sh`](../scripts/check.sh) from start to finish | Open. |
+| 5. Fresh library and CLI consumers on Rust 1.89, packaged by 1.97.0 | Open. |
+| 6. Checksums for the retained logs of `7051e317` | Open. |
+| 7. A new reviewer for the final difference | Done, in two parts: [the next minor line](#second-review-of-the-next-minor-line) and [skill protection](#second-independent-review). |
+
+**Only the owner can decide:**
+
+| Decision | Recommendation and reason |
+|---|---|
+| Release on Rust 1.89 | Yes, as the next minor line. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
+| Exception for RUSTSEC-2026-0491 | Do not extend it. It is valid up to and including **2026-12-26** and exists only on the Rust 1.83 integration branch. The next minor line does not need it. |
+| New ThreatDB pins | Review the [finished trials](#4-threatdb-recovery) first, then observe the sources again. |
+| The 26 pending contract rows | They need independent acceptance on `main`. |
+| Repository rules | Protect `v*` tags. Do not protect `main` yet: the publisher refuses a protected `main`, so the daily ThreatDB job would stop. |
+| Confidential dispositions, merge and release | Held. |
 
 ### Rules for the next owner
 
@@ -87,7 +118,7 @@ Still open, and still blocking a successor release:
 |---|---|
 | Shipping behavior | Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3`. Use the verified archive, executable and its own hooks, not a source rebuild or a matching version string. Older releases are historical inputs only. |
 | Upstream source | Reviewed `main` at [`ff8ede81938ec2550e8db4e5ce5675ea02531571`](https://github.com/sheeki03/tirith/commit/ff8ede81938ec2550e8db4e5ce5675ea02531571). Only `threatdb-manifest.json` changed from the [branch base](https://github.com/sheeki03/tirith/commit/6f406e88267e0b658eae5820fcc6a7bd73b6a6ee). The [signed generation](#4-threatdb-recovery) was verified separately. Do not transfer branch evidence to a different commit. |
-| Technical comparisons | Keep the separate #295 patch, the integrated Rust 1.83 changes and the opt-in Rust 1.89 trial distinct. None is a shipping artifact or an approved inventory base. If the exact source is unavailable, record that gap; do not substitute another revision. |
+| Technical comparisons | Keep the separate #295 patch, the integrated Rust 1.83 changes, the earlier Rust 1.89 trial and the [next minor line](#next-minor-branch) distinct. None is a shipping artifact or an approved inventory base. If the exact source is unavailable, record that gap; do not substitute another revision. |
 | Qualification | Pin the exact candidate and workflow revision, an [independently reviewed ancestor](#verification-levels-and-independent-inventory), and the toolchain, locks, harnesses and artifacts used. Do not transfer results between subjects. |
 
 **Release identities.** Follow [release verification](../SECURITY.md#release-verification) with the exact tag `v0.5.0`. The signed file is `checksums.txt` (SHA-256 `2f964d7e315b4d6f848bfcf548b423dc33c312390b15cf513a4dd455a63997bd`). Its entry for `release-compatibility.json` is SHA-256 `23c1d44411e32c0cabb4107743e509af2c64981779b1854e099e953fb472c9d6`. Check the archive against the signed list and the extracted executable against the corresponding compatibility record. Neither metadata digest identifies an executable. Keep [unsigned candidate identities](ci-artifact-flow.md#candidate-evidence-and-retention) separate.
@@ -117,7 +148,7 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 | C · Rust invariants and independent verification · P0 | 26–27 | Own independent expectations, Rust controls and the evidence checker. Give D the required observations; keep the original inventory fixed and unqualified claims pending. |
 | D · CI, Windows and platform qualification · P0 | 01–02, 08, 18, 20, 29 | Own workflow integration, native platform and installer evidence. Reject a skipped producer, wrong host or missing upload. A cross-build cannot qualify an installed host. |
 | E · ThreatDB recovery and freshness · P1 | 04–06, 28 | Isolate each source and recompile the exact combination with a test key. Report source and publication health separately. No changes to accepted pins, attribution or production pointers. |
-| F · Dependency migration and compatibility · P1 | 22–25 | Compare locked and fresh consumers, both dependency graphs and actual readers. Keep the 1.89 proposal separate from the supported 1.83 graph. |
+| F · Dependency migration and compatibility · P1 | 22–25 | Compare locked and fresh consumers, both dependency graphs and actual readers. Keep the 1.89 line separate from the 1.83 maintenance graph. |
 
 **M · Maintainer** owns 07, 09–10, 15–16, 19, 21 and 30–31, compatibility decisions and integration. Assign one owner per shared primitive. Route urgent corrections independently of performance and feed changes. Compare optimizations only after the affected durability and invariant controls pass. A trial cannot change the supported graph.
 
@@ -125,20 +156,20 @@ If the full SHA or tag differs from the reviewed pair, stop and reconcile the de
 
 ## Current checkpoint
 
-**2026-12-22 UTC · local work resumed · release held.** Signed **v0.5.0** remains the shipping reference. The [tenth branch attempt](#tenth-hosted-attempt) passed 26 of 27 jobs, including all three workspaces and both Windows console jobs. Cargo Deny failed. The [main-based integration](#receipt-and-installation-diagnostic), the observation branch and the [five-file #295 correction](#1-release-strategy) are distinct, unshipped subjects. The three lanes left after that observation are now committed locally and have only the [local attempt](#local-attempt-after-the-pause). **Rust 1.83 remains the declared minimum.** Rust 1.89 is an isolated proposal.
+**2026-12-23 UTC · local work committed, nothing pushed · release held.** Signed **v0.5.0** remains the shipping reference. The [tenth branch attempt](#tenth-hosted-attempt) passed 26 of 27 jobs, including all three workspaces and both Windows console jobs. Cargo Deny failed. The [main-based integration](#receipt-and-installation-diagnostic), the observation branch and the [five-file #295 correction](#1-release-strategy) are distinct, unshipped subjects. The three lanes left after that observation are committed locally and have only the [local attempt](#local-attempt-after-the-pause). The next minor line and [skill protection](#12-agent-skill-protection) have only their own local results. **The 0.5.x line keeps Rust 1.83.** The [next-minor branch](#next-minor-branch) requires 1.89 and is local.
 
 Independent technical reviewers examined all 26 outstanding v4 records, discussed the missing evidence and accepted **only the bounded findings**. [All 26 remain formally pending](#verification-levels-and-independent-inventory). This is not acceptance of an inventory on prior `main`. Bootstrap cannot qualify a release.
 
 | Workstream | What the staged evidence establishes | What still blocks qualification |
 |---|---|---|
-| A · Active; timing blocked | All 45 sessions in the [latest comparison](#receipt-and-installation-diagnostic) passed their applicable controls. The warm tail did not consistently improve against the matched parent. | No qualified timing result. Require dedicated full cohorts and complete resource observations, including macOS. Fewer receipt metadata queries are not a timing result. |
-| B · Active | [Native controls](#pre-freeze-observations) exercised process death, publication failures, registry pressure and a race for one receipt across two processes. [Preparation](#receipt-and-installation-diagnostic) cost less on populated ledgers. The locked-anchor reader passed 143 receipt tests, with two ignored, in the [local attempt](#local-attempt-after-the-pause). | Repeat on the frozen source and on hosted Linux and macOS. Neither delivery nor power-loss safety follows from the model. |
+| A · Active; timing blocked | All 45 sessions in the [latest comparison](#receipt-and-installation-diagnostic) passed their applicable controls. The warm tail did not consistently improve against the matched parent. | No qualified timing result. Require dedicated full cohorts and complete resource observations, including macOS. Fewer receipt metadata queries are not a timing result. The macOS resource collector that the gate requires does not exist yet. |
+| B · Active | [Native controls](#pre-freeze-observations) exercised process death, publication failures, registry pressure and a race for one receipt across two processes. [Preparation](#receipt-and-installation-diagnostic) cost less on populated ledgers. The locked-anchor reader passed 143 receipt tests, with two ignored, in a separate run whose log does not name its commit. The [next-minor branch](#next-minor-branch) repeats them on a named one. | Repeat on the frozen source and on hosted Linux and macOS. Neither delivery nor power-loss safety follows from the model. |
 | C · Active | [Local review and replay](#immediate-evidence-crosswalk) covered the selected pending locators, including three macOS opt-ins. | Missing proof for 18 broader obligations, five bounded comparisons and three explicit host cases. Require an independently accepted prior-`main` floor and fresh evidence. |
-| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. The [native branch checks](#tenth-hosted-attempt) passed. Checked publication and rollback passed a [synthetic rehearsal](#lanes-finished-after-the-pause) on a file remote. | Require a passing dependency gate, a checked live route for publication and rollback, independent release review, actual standard-account Scoop and release retention. No further repository administration is authorized. |
-| E · Active; adoption blocked | [Five historical trials](#4-threatdb-recovery) passed with a pre-range OpenSSF cutoff. The isolated 1.83 and 1.89 readers agreed on all 1,014 keys for a different, later projection. The [archive rehearsal](#lanes-finished-after-the-pause) replayed that projection offline. | Three Go intervals still prevent the required current trials. Resolve the [attribution conflict](#4-threatdb-recovery) separately. No accepted pins or notices changed. |
-| F · Active; migration blocked | Both locked graphs compiled on their respective toolchains. Two compatible updates cleared four advisories. The new [fresh-library checks](#6-dependency-and-toolchain-track) exercised both registries on 1.89. [Reader differences](#reader-comparisons-before-freeze) remain separate. | The [remaining advisories](#6-dependency-and-toolchain-track) need Rust 1.85 to 1.88. Fresh 1.83 consumers, public types, historical dates, state migration and rollback still require separate decisions. |
+| D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. The [native branch checks](#tenth-hosted-attempt) passed. Checked publication and rollback passed a [test-only rehearsal](#lanes-finished-after-the-pause) on an unprotected file remote. | Require a passing dependency gate, a checked live route for publication and rollback, independent release review, actual standard-account Scoop and release retention. No further repository administration is authorized. |
+| E · Active; adoption blocked | [Five historical trials](#4-threatdb-recovery) passed with a pre-range OpenSSF cutoff. The isolated 1.83 and 1.89 readers agreed on all 1,014 keys for a different, later projection. The [archive rehearsal](#lanes-finished-after-the-pause) replayed that projection offline. All three current sources later [passed](#4-threatdb-recovery) alone and combined on the next minor line. | Review the [current trials](#4-threatdb-recovery) and authorize new pins. `NOTICE` now names both licences; no accepted pin changed. |
+| F · Active; migration blocked | Both locked graphs compiled on their respective toolchains. Two compatible updates cleared four advisories. The new [fresh-library checks](#6-dependency-and-toolchain-track) exercised both registries on 1.89. [Reader differences](#reader-comparisons-before-freeze) remain separate. | The [floor is decided](#6-dependency-and-toolchain-track): 1.89 for the next minor line, 1.83 for 0.5.x. Hosted consumers, state migration and rollback still need evidence on the exact release candidate. |
 
-See the [11 areas and stop conditions](#stop-conditions-by-area) for the decisions these observations inform. A branch observation is not [CI-08 admission](#9-ci-and-release-evidence).
+See the [12 areas and stop conditions](#stop-conditions-by-area) for the decisions these observations inform. A branch observation is not [CI-08 admission](#9-ci-and-release-evidence).
 
 ### Pre-freeze observations
 
@@ -347,19 +378,75 @@ The independent Rust replay verified 48 observations from 38 macOS invocations a
 
 | Check | Result and limit |
 |---|---|
-| Workspace | 10,609 top-level tests listed: **10,518 passed, nine failed, 82 ignored**. Test binaries and source were unchanged across the run. This is a failed run, explained below, not a pass. |
+| Workspace | 10,609 top-level tests listed: **10,518 passed, nine failed, 82 ignored**. Test binaries and source were unchanged across the run. This is a failed run, explained below, not a pass. PowerShell was not on `PATH` as `pwsh`, and tests that need it return early, which the runner counts as a pass. |
 | Doctests | Four passed and one was ignored. |
-| Contract replay | All 316 decisions passed and all four mutants failed at their named assertions. All 242 macOS caller tests passed. An earlier replay stopped because PowerShell was not on `PATH`; keep it as `missing_evidence`, not a code failure. Bootstrap mode, so both reports stay `incomplete`. |
+| Contract replay | All 316 decisions passed and all four mutants failed at their named assertions. All 242 macOS caller tests passed. An earlier replay reported one caller as `skipped` (241 of 242), because PowerShell was not on `PATH`. Bootstrap mode, so both reports stay `incomplete`. |
 | Style and features | Stable formatting and workspace Clippy with warnings denied passed. All targets and features checked on 1.83 with the new lock. |
 | Repository scripts | Every selected fixture passed, including 50 publication, 42 workflow, 53 contract-checker, 44 retention, 38 source-identity, 21 candidate and 34 dependency-health cases. The structural ledger, manifest transition, `actionlint` and link checks passed. |
-| Advisory gate | **Failed** on both locks: 11 vulnerability diagnostics and one unmaintained diagnostic, down from 15 and one. Bans, licenses and sources passed. No exception was added. |
+| Advisory gate | **Failed** on both locks: 11 vulnerability diagnostics and one unmaintained diagnostic, down from 15 and one. Bans, licenses and sources passed. No exception was added. The output of this run was not kept (`missing_evidence`); the retained report is the earlier one with 15. |
 | Evidence verifier | Its separate lock still carried three of the cleared advisories, and no gate checked it. Commit `30144aee` updates it and adds it to Cargo Deny. All 38 tests passed on 1.83 and on stable. |
 
 **The nine failures.** Four passed twice when run alone: a CPU limit and a prompt marker wait under heavy load, a race between two tests that share a configuration directory, and an argument-size limit caused by the local runner. Do not relax those limits.
 
-The other five are `protected_framing` cases in `shell_helper_portability`. They also fail with older binaries that predate these changes. The hook reported `capture cleanup failed`. The local agent session places its own `rm` wrapper first on `PATH`, and the fixture used that wrapper. The cases are `inconclusive` here until they run in an ordinary terminal; they are not passes.
+The other five are `protected_framing` cases in `shell_helper_portability`. They also fail with older binaries that predate these changes. The hook reported `capture cleanup failed`. The local agent session places its own `rm` wrapper first on `PATH`, and the fixture used that wrapper. The cases are `inconclusive` for this commit; they are not passes. The [next-minor branch](#next-minor-branch) ran them on Linux ARM64, where that wrapper is absent.
+
+**Missing output.** No log was kept for the doctests, the repeated single runs, the older-binary comparison or the verifier tests above. Treat those statements as `missing_evidence`.
 
 **Rejected runs.** A first workspace run is excluded in full, passes included: per-package builds replaced the CLI binary during the run. Builds under a temporary directory failed the npm attestation tests because Tirith refuses executables there by design. One dependency-health fixture failed once and then passed 11 repeats; the name was not captured, so treat a recurrence as real.
+
+### Next-minor branch
+
+**2026-12-22 UTC · Rust 1.89 · local only.** Branch `owner/next-189-d859c55c`, 12 commits from `d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5`. It carries the floor change, the corrections from an adversarial review and the agent adapter fixes. No hosted job, Windows, Linux x86_64 or Android run covers it.
+
+**Review.** Independent reviewers reported 38 findings on the lanes above, the dependency proposal and this register. Two verifiers checked them against the code, and all 38 stood. Most are corrected. The rest are under **Not done**, in the [next steps](#next-steps-and-owner-decisions) and in [queue](#10-execution-order-and-working-procedure) rows 03 and 20. The corrections had no second review, by the one-round rule in [REVIEW.md](../REVIEW.md). Later checks against vendor documentation added the VS Code and Copilot CLI items below.
+
+| Correction | Commit | Effect |
+|---|---|---|
+| Compiler floor and dependencies | `e592da00` | Rust 1.89. Patched DNS, PDF, archive, signature, date and YAML libraries. No advisory exception is left. `tirith-core` exposes new date and YAML types, so this needs the next minor line. |
+| Data licences | `45b91f90` | `NOTICE` and the build provenance name both licences of the OpenSSF data. |
+| Go records in ThreatDB | `61e677a8`, `ea3d26f7` | Three records are stored in part, as described below. Go versions that OpenSSF writes without `v` never matched an installed module; now they do. The file limit was nearly reached (243,756 of 250,000). It is now 400,000 files and 1 GiB, with a warning at 85%. |
+| Claude Code, VS Code and Copilot CLI adapters | `ae43b410`, `7051e317` | `Monitor`, `PowerShell`, `run_in_terminal` and `powershell` calls ran **without a check**. They are now checked. VS Code setup registered the hook in a file that VS Code does not read; it now also writes `.github/hooks/tirith-vscode.json`. No live VS Code host was available. |
+| License server | `b1cc55c6` | An unreadable stored clock blocked a revocation, so the key kept working. The key is now suspended and the delivery stays queued. |
+| DNS and audit library | `8eb9b555` | Android no longer reaches a resolver path that panics. An empty DNS answer needs an SOA record. An audit query that cannot be evaluated is an error, not an empty result. |
+| Release tag | `3189ec92` | A `v*` tag could publish while the advisory gate failed. The tag path now requires the dependency policy and all three locks. |
+| Publication verifier | `c2951ad9` | It refused an ordinary v1-only refresh and accepted a replayed run or job and an unexplained cleanup. |
+| Working rules | `24f7ab88` | [REVIEW.md](../REVIEW.md), [code owners](../.github/CODEOWNERS), [one check script](../scripts/check.sh) and a verify skill for coding agents. |
+
+**Go records.** Three OpenSSF records name a range that v1 and v2 cannot store. [A reviewed list](../crates/tirith/assets/data/ossf_partial_records.json) binds each record's bytes to the published versions in that range and states what is not covered: pseudo-versions, and later releases or prereleases. A changed or unlisted record still stops the build. This is partial detection, not support for ranges.
+
+| Check on `7051e317` | Result and limit |
+|---|---|
+| macOS ARM64 workspace | 10,781 tests listed: **10,692 passed, seven failed, 82 ignored**. A failed run, explained below. |
+| Linux ARM64 workspace, in Docker | 10,871 tests listed: **10,786 passed, three failed, 82 ignored**. A failed run, explained below. |
+| Doctests, formatting and Clippy | Four doctests passed and one was ignored. Formatting and workspace Clippy with warnings denied passed. |
+| Repository checks | All 51 passed, including the advisory gate on all three locks. |
+| Evidence verifier | 38 tests passed. The log does not name the compiler. |
+| ThreatDB trials | Baseline, three single sources and their combination [passed](#4-threatdb-recovery) with the public test key. |
+
+**The failures.** On macOS, five are the `protected_framing` cases that also failed in the [local attempt](#local-attempt-after-the-pause); they passed on Linux ARM64. The other two, `bash_preexec_warn_only_recovers_spent_receipt_without_duplicate_check` and `native_process_identity_keeps_the_full_executable_path`, passed when run alone. Both come from the local test runner, which passes long argument lists and runs programs side by side; see the [causes found later](#results-of-the-first-build--2026-12-23-utc). For the first, that cause is likely but was not reproduced on this commit. On Linux, `status_guarded_via_exported_signal_exits_zero` needed `SHELL`; the test now sets it. Two `tmpfs_acl` cases need a kernel option that Docker's kernel lacks.
+
+PowerShell was not available in either run. Tests that need it can return early, which the runner counts as a pass.
+
+#### Second review of the next minor line
+
+**2026-12-23 UTC.** One new reviewer read `d859c55c..7051e317`. They found no way for a `v*` tag to publish past a failed gate, and no fault in the publication verifier or in the DNS, date, YAML, archive and PDF changes. The corrections are separate commits on `owner/skill-protection-7051e317`.
+
+| Correction | Commit | What was wrong |
+|---|---|---|
+| Agent adapters | `2d6f965a` | VS Code's `create_and_run_task` and input sent to a running Copilot shell were not checked. On Windows, Copilot CLI runs a `powershell` hook command, and setup wrote only a `bash` one. A call without a tool or event name passed. An older Claude Code registration never gained `Monitor` and `PowerShell`; `--update-configs` now adds them, and `tirith doctor` reports it. |
+| Audit dates | `c1d28b72` | `--since 2026-1-5` was compared as text and selected the wrong days. |
+| License server | `b5583cfa` | A stored clock of another type failed the query, so the revocation fix was not reached. |
+| Go records | `b2f12268` | A listed version in a spelling that no client looks up would have dropped a record without a sign. The candidate validator did not watch the reviewed list. |
+| Linux test | `55b00ef5` | The test needed `SHELL`. |
+
+**Still open.** The VS Code hook sees only the label of an existing task, not the command that `run_task` starts.
+
+**Not done.**
+
+- The contract replay, `scripts/check.sh` and the fresh-consumer lane did not run on `7051e317` itself. They ran later, on the commits on top of it; see the [local steps](#next-steps-and-owner-decisions).
+- VS Code, Copilot CLI and Kiro were not tried in a live app.
+- The checked publisher still has no live caller. The verifier cannot tell whether a receipt is from the latest attempt of a run; that needs the live route.
+- The 50 ms warm p95 objective is still unmet, and no macOS resource collector exists.
 
 ### Earlier control results
 
@@ -397,7 +484,7 @@ Apply these rules to the exact subject. The [earlier controls](#earlier-control-
 | Policy and analysis | Refuse unavailable policy before client, scan, review or provider work. Retain later denied destinations, bounded byte omissions, per-invocation native facts and partial network outcomes. Recheck real adapters and the reported wheel, not just rule matches. |
 | Build and release | Reject mixed attempts, missing native observations, stale or aliased uploads and a report without its underlying cohorts. Compare the signed **v0.5.0** archive to the candidate; keep development comparisons diagnostic. No upload or publication follows from a local success. |
 | Updates and audit | Bind downloads to their observed bytes and times. Prove a rejected update never reaches the downloader and a valid control does. Rehearse partial publication, held writers and mixed-version rotation with the signed current release. |
-| Proposed minor line only | Replay ambiguous stored dates, leases at expiry, archive readers, bounded reporting, trust UI and service clocks on the isolated 1.89 graph. Keep the 1.83 build usable; no public type or compiler-floor switch is authorized. |
+| Proposed minor line only | Replay ambiguous stored dates, leases at expiry, archive readers, bounded reporting, trust UI and service clocks on the exact 1.89 candidate. The floor and the public types are [decided](#6-dependency-and-toolchain-track); a release is not authorized. |
 
 ### Shell startup and upgrade diagnostic
 
@@ -612,14 +699,15 @@ Start from the reviewed upstream revision in a clean checkout. Select one item f
 | [1. Release](#1-release-strategy) | Separate compatible #295 patch tested locally, not shipped. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
 | [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. The later receipt-metadata change has no timing result. | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
 | [3. Rust contracts](#3-rust-only-security-contracts) | Independent local review, 26 formally pending. | Require the accepted prior inventory, each decision and obligation witness, and native evidence beyond finite bounds. |
-| [4. ThreatDB](#4-threatdb-recovery) | Partial source recovery; adoption blocked. Archive rehearsal passed offline only. | Revalidate actual inputs and readers. Retain reviewed pins until proof, range and attribution gaps close. |
-| [5. Repository controls](#5-security-operations-and-repository-controls) | Four settings observed; enforcement blocked. Publication rehearsed with synthetic receipts. | Prove a live checked route with minimal authority. No blanket automation exemption or further administration. |
-| [6. Dependencies](#6-dependency-and-toolchain-track) | 1.83 supported; 1.89 isolated. Advisory gate fails on 1.83. | Require fresh consumers, both locks, reader compatibility and a separate floor decision. |
+| [4. ThreatDB](#4-threatdb-recovery) | All three sources passed test-key trials; adoption needs owner approval. Archive rehearsal passed offline only. | Revalidate actual inputs and readers before adoption. Retain the accepted pins until then. Three Go records stay partial. |
+| [5. Repository controls](#5-security-operations-and-repository-controls) | Four settings observed; enforcement blocked. Publication rehearsed by a test-only caller with synthetic receipts and an unprotected `main`. | Prove a live checked route with minimal authority. No blanket automation exemption or further administration. |
+| [6. Dependencies](#6-dependency-and-toolchain-track) | 0.5.x stays on 1.83, where the advisory gate fails. The next minor line requires 1.89 and passes with no exception. | Require hosted fresh consumers, all three locks and reader compatibility on the release candidate. |
 | [7. Issues](#7-issue-register) | Local corrections and host observations are scoped. | Require paired positive controls and end-to-end caller effects. Do not close an issue on adapter responses alone. |
 | [8. Ownership](#8-independent-ownership) | Independent work only. | Preserve attribution and reporting access. No proposal is an implementation base. |
 | [9. CI](#9-ci-and-release-evidence) | Hosted qualification and retention open. | Require exact nonempty native selections and independent producer, verification and upload evidence. Bootstrap cannot qualify. |
-| [10. Integration](#10-execution-order-and-working-procedure) | 31 items tracked below. | One owner per shared primitive; keep comparisons attributable, changes reversible and holds explicit. |
+| [10. Integration](#10-execution-order-and-working-procedure) | 32 items tracked below. | One owner per shared primitive; keep comparisons attributable, changes reversible and holds explicit. |
 | [11. Review](#11-independent-security-review-handoff) | Private package unsent. | Freeze this file with the subject. Keep later evidence separate; historical counts are not current vulnerability counts. |
+| [12. Agent skills](#12-agent-skill-protection) | Built and reviewed once. Local macOS ARM64 results only. | Require hosted Windows and Linux runs. Do not claim that an inspected skill is safe. |
 
 ## 1. Release strategy
 
@@ -637,7 +725,7 @@ No successor version is assigned here. Never reuse a published version. Breaking
 **Current split, not release approval:**
 
 - **Maintenance patch:** the separate five-file [#295 human-output correction](#7-issue-register) starts from `6f406e88`, not the integrated tree. Start `Safer:` on its own line for a download piped to an interpreter. Limit the change to the relevant command helpers, output template, rendering and unit cases, `remediation_layout` and matching changelog and compatibility text. Preserve 1.83 dependencies, public signatures, the old exhaustive Rust consumer, JSON 3/4, receipts 3/4 and persisted-state reader `[1]`. Require contract-1 upgrade and rollback evidence. Exclude the new compatibility generator and assertions requiring offline receipt formats. No #294 redraw, latency, policy or storage changes. The [31 local patch checks](#pre-freeze-observations) are necessary but insufficient.
-- **Next minor:** jointly qualify `MigrationError::InvalidField`, policy migration and validation, offline receipts 5/6, compatibility generation and readers `[1, 2]`. Run `policy_migration_contract` and `contract_one_rollback_cannot_strand_offline_receipts`. Refuse a contract-1-only replacement even with empty stores; prove recovery with a compatible reader. A separate decision is required for the 1.89 floor, public date types and recovery of out-of-range historic values.
+- **Next minor:** jointly qualify `MigrationError::InvalidField`, policy migration and validation, offline receipts 5/6, compatibility generation and readers `[1, 2]`. Run `policy_migration_contract` and `contract_one_rollback_cannot_strand_offline_receipts`. Refuse a contract-1-only replacement even with empty stores; prove recovery with a compatible reader. The 1.89 floor and public date types are [decided](#6-dependency-and-toolchain-track); recovery of out-of-range historic values still needs a rehearsal on real state. [Agent skill protection](#12-agent-skill-protection) belongs to this line too.
 
 Scope the correction, not the mandatory gates. Resolve affected dispositions first. If the selected workflow requires the reviewed v4 suite or fresh consumers, a bootstrap or failed consumer **blocks** the patch; do not waive it or import a breaking dependency change to clear it.
 
@@ -916,15 +1004,33 @@ The [watcher failure](https://github.com/sheeki03/tirith/actions/runs/5043278778
 
 **Cross-revision replay · held.** The unchanged offline Rust 1.83 reader checked all five original historical reports against the separately retained `c026b694` source and its registry snapshot. Individual report, bundle digest and independent-source checks passed. The reader consumed all 1,014 keys, preserved all 26 Go claims and refused the pairing at `loss_comparison` with `candidate_identity_drift` (exit 1). No network, writes or child processes were permitted. This is the expected refusal, not a new five-trial pass. It did not replay the historical registry bytes or reach the subsequent signer, loss and coverage checks.
 
-**DB-01/02 · 2026-12-22 UTC · offline archive rehearsal.** On the trial checkout, the 1.83 compiler built a review-only archive from the same `c026b694` source and registry snapshot (56,854,331 bytes, SHA-256 prefix `906da097`). Two builds, 194 and 139 seconds against a 300-second limit, gave the same digest. It holds 203,393 indicators, 52,168 references, 243,332 non-Go records and one Go batch. All 73 selected queries returned the expected result, and an independent verifier matched the retained plan. Queries over 256 advisories are refused. Changed bytes, a re-signed Go batch and unrelated options were refused. Ordinary v1 and v2 output did not change apart from build time and signature. Snapshots that contain PyPI entries are not interchangeable with earlier trial compilers. Every replay still reports `missing_trial_proofs` and blocks production projection.
+**DB-01/02 · 2026-12-22 UTC · offline archive rehearsal.** On the trial checkout, the 1.83 compiler built a review-only archive from the same `c026b694` source and registry snapshot (56,854,331 bytes, SHA-256 prefix `906da097`). Two builds, 194 and 139 seconds against a 300-second limit, gave the same digest. It holds 203,393 indicators, 52,168 references, 243,332 non-Go records and one Go batch. All 73 selected queries returned the expected result, and an independent verifier matched the retained plan. Queries over 256 advisories are refused. Changed bytes, a re-signed Go batch and unrelated options were refused. These runs used a build made before the review fixes.
+
+**Repeated on 2026-12-23** with a release build of `07c4b322`. Two builds, 117 and 114 seconds, again gave the same bytes (SHA-256 `906da097ab3ca113c33695a8614065fa5f2705aca715cb315304488ba9595dee`). All 73 query and refusal cases gave the expected result, and the independent Go verifier matched the plan.
+
+Ordinary v1 and v2 output did not change, apart from build time and signature, **in a sample**: 10,723 of the 243,756 source files without the three Go interval records, and synthetic input for every other feed. Seven PyPI URLs in the snapshot were rewritten so that the older compiler would accept it. The trial and production compilers refuse each other's PyPI snapshots. Compile the full accepted baseline with both before merging the trial. Every replay still reports `missing_trial_proofs` and blocks production projection.
 
 **DB-03/04 · 2026-12-22 UTC · fresh trials · partial.** The baseline, separate Datadog (`c8768edd`) and ecosyste.ms (`ccda8797`) trials and their exact recombination passed with the public test key. Accepted records matched the earlier trial: 52,208 and 157, with 242,574 packages combined. Rejects for ecosyste.ms again rose from six to ten. Review-only pins SHA-256 `9030c508cd3a912cc845139a2d9cdfe92cb36269026c31aaa2af361d6b8d5c93`; matching NOTICE SHA-256 prefix `1c9eb03a7d2c`. Observed lags were 95.4 and 317.2 days.
 
 OpenSSF `e106e2fb`, 3,007 commits ahead with an observed lag of 101.8 days, was **refused** while preparing its registry snapshot. A separate fetch showed the reason: `MAL-2026-21125` has an open Go range that v1 and v2 cannot store. The compiler stops at the first such record, so this does not show whether the other two ranges remain. Nothing was adopted, and no pin or notice changed.
 
-**Attribution conflict.** [OSV's data-source list](https://github.com/google/osv.dev/blob/1e9f3f6938b94c2b1eef4c4a25442d6dd579a881/docs/data.md#L53-L54) identifies OpenSSF Malicious Packages as Apache-2.0. The [accepted](https://github.com/ossf/malicious-packages/blob/fed4af1871531557d07163a06e148ddf3b643140/LICENSE) and [proposed](https://github.com/ossf/malicious-packages/blob/c026b6948c17d0834232fadf6c926efdb9aea6d0/LICENSE) repository licenses are byte-identical, but [NOTICE](../NOTICE) names CC-BY-4.0. The aggregator's description is not a separate grant from the contributors. Resolve the terms for the records and the required notices before redistribution. Keep the earlier snapshot failure, accepted pins and notices unchanged. **No technical or legal approval.**
+**DB-01–04 · 2026-12-22 UTC · all three sources passed.** The same three candidates were validated again on the [next-minor branch](#next-minor-branch) at `7051e317`, which accepts the three reviewed Go records in part. Every trial passed with the public test key, and the report is `eligible`.
 
-The five missing proofs are not a download retry. The [trial producer](../.github/scripts/validate-threatdb-candidates.py) requires a complete v1 test database for the baseline, three independent source changes and their exact combination. The affected OpenSSF single and combined inputs cannot meet that contract. A registry snapshot or an interval-only test file is not a v1 trial. Keep the two independently viable source changes separate from any new reader proposal.
+| Trial | Packages in the test database | Accepted records against the baseline |
+|---|---|---|
+| Baseline | 241,525 | — |
+| OpenSSF `e106e2fb` | 247,525 | 237,363 to 243,455. Three records stored in part. 22 rejected, as before. |
+| Datadog `c8768edd` | 242,574 | 50,145 to 52,208 |
+| ecosyste.ms `ccda8797` | 241,525 | 137 to 157. Rejects rose from six to ten. |
+| All three combined | 247,683 | The same three changes. Sources share some packages, so the package counts do not add up. |
+
+Review-only pins SHA-256 `55ca65052a3405a90c45caaa7e06c6b98da7610b8c5bc6d5712f9a540a0a868a`; matching NOTICE SHA-256 prefix `cb7539249ea1`. An earlier attempt at `522e8a7a` stopped on a fetch timeout while the machine was overloaded; it stays a failed attempt. Nothing was adopted: the accepted pins are unchanged and no client received this data. Observe the sources again before adoption.
+
+**Attribution conflict.** [OSV's data-source list](https://github.com/google/osv.dev/blob/1e9f3f6938b94c2b1eef4c4a25442d6dd579a881/docs/data.md#L53-L54) identifies OpenSSF Malicious Packages as Apache-2.0. The [accepted](https://github.com/ossf/malicious-packages/blob/fed4af1871531557d07163a06e148ddf3b643140/LICENSE) and [proposed](https://github.com/ossf/malicious-packages/blob/c026b6948c17d0834232fadf6c926efdb9aea6d0/LICENSE) repository licenses are byte-identical, but [NOTICE](../NOTICE) named only CC-BY-4.0 until the correction below. The aggregator's description is not a separate grant from the contributors. Keep the earlier snapshot failure and accepted pins unchanged.
+
+**2026-12-22 UTC · correction.** The project's `LICENSE` is Apache-2.0 at both revisions. One of its feeds republishes GitHub Advisory Database records, which are CC-BY-4.0. `NOTICE` and the build provenance now name both. This corrects our notice; it is not legal advice, and no new data was adopted.
+
+The five missing proofs are not a download retry. The [trial producer](../.github/scripts/validate-threatdb-candidates.py) requires a complete v1 test database for the baseline, three independent source changes and their exact combination. The affected OpenSSF single and combined inputs could not meet that contract before the reviewed partial records; on the next-minor branch they do. The offline archive reader has not been given those reports. A registry snapshot or an interval-only test file is not a v1 trial. Keep the two independently viable source changes separate from any new reader proposal.
 
 **DB-05 · local freshness controls before freeze.** The selections passed: 48 publication, 21 operations, 25 health, 38 source-identity and 21 candidate-validation fixtures. They are not a production publication, an independent five-trial bundle or a substitute for fresh and hosted checks.
 
@@ -951,9 +1057,11 @@ For #292, distinguish five Feodo IPs from all network indicators. Evaluate NetAP
 
 ## 6. Dependency and toolchain track
 
-The [deny policy](../deny.toml) and [audit configuration](../.cargo/audit.toml) contain 14 matching exceptions at the baseline, not 14 equivalent product defects. Rust 1.89 is a candidate floor, not a commitment. Start the reachable [Hickory advisory](https://rustsec.org/advisories/RUSTSEC-2026-0491.html) investigation now, not after cosmetic work.
+The [deny policy](../deny.toml) and [audit configuration](../.cargo/audit.toml) contained 14 matching exceptions at the baseline, not 14 equivalent product defects. On the next minor line they contain none. Rust 1.89 is the floor of the next minor line; see the decision below. The reachable [Hickory advisory](https://rustsec.org/advisories/RUSTSEC-2026-0491.html) is cleared there and stays open on 1.83.
 
-**2026-12-22 UTC · current advisories.** `serde_json` 1.0.157 and `url` 2.5.9 cleared RUSTSEC-2026-0649, -0650, -0659 and -0592 in both locks. The gate still reports 11 vulnerabilities on each: eight in the resolver, two in the archive reader and one in `curve25519-dalek`, plus unmaintained `chrono`. Their fixed releases need Rust 1.85 to 1.88. The supported 1.83 graph therefore **cannot pass without new exceptions**; the isolated 1.89 proposal at `a7a72ff5` passes the same gate on both locks with none. The dated exception for RUSTSEC-2026-0491 is due for review by **2026-12-26**. The floor and that exception are owner decisions.
+**2026-12-22 UTC · current advisories.** `serde_json` 1.0.157 and `url` 2.5.9 cleared RUSTSEC-2026-0649, -0650, -0659 and -0592 in both locks. The gate still reported 11 vulnerabilities on each: eight in the resolver, two in the archive reader and one in `curve25519-dalek`, plus unmaintained `chrono`. Only `hickory-resolver`, `zip` and `curve25519-dalek` name a fixed release, and those need Rust 1.85 to 1.88. The `hickory-proto` advisories have no fixed release of that crate and need the move to Hickory 0.26.2 or later. `chrono` has no fix at all: it had to be replaced, public types included. The 1.83 graph therefore **cannot pass without new exceptions**.
+
+**2026-12-22 UTC · decision.** The owner delegated this choice. The next minor line requires **Rust 1.89**, replaces `chrono` and `serde_yaml`, and carries no advisory exception. The 0.5.x line keeps 1.83.0 and its published locks. The exception for RUSTSEC-2026-0491 is **not extended**. It is valid up to and including 2026-12-26; from the next day the review-date check also fails on any 1.83 branch. A 0.5.x patch would need its own dated decision. Reopen the floor only if a supported user cannot install a release that was built with a newer compiler; the minimum affects source builds and Rust callers, not the published binaries.
 
 | ID | Separate change | Required evidence |
 |---|---|---|
@@ -961,7 +1069,7 @@ The [deny policy](../deny.toml) and [audit configuration](../.cargo/audit.toml) 
 | DEP-02 | Move resolver to a reviewed patched line (0.26.2 was the observed fix floor). | System DNS configuration, response bounds, timeouts, offline behavior and address classification remain correct. |
 | DEP-03 | Upgrade PDF parser (0.42.0 observed fix floor). | Keep nesting, compressed-object, byte and extraction budgets; compare benign, malformed and partial documents. |
 | DEP-04 | Qualify archive library migration separately (9.0.0 observed fix floor). | Keep member, size, ownership, path and link constraints; no new extraction to disk. |
-| DEP-05 | Qualify `time`, SQLite bindings and server compatibility separately. | Validate supported date/serialization behavior and server storage upgrade/rollback. |
+| DEP-05 | Replace `chrono`, which has no fixed release. Qualify `time`, SQLite bindings and server compatibility separately. | Validate supported date/serialization behavior and server storage upgrade/rollback. |
 | DEP-06 | Replace deprecated YAML only after differential evaluation. | Compare parse and refusal, selected authority, effective policy, action, approval, acknowledgement and diagnostics. Include duplicate keys, aliases, tags, scalar types, limits, invalid input, unknown fields, setup/workflow documents and scope precedence. Require explicit migration for intentional differences. |
 | DEP-07 | Recheck transitive debt including `pin-utils`; synchronize exception removal. | Verify patched resolved versions in both relevant graphs. Keep reason and review date for residual exceptions. |
 
@@ -974,7 +1082,7 @@ The [deny policy](../deny.toml) and [audit configuration](../.cargo/audit.toml) 
 
 In disposable directories, also perform fresh resolution without the workspace lock for a minimal downstream consumer of the published library and of the proposed packaged library. Use an isolated local registry for unpublished versions; do not mistake an in-tree path override for registry resolution. Record resolved versions, target/feature combinations and minimum compiler failures. Keep repository locks intact. Validate the CLI against its matching core; public publication remains core first, then CLI after registry availability.
 
-**Current hold.** A successful locked build does not resolve the earlier edition-2024 failures of both fresh 1.83 library consumers. CI-08 requires default and all-target/all-feature workspace checks, [fresh library and CLI consumers](release-checklist.md#package-and-cli-evidence) for **each** published and packaged pair, and lock integrity on **both** 1.83 and 1.89. Check all three CLI binaries against the intended compiled core. Requalify the exact graph, including both advisory policies. Hold on a failure or expired exception. For the isolated date migration, retain the previous reader's leap-second and late-year-9999 cases; require a reviewed recovery path rather than silently coercing or discarding stored values. Policy migration and reader rollback remain separate decisions.
+**Current hold.** A successful locked build does not resolve the earlier edition-2024 failures of both fresh 1.83 library consumers. CI-08 requires default and all-target/all-feature workspace checks, [fresh library and CLI consumers](release-checklist.md#package-and-cli-evidence) for **each** published and packaged pair, and lock integrity on **both** 1.83 and 1.89. Check all three CLI binaries against the intended compiled core. On the next-minor branch, CI requires fresh consumers on 1.89 and checks 1.83 only on the historical graph and the evidence verifier; this has not run. Requalify the exact graph, including both advisory policies. Hold on a failure or expired exception. For the isolated date migration, retain the previous reader's leap-second and late-year-9999 cases; require a reviewed recovery path rather than silently coercing or discarding stored values. Policy migration and reader rollback remain separate decisions.
 
 **Why a single pin is insufficient.** In the [fourth attempt](#fourth-hosted-attempt), Cargo 1.83 and 1.89 selected byte-identical fresh CLI lockfiles within each published and packaged pair. The successful 1.89 compiler streams identified the same **25 packages with edition-2024 targets** in both builds, including the CLI generator, URL processing, HTTP, document and time dependencies. This counts compiled packages, not advisories. An unused workspace bound does not constrain downstream consumers. Changing the unpublished pair also cannot repair the already published pair.
 
@@ -1100,35 +1208,36 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 |---|---|---|---|---|---|
 | 01 | — | active · D | CI-01/02. Local fixtures do not establish hosted retention. Vary producer, report validity/absence and upload independently. Preserve first failure and run independent jobs. | [Workflow hygiene](../.github/scripts/test-workflow-hygiene.py), [retention](../.github/scripts/test-qualification-index.py) | Reject incomplete runs; revert retention changes as a unit. |
 | 02 | 01 | active · D | CI-03/04. Both [tenth-attempt](#tenth-hosted-attempt) Windows console runs passed, including ordered clock evidence and all eight decisions. Repeat on the frozen release candidate. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
-| 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
-| 04 | — | blocked · E | DB-01/02. The two isolated readers reproduced all 26 Go claims. The five historical trials predate three intervals still unrepresentable in production. The [archive rehearsal](#4-threatdb-recovery) passed offline on the trial checkout. Require current trials and a reader plan. | [Compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) `go_` fixtures, [DB-02 status](#4-threatdb-recovery) | Keep reviewed OpenSSF pin; allow independent source trials. |
-| 05 | — | active · E | DB-03, SEC-04. Two separate sources and exact recombination passed again on 2026-12-22 with fresh inputs. OpenSSF was refused. Refetch and recompile before adoption. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
-| 06 | 04, 05 | blocked · E | DB-04. Review attribution authority, new rejections, compiler changes and the complete trial bundle before adoption. | [Candidate validation](../.github/scripts/validate-threatdb-candidates.py), [source holds](#4-threatdb-recovery) | Preserve accepted pins and `NOTICE`. No automatic adoption. |
+| 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. **Missing deliverable:** the reviewed macOS [resource collector](release-checklist.md#performance-scope). [The existing observer](../scripts/shell-resource-observer.py) is for Linux, so a dedicated Mac alone would not unblock this row. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
+| 04 | — | active · E | DB-01/02. The two isolated readers reproduced all 26 Go claims. Production formats still cannot store three intervals; the [reviewed list](#next-minor-branch) stores their published versions in part, and the current trials passed. The [archive rehearsal](#4-threatdb-recovery) passed offline on the trial checkout. Full range support still needs a new format and a reader plan. | [Compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) `go_` fixtures, [DB-02 status](#4-threatdb-recovery) | Keep reviewed OpenSSF pin; allow independent source trials. |
+| 05 | — | active · E | DB-03, SEC-04. All three sources and their exact recombination passed on 2026-12-22 on the [next-minor branch](#next-minor-branch). Refetch and recompile before adoption. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
+| 06 | 04, 05 | blocked · E | DB-04. Attribution is [corrected](#4-threatdb-recovery). Review new rejections, the reviewed Go records, compiler changes and the complete trial bundle before adoption. | [Candidate validation](../.github/scripts/validate-threatdb-candidates.py), [source holds](#4-threatdb-recovery) | Preserve accepted pins and `NOTICE`. No automatic adoption. |
 | 07 | — | active · M | SEC-01. Apply coordinated disclosure and route urgent corrections immediately to their scoped gate. | [Reporting policy](../SECURITY.md) | Withhold affected release pending disposition. |
 | 08 | 02, 27 | active · D | #296. [Private Windows image binding, junction retarget and cleanup](#third-hosted-attempt) passed against the signed previous executable. Still require installed Scoop and a later version. | [powershell_activation](../crates/tirith/tests/powershell_activation.rs), `profile_lifecycle` | Undo only managed changes; preserve existing profiles. |
 | 09 | — | active · M | #288. Separate shell, host and routed coverage. Limit Codex guidance to aligned sessions; warnings observed on the wire only. The README no longer lists Codex among agents that use the hooked interactive shell. | [Coverage limits](enforcement-coverage.md), [host results](#installed-host-observations) | Withdraw unsupported claims. |
 | 10 | 07; 18 for #295 | blocked · M | Scope emergencies independently. The five-file #295 patch has 31 local passes, not CI-08 admission. Resolve affected dispositions and scoped gates. | [Candidate dispatch](../.github/scripts/test-candidate-gates.py), [patch boundary](#1-release-strategy) | Exclude breaking changes; no tag until scoped gates pass. |
 | 11 | 03, 27 | active · A | PERF-02 then PERF-03 separately. Paired allocation counts fell or tied; require protected timing improvement with unchanged decisions, obligations, diagnostics and audit. | `golden_fixtures`, `c19_cross_cutting`, `shell_false_positive_regressions`, [paired measurements](#signed-050-comparison) | Restore eager evaluation; isolate presentation changes. |
 | 12 | 03, 27 | active · A | PERF-04. The [startup trial](#shell-startup-and-upgrade-diagnostic) removed one launch but did not establish a faster terminal. Retain exact framing, delivery, drift and failure checks. | [Stage profiler](../scripts/profile-protected-shell.py), `shell_helper_portability`, `shell_conformance` | Keep capture and helper boundaries on failure. |
-| 13 | 03, 27 | active · B | PERF-05/06. Populated preparation cost fell in isolation. The locked-anchor reader makes two metadata queries per validation instead of four and passed its drift, pressure and two-process controls in the [local attempt](#local-attempt-after-the-pause). Repeat on the frozen source; measure time only in qualified cohorts. PERF-07: retain writes. PERF-08: reject the service. | `locked_capability_anchor_refuses_length_drift_even_for_valid_json`, `receipt_registry_microprofile`, `policy_integration`, `immutable_worker_cost`, [comparisons](#receipt-and-installation-diagnostic) | Retain exact accounting, durable writes and fresh checks. Revert the reader alone. |
+| 13 | 03, 27 | active · B | PERF-05/06. Populated preparation cost fell in isolation. The locked-anchor reader makes two metadata queries per validation instead of four. Its drift, pressure and two-process controls passed on the [next-minor branch](#next-minor-branch). Repeat on the frozen source; measure time only in qualified cohorts. PERF-07: retain writes. PERF-08: reject the service. | `locked_capability_anchor_refuses_length_drift_even_for_valid_json`, `receipt_registry_microprofile`, `policy_integration`, `immutable_worker_cost`, [comparisons](#receipt-and-installation-diagnostic) | Retain exact accounting, durable writes and fresh checks. Revert the reader alone. |
 | 14 | 27 | active · B | #281, INV-05/06/14/19. Require fresh sessions or authenticated recovery. Repeat the verified sibling race and write-failure controls on the frozen source. | `two_processes_consume_one_armed_receipt_exactly_once`, `local_audit_write_matrix_preserves_online_and_offline_preflight_decisions`, [native cases](#pre-freeze-observations) | Refuse uncertain recovery; require a fresh shell. |
 | 15 | 27 | active · M | #293, INV-13/15. Repeat the static wheel result with native facts, coverage gaps, caller action and positive controls. Do not execute artifacts. | [native_context](../crates/tirith/tests/native_context.rs), [earlier observations](#earlier-control-results) | Isolate classifier change; no package exception. |
 | 16 | 27 | active · M | Separate credential detector: distinguish delimiters from complete synthetic key material through callers. | [key_material](../crates/tirith/tests/key_material.rs), [earlier observations](#earlier-control-results) | Revert detector change alone; retain material controls. |
 | 17 | 03, 27 | active · A | #289, INV-07/09/12/16/18. Both isolated graphs passed 42 cases. Preserve request reductions, bounded cancellation and explicit coverage gaps. | `provider_request_diagnostics`, [offline effects](../scripts/certify-offline-effects.py), [network observations](#pre-freeze-observations) | Remove reuse independently; do not widen deadlines. |
 | 18 | 27; 02 for #294 | active · D | #294: compare native editing against an independent control. #295 separately: preserve trusted layout, sanitized output and JSON on Rust 1.83. | [Console](../scripts/certify-powershell-console.py), [remediation_layout](../crates/tirith/tests/remediation_layout.rs), [patch controls](#pre-freeze-observations) | Isolate redraw from rendering; never relax cursor checks. |
 | 19 | 27 | active · M | #255. Distinguish positionals, option values and later destinations. Qualify #302 literal clears separately from dynamic search lists. | [command_operand_contract](../crates/tirith/tests/command_operand_contract.rs), `curl_destination_extraction` | Revert each classification independently. |
-| 20 | 09, 27 | active · D | #288. Retain Codex override failure, controlled-provider Claude limits and isolated Hermes results. Require each installed route, host error, trust and single-enforcement control. | [Codex](../scripts/certify-codex-host.py), [gateway](../scripts/codex-upgrade-smoke.sh), [installed hosts](#installed-host-observations) | Exclude unqualified hosts; keep adapter claims separate. |
-| 21 | 03, 27 | blocked · M | Objectives missed despite natural startup teardown passing. Require protected `main`, both dedicated runners, full cohorts, complete macOS resources, CI-06/08/09 and all performance-class checks. | [Signed comparison](#signed-050-comparison), [protected workflow](../.github/workflows/shell-latency.yml), `check-bench-budgets.sh` | No speed claim or performance release from scaled trials. |
-| 22 | — | active · F | DEP-01. Separate locked and native 1.83 results from fresh published and packaged consumers and the opt-in 1.89 trial. The 1.83 graph [cannot clear the advisory gate](#6-dependency-and-toolchain-track); the floor needs an owner decision. | [Dependency matrix](../.github/workflows/dependency-health.yml), [consumer hold](#6-dependency-and-toolchain-track) | Retain published 1.83.0 floor and accepted locks. |
-| 23 | 22, 27 | active · F | DEP-02. Prioritize resolver migration; require system DNS, bounded failure, privacy, offline and address controls. A process ceiling is not a provider deadline. | [DNS](../crates/tirith-core/src/network/dns.rs), `offline_effect_contract` | Isolate resolver trial; retain long-wait regression. |
-| 24 | 22, 27 | active · F | DEP-03/04/05. Separate PDF, archive, time and server storage trials passed locally. Require integrated checks on the exact subject. | [Archive](../crates/tirith-core/src/artifact/archive.rs), parser and server storage tests | Hold unapproved compiler change; preserve storage rollback. |
-| 25 | 22, 27 | active · F | DEP-06/07, INV-02/03/20. Review the [four policy differences and originating-reader recoveries](#reader-comparisons-before-freeze). Keep the zero-exception proposal separate from the 1.83 graph. | [policy_migration_contract](../crates/tirith-core/tests/policy_migration_contract.rs), `test-dependency-health.py` | Hold incompatible APIs and date ranges for minor-line review. |
+| 20 | 09, 27 | active · D | #288. Retain Codex override failure, controlled-provider Claude limits and isolated Hermes results. Require each installed route, host error, trust and single-enforcement control. Three adapters ignored real shell tools, and the VS Code hook was registered where VS Code does not read hooks; both are corrected on the [next-minor branch](#next-minor-branch). **Open:** confirm on live hosts that VS Code loads the new registration, and that Kiro's `execute_bash` matcher also selects its Windows alias `execute_cmd`. | [Codex](../scripts/certify-codex-host.py), [gateway](../scripts/codex-upgrade-smoke.sh), [installed hosts](#installed-host-observations) | Exclude unqualified hosts; keep adapter claims separate. |
+| 21 | 03, 27 | blocked · M | Objectives missed despite natural startup teardown passing. Require protected `main`, both dedicated runners, full cohorts, the macOS collector from row 03, CI-06/08/09 and all performance-class checks. | [Signed comparison](#signed-050-comparison), [protected workflow](../.github/workflows/shell-latency.yml), `check-bench-budgets.sh` | No speed claim or performance release from scaled trials. |
+| 22 | — | active · F | DEP-01. Separate locked and native 1.83 results from fresh published and packaged consumers and the opt-in 1.89 trial. **Decided 2026-12-22:** the next minor line requires 1.89, and 0.5.x keeps 1.83; see [the reasons](#6-dependency-and-toolchain-track). | [Dependency matrix](../.github/workflows/dependency-health.yml), [consumer hold](#6-dependency-and-toolchain-track) | Retain the published 1.83.0 floor and locks on 0.5.x. |
+| 23 | 22, 27 | active · F | DEP-02. Migrated on the [next-minor branch](#next-minor-branch); an empty answer without an SOA record is an error, not an absence. Still require system DNS, bounded failure, privacy, offline and address controls. A process ceiling is not a provider deadline. | [DNS](../crates/tirith-core/src/network/dns.rs), `offline_effect_contract` | Isolate resolver trial; retain long-wait regression. |
+| 24 | 22, 27 | active · F | DEP-03/04/05. Separate PDF, archive, time and server storage trials passed locally and are integrated on the [next-minor branch](#next-minor-branch). Require hosted checks on the exact subject. | [Archive](../crates/tirith-core/src/artifact/archive.rs), parser and server storage tests | Hold unapproved compiler change; preserve storage rollback. |
+| 25 | 22, 27 | active · F | DEP-06/07, INV-02/03/20. Review the [four policy differences and originating-reader recoveries](#reader-comparisons-before-freeze). The next minor line has no exceptions; every tracked lock is now checked, also on the release tag. | [policy_migration_contract](../crates/tirith-core/tests/policy_migration_contract.rs), `test-dependency-health.py` | Hold incompatible APIs and date ranges for minor-line review. |
 | 26 | — | active · C | INV-01–21, RUST-01–04. Independent local review covered all 26 pending rows. Keep v4 unchanged and obtain independent acceptance on prior `main`. | [Inventory](../tests/fixtures/security/security-contracts.toml), `security_decisions`, [scope](#verification-levels-and-independent-inventory) | Reject unreviewed scope changes; bootstrap stays incomplete. |
 | 27 | 26 | active · C | RUST-05–09, CI-09. Local bounded replay does not close a row. Qualify the checker, matrices, witnesses, mutations and replay on the exact subject. | [Checker](../.github/scripts/test-security-contracts.py), [mutations](../scripts/test-contract-mutations.py), [interpretation limits](#immediate-evidence-crosswalk) | Reject missing or failing callers; require independent approval. |
 | 28 | 05 | active · E | DB-05. Local freshness fixtures passed. Require alerts on lag, failures and absent observations. Publication needs 06, applicable 27, authorized writes and a cold client. | [Source health](../.github/scripts/test-threatdb-source-health.py), [publication](../.github/scripts/test-threatdb-publication-transaction.py), [DB-05](#4-threatdb-recovery) | Keep verified generation and v1; reconcile partial pointer changes. |
-| 29 | 01, 05, 27 | blocked · D | SEC-02–04, CI-05/07. Four settings confirmed. Checked publication and rollback passed a synthetic [file-remote rehearsal](#lanes-finished-after-the-pause). Hold enforcement until a live checked route is proven; confirm tag and review authority separately. | [Release controls](../.github/scripts/check-release-controls.py), [rehearsal](../.github/scripts/test-threatdb-publication-transaction.py), [read-back](#current-checkpoint) | No additional settings change or automation bypass. |
+| 29 | 01, 05, 27 | blocked · D | SEC-02–04, CI-05/07. Four settings confirmed. A test-only caller rehearsed checked publication, rollback, a v1-only refresh, replayed receipts and four failures after acceptance on an unprotected [file remote](#lanes-finished-after-the-pause). The publisher refuses a protected `main`, so [`CODEOWNERS`](../.github/CODEOWNERS) only requests reviews. Hold enforcement until a live checked route is proven; confirm tag and review authority separately. | [Release controls](../.github/scripts/check-release-controls.py), [rehearsal](../.github/scripts/test-threatdb-publication-transaction.py), [read-back](#current-checkpoint) | No additional settings change or automation bypass. |
 | 30 | — | active · M | The historical index was rebuilt from committed inputs and still reports `missing_evidence` for exact-head revalidation. Prepare the independent review handoff only on the frozen subject under section 11. | [Evidence index](../scripts/security-evidence-index.py), [ledger validator](security/remediation/validate_ledger.py) | Preserve history; withhold closure and handoff. |
-| 31 | 22, 27 | blocked · M | Keep the 1.83 floor. The 1.89 proposal needs approval for public types and recovery of unsupported historical dates. Contract 2 also bars live downgrade to the published contract-1 reader. Require CI-08/09 and a tested recovery path. | [Candidate gates](../.github/workflows/candidate-gates.yml), [reader rules](compatibility.md#persisted-state-and-rollback), `test-release-compatibility.py` | No floor, API or format cutover by default. |
+| 31 | 22, 27 | blocked · M | The floor and public types are [decided](#6-dependency-and-toolchain-track) for the next minor line. Timestamp fields other than trust grants no longer read leap seconds or the last hours of 9999; [the recovery](compatibility.md#time-and-yaml-migration) needs a rehearsal on real state. Contract 2 also bars live downgrade to the published contract-1 reader. Require CI-08/09 and a tested recovery path. | [Candidate gates](../.github/workflows/candidate-gates.yml), [reader rules](compatibility.md#persisted-state-and-rollback), `test-release-compatibility.py` | No floor, API or format cutover by default. |
+| 32 | — | active · M | SKILL-01–06. Catch malicious agent skills before install, on disk and when run. Blocking every skill install is a separate choice, off by default. Built in five commits, `e0ebc50b` to `f5ce6a58`, and reviewed twice. Require hosted Windows and Linux runs; the [section](#12-agent-skill-protection) lists the limits. | [Skill protection](#12-agent-skill-protection), `skill_protection`, `onboard_choice` | Turn off the new rules by severity; the option is a single policy field. |
 
 **Integration rules**
 
@@ -1176,6 +1285,7 @@ Use the linked evidence for each question. The observations are pre-freeze, not 
 | 12. [Interactive measurements](#signed-050-comparison) and [full comparisons](release-checklist.md#performance-scope) | Does the full comparison exceed calibrated noise with all resource counters, including macOS, and unchanged enforcement? Natural startup exits and allocation samples alone cannot answer this. |
 | 13. [Worker experiment](../crates/tirith-core/tests/immutable_worker_cost.rs) and [execution boundaries](#execution-boundaries-and-work-items) | Can restart, stale input or a lost reply change authority or audit durability? Retain direct calls and every durable transition; no resident worker. |
 | 14. [Release controls](../.github/scripts/check-release-controls.py) and [retained evidence](ci-artifact-flow.md#candidate-evidence-and-retention) | Do protection and retained bytes independently match one exact eligible attempt? Which decisions need restricted review, and what evidence would change the disposition? |
+| 15. [Agent skills](#12-agent-skill-protection) | Can a site, an archive, a link or a command spelling make Tirith inspect something other than what the installer accepts or the agent runs? Are the known limits stated where users read them? |
 
 **Contract crosswalk.** For each INV-01–21 use the [production and caller map](#required-first-implementations) and the inventory's exact test locators. Attach RUST-01–04 authority, assumptions, effects and bounds; RUST-05–06 expected versus executed counts and branch witnesses; RUST-07–09 regression replay, differential results and mutation outcomes. Record exclusions and exact-candidate results by [V-tag](#verification-levels-and-independent-inventory). Finite enumeration, sampled callers, native observations and optional symbolic checks are distinct. For example, INV-05's 9,330 traces through depth five are established by a separate counter in the retained transcript, not by the libtest total or by 9,330 filesystem runs.
 
@@ -1190,3 +1300,169 @@ Use the linked evidence for each question. The observations are pre-freeze, not 
 5. **After the release window:** restore the authorized feed schedule, observe a deliberate run and record public artifact verification separately. Resume progress edits only in the next development cycle. If anything was partially published, follow the single-use version and recovery rules in the release checklist.
 
 Classify each item as reported, confirmed, implemented but unverified, verified on the candidate, shipped, duplicate, accepted limitation, invalidated or blocked on qualification. Map these reporting labels to the existing ledger rather than changing its schema. An imported `confirmed_open` row is reported, not a current reproduction; even `merged_verified` cannot establish shipment. Keep private reproductions, raw reports and sensitive validation materials in the agreed confidential channel, never in public source, logs or this file.
+
+## 12. Agent skill protection
+
+**Approved by the owner · 2026-12-22 UTC.** Built on 2026-12-23 on `owner/skill-protection-7051e317`, on top of the [next-minor branch](#next-minor-branch) at `7051e317`. Nothing here is released.
+
+| Commit | Part |
+|---|---|
+| `e0ebc50b` | Scan whole skill folders, recognize hidden code, and the list of known sources |
+| `a1b194cc` | Read a skill before an installer runs |
+| `cbf82ee7` | Check a skill's script before it runs |
+| `faeba2ca` | The optional block on every install |
+| `f5ce6a58` | Reviewed sources in the ThreatDB compiler |
+
+They replace one local commit, `e0e31f0e`, which was never pushed. Results that name it describe the code before the second review.
+
+**Why.** On 2026-12-21 [JFrog reported](https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer) about 10,000 malicious skills offered through skills.sh. A skill is a folder of instructions and scripts for a coding agent. These asked the agent to run a bundled script. The script loaded a small package from the skill's own `node_modules`, which unpacked a long encoded string and ran it. Inert copies tested on the parent commit were not caught: the install gave only the general package warning, the run command was allowed, and `tirith scan` skipped `node_modules` and reported nothing.
+
+### Work items
+
+| ID | Requirement | Behavior |
+|---|---|---|
+| SKILL-01 | Hold every skill install | Recognize the `skills`, `add-skill`, `openskills`, `skillkit`, `clawhub` and `openclaw` installers, started directly or through a package runner, version manager or container command, and `gh skill install`. Download the skill as data, never run or extract it, inspect it, then decide. |
+| SKILL-02 | Look inside skill folders | `tirith scan` reads everything in a folder that holds a `SKILL.md`, including `node_modules` and build folders. Folders outside a skill keep their existing exclusions. |
+| SKILL-03 | Recognize the method, not the name | A long encoded string unpacked and run as code; a skill that ships its own `node_modules`; instructions to run a script on installation. |
+| SKILL-04 | Check a skill script before it runs | When a command is about to run a file inside a skill folder, read that file and the local files it loads. For an installed skill, read the rest of its folder too. |
+| SKILL-05 | Block known bad sources | One reviewed list of exact hosts, exact GitHub repositories and file hashes. It holds 39 reported hosts and 349 repositories. It ships in the binary, so it works offline, and the ThreatDB compiler can read the same file. |
+| SKILL-06 | Optional: block every skill install | `block_skill_installs`, **default false**. Offered in `tirith onboard` and on the dashboard's Protection page; also `tirith policy setting block_skill_installs true`. |
+
+### Decisions
+
+| Situation | Result |
+|---|---|
+| `block_skill_installs: true` | Block installs and updates, even from a trusted source. No download. |
+| Source or file on the known-bad list | Block, online or offline. An allowlist entry excuses it only when it names that listed source itself, not a whole host such as `github.com`. |
+| A skill's instructions or scripts name a listed host or repository | Block. |
+| An installer is present, but its source or verb cannot be settled | Ask, or block when `block_skill_installs` is on. |
+| Inspection finds a hidden loader | Block. Ask when the encoded string is under 1,000 characters. |
+| A file is mostly encoded data that it unpacks, and nothing shows what happens to the result | Ask. |
+| Inspection finds only a weaker sign | Ask. |
+| Private, too large, offline, slow or unreadable | Ask, and say which part was not read. |
+| Inspected with no sign | No skill finding. This is not a claim that the skill is safe. |
+
+"Ask" uses the existing approval contract with a `block` fallback, so an agent or gateway without a confirmation prompt refuses. A plain warning would not do: agent adapters pass warnings through by default.
+
+### Constraints
+
+- A repository policy may turn `block_skill_installs` on. It cannot turn off a value the user or organization set.
+- The download uses the guarded client: public addresses only, no ambient proxy, checked redirects, fixed limits for time, bytes and entries. Offline mode sends nothing.
+- Only the source named in the command is contacted, and the addresses that its own catalog lists, as the installer itself would. A listed bad host is never contacted. No user, project or policy data is sent.
+- The download runs only for a recognized install. Ordinary commands gain no network work.
+- Record exact hosts and repositories. Never list a shared hosting domain or a name pattern.
+- Keep samples inert. No test may contain or run the original payload.
+
+### Rules
+
+| Rule | Severity | Source |
+|---|---|---|
+| `skill_known_malicious` | Critical | SKILL-05 |
+| `skill_hidden_code` | High, or Medium when the encoded string is short or nothing visible runs it | SKILL-02, 03, 04 |
+| `skill_install_blocked` | High | SKILL-06 |
+| `skill_unverified` | Medium, asks | SKILL-01, 04 |
+| `skill_bundled_modules` | Medium, asks before an install | SKILL-02, 03 |
+| `skill_runs_on_install` | Medium, asks before an install | SKILL-02, 03 |
+
+These six raise the total from 245 to 251 rules. The code is `crates/tirith-core/src/skills/`. The reviewed list is `crates/tirith-core/assets/data/malicious_skill_sources.txt`.
+
+### Decisions made while building
+
+- **Only the skill rules judge an install.** The older file rules raise High and Critical findings on genuine skills that discuss CSS, prompts or credentials, so they would block ordinary installs. They still run in `tirith scan`.
+- **The database reuses the `exfil_endpoint` label** for listed hosts and repositories. A client ignores a label it does not know, so a new one would protect nobody who runs 0.5.0. A 0.5.0 client gets the hosts; repositories need this feature.
+- **The switch is not part of a protection profile.** Shipped profile versions do not change.
+- **`malicious-skill-test.invalid` is on the list** as a reserved name, so tests and users can check the block without naming a real malicious host.
+- **139 reported repositories are left out.** They were deleted before anyone confirmed what they held.
+- **The archive is compared with GitHub's own file list.** An archive can leave files out that a clone contains, so a difference asks.
+- **Every skill a site lists is read,** also when `--skill` names one, because the installer matches names in more ways than the list shows.
+- **A whole folder is read before a run only when the skill is installed,** meaning that its path contains a folder named `skills`. A project that keeps a `SKILL.md` at its top would otherwise be read before every command.
+
+### Independent review
+
+One reviewer who had not written the code tried to defeat it and to make it raise false alarms. They reported 12 problems. Every case they showed was reproduced, fixed and run again. What cannot be fixed is under the known limits.
+
+| Area | What was wrong | Now |
+|---|---|---|
+| Hostile sites | Eight ways to show Tirith something other than what the installer accepts | Read as the installer reads it, or ask |
+| GitHub | Files missing from the archive, pinned versions, the newest release, other spellings of a listed repository | Compared, resolved and matched |
+| Commands | Installer and script spellings that were not recognized. `tirith commands run` skipped the download check | Recognized. The check runs there too |
+| Loaders | Renamed functions, split strings, other file types, links out of the skill | Block or ask |
+| Unread parts | Files that were too large or could not be opened were passed over in silence | Ask |
+| False alarms | Pictures, WebAssembly, signing keys and unrelated shell lines | No finding |
+| Repeated questions | Not from the review: the second skill question in a session did not show its reason | Every question shows its reason |
+| Time | The daemon added two time limits together. One pattern was slow on large files | One shared limit. The check is about 20 times faster |
+
+### Second independent review
+
+A second reviewer read the finished feature. They had not seen the first review, and compared Tirith with the source of `skills` 1.12.2. They reported 13 problems and five smaller points. All are corrected, and the reviewer's own scripts were run again on the old and the new build. Each reported case now ends in a finding or a question.
+
+| Area | What was wrong | Now |
+|---|---|---|
+| Loader hidden by a comment | One source-map comment removed its whole line from the check | Only the map's own data is skipped |
+| Broad allowlist entry | Allowing `github.com` let a listed repository through without a check | The entry must name the listed source |
+| Folder changes | After `cd ../other`, Tirith read the wrong folder | `cd`, `pushd`, groups and folder options are followed |
+| Unclear installs | A source from `xargs`, a variable or `Start-Process` gave no finding, and the block missed it too | Ask, or block with the switch on |
+| Crafted archives | A tar or zip file could show Tirith other files than the installer unpacks | A strict reader. Anything unusual asks |
+| Websites | Comments, old archives and nested addresses were read differently from the installer | Read by the installer's rules, or ask |
+| Decoders | Standard decoders of Python, Windows, Deno, Ruby and the shell were missing | Recognized |
+| Requests | A hostile catalog could send thousands of requests to another server | Names are checked. At most 256 files and 64 MB for each check |
+| Unread files | One zero byte exempted a file, and large files skipped the hash list | The hash comes first. Then the file is judged or reported |
+| Windows | Bare script names, `call`, `Start-Process` and missing extensions were not followed. A network path could be opened before a decision | Followed. Network paths are never opened |
+| Time | Lookups before the decision had no limit | One second in total, then ask |
+
+### Results of the first build · 2026-12-23 UTC
+
+Local macOS ARM64 results for `e0e31f0e`, before the second review. They qualify nothing. The workspace suite ran on the same code as `e0e31f0e`; only this file differed. The browser suite and the onboarding check used a build from just before the last correction, which changed only how `tirith check` shows a repeated question. PowerShell was not available in these runs either.
+
+| Check | Result |
+|---|---|
+| Inert copies of both waves: install, offline install, `git clone`, script run, payload host | All blocked |
+| The reviewer's 36 loader variants | 23 blocked, 13 asked, none allowed |
+| Eight hostile-site cases and two controls, compared with the genuine installer on a local server | Nine blocked, one asked. The installer accepted all ten |
+| Installs from 26 genuine sources, release build | None blocked. 24 were read in full without a finding, most in under a second and the slowest in 3.8 seconds. `vercel/ai` asks because it is too large to download in time. `expo/skills` asks because part of it comes from another repository |
+| Skill rules on 20 genuine skill repositories, 11,189 files | No finding |
+| Running each of 2,346 files from popular npm packages as a skill script | One question: a tool that does run code it unpacks |
+| Ordinary command latency, release build, this change against its parent | 20 against 19 ms. `npm install`: 52 against 49 ms |
+| Running a script from a skill with 130 MB of bundled code | 0.85 seconds |
+| Scan of 2,821 files, same builds | 12.4 to 13.2 seconds, parent 12.0 to 12.2 seconds |
+| Dashboard browser suite with the new switch | 25 checks passed |
+| Workspace test suite | 10,752 passed, 7 failed, 87 ignored |
+| Repository check scripts | 51 passed |
+
+None of the seven failures comes from this change:
+
+- Five `protected_framing` tests need a terminal without the session's `rm` wrapper. They fail on the parent too.
+- `bash_preexec_enforce_functions_prompt_array_and_receipt_cardinality` passes alone. The local runner starts several test programs at once, and a test in `cli_integration` hard-links the built binary. That changes the file's change time, which is part of Tirith's executable identity. Making such a link during the test reproduces the failure every time. `cargo test` runs test programs one after another.
+- `native_process_identity_keeps_the_full_executable_path` reads the arguments of its own process. Tirith stops at 16 KiB by design, and the local runner passed more than that in test names. Run on its own, the test passes with a short list and fails with a 20 KB one, so load is not the cause.
+
+**Repeat run · 2026-12-23 UTC.** After this file was updated, the suite ran again on the same code, with the two programs of the second case kept apart: **10,753 passed, six failed, 87 ignored**. The second case passed. The six are the other cases above.
+
+### Results after the second review · 2026-12-23 UTC
+
+Local results on the corrected code. They qualify nothing.
+
+| Check | Result |
+|---|---|
+| The second reviewer's scripts, old and new build | Every reported case gives a finding or a question. A hostile catalog caused no request to another server, instead of 3,001. Memory peaked at 88 MB instead of 403 MB |
+| Skill rules on 20 genuine skill repositories, about 11,170 files, release build | No finding |
+| 2,346 files from popular npm packages, read as skill scripts | One question, as before: a tool that does run code it unpacks |
+| Time for one check, release build, median | `ls -la` 22 ms, `npm test` 21 ms, a skill script 29 ms, 400 file names 32 ms, a wide pattern 78 ms (slowest 355 ms) |
+
+### Known limits
+
+- A site can show Tirith one file and the installer another, or change it afterwards. SKILL-02 and SKILL-04 check the installed copy.
+- A script that downloads its payload later contains no loader to recognize.
+- A payload escapes when it hides behind a decoder of the author's own making, in pieces under 64 characters, or behind a picture's header. So does one that an unusual call runs, when ordinary code makes up more than two thirds of the file.
+- A private repository, a source behind a proxy and a Git host other than GitHub cannot be read. Tirith asks.
+- GitHub answers about 60 file-list questions an hour without a sign-in. After that, Tirith relies on the notes about missing parts in the repository's top folder. A note in a subfolder can then go unseen.
+- A website's catalog is read up to 256 files and 64 MB. A larger one asks.
+- Before a run, Tirith reads for at most one second and at most 1,500 files. It asks when a script chooses what to load while it runs and the folder was not read in full.
+- Outside a folder named `skills`, only the script and what it loads are read before a run.
+- A command whose file name comes from a variable that the command does not set is not followed.
+- Copying or cloning a folder into place is not an install command. SKILL-02 and SKILL-04 still apply.
+- Agents that do not route commands through Tirith are not covered.
+
+### What is left
+
+- Run the workspace suite, the contract replay and the hosted checks on the corrected code.
+- Add new hosts and repositories to the reviewed list as reports confirm them. Entries are added by hand.
