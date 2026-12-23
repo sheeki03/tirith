@@ -1838,6 +1838,12 @@ impl PartialRecords {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                     && !record.module.is_empty()
                     && !record.exact_versions.is_empty()
+                    // A spelling that a client never looks up would not match.
+                    && record.exact_versions.iter().all(|version| {
+                        VersionIntent::from_go_version(version)
+                            .exact_version()
+                            .is_some_and(|exact| exact == version.as_str())
+                    })
                     && !record.not_covered.trim().is_empty()
             });
         if !valid {
@@ -2027,24 +2033,6 @@ fn collect_ossf(
                 ecosystem,
                 name: canonical_package_name(ecosystem, &package.name),
             };
-            let mut explicit_versions = affected.versions.clone();
-            for version in &explicit_versions {
-                validate_osv_value(version, "explicit affected version")?;
-            }
-            if ecosystem == Ecosystem::Go {
-                // OSV writes `6.11.2`. Go, and so every client lookup, needs
-                // `v6.11.2`; the bare form would never match.
-                for version in &mut explicit_versions {
-                    let bare = version.strip_prefix('v').unwrap_or(version);
-                    *version = VersionIntent::from_go_version(&format!("v{bare}"))
-                        .exact_version()
-                        .ok_or("unsupported explicit Go version")?
-                        .to_string();
-                }
-            }
-            explicit_versions.sort();
-            explicit_versions.dedup();
-
             // Only carry a bounded MAL identifier into the diagnostic, not
             // an untrusted directory, module path, or arbitrary filename.
             let label = if file_id.len() <= 32
@@ -2056,6 +2044,24 @@ fn collect_ossf(
             } else {
                 "OpenSSF record"
             };
+            let mut explicit_versions = affected.versions.clone();
+            for version in &explicit_versions {
+                validate_osv_value(version, "explicit affected version")?;
+            }
+            if ecosystem == Ecosystem::Go {
+                // OSV writes `6.11.2`. Go, and so every client lookup, needs
+                // `v6.11.2`; the bare form would never match.
+                for version in &mut explicit_versions {
+                    let bare = version.strip_prefix('v').unwrap_or(version);
+                    *version = VersionIntent::from_go_version(&format!("v{bare}"))
+                        .exact_version()
+                        .ok_or_else(|| format!("{label}: unsupported explicit Go version"))?
+                        .to_string();
+                }
+            }
+            explicit_versions.sort();
+            explicit_versions.dedup();
+
             let unsupported =
                 |error: String| format!("unsupported_confirmed_shapes=1: {label}: {error}");
             let mut projection =
@@ -7300,7 +7306,10 @@ mod tests {
         }
         write_mal(directory.path(), "MAL-2099-0052.json", &record("latest"));
         let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
-        assert!(error.contains("unsupported explicit Go version"), "{error}");
+        assert!(
+            error.contains("MAL-2099-0052: unsupported explicit Go version"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -7313,6 +7322,7 @@ mod tests {
             OSSF_PARTIAL_RECORDS.replace("MAL-2026-21820", "MAL-2026-21125"),
             OSSF_PARTIAL_RECORDS.replace("[\n        \"v0.0.1\"\n      ]", "[]"),
             OSSF_PARTIAL_RECORDS.replace("\"not_covered\"", "\"note\""),
+            OSSF_PARTIAL_RECORDS.replace("\"v0.0.1\"", "\"0.0.1\""),
         ] {
             assert_ne!(broken, OSSF_PARTIAL_RECORDS, "the change must apply");
             assert!(PartialRecords::parse(&broken).is_err());

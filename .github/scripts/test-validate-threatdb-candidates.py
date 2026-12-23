@@ -380,6 +380,9 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
 """)
         for name in ("Cargo.lock", "Cargo.toml", ".github/scripts/hash-threatdb-tree.py",
                      "crates/tirith/src/bin/tirith_threatdb_compile.rs", "crates/tirith-core/src/threatdb.rs",
+                     "crates/tirith/src/bin/tirith_threatdb_compile/go_inventory.rs",
+                     "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
+                     "crates/tirith/assets/data/ossf_partial_records.json",
                      "crates/tirith/assets/data/popular_packages.csv"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
