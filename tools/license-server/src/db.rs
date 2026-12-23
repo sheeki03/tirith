@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::{civil::Time, tz::Offset, Timestamp};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
 
 use crate::error::AppError;
 
@@ -201,6 +201,17 @@ pub(crate) fn stored_event_timestamp(value: Option<&str>) -> Result<Option<Times
         .transpose()
 }
 
+/// Read `last_event_at` whatever its stored type. A blob or text that is not
+/// UTF-8 becomes a value that [`stored_event_timestamp`] cannot read, so it
+/// holds the row like any other unreadable time instead of failing the query.
+fn stored_clock(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Null => None,
+        ValueRef::Text(text) => Some(String::from_utf8_lossy(text).into_owned()),
+        _ => Some(String::new()),
+    })
+}
+
 struct SubscriptionOrder {
     stored_clock: Option<String>,
     status: Option<String>,
@@ -221,7 +232,7 @@ fn subscription_order(conn: &Connection, sub_id: &str) -> Result<SubscriptionOrd
             params![sub_id],
             |row| {
                 Ok((
-                    row.get::<_, Option<String>>(0)?,
+                    stored_clock(row, 0)?,
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
@@ -1442,7 +1453,7 @@ impl Db {
                         event_type: row.get(3)?,
                         occurred_at: row.get(4)?,
                         current_tier: row.get(5)?,
-                        last_event_at: row.get(6)?,
+                        last_event_at: stored_clock(row, 6)?,
                         reason: row.get(7)?,
                         revision: row.get(8)?,
                         reconciled: row.get(9)?,
@@ -2504,6 +2515,37 @@ mod tests {
             db.get_subscription("sub_1").await.unwrap().unwrap().tier,
             "team"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stored_clock_of_another_type_never_stops_a_revocation() {
+        for value in [
+            "x'00ff'",
+            "CAST(x'32ff' AS TEXT)",
+            "x'323032342d30332d3031'",
+        ] {
+            let db = test_db();
+            db.process_subscription_created(make_created("seed", "sub_1", "team"))
+                .await
+                .unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("UPDATE subscriptions SET last_event_at={value}"))
+                .unwrap();
+            assert!(matches!(
+                db.process_subscription_updated(make_updated("active", "sub_1", "active")).await,
+                Err(AppError::Internal(message)) if message.contains("migration")
+            ));
+            assert!(!db
+                .process_subscription_revoked(make_revoked("revoked", "sub_1"))
+                .await
+                .unwrap());
+            assert_eq!(read_state(&db, "sub_1"), ("active".into(), Some(true)));
+            // The queue stays readable, and its entry waits for the repair.
+            let queued = db.get_retryable_dead_letters().await.unwrap().remove(0);
+            assert!(stored_event_timestamp(queued.last_event_at.as_deref()).is_err());
+        }
     }
 
     #[tokio::test]
