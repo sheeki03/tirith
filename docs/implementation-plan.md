@@ -1,6 +1,6 @@
 # Tirith implementation plan and decision register
 
-**Local work committed and pushed for hosted checks on 2026-12-23 UTC · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection) and the local [speed work](#speed-work-on-the-next-minor-line) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
+**Local work committed and pushed for hosted checks on 2026-12-23 and 24 UTC · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection), the [speed work](#speed-work-on-the-next-minor-line) and [what followed it](#work-after-the-speed-commits) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
@@ -29,7 +29,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Separate #295 patch | Five-file correction from `6f406e88` | Local 31 checks only. Not CI-08 admission. |
 | Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted on its own, only with skill protection on top in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
 | Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. All 27 jobs passed in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
-| Speed work | `owner/latency-b6d15a24` | On top of skill protection. [Six changes and one correction](#speed-work-on-the-next-minor-line) to the time per command, tested at `880b829f`. Local only, not hosted. |
+| Speed work | `owner/latency-b6d15a24` | On top of skill protection. [Six changes and one correction](#speed-work-on-the-next-minor-line) to the time per command, tested at `880b829f`, then [later work](#work-after-the-speed-commits), tested at `80c1d9b2`. Pushed on 2026-12-24; its hosted checks are pending. |
 | Isolated Rust 1.89 proposal | `a524f5c9..a7a72ff5` | Source of the new graph. Superseded by the next minor line. |
 
 ### Frozen evidence already collected
@@ -69,17 +69,17 @@ Done enough to hand over, not enough to release:
 - All three ThreatDB sources pass [test-key trials](#4-threatdb-recovery), alone and combined.
 - [Agent skill protection](#12-agent-skill-protection) is built and was reviewed twice, by different reviewers. Every reported problem is corrected or listed as a limit.
 - The private review brief exists and stays unsent.
-- The [speed work](#speed-work-on-the-next-minor-line) of 2026-12-23 made ordinary commands much faster in local measurements. No qualified speedup exists, because the full cohorts and the macOS resource collector are missing.
+- The [speed work](#speed-work-on-the-next-minor-line) of 2026-12-23 made ordinary commands much faster in local measurements. No qualified speedup exists, because the full cohorts on dedicated machines are missing.
+- [Later work on the same branch](#work-after-the-speed-commits) starts Tirith once in Bash too, adopts the reviewed ThreatDB pins, adds a macOS resource collector and tests two agent hooks in the real Copilot program.
 
 Still open, and still blocking a successor release:
 
 - The same hosted result on the exact release candidate. The [twelfth hosted attempt](#twelfth-hosted-attempt) passed on a branch. Android has no device run.
-- Adoption of new ThreatDB pins, after review of the [current trials](#4-threatdb-recovery). Accepted pins are unchanged.
-- A macOS resource collector. The timing gate requires one, and [none exists](release-checklist.md#performance-scope).
+- Publication of the new ThreatDB pins. They are [adopted on the speed branch](#4-threatdb-recovery); `main` and the published database still use the old ones.
 - Checked publication and rollback before any branch-protection change.
 - Independently accepted inventory on prior `main`. All 26 pending contract rows stay pending.
 - Installed Scoop, physical Android, affected KDE/KIO, and native Windows editing confirmation.
-- Dedicated full timing cohorts with resource observations, including macOS.
+- Dedicated full timing cohorts with resource observations, including macOS. The [collector](release-checklist.md#performance-scope) exists; the machines do not.
 - Confidential dispositions. They stay outside this file.
 
 ### Next steps and owner decisions
@@ -100,10 +100,10 @@ Still open, and still blocking a successor release:
 
 | Decision | Recommendation and reason |
 |---|---|
-| Push of the [speed work](#speed-work-on-the-next-minor-line) | Decided on 2026-12-23: build it. A push for hosted checks still needs approval. |
+| Push of the [speed work](#speed-work-on-the-next-minor-line) and [what followed](#work-after-the-speed-commits) | Approved on 2026-12-24, in separate commits, for the hosted checks of Windows, Linux x86_64 and Android. |
 | Release on Rust 1.89 | Yes, as the next minor line. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
 | Exception for RUSTSEC-2026-0491 | Do not extend it. It is valid up to and including **2026-12-26** and exists only on the Rust 1.83 integration branch. The next minor line does not need it. |
-| New ThreatDB pins | Review the [finished trials](#4-threatdb-recovery) first, then observe the sources again. |
+| New ThreatDB pins | Approved on 2026-12-23 and [adopted on the speed branch](#4-threatdb-recovery). They reach users only with a merge of this branch, because the OpenSSF pin needs its compiler. |
 | The 26 pending contract rows | They need independent acceptance on `main`. |
 | Repository rules | Protect `v*` tags. Do not protect `main` yet: the publisher refuses a protected `main`, so the daily ThreatDB job would stop. |
 | Confidential dispositions, merge and release | Held. |
@@ -165,11 +165,11 @@ Independent technical reviewers examined all 26 outstanding v4 records, discusse
 
 | Workstream | What the staged evidence establishes | What still blocks qualification |
 |---|---|---|
-| A · Active; timing blocked | All 45 sessions in the [latest comparison](#receipt-and-installation-diagnostic) passed their applicable controls. The warm tail did not consistently improve against the matched parent. | No qualified timing result. Require dedicated full cohorts and complete resource observations, including macOS. Fewer receipt metadata queries are not a timing result. The macOS resource collector that the gate requires does not exist yet. |
+| A · Active; timing blocked | All 45 sessions in the [latest comparison](#receipt-and-installation-diagnostic) passed their applicable controls. The warm tail did not consistently improve against the matched parent. | No qualified timing result. Require dedicated full cohorts and complete resource observations, including macOS. Fewer receipt metadata queries are not a timing result. The [macOS resource collector](#the-macos-collector) is built; a dedicated Mac is missing. |
 | B · Active | [Native controls](#pre-freeze-observations) exercised process death, publication failures, registry pressure and a race for one receipt across two processes. [Preparation](#receipt-and-installation-diagnostic) cost less on populated ledgers. The locked-anchor reader passed 143 receipt tests, with two ignored, in a separate run whose log does not name its commit. The [next-minor branch](#next-minor-branch) repeats them on a named one. | Repeat on the frozen source and on hosted Linux and macOS. Neither delivery nor power-loss safety follows from the model. |
 | C · Active | [Local review and replay](#immediate-evidence-crosswalk) covered the selected pending locators, including three macOS opt-ins. | Missing proof for 18 broader obligations, five bounded comparisons and three explicit host cases. Require an independently accepted prior-`main` floor and fresh evidence. |
 | D · Active; enforcement blocked | Read-back confirmed secret scanning, push protection, Dependabot alerts and security updates enabled, with updates unpaused. The [native branch checks](#tenth-hosted-attempt) passed. Checked publication and rollback passed a [test-only rehearsal](#lanes-finished-after-the-pause) on an unprotected file remote. | Require a passing dependency gate, a checked live route for publication and rollback, independent release review, actual standard-account Scoop and release retention. No further repository administration is authorized. |
-| E · Active; adoption blocked | [Five historical trials](#4-threatdb-recovery) passed with a pre-range OpenSSF cutoff. The isolated 1.83 and 1.89 readers agreed on all 1,014 keys for a different, later projection. The [archive rehearsal](#lanes-finished-after-the-pause) replayed that projection offline. All three current sources later [passed](#4-threatdb-recovery) alone and combined on the next minor line. | Review the [current trials](#4-threatdb-recovery) and authorize new pins. `NOTICE` now names both licences; no accepted pin changed. |
+| E · Active; publication needs a merge | [Five historical trials](#4-threatdb-recovery) passed with a pre-range OpenSSF cutoff. The isolated 1.83 and 1.89 readers agreed on all 1,014 keys for a different, later projection. The [archive rehearsal](#lanes-finished-after-the-pause) replayed that projection offline. All three current sources later [passed](#4-threatdb-recovery) alone and combined on the next minor line. | New pins are authorized and [adopted on the speed branch](#4-threatdb-recovery). `NOTICE` names both licences. `main` still has the old pins. |
 | F · Active; migration blocked | Both locked graphs compiled on their respective toolchains. Two compatible updates cleared four advisories. The new [fresh-library checks](#6-dependency-and-toolchain-track) exercised both registries on 1.89. [Reader differences](#reader-comparisons-before-freeze) remain separate. | The [floor is decided](#6-dependency-and-toolchain-track): 1.89 for the next minor line, 1.83 for 0.5.x. Hosted consumers, state migration and rollback still need evidence on the exact release candidate. |
 
 See the [12 areas and stop conditions](#stop-conditions-by-area) for the decisions these observations inform. A branch observation is not [CI-08 admission](#9-ci-and-release-evidence).
@@ -447,9 +447,9 @@ PowerShell was not available in either run. Tests that need it can return early,
 **Not done.**
 
 - The contract replay, `scripts/check.sh` and the fresh-consumer lane did not run on `7051e317` itself. They ran later, on the commits on top of it; see the [local steps](#next-steps-and-owner-decisions).
-- VS Code, Copilot CLI and Kiro were not tried in a live app.
+- VS Code, Copilot CLI and Kiro were not tried in a live app. Copilot CLI was tried later; see [the results](#hooks-in-the-real-copilot-program).
 - The checked publisher still has no live caller. The verifier cannot tell whether a receipt is from the latest attempt of a run; that needs the live route.
-- The 50 ms warm p95 objective was unmet on this branch; see the later [speed work](#speed-work-on-the-next-minor-line). No macOS resource collector exists.
+- The 50 ms warm p95 objective was unmet on this branch; see the later [speed work](#speed-work-on-the-next-minor-line).
 
 ### Eleventh hosted attempt
 
@@ -750,7 +750,7 @@ Start from the reviewed upstream revision in a clean checkout. Select one item f
 | [1. Release](#1-release-strategy) | Separate compatible #295 patch tested locally, not shipped. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
 | [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. So are the local measurements of the [speed work](#speed-work-on-the-next-minor-line). | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
 | [3. Rust contracts](#3-rust-only-security-contracts) | Independent local review, 26 formally pending. | Require the accepted prior inventory, each decision and obligation witness, and native evidence beyond finite bounds. |
-| [4. ThreatDB](#4-threatdb-recovery) | All three sources passed test-key trials; adoption needs owner approval. Archive rehearsal passed offline only. | Revalidate actual inputs and readers before adoption. Retain the accepted pins until then. Three Go records stay partial. |
+| [4. ThreatDB](#4-threatdb-recovery) | All three sources passed test-key trials. The owner approved the new pins, and the speed branch has them. Archive rehearsal passed offline only. | Merge pins and compiler together. Compare host names and addresses before every later adoption. Three Go records stay partial. |
 | [5. Repository controls](#5-security-operations-and-repository-controls) | Four settings observed; enforcement blocked. Publication rehearsed by a test-only caller with synthetic receipts and an unprotected `main`. | Prove a live checked route with minimal authority. No blanket automation exemption or further administration. |
 | [6. Dependencies](#6-dependency-and-toolchain-track) | 0.5.x stays on 1.83, where the advisory gate fails. The next minor line requires 1.89 and passes with no exception. | Require hosted fresh consumers, all three locks and reader compatibility on the release candidate. |
 | [7. Issues](#7-issue-register) | Local corrections and host observations are scoped. | Require paired positive controls and end-to-end caller effects. Do not close an issue on adapter responses alone. |
@@ -910,9 +910,118 @@ An earlier round on `4fb7c608` under a load of 17–34 gave medians of 43, 56 an
 
 **Open.**
 
-- Bash still starts Tirith twice and four small helper programs per command, because it delivers the command after the check and has no built-in way to delete a file. It can count the bytes itself instead of starting `wc`.
+- Bash started Tirith twice and four small helper programs per command. Both are [reduced since](#work-after-the-speed-commits).
 - Hooks show a check's message only for a warning or a refusal. A notice for an allowed command, such as ignored fields of a repository policy, is not shown. This was so before.
 - A Tirith process that is killed outright during the commit still leaves an unfinished receipt. Cleanup keeps such receipts on purpose, and 256 of them stop further commands. Decide whether a receipt of an ended shell may be removed.
+
+### Work after the speed commits
+
+**2026-12-23 and 24 UTC · local results only.** The same branch, `owner/latency-b6d15a24`, on top of `bf676b87`.
+
+| Commit | Change |
+|---|---|
+| `e7f4a873` | Bash starts Tirith once for an ordinary command, like zsh and fish, and starts fewer helper programs: `rm` and two `stty` are left. |
+| `c3833d2d` | The ThreatDB compiler never lists a shared service as a malicious host; see [the adoption](#4-threatdb-recovery). |
+| `9516c3d1` | The speed work did not compile on Windows. An import is corrected. |
+| `83be1c29` | `tirith setup copilot-cli --scope user` protects every folder. |
+| `0724bd71` | The reviewed ThreatDB pins and `NOTICE`. |
+| `637b1aa8` | The macOS resource collector, its test in CI and the release checklist. |
+| `8e20119d` | Kiro: every documented name of the shell tool, and a hook file for every agent of Kiro CLI 3. |
+| `382aee5f`, `6968604a`, `5a81839c`, `0346539f` | Corrections from [the review](#review-of-the-later-work). |
+| `d743b58f`, `04e279b9` | Two corrections from [the full test runs](#checks-of-the-later-work). |
+| `80c1d9b2` | One correction from [the timing harness](#the-macos-collector): a receipt message is one write, not up to five. |
+
+**Bash.** An allowed command without any message starts Tirith once if nothing else runs between the check and the command. A second start remains for a warning, an approval, an older program, and for a `PROMPT_COMMAND` entry that comes before the hook.
+
+| Shell, median (p95) from Enter to effect | Signed 0.5.0 | `04e279b9` |
+|---|---:|---:|
+| zsh | 299 ms (344) | 36 ms (42) |
+| fish | 296 ms (379) | 54 ms (64) |
+| Bash | 333 ms (651) | 76 ms (149) |
+
+Fifty commands per value, alternating versions, on a Mac that was in use. So this is a diagnostic, not a claim. The objective is a p95 of 50 ms. Here zsh meets it; fish and Bash do not.
+
+#### Hooks in the real Copilot program
+
+Copilot CLI 1.0.129 ran on macOS with a local program in place of the model, so no account was needed. The model asked for a command that downloads and runs a script, followed by one that writes a marker file.
+
+| Setup | Folder | Result |
+|---|---|---|
+| Project hook | Trusted | Refused with Tirith's reason. No marker file |
+| Project hook, started in a subfolder | Trusted | Refused |
+| Project hook, `copilot -p --allow-all-tools` or `--allow-all` | Not trusted | **Copilot skipped the hook and ran the command** |
+| User hook, the same call | Not trusted | Refused |
+| The file that `tirith setup vscode` writes | Trusted | Refused |
+| Any of these, a harmless command | Any | Ran |
+
+The third row is Copilot's rule, not a fault in the hook, but setup did not say so. It now does, and offers the user hook. VS Code documents the same runtime for its Copilot sessions, the same rule and the same user folder. No VS Code window was opened, and Kiro was not run because it needs an account.
+
+#### The macOS collector
+
+[The collector](../scripts/shell-resource-observer-macos.py) counts inside each process through a small library that it loads into the driver, the shell and Tirith. It needs no administrator rights. Apple's own programs refuse such a library, so it cannot follow `/bin/zsh`: the run then ends as incomplete, never as zero. [Its test](../scripts/test-shell-resource-observer-macos.py) compares the counts with programs whose work is known.
+
+With it, the release harness ran on macOS for the first time: `04e279b9` against the signed 0.5.0, profile `default`, three pairs. It was scaled down to 10 sessions per arm instead of 100, on a Mac in use, with a threat database that the harness calls stale. The harness itself ends with "no speed claim".
+
+| Per session or warm command | zsh 0.5.0 | zsh new | Bash 0.5.0 | Bash new |
+|---|---:|---:|---:|---:|
+| Warm command, median | 283 ms | 32 ms | 323 ms | 67 ms |
+| Warm command, p95 | 364 ms | 51 ms | 410 ms | 78 ms |
+| Program starts | 169 | 33 | 214 | 119 |
+| Processor time | 4.1 s | 0.9 s | 4.9 s | 1.7 s |
+| Peak memory | 73 MB | 35 MB | 73 MB | 35 MB |
+| Lock acquisitions | 314 | 314 | 314 | 314 |
+| Writes to files | 636 | 638 | 638 | 640 |
+
+**The gate refused both shells**, for the stale database and for the two extra writes. Those were one error message that Tirith sent in five pieces instead of three; the writes to the log, receipts and session records were identical. After `80c1d9b2` a short run counts two fewer than 0.5.0 in both shells. The scaled run was not repeated on that commit.
+
+**Limits.** On macOS only zsh is part of the release comparison. Fish ends as incomplete there, because its hook starts Apple's `/bin/sh`. An official result still needs 100 sessions per arm on the dedicated machines, which do not exist yet.
+
+#### Recovery rehearsal on real state
+
+The subject was a private copy of real macOS state, built up since version 0.3: an audit log, trust entries, checkpoints, session files and the installed threat database. The copies were deleted afterwards. The writing steps started with a new audit log.
+
+| Step | Result |
+|---|---|
+| 0.4.1, the signed 0.5.0 and the new build read the untouched copy | Same counts for audit, trust, checkpoints and the database in all three |
+| The new build writes: checks, a trust entry, an interactive zsh session | Audit chain valid. Private receipts in formats 5 and 6 |
+| The signed 0.5.0 continues on that state | Reads the trust entry, extends the chain, refuses and runs commands correctly |
+| 0.4.1 continues on that state | The same, except that it does not see the new trust entry. It can only refuse more. The entry is back after the upgrade |
+| The new build returns after either | Chain valid. Every record it wrote before is unchanged |
+| `tirith update --rollback --dry-run` with the signed 0.5.0 as the saved program | Refused: 0.5.0 does not read stored format 2. Both programs unchanged. A program that reads both formats is accepted |
+
+So a manual downgrade kept the decisions in this sample. The updater still refuses it, because an older program cannot read the receipts of offline sessions, and that rule stays.
+
+**Not covered.** Linux and Windows state, team servers and rollouts, revocations made by a newer version, and a downgrade while commands are running.
+
+#### Review of the later work
+
+One new reviewer worked on `bf676b87..8e20119d` and found nothing that runs a command twice or replays a receipt. Corrected:
+
+- **Bash.** Another `PROMPT_COMMAND` entry before the hook could change the directory or the policy after the only decision. The hook now asks for one start only while it comes first. The new terminal test fails without this. **Load Tirith last in the startup file**, or Bash keeps two starts.
+- A user's variable named `letters` could switch the Bash hook off.
+- Enter did not answer a warning prompt in Bash's enter mode. This was so before.
+- `tirith doctor` called Kiro and Copilot CLI current although the file that registers the hook was gone.
+- The Kiro command could not start on Windows. Setup now writes one for `cmd.exe` and PowerShell, or refuses.
+- The shared-service filter kept private and DNS addresses inside URLs.
+- The collector called a run complete although a detached program's child, a silent fork or a killed program's memory was missing.
+
+Not covered by the reviewer: Linux, Windows, live agents, and the one-start path on Bash 3.2, where enter mode did not start.
+
+#### Checks of the later work
+
+All on `80c1d9b2`, unless a row says otherwise. Nothing was hosted.
+
+| Check | Result |
+|---|---|
+| macOS arm64, all test programs | 10,803 passed, 7 failed, 87 skipped by default. The seven need the real `rm`, which this session replaces; they pass on Linux |
+| Linux ARM64 in Docker | 10,893 passed, 2 failed, 87 skipped. The two need a kernel option that the container lacks |
+| Live terminal sessions, at `04e279b9` | 10 of 10 on macOS and on Linux |
+| Clippy 1.100.1 | Clean on macOS and Linux |
+| Windows | Compiles, tests included. They were not run |
+| Contract replay | Callers and decisions replayed, four of four planted faults caught. A bootstrap observation, so still `incomplete` |
+| Repository checks | 51 of 51 passed |
+
+**What the full runs found.** The first correction for Bash read one character of `PROMPT_COMMAND` instead of its first entry. It was safe, but Bash always used two starts again (`d743b58f`). And six live-session tests, which are skipped by default, had been out of date since the first speed commit; `scripts/check.sh --full` now runs them (`04e279b9`).
 
 ## 3. Rust-only security contracts
 
@@ -1124,7 +1233,19 @@ OpenSSF `e106e2fb`, 3,007 commits ahead with an observed lag of 101.8 days, was 
 | ecosyste.ms `ccda8797` | 241,525 | 137 to 157. Rejects rose from six to ten. |
 | All three combined | 247,683 | The same three changes. Sources share some packages, so the package counts do not add up. |
 
-Review-only pins SHA-256 `55ca65052a3405a90c45caaa7e06c6b98da7610b8c5bc6d5712f9a540a0a868a`; matching NOTICE SHA-256 prefix `cb7539249ea1`. An earlier attempt at `522e8a7a` stopped on a fetch timeout while the machine was overloaded; it stays a failed attempt. Nothing was adopted: the accepted pins are unchanged and no client received this data. Observe the sources again before adoption.
+Review-only pins SHA-256 `55ca65052a3405a90c45caaa7e06c6b98da7610b8c5bc6d5712f9a540a0a868a`; matching NOTICE SHA-256 prefix `cb7539249ea1`. An earlier attempt at `522e8a7a` stopped on a fetch timeout while the machine was overloaded; it stays a failed attempt. Nothing was adopted from this trial, and no client received its data.
+
+**DB-03/04 · 2026-12-23 UTC · adopted on the speed branch.** The sources were observed again and the trials repeated. A first round passed, but a review of its new network records found addresses such as `github.com`, `discord.com` and `api.telegram.org`. OpenSSF reports name them because malware used them. A client also matches every subdomain of a listed host, so the new data would have blocked `git clone` from GitHub. The compiler now withholds [a reviewed list of shared services](../crates/tirith/assets/data/shared_services.txt), their parent domains and every known-good domain. Exact malicious URLs on them stay listed. All trials then ran again with that compiler and passed; the report is `eligible`. They were repeated with the compiler of `04e279b9`, after [the review](#review-of-the-later-work) changed the filter, with the same numbers. Two repeats before that one stopped while downloading, one of them on a full disk, and stay failed attempts.
+
+| Combined test database | Accepted pins | New pins |
+|---|---:|---:|
+| OpenSSF `2b36acc0`, accepted records | 237,363 | 243,538, three stored in part, 22 rejected as before |
+| Datadog `c8768edd` | 50,145 | 52,208 |
+| ecosyste.ms `ccda8797` | 137 | 157. Rejects rose from six to ten |
+| Packages, all sources | 241,525 | 247,766 |
+| Addresses of shared services withheld | — | 11 |
+
+The owner approved the adoption. Pins SHA-256 `0f117b1955223bf1c3760d4afd6ebb4e59b50c4dec48343172828910553b78b3`, `NOTICE` SHA-256 `a12f16328dd927af6ee4bce0dec494392f9aff8240bf383f020b8b6ac23484f7`. Do not move the OpenSSF pin to `main` without this branch's compiler: the older one refuses the open Go ranges and has no filter. **For every later adoption, compare the new host names and addresses with the previous database and add shared services to the list first.** The published database already holds a few such names; the next build with this compiler drops them.
 
 **Attribution conflict.** [OSV's data-source list](https://github.com/google/osv.dev/blob/1e9f3f6938b94c2b1eef4c4a25442d6dd579a881/docs/data.md#L53-L54) identifies OpenSSF Malicious Packages as Apache-2.0. The [accepted](https://github.com/ossf/malicious-packages/blob/fed4af1871531557d07163a06e148ddf3b643140/LICENSE) and [proposed](https://github.com/ossf/malicious-packages/blob/c026b6948c17d0834232fadf6c926efdb9aea6d0/LICENSE) repository licenses are byte-identical, but [NOTICE](../NOTICE) named only CC-BY-4.0 until the correction below. The aggregator's description is not a separate grant from the contributors. Keep the earlier snapshot failure and accepted pins unchanged.
 
@@ -1308,16 +1429,16 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 |---|---|---|---|---|---|
 | 01 | — | active · D | CI-01/02. Local fixtures do not establish hosted retention. Vary producer, report validity/absence and upload independently. Preserve first failure and run independent jobs. | [Workflow hygiene](../.github/scripts/test-workflow-hygiene.py), [retention](../.github/scripts/test-qualification-index.py) | Reject incomplete runs; revert retention changes as a unit. |
 | 02 | 01 | active · D | CI-03/04. Both [tenth-attempt](#tenth-hosted-attempt) Windows console runs passed, including ordered clock evidence and all eight decisions. Repeat on the frozen release candidate. | [Hook](../scripts/certify-powershell-hook.py), [console](../scripts/certify-powershell-console.py) | Keep each unqualified host blocked. |
-| 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. **Missing deliverable:** the reviewed macOS [resource collector](release-checklist.md#performance-scope). [The existing observer](../scripts/shell-resource-observer.py) is for Linux, so a dedicated Mac alone would not unblock this row. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
+| 03 | — | active · A | PERF-01. Protected signed comparison and nine natural startup exits observed. Require full noise calibration on unchanged audit-enabled controls. The macOS [resource collector](release-checklist.md#performance-scope) is built and [tested](#the-macos-collector); it still needs a reviewer and a dedicated Mac. | [Signed comparison](#signed-050-comparison), `shell_latency`, `startup_components` | Discard invalid cohorts; rerun both arms. |
 | 04 | — | active · E | DB-01/02. The two isolated readers reproduced all 26 Go claims. Production formats still cannot store three intervals; the [reviewed list](#next-minor-branch) stores their published versions in part, and the current trials passed. The [archive rehearsal](#4-threatdb-recovery) passed offline on the trial checkout. Full range support still needs a new format and a reader plan. | [Compiler](../crates/tirith/src/bin/tirith_threatdb_compile.rs) `go_` fixtures, [DB-02 status](#4-threatdb-recovery) | Keep reviewed OpenSSF pin; allow independent source trials. |
-| 05 | — | active · E | DB-03, SEC-04. All three sources and their exact recombination passed on 2026-12-22 on the [next-minor branch](#next-minor-branch). Refetch and recompile before adoption. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
-| 06 | 04, 05 | blocked · E | DB-04. Attribution is [corrected](#4-threatdb-recovery). Review new rejections, the reviewed Go records, compiler changes and the complete trial bundle before adoption. | [Candidate validation](../.github/scripts/validate-threatdb-candidates.py), [source holds](#4-threatdb-recovery) | Preserve accepted pins and `NOTICE`. No automatic adoption. |
+| 05 | — | active · E | DB-03, SEC-04. All three sources and their exact recombination passed again on 2026-12-23, with fresh candidates and the shared-service filter. Manual watcher: artifacts only, no repository writes. | [Candidate fixtures](../.github/scripts/test-validate-threatdb-candidates.py), [fresh trial](#4-threatdb-recovery) | Withhold stale or unproven proposals. |
+| 06 | 04, 05 | active · E | DB-04. Pins and `NOTICE` are [adopted on the speed branch](#4-threatdb-recovery) with owner approval. Publication needs a merge, because the OpenSSF pin needs this branch's compiler. | [Candidate validation](../.github/scripts/validate-threatdb-candidates.py), [source holds](#4-threatdb-recovery) | Preserve accepted pins and `NOTICE`. No automatic adoption. |
 | 07 | — | active · M | SEC-01. Apply coordinated disclosure and route urgent corrections immediately to their scoped gate. | [Reporting policy](../SECURITY.md) | Withhold affected release pending disposition. |
 | 08 | 02, 27 | active · D | #296. [Private Windows image binding, junction retarget and cleanup](#third-hosted-attempt) passed against the signed previous executable. Still require installed Scoop and a later version. | [powershell_activation](../crates/tirith/tests/powershell_activation.rs), `profile_lifecycle` | Undo only managed changes; preserve existing profiles. |
 | 09 | — | active · M | #288. Separate shell, host and routed coverage. Limit Codex guidance to aligned sessions; warnings observed on the wire only. The README no longer lists Codex among agents that use the hooked interactive shell. | [Coverage limits](enforcement-coverage.md), [host results](#installed-host-observations) | Withdraw unsupported claims. |
 | 10 | 07; 18 for #295 | blocked · M | Scope emergencies independently. The five-file #295 patch has 31 local passes, not CI-08 admission. Resolve affected dispositions and scoped gates. | [Candidate dispatch](../.github/scripts/test-candidate-gates.py), [patch boundary](#1-release-strategy) | Exclude breaking changes; no tag until scoped gates pass. |
 | 11 | 03, 27 | active · A | PERF-02 then PERF-03 separately. Paired allocation counts fell or tied; require protected timing improvement with unchanged decisions, obligations, diagnostics and audit. | `golden_fixtures`, `c19_cross_cutting`, `shell_false_positive_regressions`, [paired measurements](#signed-050-comparison) | Restore eager evaluation; isolate presentation changes. |
-| 12 | 03, 27 | active · A | PERF-04. The [startup trial](#shell-startup-and-upgrade-diagnostic) removed one launch but did not establish a faster terminal. The [speed work](#speed-work-on-the-next-minor-line) removed the zsh helper programs and, for zsh and fish, the second Tirith start. Retain exact framing, delivery, drift and failure checks. | [Stage profiler](../scripts/profile-protected-shell.py), `shell_helper_portability`, `shell_conformance` | Keep capture and helper boundaries on failure. |
+| 12 | 03, 27 | active · A | PERF-04. The [startup trial](#shell-startup-and-upgrade-diagnostic) removed one launch but did not establish a faster terminal. The [speed work](#speed-work-on-the-next-minor-line) removed the zsh helper programs and the second Tirith start, in Bash [later](#work-after-the-speed-commits). Retain exact framing, delivery, drift and failure checks. | [Stage profiler](../scripts/profile-protected-shell.py), `shell_helper_portability`, `shell_conformance` | Keep capture and helper boundaries on failure. |
 | 13 | 03, 27 | active · B | PERF-05/06. Populated preparation cost fell in isolation. The locked-anchor reader makes two metadata queries per validation instead of four. Its drift, pressure and two-process controls passed on the [next-minor branch](#next-minor-branch). Repeat on the frozen source; measure time only in qualified cohorts. PERF-07: retain writes and their order; see the [owner decision](#speed-work-on-the-next-minor-line). PERF-08: reject the service. | `locked_capability_anchor_refuses_length_drift_even_for_valid_json`, `receipt_registry_microprofile`, `policy_integration`, `immutable_worker_cost`, [comparisons](#receipt-and-installation-diagnostic) | Retain exact accounting, durable writes and fresh checks. Revert the reader alone. |
 | 14 | 27 | active · B | #281, INV-05/06/14/19. Require fresh sessions or authenticated recovery. Repeat the verified sibling race and write-failure controls on the frozen source. | `two_processes_consume_one_armed_receipt_exactly_once`, `local_audit_write_matrix_preserves_online_and_offline_preflight_decisions`, [native cases](#pre-freeze-observations) | Refuse uncertain recovery; require a fresh shell. |
 | 15 | 27 | active · M | #293, INV-13/15. Repeat the static wheel result with native facts, coverage gaps, caller action and positive controls. Do not execute artifacts. | [native_context](../crates/tirith/tests/native_context.rs), [earlier observations](#earlier-control-results) | Isolate classifier change; no package exception. |
@@ -1325,7 +1446,7 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | 17 | 03, 27 | active · A | #289, INV-07/09/12/16/18. Both isolated graphs passed 42 cases. Preserve request reductions, bounded cancellation and explicit coverage gaps. | `provider_request_diagnostics`, [offline effects](../scripts/certify-offline-effects.py), [network observations](#pre-freeze-observations) | Remove reuse independently; do not widen deadlines. |
 | 18 | 27; 02 for #294 | active · D | #294: compare native editing against an independent control. #295 separately: preserve trusted layout, sanitized output and JSON on Rust 1.83. | [Console](../scripts/certify-powershell-console.py), [remediation_layout](../crates/tirith/tests/remediation_layout.rs), [patch controls](#pre-freeze-observations) | Isolate redraw from rendering; never relax cursor checks. |
 | 19 | 27 | active · M | #255. Distinguish positionals, option values and later destinations. Qualify #302 literal clears separately from dynamic search lists. | [command_operand_contract](../crates/tirith/tests/command_operand_contract.rs), `curl_destination_extraction` | Revert each classification independently. |
-| 20 | 09, 27 | active · D | #288. Retain Codex override failure, controlled-provider Claude limits and isolated Hermes results. Require each installed route, host error, trust and single-enforcement control. Three adapters ignored real shell tools, and the VS Code hook was registered where VS Code does not read hooks; both are corrected on the [next-minor branch](#next-minor-branch). **Open:** confirm on live hosts that VS Code loads the new registration, and that Kiro's `execute_bash` matcher also selects its Windows alias `execute_cmd`. | [Codex](../scripts/certify-codex-host.py), [gateway](../scripts/codex-upgrade-smoke.sh), [installed hosts](#installed-host-observations) | Exclude unqualified hosts; keep adapter claims separate. |
+| 20 | 09, 27 | active · D | #288. Retain Codex override failure, controlled-provider Claude limits and isolated Hermes results. Require each installed route, host error, trust and single-enforcement control. Three adapters ignored real shell tools, and the VS Code hook was registered where VS Code does not read hooks; both are corrected on the [next-minor branch](#next-minor-branch). [Copilot CLI was tried live](#hooks-in-the-real-copilot-program), and Kiro's hook now knows every documented name of the shell tool. **Open:** a live VS Code window and a live Kiro session. | [Codex](../scripts/certify-codex-host.py), [gateway](../scripts/codex-upgrade-smoke.sh), [installed hosts](#installed-host-observations) | Exclude unqualified hosts; keep adapter claims separate. |
 | 21 | 03, 27 | blocked · M | Objectives missed despite natural startup teardown passing. Require protected `main`, both dedicated runners, full cohorts, the macOS collector from row 03, CI-06/08/09 and all performance-class checks. | [Signed comparison](#signed-050-comparison), [protected workflow](../.github/workflows/shell-latency.yml), `check-bench-budgets.sh` | No speed claim or performance release from scaled trials. |
 | 22 | — | active · F | DEP-01. Separate locked and native 1.83 results from fresh published and packaged consumers and the opt-in 1.89 trial. **Decided 2026-12-22:** the next minor line requires 1.89, and 0.5.x keeps 1.83; see [the reasons](#6-dependency-and-toolchain-track). | [Dependency matrix](../.github/workflows/dependency-health.yml), [consumer hold](#6-dependency-and-toolchain-track) | Retain the published 1.83.0 floor and locks on 0.5.x. |
 | 23 | 22, 27 | active · F | DEP-02. Migrated on the [next-minor branch](#next-minor-branch); an empty answer without an SOA record is an error, not an absence. Still require system DNS, bounded failure, privacy, offline and address controls. A process ceiling is not a provider deadline. | [DNS](../crates/tirith-core/src/network/dns.rs), `offline_effect_contract` | Isolate resolver trial; retain long-wait regression. |
@@ -1336,7 +1457,7 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | 28 | 05 | active · E | DB-05. Local freshness fixtures passed. Require alerts on lag, failures and absent observations. Publication needs 06, applicable 27, authorized writes and a cold client. | [Source health](../.github/scripts/test-threatdb-source-health.py), [publication](../.github/scripts/test-threatdb-publication-transaction.py), [DB-05](#4-threatdb-recovery) | Keep verified generation and v1; reconcile partial pointer changes. |
 | 29 | 01, 05, 27 | blocked · D | SEC-02–04, CI-05/07. Four settings confirmed. A test-only caller rehearsed checked publication, rollback, a v1-only refresh, replayed receipts and four failures after acceptance on an unprotected [file remote](#lanes-finished-after-the-pause). The publisher refuses a protected `main`, so [`CODEOWNERS`](../.github/CODEOWNERS) only requests reviews. Hold enforcement until a live checked route is proven; confirm tag and review authority separately. | [Release controls](../.github/scripts/check-release-controls.py), [rehearsal](../.github/scripts/test-threatdb-publication-transaction.py), [read-back](#current-checkpoint) | No additional settings change or automation bypass. |
 | 30 | — | active · M | The historical index was rebuilt from committed inputs and still reports `missing_evidence` for exact-head revalidation. Prepare the independent review handoff only on the frozen subject under section 11. | [Evidence index](../scripts/security-evidence-index.py), [ledger validator](security/remediation/validate_ledger.py) | Preserve history; withhold closure and handoff. |
-| 31 | 22, 27 | blocked · M | The floor and public types are [decided](#6-dependency-and-toolchain-track) for the next minor line. Timestamp fields other than trust grants no longer read leap seconds or the last hours of 9999; [the recovery](compatibility.md#time-and-yaml-migration) needs a rehearsal on real state. Contract 2 also bars live downgrade to the published contract-1 reader. Require CI-08/09 and a tested recovery path. | [Candidate gates](../.github/workflows/candidate-gates.yml), [reader rules](compatibility.md#persisted-state-and-rollback), `test-release-compatibility.py` | No floor, API or format cutover by default. |
+| 31 | 22, 27 | blocked · M | The floor and public types are [decided](#6-dependency-and-toolchain-track) for the next minor line. Timestamp fields other than trust grants no longer read leap seconds or the last hours of 9999; [the recovery](compatibility.md#time-and-yaml-migration) was [rehearsed on a copy of real macOS state](#recovery-rehearsal-on-real-state); Linux, Windows and team servers were not. Contract 2 also bars live downgrade to the published contract-1 reader. Require CI-08/09 and a tested recovery path. | [Candidate gates](../.github/workflows/candidate-gates.yml), [reader rules](compatibility.md#persisted-state-and-rollback), `test-release-compatibility.py` | No floor, API or format cutover by default. |
 | 32 | — | active · M | SKILL-01–06. Catch malicious agent skills before install, on disk and when run. Blocking every skill install is a separate choice, off by default. Built in five commits, `e0ebc50b` to `f5ce6a58`, and reviewed twice. Hosted skill tests passed on Windows, Linux and macOS in the [twelfth hosted attempt](#twelfth-hosted-attempt). Repeat them on the release candidate; the [section](#12-agent-skill-protection) lists the limits. | [Skill protection](#12-agent-skill-protection), `skill_protection`, `onboard_choice` | Turn off the new rules by severity; the option is a single policy field. |
 
 **Integration rules**
@@ -1569,6 +1690,6 @@ Local results on the corrected code. They qualify nothing.
 
 ### What is left
 
-- Try the hooks in a live VS Code and Copilot CLI.
+- Try the hooks in a live VS Code. Copilot CLI is [done](#hooks-in-the-real-copilot-program).
 - Decide on the release with the [other owner decisions](#next-steps-and-owner-decisions).
 - Add new hosts and repositories to the reviewed list as reports confirm them. Entries are added by hand.

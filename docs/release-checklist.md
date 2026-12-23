@@ -115,7 +115,8 @@ approval for the protected `main` run and confirm all
    Review it, then install it under the path above. It needs `/usr/bin/clang`
    and no administrator rights. It cannot follow `/bin/zsh`, because Apple's
    programs refuse its library: put another zsh, such as Homebrew's, first on
-   the runner's `PATH`. It ends as incomplete when it cannot follow a program.
+   the runner's `PATH`. It cannot follow fish either, because Tirith's fish
+   hook starts `/bin/sh`. It ends as incomplete when it cannot follow a program.
 4. Provision dedicated ephemeral Linux x86_64 runners labelled
    `tirith-latency-linux-x64`, restricted to this protected workflow.
    Install Bash, zsh, fish and `/usr/bin/strace` with `--kill-on-exit`
