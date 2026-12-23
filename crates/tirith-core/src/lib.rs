@@ -103,6 +103,7 @@ pub mod selfupdate;
 pub mod sensitive_assets;
 pub mod session;
 pub mod session_warnings;
+pub mod skills;
 pub mod ssrf_guard;
 pub mod style;
 pub mod sudo_session;

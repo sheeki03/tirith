@@ -1178,6 +1178,11 @@ const EXPECTED_RULES: &[(&str, &str)] = &[
     ("threat_safe_browsing", "ThreatSafeBrowsing"),
     // Runtime package lookup could not be completed (threatdb_api, post-engine).
     ("package_lookup_incomplete", "PackageLookupIncomplete"),
+    // Agent skills.
+    ("skill_known_malicious", "SkillKnownMalicious"),
+    ("skill_hidden_code", "SkillHiddenCode"),
+    ("skill_bundled_modules", "SkillBundledModules"),
+    ("skill_runs_on_install", "SkillRunsOnInstall"),
     // Package reputation rules (M6 ch6).
     ("package_not_found_in_registry", "PackageNotFoundInRegistry"),
     (

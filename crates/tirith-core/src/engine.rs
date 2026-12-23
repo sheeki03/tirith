@@ -3011,10 +3011,15 @@ fn finding_url_is_allowlisted(
                 |parsed| crate::policy::allowlist_pattern_matches_parsed(pattern, raw, parsed),
             )
         };
+        // One listed repository is not excused by an entry for its whole host.
+        let counts = |pattern: &str| {
+            finding.rule_id != crate::verdict::RuleId::SkillKnownMalicious
+                || crate::skills::names_known_source(pattern)
+        };
         policy
             .allowlist
             .iter()
-            .any(|pattern| pattern_matches(pattern))
+            .any(|pattern| pattern_matches(pattern) && counts(pattern))
             || policy.allowlist_rules.iter().any(|rule| {
                 (rule.rule_id.eq_ignore_ascii_case(&rule_id)
                     || finding
@@ -3765,6 +3770,13 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
                 ));
             }
 
+            // Files of an installed or vendored agent skill, including the
+            // packages it bundles. Self-selects by a `SKILL.md` above the file.
+            findings.extend(crate::skills::file_findings(
+                &ctx.input,
+                ctx.file_path.as_deref(),
+            ));
+
             if crate::rules::rendered::is_renderable_file(ctx.file_path.as_deref()) {
                 findings.extend(crate::rules::rendered::check(
                     &ctx.input,
@@ -3878,6 +3890,7 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
             threat_db.as_deref(),
         );
         findings.extend(threat_findings);
+        findings.extend(crate::skills::url_findings(&extracted));
 
         let command_findings = crate::rules::command::check_with_inherited_python_inspect(
             analyzed_input,

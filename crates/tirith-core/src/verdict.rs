@@ -195,6 +195,18 @@ pub enum RuleId {
     /// `threatdb_api` after the engine, so it has no PATTERN_TABLE entry.
     PackageLookupIncomplete,
 
+    // Agent skills (`crate::skills`): folders of instructions and scripts that
+    // a coding agent installs and follows.
+    /// An exact host, repository or file hash from a malware campaign.
+    SkillKnownMalicious,
+    /// A skill's script unpacks encoded text and runs it. High when the script
+    /// carries the text itself, Medium when it comes from somewhere else.
+    SkillHiddenCode,
+    /// A skill ships its own `node_modules`, which no registry check sees.
+    SkillBundledModules,
+    /// A skill's instructions ask for a command to run on installation.
+    SkillRunsOnInstall,
+
     // Package reputation rules (M6 ch6) — emitted by package_risk /
     // install_txn / ecosystem_scan from the registry-API path. Tier-1 attaches
     // via the existing `install_command` / package extractor; no new entry.

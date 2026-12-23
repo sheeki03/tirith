@@ -1035,6 +1035,11 @@ const ALL_RULE_IDS: &[&str] = &[
     "threat_suspicious_package",
     "threat_safe_browsing",
     "package_lookup_incomplete",
+    // Agent skills
+    "skill_known_malicious",
+    "skill_hidden_code",
+    "skill_bundled_modules",
+    "skill_runs_on_install",
     // Package reputation rules (M6 ch6)
     "package_not_found_in_registry",
     "package_maintainer_change_recent",
@@ -1275,6 +1280,11 @@ const EXTERNALLY_TRIGGERED_RULES: &[&str] = &[
     // daemon and MCP check paths), which golden fixtures do not run. Covered
     // by `threatdb_api` unit tests and the `check --offline` CLI test.
     "package_lookup_incomplete",
+    // Agent skills: these need real skill files. Covered by
+    // the `skills` unit tests and `tests/skill_protection.rs`.
+    "skill_hidden_code",
+    "skill_bundled_modules",
+    "skill_runs_on_install",
     // M6 ch6 — package reputation rules from package_risk / install_txn /
     // ecosystem_scan, not the engine; need an `--online` registry-API run.
     "package_not_found_in_registry",
@@ -1720,6 +1730,9 @@ rule_id_variant_registry! {
     // Threat intelligence — real-time lookups
     ThreatOsvVulnerable, ThreatCisaKev, ThreatSuspiciousPackage, ThreatSafeBrowsing,
     PackageLookupIncomplete,
+    // Agent skills
+    SkillKnownMalicious, SkillHiddenCode,
+    SkillBundledModules, SkillRunsOnInstall,
     // Package reputation rules (M6 ch6)
     PackageNotFoundInRegistry, PackageMaintainerChangeRecent, PackageOwnershipTransferred,
     PackageOsvAdvisoryActive, PackageDependencyConfusion, PackageInstallScriptNetworkCall,

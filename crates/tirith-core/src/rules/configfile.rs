@@ -65,6 +65,8 @@ const KNOWN_CONFIG_DEEP_DIRS: &[(&[&str], &[&str])] = &[
     (&[".claude", "commands"], &["md"]),
     (&[".agents", "skills"], &["md"]),
     (&[".codex", "agents"], &["md"]),
+    (&[".codex", "skills"], &["md"]),
+    (&[".cursor", "skills"], &["md"]),
     (&[".cursor", "rules"], &["md", "mdc"]),
     (&[".windsurf", "rules"], &["md"]),
     (&[".roo", "rules"], &["md"]),

@@ -2576,7 +2576,10 @@ fn collect_one_entry(
     }
 
     if file_type.is_dir() {
-        if should_skip_dir(name) && !is_known_config_dir(name) {
+        // A skill can ship its own `node_modules` or `dist`, and that is where
+        // malicious ones keep their code. Git's own store is never executed.
+        let skipped = should_skip_dir(name) && !is_known_config_dir(name);
+        if skipped && (name == ".git" || crate::skills::root_of(&path).is_none()) {
             return;
         }
         if recursive || is_known_config_dir(name) {
@@ -2807,6 +2810,8 @@ fn is_known_config_dir(name: &str) -> bool {
             | ".github"
             | ".devcontainer"
             | ".roo"
+            | ".agents"
+            | ".codex"
     )
 }
 
