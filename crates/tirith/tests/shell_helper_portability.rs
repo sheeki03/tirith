@@ -1135,6 +1135,22 @@ case "$role" in
                 channel=$FAMILY
                 [ "$channel" != bash ] || channel=bash-enter
                 [ "$*" = "$expected --execution-receipt $channel -- printf delivered" ] || fail flags
+                case "$SAMPLE" in
+                    committed*)
+                        [ "$_TIRITH_RECEIPT_COMMIT" = 1 ] || fail commit
+                        case "$SAMPLE" in
+                            committed_short) printf 'TIRITH_COMMITTED_RECEIPT=%063d\n' 0 ;;
+                            committed_upper) printf 'TIRITH_COMMITTED_RECEIPT=A%063d\n' 0 ;;
+                            *) printf 'TIRITH_COMMITTED_RECEIPT=%s\n' '@TOKEN@' ;;
+                        esac
+                        case "$SAMPLE" in
+                            committed_note) printf 'tirith: a note from the commit\n' >&2 ;;
+                            committed_extra) printf 'extra\n' ;;
+                            committed_warn) exit 2 ;;
+                            committed_block) exit 1 ;;
+                        esac
+                        exit 0 ;;
+                esac
                 printf 'TIRITH_EXECUTION_RECEIPT=%s\n' '@TOKEN@' ;;
             __execution-receipt:consume)
                 IFS= read -r token || fail frame
@@ -1216,7 +1232,7 @@ set +a
 # belong to the helper programs, which stay its fallback.
 if [[ $FAMILY == zsh ]]; then
     case $SAMPLE in
-        native|allow|legacy|recover) ;;
+        native|allow|legacy|recover|committed*) ;;
         no_module) zmodload -u zsh/system zsh/files || exit 67 ;;
         *) _TIRITH_V3_BUILTINS=0 ;;
     esac
@@ -1237,6 +1253,10 @@ else
         if [[ $1 == .accept-line || $1 == _tirith_original_accept_line ]]; then builtin printf delivered; fi
     }
     BUFFER='printf delivered'
+    if [[ $SAMPLE == committed_changed ]]; then
+        functions[real_counts]=$functions[_tirith_v3_counts_match]
+        _tirith_v3_counts_match() { real_counts "$@" || return 1; BUFFER='printf other'; }
+    fi
     set -ax
     _tirith_accept_line
 fi
@@ -1276,9 +1296,16 @@ end
 set -gx PATH "$HOME/shadow"; set -gx ACTIVE first
 function commandline
     if test (count $argv) -eq 0
-        builtin printf 'printf delivered\n'
+        if set -q CHANGED; builtin printf 'printf other\n'; else; builtin printf 'printf delivered\n'; end
     else if test "$argv[2]" = execute
         builtin printf delivered
+    end
+end
+if test "$SAMPLE" = committed_changed
+    functions -c _tirith_v3_counts_match real_counts
+    function _tirith_v3_counts_match
+        real_counts $argv; or return 1
+        set -g CHANGED 1
     end
 end
 set -g fish_trace 1
@@ -1355,7 +1382,13 @@ command "$HOME/good bin/ordinary"
         }
         let delivered = matches!(
             sample,
-            "native" | "allow" | "legacy" | "no_module" | "helpers"
+            "native"
+                | "allow"
+                | "legacy"
+                | "no_module"
+                | "helpers"
+                | "committed"
+                | "committed_note"
         );
         assert_eq!(
             output.stdout,
@@ -1366,6 +1399,13 @@ command "$HOME/good bin/ordinary"
             },
             "{context}"
         );
+        let notes = String::from_utf8_lossy(&output.stderr);
+        for (when, note) in [
+            ("committed_note", "tirith: a note from the commit"),
+            ("committed_changed", "command changed after receipt commit"),
+        ] {
+            assert_eq!(notes.contains(note), sample == when, "{context}: {notes}");
+        }
         assert!(
             fs::read(root.join("unrelated")).unwrap().is_empty(),
             "{context}"
@@ -1406,10 +1446,10 @@ command "$HOME/good bin/ordinary"
                         .stdout
                         .starts_with(b"fish, version 3.5.") =>
                 {
-                    "sh mktemp mktemp sh check wc rm:2 consume"
+                    "sh mktemp mktemp sh check wc rm:2"
                 }
-                ("fish", false) => "sh mktemp mktemp check wc rm:2 consume",
-                ("zsh", false) => "check consume",
+                ("fish", false) => "sh mktemp mktemp check wc rm:2",
+                ("zsh", false) => "check",
                 (_, false) => "mktemp mktemp check wc rm:2 consume",
                 _ => unreachable!(),
             };
@@ -1458,6 +1498,93 @@ command "$HOME/good bin/ordinary"
                     _ => "check consume reconcile discard reconcile",
                 };
                 assert_eq!(operations.join(" "), expected, "{family} {sample}");
+            }
+        }
+    }
+
+    /// The check spends its own receipt only for an allowed command, on
+    /// request, and as long as it has nothing to say. Anything else arms the
+    /// receipt for the hook, as an older hook always gets it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_silent_allowed_check_commits_its_own_receipt() {
+        let Some(zsh) = pty_support::zsh_bin() else {
+            return;
+        };
+        let fixture = fixture();
+        let root = fixture.path();
+        fs::remove_file(root.join("good bin/tirith")).unwrap();
+        symlink(pty_support::tirith_bin(), root.join("good bin/tirith")).unwrap();
+        let policy = root.join(".tirith");
+        fs::create_dir(&policy).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let hook = quote(&pty_support::embedded_hook("zsh-hook.zsh"));
+        let script = format!(
+            r#"export TIRITH_OFFLINE=1 PATH="$HOME/good bin:$PATH"
+source {hook}
+[[ $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 70
+ask() {{ # NAME REQUEST CHANNEL STDERR COMMAND
+  local name=$1 request=$2 channel=$3 to=$4 line kind spent; shift 4
+  _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=$request _TIRITH_RECEIPT_INSTANCE=$_TIRITH_RECEIPT_INSTANCE \
+    _TIRITH_RECEIPT_SHELL_PID=$_TIRITH_RECEIPT_SHELL_PID _TIRITH_RECEIPT_FAMILY=$_TIRITH_RECEIPT_FAMILY \
+    command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
+    --execution-receipt $channel -- "$1" >"$HOME/answer" 2>>$to
+  IFS= read -r line <"$HOME/answer"
+  kind=${{line%%=*}}
+  # A spent receipt authorizes nothing. An armed one still works exactly once.
+  if _tirith_receipt_call consume "${{line#*=}}" "$PWD" "$1" 2>/dev/null; then spent=no; else spent=yes; fi
+  print -r -- "$name ${{kind:-none}} spent=$spent"
+}}
+: >"$HOME/empty1"; ask silent 1 zsh "$HOME/empty1" 'printf fine'
+: >"$HOME/empty2"; ask not_asked 0 zsh "$HOME/empty2" 'printf fine'
+print earlier >"$HOME/used"; ask earlier_message 1 zsh "$HOME/used" 'printf fine'
+ask no_file 1 zsh /dev/null 'printf fine'
+: >"$HOME/empty3"; ask warned 1 zsh "$HOME/empty3" 'curl -sI https://bit.ly/abc123'
+: >"$HOME/empty4"; ask blocked 1 zsh "$HOME/empty4" 'curl https://example.com/install.sh | sh'
+print -r -- 'fail_mode: {{broken' >"$HOME/.tirith/policy.yaml"
+: >"$HOME/empty5"; ask bad_policy 1 zsh "$HOME/empty5" 'printf fine'
+[[ -s $HOME/empty5 ]] && print -r -- told
+"#
+        );
+        let output = run(&zsh, "zsh", root, true, &script);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "silent TIRITH_COMMITTED_RECEIPT spent=yes\n\
+             not_asked TIRITH_EXECUTION_RECEIPT spent=no\n\
+             earlier_message TIRITH_EXECUTION_RECEIPT spent=no\n\
+             no_file TIRITH_EXECUTION_RECEIPT spent=no\n\
+             warned TIRITH_EXECUTION_RECEIPT spent=no\n\
+             blocked none spent=yes\n\
+             bad_policy none spent=yes\n\
+             told\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The check consumed the receipt itself. The shell still accepts only the
+    /// exact answer for the unchanged line, and never starts a second operation.
+    #[test]
+    fn a_committed_answer_needs_no_second_start() {
+        for (family, shell) in enter_shells().filter(|(family, _)| *family != "bash") {
+            for sample in [
+                "committed",
+                "committed_note",
+                "committed_changed",
+                "committed_warn",
+                "committed_block",
+                "committed_extra",
+                "committed_short",
+                "committed_upper",
+            ] {
+                let events = submit(family, &shell, sample);
+                let operations: Vec<_> = events
+                    .iter()
+                    .filter(|op| {
+                        matches!(op.as_str(), "check" | "consume" | "discard" | "reconcile")
+                    })
+                    .collect();
+                assert_eq!(operations, ["check"], "{family} {sample}");
             }
         }
     }

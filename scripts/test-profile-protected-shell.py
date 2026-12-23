@@ -52,6 +52,14 @@ class Frames(unittest.TestCase):
                             self.assertIn(result["exit"], (27,) if variant == "zsh_calls" and len(data) != len(good)
                                           else (17, 18, 27), "must fail in frame validation")
 
+    def test_a_committed_answer_never_passes_for_an_armed_one(self):
+        committed = STAGES.FRAME.replace(b"EXECUTION", b"COMMITTED")
+        self.assertEqual(len(committed), len(STAGES.FRAME))
+        self.assertIsNotNone(STAGES.inspect_frame(committed, b"", False, True))
+        for data, expected in ((committed, False), (STAGES.FRAME, True)):
+            with self.assertRaises(STAGES.LATENCY.Refused):
+                STAGES.inspect_frame(data, b"", False, expected)
+
     def test_wrong_stream_or_empty_refusal_is_not_an_observation(self):
         for stdout, stderr, blocked in ((b"", b"", True), (STAGES.FRAME, b"BLOCKED", True),
                                         (b"", STAGES.FRAME, False), (STAGES.FRAME, STAGES.FRAME, False)):
@@ -88,6 +96,8 @@ class Frames(unittest.TestCase):
         summary = STAGES.summarize([{"create_pair": 1, "pair_handoff": 1, "check": 7, "zsh_calls_frame": 1,
                                       "zsh_rm": 1, "consume_ack": 8}])
         self.assertEqual(summary["executable_invocations"], {"tirith_check": 1, "tirith_consume": 1})
+        summary = STAGES.summarize([{"check": 9, "zsh_calls_frame": 1, "zsh_rm": 1, "accept": 1}])
+        self.assertEqual(summary["executable_invocations"], {"tirith_check": 1})
 
     def test_env_replaces_its_image_without_a_second_process(self):
         summary = STAGES.summarize([{"wc_pair": 31, "wc_single": 17, "env_wc": 23},

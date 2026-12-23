@@ -119,7 +119,7 @@ counts() {
   fi
 }
 frame() {
-  local prefix='TIRITH_EXECUTION_RECEIPT=' line
+  local prefix="${1:-TIRITH_EXECUTION_RECEIPT}=" line
   IFS= builtin read -r line <"$outfile" || exit 17
   token="${line#${prefix}}"
   [[ $bytes == $((${#prefix} + 65)) && $lines == 1 && ${#token} == 64 &&
@@ -147,7 +147,7 @@ measure_line() {
     outfile="$(_tirith_v3_new_capture_file)" || exit 20
     capture_mark mktemp_out "$outfile"
   fi
-  _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+  _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT="${one_start:-0}" _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
     _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
     _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
     _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
@@ -161,12 +161,12 @@ measure_line() {
     [[ $rc == 1 && $bytes == 0 && $lines == 0 && $output == *BLOCKED* ]] || exit 21
   else
     [[ $rc == 0 ]] || exit 22
-    frame
+    if [[ ${one_start:-0} == 1 ]]; then frame TIRITH_COMMITTED_RECEIPT; else frame; fi
   fi
   mark "${3}_frame"
   _tirith_v3_remove_capture_files "$outfile" "$errfile" || exit 23
   if [[ $3 == zsh_calls ]]; then mark zsh_rm; else mark rm; fi
-  if [[ $kind == allow ]]; then
+  if [[ $kind == allow && ${one_start:-0} == 0 ]]; then
     _tirith_receipt_call consume "$token" "$receipt_cwd" "$buf" || exit 24
   fi
 }
@@ -275,12 +275,13 @@ class Captures:
             self.cleanup.close()
 
 
-def inspect_frame(stdout, stderr, blocked):
-    require(b"TIRITH_EXECUTION_RECEIPT=" not in stderr, "receipt on wrong stream")
+def inspect_frame(stdout, stderr, blocked, committed=False):
+    require(b"_RECEIPT=" not in stderr, "receipt on wrong stream")
     if blocked:
         require(not stdout and b"BLOCKED" in stderr, "missing refusal or unexpected stdout")
         return None
-    match = re.fullmatch(rb"TIRITH_EXECUTION_RECEIPT=([0-9a-f]{64})\n", stdout)
+    kind = b"COMMITTED" if committed else b"EXECUTION"
+    match = re.fullmatch(rb"TIRITH_" + kind + rb"_RECEIPT=([0-9a-f]{64})\n", stdout)
     require(match, "invalid receipt bytes")
     return hashlib.sha256(match[1]).hexdigest()
 
@@ -341,7 +342,7 @@ def _pressure(directory, session, expected):
     return records
 
 
-def measure(clock, captures, root, pid, samples, retained, framing):
+def measure(clock, captures, root, pid, samples, retained, framing, one_start=False):
     directory = root / "state/tirith/sessions/execution-receipts"
     capability, = directory.glob("*.capability")
     registration = json.loads(private_bytes(capability, 16384))
@@ -361,7 +362,7 @@ def measure(clock, captures, root, pid, samples, retained, framing):
         row[second], out = captures.take(clock, second)
         row["check"] = clock.step("check")
         stdout, stderr = captures.read(out, len(FRAME)), captures.read(err, 65536)
-        stem = inspect_frame(stdout, stderr, blocked)
+        stem = inspect_frame(stdout, stderr, blocked, one_start)
         row[frame_stage] = clock.step(frame_stage)
         require(captures.read(out, len(FRAME)) == stdout and captures.read(err, 65536) == stderr,
                 "capture changed during framing")
@@ -372,7 +373,7 @@ def measure(clock, captures, root, pid, samples, retained, framing):
         if blocked:
             refusals.add(digest)
         else:
-            row["consume_ack"] = elapsed
+            row["accept" if one_start else "consume_ack"] = elapsed
             record = json.loads(private_bytes(directory / (stem + ".json"), 65536))
             state = record["state"]
             require(record["command_sha256"] == digest and record["channel"] == "zsh"
@@ -418,7 +419,7 @@ def audit(root, session, samples, retained):
 IMAGES = {"signal": (), "mktemp_err": ("mktemp",), "mktemp_out": ("mktemp",),
           "check": ("tirith_check",), "wc_pair_frame": ("wc", "wc"), "wc_single_frame": ("wc",), "rm": ("rm",),
           "create_pair": (), "pair_handoff": (), "zsh_calls_frame": (), "zsh_rm": (), "zsh_calls": (),
-          "consume_ack": ("tirith_consume",), "wc_pair": ("wc", "wc"),
+          "consume_ack": ("tirith_consume",), "accept": (), "wc_pair": ("wc", "wc"),
           "wc_single": ("wc",), "env_wc": ("env", "wc")}
 
 
@@ -472,8 +473,9 @@ def profile(args, report):
                    TIRITH_CERTIFY_SHELLS="zsh", TIRITH_SHELL_DIR=str(hooks.parent))
         (root / ".git").mkdir(mode=0o700)
         (root / "inert.frame").write_bytes(FRAME)
-        with staged_shell(root, env, DRIVER, args.framing) as (clock, captures, pid):
-            rows, session = measure(clock, captures, root, pid, args.samples, args.retained, args.framing)
+        driver = f"integer one_start={int(args.one_start)}\n" + DRIVER
+        with staged_shell(root, env, driver, args.framing) as (clock, captures, pid):
+            rows, session = measure(clock, captures, root, pid, args.samples, args.retained, args.framing, args.one_start)
         audit(root, session, args.samples, args.retained)
         require(all(CERT.sha256(path) == report["sha256"][name] for name, path in inputs.items()),
                 "measurement input changed")
@@ -487,12 +489,15 @@ def main(argv=None):
     parser.add_argument("--framing", choices=LINE_MODES, default="wc_pair",
                         help="scripted protected lines: wc_pair (legacy, default), wc_single, "
                              "or zsh_calls (the hook's own path since the next minor release)")
+    parser.add_argument("--one-start", action="store_true",
+                        help="let the check consume its own receipt, as the zsh hook asks it to; "
+                             "without this flag every allowed line starts a second operation")
     parser.add_argument("--samples", type=int, default=10, help="warm lines per level, 1 to 100")
     parser.add_argument("--retained", type=int, default=8, help="real discarded receipts to retain, 1 to 255")
     args = parser.parse_args(argv)
     report = {"schema_version": 1, "status": "failed", "profile": "zsh_offline_miss", "speed_claim": False,
               "warm_samples_per_level": args.samples, "retained_refusals": args.retained,
-              "scripted_line_framing": args.framing,
+              "scripted_line_framing": args.framing, "one_start": args.one_start,
               "host": {"system": platform.system(), "machine": platform.machine()},
               "scope": "Scripted waits including signal overhead, not PTY delivery or kernel tracing. "
                        "Framing counts describe completed scripted calls, not inferred editor behavior. "

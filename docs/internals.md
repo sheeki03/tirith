@@ -627,7 +627,10 @@ Receipt writers need private storage with locking, atomic same-directory
 rename and working file and directory sync. A successful consume requires
 durable `Consuming`, an anchored ledger commit, then durable `Committed`.
 A failed consume never permits delivery, even if recovery finds the commit:
-that records a shell boundary, not proof the command ran. Only a proven
+that records a shell boundary, not proof the command ran. For zsh and fish, the
+check consumes the receipt of a silent, allowed command itself; if that fails,
+the hook receives the armed receipt and
+[consumes it in a second start](shell-hook-conformance.md#execution-evidence-contract). Only a proven
 missing transition can be retried, before both receipt expiry and 30 seconds
 from the original `Consuming` transition. Explicit reconciliation discards
 a proven missing attempt instead. [Request a fresh check](troubleshooting.md#execution-receipts-unavailable-or-degraded)

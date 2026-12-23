@@ -591,7 +591,9 @@ _tirith_accept_line() {
         _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
         command "$_TIRITH_BIN" check "${check_args[@]}" >"$outfile" 2>"$errfile" <<<"$verification_capture" || rc=$?
     else
-      _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+      # `_TIRITH_RECEIPT_COMMIT` lets an allowed command without any message
+      # consume its receipt inside this call. An older binary ignores it.
+      _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
         _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
         _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
         _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
@@ -602,7 +604,7 @@ _tirith_accept_line() {
     fi
 
     local -h +x receipt_prefix="TIRITH_EXECUTION_RECEIPT=" receipt_line="" candidate_token=""
-    local first_line_status=1 counts_valid=0
+    local first_line_status=1 counts_valid=0 committed=0
     builtin setopt casematch
     if [[ -f "$outfile" && ! -L "$outfile" && -O "$outfile" ]]; then
       if [[ $rc -eq 1 ]]; then
@@ -619,6 +621,9 @@ _tirith_accept_line() {
       if [[ ${#candidate_token} -eq 64 && "$candidate_token" != *[^0-9a-f]* ]]; then
         receipt_token="$candidate_token"
       fi
+    elif [[ "$receipt_line" == "TIRITH_COMMITTED_RECEIPT="* ]]; then
+      candidate_token="${receipt_line#*=}"
+      [[ ${#candidate_token} -eq 64 && "$candidate_token" != *[^0-9a-f]* ]] && committed=1
     fi
 
     if ! _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1; then
@@ -627,6 +632,17 @@ _tirith_accept_line() {
       fi
       _tirith_output "tirith: execution-receipt capture cleanup failed; command blocked"
       zle redisplay
+      return
+    fi
+    if [[ $rc -eq 0 && $counts_valid -eq 1 && $first_line_status -eq 0 && $committed -eq 1 ]]; then
+      # Only the commit itself can have written something here.
+      [[ -n "$output" ]] && _tirith_output "$output"
+      if [[ "$BUFFER" != "$buf" ]]; then
+        _tirith_output "tirith: command changed after receipt commit; command not executed with conservative unresolved line-acceptance evidence"
+        zle redisplay
+        return
+      fi
+      zle .accept-line
       return
     fi
     if [[ ( $rc -eq 0 || $rc -eq 2 ) && $counts_valid -eq 1 \

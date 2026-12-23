@@ -1313,10 +1313,43 @@ fn armed_receipt_exit_code(
     }
 }
 
+/// Whether this check may consume its own receipt, so that the hook does not
+/// have to start Tirith again for it.
+///
+/// Only zsh and fish accept the line right after this check. Bash enter mode
+/// delivers it later, and Bash preexec writes straight to the terminal.
+///
+/// The hook must ask for it, and the check must not have written anything: a
+/// message or a warning belongs on the terminal before the command is
+/// committed, and the hook shows it only on the way with two starts. With an
+/// empty file here, everything in it later comes from the commit itself.
+fn may_commit_in_this_process(channel: ShellReceiptChannel) -> bool {
+    if !matches!(
+        channel,
+        ShellReceiptChannel::Zsh | ShellReceiptChannel::Fish
+    ) || std::env::var_os("_TIRITH_RECEIPT_COMMIT").as_deref() != Some("1".as_ref())
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `fstat` fills the zeroed structure, which is plain data.
+        unsafe {
+            let mut stderr: libc::stat = std::mem::zeroed();
+            libc::fstat(libc::STDERR_FILENO, &mut stderr) == 0
+                && stderr.st_mode & libc::S_IFMT == libc::S_IFREG
+                && stderr.st_size == 0
+        }
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 fn publish_armed_receipt(
     effective: &Verdict,
     token: &str,
     channel: ShellReceiptChannel,
+    command: &str,
     requires_warn_ack: bool,
     approval: Option<ShellApprovalOutcome>,
     warn_acknowledged: bool,
@@ -1339,8 +1372,26 @@ fn publish_armed_receipt(
         return 1;
     }
 
-    let frame = format!("TIRITH_EXECUTION_RECEIPT={token}");
-    if let Err(error) = write_stdout_line_with_rollback(&frame, || {
+    // The same consumption the hook would start next, with its fresh decision
+    // and every durable step. If it fails, the hook gets the receipt as usual:
+    // its own attempt then recovers, reports and refuses exactly as before.
+    let committed = exit_code == 0
+        && approval.is_none()
+        && !warn_acknowledged
+        && may_commit_in_this_process(channel)
+        && commit_receipt(token, channel, command).is_ok();
+
+    // Both frames have the same length, which the hooks check.
+    let kind = if committed {
+        "TIRITH_COMMITTED_RECEIPT"
+    } else {
+        "TIRITH_EXECUTION_RECEIPT"
+    };
+    if let Err(error) = write_stdout_line_with_rollback(&format!("{kind}={token}"), || {
+        if committed {
+            // Spent already. Without its frame the hook runs nothing.
+            return Ok(());
+        }
         execution_state::discard_shell_execution_receipt(token, channel)
     }) {
         // An armed bearer that the hook did not receive must not remain live.
@@ -1392,7 +1443,7 @@ fn complete_owned_receipt_check(
             shell,
         );
         if rendered.is_ok() && !blocked && requirements.is_empty() {
-            return publish_armed_receipt(effective, token, channel, false, None, false);
+            return publish_armed_receipt(effective, token, channel, command, false, None, false);
         }
 
         // The failed display and the diagnostic can share a broken sink.
@@ -1451,6 +1502,7 @@ fn complete_owned_receipt_check(
             effective,
             token,
             channel,
+            command,
             requires_warn_ack,
             approval,
             warn_acknowledged,
@@ -2867,38 +2919,32 @@ pub fn consume_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 
             return 1;
         }
     };
-    let context = match execution_state::shell_execution_receipt_context(token, channel) {
-        Ok(context) => context,
+    match commit_receipt(token, channel, command) {
+        Ok(()) => 0,
         Err(error) => {
-            eprintln!("tirith: failed to open shell execution receipt: {error}");
-            return 1;
+            eprintln!("tirith: {error}");
+            1
         }
-    };
+    }
+}
+
+/// Decide about `command` again, consume its armed receipt and retire it.
+fn commit_receipt(token: &str, channel: ShellReceiptChannel, command: &str) -> Result<(), String> {
+    let context = execution_state::shell_execution_receipt_context(token, channel)
+        .map_err(|error| format!("failed to open shell execution receipt: {error}"))?;
     let prepared =
-        prepare_receipt_consumption_with_network(command, &context, RuntimeThreatNetwork::Online);
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            eprintln!("tirith: failed to refresh shell execution decision: {error}");
-            return 1;
-        }
-    };
-    match execution_state::consume_shell_execution_receipt(
+        prepare_receipt_consumption_with_network(command, &context, RuntimeThreatNetwork::Online)
+            .map_err(|error| format!("failed to refresh shell execution decision: {error}"))?;
+    execution_state::consume_shell_execution_receipt(
         token,
         channel,
         command,
         prepared,
         execution_state::DEFAULT_GATE_LOCK_TIMEOUT,
-    ) {
-        Ok(_) => {
-            retire_receipt_best_effort(token, channel);
-            0
-        }
-        Err(error) => {
-            eprintln!("tirith: failed to consume shell execution receipt: {error}");
-            1
-        }
-    }
+    )
+    .map_err(|error| format!("failed to consume shell execution receipt: {error}"))?;
+    retire_receipt_best_effort(token, channel);
+    Ok(())
 }
 
 /// Parse a debug-formatted Action string back into an Action.

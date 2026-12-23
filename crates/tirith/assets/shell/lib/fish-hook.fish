@@ -591,7 +591,9 @@ function _tirith_check_command
                 _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
                 command "$_TIRITH_BIN" check $check_args >$outfile 2>$errfile
         else
-            _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+            # `_TIRITH_RECEIPT_COMMIT` lets an allowed command without any message
+            # consume its receipt inside this call. An older binary ignores it.
+            _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
                 _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
                 _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
                 command "$_TIRITH_BIN" check $check_args >$outfile 2>$errfile
@@ -642,6 +644,24 @@ function _tirith_check_command
             _tirith_output "tirith: execution-receipt capture cleanup failed; command blocked"
             commandline -f repaint
             return 1
+        end
+        if test "$rc" -eq 0
+            and test $read_failed -eq 0
+            and test $counts_valid -eq 1
+            and test $first_line_status -eq 0
+            and string match -rq '^TIRITH_COMMITTED_RECEIPT=[0-9a-f]{64}$' -- "$receipt_line"
+            # Only the commit itself can have written something here.
+            if test -n "$output"
+                _tirith_output "$output"
+            end
+            set -lu committed_cmd (commandline | string collect)
+            if test "$committed_cmd" != "$cmd"
+                _tirith_output "tirith: command changed after receipt commit; command not executed with conservative unresolved line-acceptance evidence"
+                commandline -f repaint
+                return 1
+            end
+            commandline -f execute
+            return
         end
         if builtin contains -- "$rc" 0 2
             and test $read_failed -eq 0

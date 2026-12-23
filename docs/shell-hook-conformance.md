@@ -68,6 +68,19 @@ Tirith refuses replay, command drift, expiry, a different shell family,
 session or process, an executable replacement, or a durable identity mismatch.
 Zsh and fish consume the receipt at the line-acceptance boundary before native
 handoff; notification-only preexec events are never authorization gates.
+
+For an allowed command, zsh and fish ask the check to consume its own receipt,
+so that Tirith starts once instead of twice. The check does this only when it
+wrote no message and nobody had to approve or acknowledge anything. It makes the
+same fresh decision and the same durable transitions as a separate consumption,
+then answers `TIRITH_COMMITTED_RECEIPT=` instead of `TIRITH_EXECUTION_RECEIPT=`.
+The hook runs the command only for that exact answer with exit code 0, after it
+removed its capture files, and only if the line is still the checked one. In
+every other case, including a failed consumption, the check returns the armed
+receipt and the hook consumes it in a second start. An older hook does not ask,
+and an older binary ignores the request. Bash always uses two starts, because it
+delivers the command after the check has ended.
+
 An acceptance-boundary or Bash line-start
 observation is still recorded as conservative
 `ShellBoundaryUnresolved` evidence: it improves provenance but does not claim
