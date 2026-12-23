@@ -7,6 +7,8 @@ crates/tirith/assets/policy_templates/*.yaml text eol=lf
 crates/tirith-core/assets/dashboard/template.html text eol=lf
 crates/tirith-core/assets/data/bip39_english.txt text eol=lf
 crates/tirith-core/assets/data/bip39_english.SOURCE text eol=lf
+crates/tirith-core/assets/data/malicious_skill_sources.txt text eol=lf
+crates/tirith/assets/data/ossf_partial_records.json text eol=lf
 docs/capability-manifest.toml text eol=lf
 
 # The remediation ledger's generated artifacts are digest-pinned the same way:
