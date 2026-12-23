@@ -468,9 +468,26 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "dotfile_overwrite",
-        tier1_exec_fragments: &[r">\s*~/\.", r">\s*\$HOME/\."],
+        // The path is read by the shell-aware rule; these only have to match every
+        // spelling it accepts: any operator (`>|`, `>&`), quotes, `${HOME}`, the
+        // absolute home, a name relative to a directory changed to (`cd ~`), and
+        // the commands that write the file they are given.
+        tier1_exec_fragments: &[
+            r">\s*~/\.",
+            r">\s*\$HOME/\.",
+            r">[>|&!?]*[\s\\]*['\x22]?(?:~|\.|/(?:home|Users|root|var/root)/)",
+            r">[>|&!?]*[\s\\]*['\x22]?\$\{?(?i:(?:env:)?(?:HOME|USERPROFILE|ZDOTDIR|XDG_CONFIG_HOME|PROFILE))\b",
+            // The path set in a variable first: `RC=$HOME/.bashrc; echo x >> "$RC"`.
+            r"=['\x22]?(?:~|\$\{?(?:HOME|ZDOTDIR|XDG_CONFIG_HOME)\b|/(?:home|Users|root|var/root)/)(?s:.*)>",
+            r"\bfor\s+\w+\s+in\s[^;\n]*(?:~|\$\{?HOME\b|/(?:home|Users|root|var/root)/)(?s:.*)>",
+            // A name relative to a start-up directory: `cd ~/.ssh; echo x >> config`.
+            r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*\.(?:config|ssh)\b(?s:.*)>",
+            r"\btee\s",
+            r"\bsponge\s",
+            r"\bdd\s(?s:.*)\bof=",
+        ],
         tier1_paste_only_fragments: &[],
-        notes: "Redirect output to dotfiles in home directory (> ~/.bashrc, >> $HOME/.profile)",
+        notes: "Write to dotfiles in home directory (> ~/.bashrc, >> \"${HOME}\"/.profile, tee)",
     },
     PatternEntry {
         id: "git_sink",
@@ -488,6 +505,14 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         id: "base64_decode_execute",
         tier1_exec_fragments: &[
             r"base64\s",
+            r"\bg?base(?:64|32|nc)\b",
+            r"\bxxd\b",
+            r"\buudecode\b",
+            r"\bopenssl\s",
+            r"(?i:\bcertutil\b)",
+            r"decode_base64|base64_decode|a2b_base64|decode64|unhexlify|fromhex",
+            r"Buffer\.from\b",
+            r"(?i:FromBase64String)",
             r"b64decode",
             r"atob\s*\(",
             r"(?i)-(?:EncodedCommand|enc|ec)\b",

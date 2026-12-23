@@ -971,7 +971,7 @@ fn versioned_interpreter_name(name: &str) -> Option<&'static str> {
     None
 }
 
-fn is_interpreter(cmd: &str) -> bool {
+pub(super) fn is_interpreter(cmd: &str) -> bool {
     INTERPRETERS.contains(&cmd)
 }
 
@@ -1149,20 +1149,154 @@ pub fn check_with_inherited_python_inspect(
     scan_context: ScanContext,
     inherited_python_inspect: bool,
 ) -> Vec<Finding> {
-    check_depth(
-        input,
-        shell,
-        cwd,
-        scan_context,
-        0,
-        true,
-        InheritedShellContext {
-            may_enable: inherited_python_inspect,
-            ..InheritedShellContext::default()
-        },
-    )
+    let check_input = |input: &str, shell: ShellType| {
+        let mut levels = Vec::new();
+        let mut findings = check_depth(
+            input,
+            shell,
+            cwd,
+            scan_context,
+            0,
+            true,
+            InheritedShellContext {
+                may_enable: inherited_python_inspect,
+                ..InheritedShellContext::default()
+            },
+            &mut levels,
+        );
+        super::shell_flow::check(&levels, cwd, &mut findings);
+        let texts: Vec<(String, ShellType)> = levels
+            .into_iter()
+            .map(|level| (level.text, level.shell))
+            .collect();
+        (findings, texts)
+    };
+    let (mut findings, mut texts) = check_input(input, shell);
+
+    // A second reading with the variables this input sets written out:
+    // `F=--data-binary; curl "$F" @.env URL` uploads the file just as the
+    // literal option does. A nested body (`bash -c '…'`, a function) sets its
+    // own variables, so each is read again by itself. This only adds what the
+    // first reading did not find.
+    texts.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    let mut seen = std::collections::HashSet::new();
+    let mut readings = 0usize;
+    let mut next = 0usize;
+    while next < texts.len() && readings < MAX_VARIABLE_READINGS {
+        let (text, text_shell) = texts[next].clone();
+        next += 1;
+        if !seen.insert(text.clone()) {
+            continue;
+        }
+        let Some(view) =
+            super::shell_files::known_variable_view(&text, text_shell, &secret_substitution)
+        else {
+            continue;
+        };
+        readings += 1;
+        let (extra, nested) =
+            crate::extract::with_best_effort_scan_work(|| check_input(&view, text_shell));
+        seen.insert(view);
+        texts.extend(nested);
+        for mut finding in extra {
+            if finding.severity < Severity::High
+                || (crate::extract::is_incompleteness_finding(&finding)
+                    && !is_unresolved_upload_finding(&finding))
+                || findings
+                    .iter()
+                    .any(|known| known.rule_id == finding.rule_id)
+            {
+                continue;
+            }
+            show_input_as_written(&mut finding, input);
+            findings.push(finding);
+        }
+    }
+    findings
 }
 
+/// Most texts read a second time with their variables written out.
+const MAX_VARIABLE_READINGS: usize = 32;
+
+/// The part of a command substitution that reads a secret, when what it prints
+/// is that secret: `cat ~/.ssh/id_rsa | base64`, `<~/.ssh/id_rsa`. A command
+/// that picks one field out of a settings file (`sed -n 's/^KEY=//p' .env`) is
+/// how a script gets the token for its own service, so it does not count.
+fn secret_substitution(body: &str) -> Option<String> {
+    let body = body.trim();
+    if let Some(file) = body.strip_prefix('<').filter(|rest| !rest.starts_with('<')) {
+        return secret_substitution(&format!("cat {}", file.trim_start()));
+    }
+    let segments = tokenize::tokenize(body, ShellType::Posix);
+    let names = segments
+        .iter()
+        .map(|segment| {
+            resolve_effective_segment(segment, ShellType::Posix)
+                .ok()
+                .and_then(|effective| effective.command)
+                .map(|command| normalize_cmd_base(&command, ShellType::Posix))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let (first, rest) = segments.split_first()?;
+    let passes_on = rest.iter().zip(&names[1..]).all(|(segment, name)| {
+        segment.preceding_separator.as_deref() == Some("|")
+            && crate::env_guard::is_data_preserving_transform(name)
+    });
+    let picks_field = names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "sed" | "awk" | "gawk" | "mawk" | "grep" | "egrep" | "fgrep" | "cut" | "jq" | "yq"
+        )
+    });
+    if !passes_on || (picks_field && !body.contains(".ssh")) {
+        return None;
+    }
+    let reader = first.raw.trim();
+    let prints_environment = matches!(reader, "env" | "printenv");
+    (prints_environment
+        || matches!(
+            evaluate_substitution(reader, 0),
+            EvaluatedSubstitution::Sensitive
+        ))
+    .then(|| reader.to_string())
+}
+
+/// A finding from the reading with variables written out quotes that reading.
+/// Show the command as it was typed instead: it is what the user recognizes,
+/// and a value set once in an assignment stays redacted as one.
+fn show_input_as_written(finding: &mut Finding, input: &str) {
+    const SHOWN_CHARACTERS: usize = 400;
+    let typed = redact::redact_shell_assignments(input);
+    let typed = match typed.char_indices().nth(SHOWN_CHARACTERS) {
+        Some((end, _)) => format!("{}…", &typed[..end]),
+        None => typed,
+    };
+    // A URL that is not in the input holds a variable's value, which may be a
+    // secret.
+    finding
+        .evidence
+        .retain(|evidence| !matches!(evidence, Evidence::Url { raw } if !input.contains(raw)));
+    for evidence in &mut finding.evidence {
+        if let Evidence::CommandPattern { matched, .. } = evidence {
+            matched.clone_from(&typed);
+        }
+    }
+    if finding.evidence.is_empty() {
+        finding.evidence.push(Evidence::CommandPattern {
+            pattern: "command with its variables written out".to_string(),
+            matched: typed,
+        });
+    }
+    if !finding.description.ends_with('.') {
+        finding.description.push('.');
+    }
+    finding
+        .description
+        .push_str(" Tirith found this after writing out variables that the same command sets.");
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_depth(
     input: &str,
     shell: ShellType,
@@ -1171,6 +1305,7 @@ fn check_depth(
     depth: usize,
     analyze_flow: bool,
     inherited_inspect: InheritedShellContext,
+    levels: &mut Vec<super::shell_flow::Level>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     // Out of the analysis's shared scan budget: the engine reports that as
@@ -1260,7 +1395,7 @@ fn check_depth(
         }
     }
 
-    check_dotfile_overwrite(&segments, &mut findings);
+    check_dotfile_overwrite(&segments, shell, cwd, &mut findings);
     check_archive_extract(&segments, &mut findings);
     check_proc_mem_access(&segments, shell, &mut findings);
     check_docker_remote_privesc(&segments, shell, &mut findings);
@@ -1401,6 +1536,7 @@ fn check_depth(
                 depth + 1,
                 false,
                 nested_inspect,
+                levels,
             );
             if body.best_effort {
                 findings.extend(
@@ -1449,6 +1585,7 @@ fn check_depth(
                             depth + 1,
                             true,
                             dormant_inspect,
+                            levels,
                         );
                         (body_findings, crate::extract::scan_work_exhausted())
                     });
@@ -1470,6 +1607,11 @@ fn check_depth(
         }
     }
 
+    levels.push(super::shell_flow::Level {
+        text: input.to_string(),
+        segments,
+        shell,
+    });
     findings
 }
 
@@ -2587,7 +2729,7 @@ const PHP_PROCESS_CODE_OPTIONS: &[&str] = &[
     "--process-end",
 ];
 
-fn interpreter_inline_options(interpreter: &str) -> &'static [&'static str] {
+pub(super) fn interpreter_inline_options(interpreter: &str) -> &'static [&'static str] {
     match interpreter {
         "php" => &[
             "-r",
@@ -4385,7 +4527,7 @@ fn upstream_fetch_source(segments: &[tokenize::Segment], sink: usize, shell: She
 
 /// Argv words with redirections removed, by the shell's own redirection
 /// grammar (`source /dev/stdin 2>/dev/null` sources `/dev/stdin`).
-fn argv_without_redirections(args: &[String], shell: ShellType) -> Vec<String> {
+pub(super) fn argv_without_redirections(args: &[String], shell: ShellType) -> Vec<String> {
     if shell != ShellType::Fish {
         return crate::escalation::args_without_redirections(args);
     }
@@ -5095,15 +5237,23 @@ fn fish_psub_download_producer(body: &str) -> Option<String> {
     Some(name)
 }
 
-fn check_dotfile_overwrite(segments: &[tokenize::Segment], findings: &mut Vec<Finding>) {
-    for segment in segments {
+fn check_dotfile_overwrite(
+    segments: &[tokenize::Segment],
+    shell: ShellType,
+    cwd: Option<&str>,
+    findings: &mut Vec<Finding>,
+) {
+    let writes = super::shell_flow::start_up_file_writes(segments, shell, cwd);
+    for (index, segment) in segments.iter().enumerate() {
         let raw = &segment.raw;
-        if (raw.contains("> ~/.")
+        // The text match also reaches a redirection inside a quoted command
+        // for another shell (`ssh host 'echo x >> ~/.bashrc'`).
+        let text_match = (raw.contains("> ~/.")
             || raw.contains("> $HOME/.")
             || raw.contains(">> ~/.")
             || raw.contains(">> $HOME/."))
-            && !raw.contains("> /dev/null")
-        {
+            && !raw.contains("> /dev/null");
+        if text_match || writes.contains(&index) {
             findings.push(Finding {
                 rule_id: RuleId::DotfileOverwrite,
                 severity: Severity::High,
@@ -12715,6 +12865,39 @@ fn upload_environment_may_reroute(segments: &[tokenize::Segment]) -> bool {
     })
 }
 
+/// Whether an argument could turn into an option when the shell expands it: it
+/// starts with a variable or a command substitution.
+fn word_may_be_upload_option(parsed: &ParsedShellWord) -> bool {
+    parsed.literal.starts_with('$')
+        || parsed
+            .substitutions
+            .first()
+            .is_some_and(|substitution| substitution.literal_offset == 0)
+}
+
+/// What `value` would upload if the option in front of it were one of the
+/// upload options: whether it is a secret (`@.env`, `name=@key`, a credential
+/// path), and whether it is standard input (`@-`), judged by what is piped in.
+fn possible_upload(value: &str, shell: ShellType) -> (bool, bool) {
+    let mut transfer = UploadTransferAnalysis::default();
+    for (mode, operation) in [
+        (UploadValueMode::AtFile, DataFlowOperation::RequestBody),
+        (UploadValueMode::FormFile, DataFlowOperation::MultipartForm),
+    ] {
+        apply_upload_option_value(&mut transfer, value, shell, None, mode, operation);
+    }
+    let reads_stdin = transfer.consumes_stdin;
+    apply_upload_option_value(
+        &mut transfer,
+        value,
+        shell,
+        None,
+        UploadValueMode::Path,
+        DataFlowOperation::UploadFile,
+    );
+    (transfer.sensitive_upload.is_some(), reads_stdin)
+}
+
 fn analyze_upload_client(
     segment: &tokenize::Segment,
     shell: ShellType,
@@ -12826,6 +13009,17 @@ fn analyze_upload_client(
             continue;
         }
         let transfer = transfers.last_mut().unwrap();
+        // A word that is a variable may be an option: `curl "$F" @.env URL`
+        // uploads the file when `$F` is `--data-binary`. The value after it
+        // decides whether that matters.
+        if !options_terminated && word_may_be_upload_option(&parsed) {
+            if let Some(value) = segment.args.get(index + 1) {
+                let (sensitive, reads_stdin) = possible_upload(value, shell);
+                transfer.option_incomplete |= sensitive;
+                transfer.sensitive_candidate |= sensitive;
+                transfer.consumes_stdin |= reads_stdin;
+            }
+        }
         match upload_destination_proof(command, raw, shell, None) {
             UploadDestinationProof::Remote => {
                 transfer.remote_destination = true;
@@ -12980,6 +13174,14 @@ fn classified_data_exfiltration_finding(
         mitre_id: None,
         custom_rule_id: None,
     }
+}
+
+/// Whether this is [`unresolved_sensitive_upload_finding`].
+fn is_unresolved_upload_finding(finding: &Finding) -> bool {
+    finding.evidence.iter().any(|evidence| {
+        matches!(evidence, Evidence::Text { detail }
+            if detail.ends_with(";operation=upload_analysis_unresolved"))
+    })
 }
 
 fn unresolved_sensitive_upload_finding() -> Finding {

@@ -23,6 +23,8 @@ pub mod powershell;
 pub mod prompt_injection;
 pub mod rendered;
 pub mod shared;
+mod shell_files;
+mod shell_flow;
 pub mod ssh_context;
 pub mod sudo;
 pub mod terminal;
