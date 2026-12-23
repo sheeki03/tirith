@@ -40,6 +40,7 @@ BUILD_INPUTS = (
     ROOT / "crates/tirith/src/bin/tirith_threatdb_compile/go_inventory.rs",
     ROOT / "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
     ROOT / "crates/tirith/assets/data/ossf_partial_records.json",
+    ROOT / "crates/tirith/assets/data/shared_services.txt",
     ROOT / "crates/tirith-core/src/threatdb.rs",
     ROOT / "crates/tirith/assets/data/popular_packages.csv",
     ROOT / "crates/tirith/assets/data/web3_package_anchors.csv",
@@ -305,7 +306,8 @@ def parser_evidence(sources, report):
             all(counts[key]["rejected"] == 0 for key in (FEODO, CISA, POPULAR)),
             "parser_coverage_mismatch")
     report["parser_details"] = {
-        OSSF: {k: ossf[k] for k in ("input_records", "reviewed_partial_records", *excluded)},
+        OSSF: {k: ossf[k] for k in ("input_records", "reviewed_partial_records",
+                                 "shared_service_indicators_withheld", *excluded)},
         DD: {"files_read": dd["files_read"]},
         TYPO: {k: typo[k] for k in ("unsupported_ecosystem", "pseudo_package", "deduplicated")},
     }

@@ -595,6 +595,48 @@ impl OssfIndicators {
         self.len() == 0
     }
 
+    /// Remove addresses of shared services and return them. A report names what
+    /// malware contacted, and that is often GitHub, Discord or the machine itself.
+    fn withhold_shared_services(&mut self) -> BTreeSet<String> {
+        let services = shared_services();
+        let mut withheld = BTreeSet::new();
+        self.domains.retain(|host| {
+            let shared = services.cover(host);
+            if shared {
+                withheld.insert(host.clone());
+            }
+            !shared
+        });
+        self.ips.retain(|raw| {
+            // An unreadable address stays: the build stops on it later.
+            let shared = services.cover(raw)
+                || raw.parse::<Ipv4Addr>().is_ok_and(|ip| {
+                    ip.is_private()
+                        || ip.is_loopback()
+                        || ip.is_link_local()
+                        || ip.is_unspecified()
+                        || ip.is_multicast()
+                        || ip.is_broadcast()
+                });
+            if shared {
+                withheld.insert(raw.clone());
+            }
+            !shared
+        });
+        self.urls.retain(|raw| {
+            let shared = url::Url::parse(raw.trim()).is_ok_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    services.is_utility(host) || (url.path() == "/" && services.cover(host))
+                })
+            });
+            if shared {
+                withheld.insert(raw.clone());
+            }
+            !shared
+        });
+        withheld
+    }
+
     /// Fold another record's indicators into this aggregate for the shared
     /// network indexes and the v2-only indicator sections.
     fn extend(&mut self, other: OssfIndicators) {
@@ -1804,6 +1846,46 @@ fn go_range_refusal(intervals: &[OsvInterval]) -> String {
          reader and writer are deployed, or review this record's published versions in \
          ossf_partial_records.json."
     )
+}
+
+const SHARED_SERVICES: &str = include_str!("../../assets/data/shared_services.txt");
+
+/// Reviewed hosts that are never an indicator by themselves.
+struct SharedServices {
+    shared: BTreeSet<&'static str>,
+    utility: BTreeSet<&'static str>,
+}
+
+fn shared_services() -> SharedServices {
+    let mut services = SharedServices {
+        shared: tirith_core::data::known_domains().iter().copied().collect(),
+        utility: BTreeSet::new(),
+    };
+    for line in SHARED_SERVICES.lines() {
+        match line.split_once(' ') {
+            Some(("shared", host)) => services.shared.insert(host),
+            Some(("utility", host)) => services.utility.insert(host),
+            _ => false,
+        };
+    }
+    services
+}
+
+impl SharedServices {
+    /// Whether an indicator for `host` would also match a shared service. The
+    /// client matches subdomains, so a parent domain of a service counts.
+    fn cover(&self, host: &str) -> bool {
+        let host = canonical_threat_hostname(host).unwrap_or_else(|| host.trim().to_string());
+        let suffix = format!(".{host}");
+        self.shared
+            .iter()
+            .chain(&self.utility)
+            .any(|service| *service == host || service.ends_with(&suffix))
+    }
+
+    fn is_utility(&self, host: &str) -> bool {
+        canonical_threat_hostname(host).is_some_and(|host| self.utility.contains(host.as_str()))
+    }
 }
 
 /// Go records reviewed one at a time so that a few ranges cannot hold back the
@@ -4818,6 +4900,7 @@ fn main() {
     // Aggregated OpenSSF indicators (DB-A model). Hostname and IPv4 IOCs use
     // the common v1/v2 indexes; artifact hashes, file hashes, and URLs are v2.
     let mut ossf_indicators = OssfIndicators::default();
+    let mut ossf_withheld = BTreeSet::new();
     if let Some(ref ossf_dir) = cli.ossf {
         eprintln!(
             "  parsing OSSF malicious-packages from {}",
@@ -4878,6 +4961,12 @@ fn main() {
         total_files_skipped += stats.skipped_unreadable + stats.skipped_corrupt;
         ossf_stats = stats;
         ossf_indicators = indicators;
+        ossf_withheld = ossf_indicators.withhold_shared_services();
+        eprintln!(
+            "    {} indicators withheld because they name a shared service or a private address: {}",
+            ossf_withheld.len(),
+            ossf_withheld.iter().cloned().collect::<Vec<_>>().join(", "),
+        );
         all_packages.extend(ossf_packages);
     } else {
         ossf_stats = OssfStats::default();
@@ -5363,6 +5452,10 @@ fn main() {
                 (
                     "snapshot_failures".to_string(),
                     ossf_stats.snapshot_failures,
+                ),
+                (
+                    "shared_service_indicators_withheld".to_string(),
+                    ossf_withheld.len(),
                 ),
             ]),
         },
@@ -8783,6 +8876,68 @@ mod tests {
             vec!["deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()]
         );
         assert!(ind.urls.is_empty());
+    }
+
+    #[test]
+    fn shared_services_are_withheld_and_one_customer_is_not() {
+        let list = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let kept_domains = [
+            "c2.example.net",
+            "evil.workers.dev",
+            "team-of-one.slack.com",
+        ];
+        let kept_urls = [
+            "https://github.com/evil/repo",
+            "https://api.telegram.org/bot1/sendMessage",
+            "http://c2.example.net",
+        ];
+        let mut indicators = OssfIndicators {
+            domains: list(&[
+                "github.com",
+                "API.GitHub.com.",
+                "githubusercontent.com",
+                "discord.com",
+                "workers.dev",
+                "ip-api.com",
+            ]),
+            ips: list(&["203.0.113.9", "169.254.169.254", "127.0.0.1", "8.8.8.8"]),
+            urls: list(&["https://api.ipify.org?format=json", "https://github.com/"]),
+            ..OssfIndicators::default()
+        };
+        indicators.domains.extend(list(&kept_domains));
+        indicators.urls.extend(list(&kept_urls));
+        let withheld = indicators.withhold_shared_services();
+        assert_eq!(indicators.domains, kept_domains);
+        assert_eq!(indicators.ips, ["203.0.113.9"]);
+        assert_eq!(indicators.urls, kept_urls);
+        assert_eq!(withheld.len(), 11, "{withheld:?}");
+    }
+
+    #[test]
+    fn the_shared_service_list_is_well_formed() {
+        let lines: Vec<&str> = SHARED_SERVICES
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert!(lines.is_sorted(), "keep the list sorted");
+        let services = shared_services();
+        for line in &lines {
+            let (kind, host) = line.split_once(' ').expect(line);
+            assert!(["shared", "utility"].contains(&kind), "{line}");
+            assert!(services.cover(host), "{line}");
+            assert!(
+                host.parse::<Ipv4Addr>().is_ok()
+                    || canonical_threat_hostname(host).as_deref() == Some(host),
+                "{line}"
+            );
+        }
+        let listed = services.shared.len() + services.utility.len();
+        let known: BTreeSet<_> = tirith_core::data::known_domains().iter().collect();
+        assert_eq!(
+            listed,
+            lines.len() + known.len(),
+            "an entry is listed twice"
+        );
     }
 
     /// A malformed (non-64-hex) `sha256` indicator is rejected, not pushed: it would

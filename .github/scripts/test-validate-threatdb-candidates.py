@@ -242,7 +242,8 @@ def contract_artifacts(args, sequence):
         "registry_snapshot_sha256": sha(Path(args["--registry-snapshots"]).read_bytes()),
         "sources": {
             OSSF: counts(ossf, input_records=ossf, withdrawn=0, non_malicious=0, unknown_ecosystem=0,
-                         unsupported_confirmed_shapes=0, reviewed_partial_records=0, snapshot_failures=0, direct_whole_package_claims=ossf),
+                         unsupported_confirmed_shapes=0, reviewed_partial_records=0, snapshot_failures=0,
+                         shared_service_indicators_withheld=0, direct_whole_package_claims=ossf),
             DD: counts(dd, files_read=2, files_rejected=0),
             TYPO: counts(len(accepted), 1, unsupported_ecosystem=0, pseudo_package=1, deduplicated=1),
             FEODO: counts(ips), CISA: counts(kev), POPULAR: counts(50),
@@ -383,6 +384,7 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_inventory.rs",
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
                      "crates/tirith/assets/data/ossf_partial_records.json",
+                     "crates/tirith/assets/data/shared_services.txt",
                      "crates/tirith/assets/data/popular_packages.csv"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
