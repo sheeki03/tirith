@@ -753,4 +753,4 @@ input = "npx skills list"
 context = "exec"
 expected_action = "allow"
 expected_rules = []
-forbidden_rules = ["skill_unverified"]
+forbidden_rules = ["skill_unverified", "skill_install_blocked"]

@@ -759,6 +759,13 @@ pub struct Policy {
     #[serde(default)]
     pub exec_guard_enabled: bool,
 
+    /// Refuse every agent-skill install and update (`npx skills add`,
+    /// `gh skill install`, and similar) without downloading anything. `false`
+    /// (default) checks a skill before it is installed instead. A repository
+    /// may turn this on for its contributors, never off.
+    #[serde(default)]
+    pub block_skill_installs: bool,
+
     /// **M9 ch6** — repo-hook/automation guard. When `true`, the exec hot path
     /// scans git/husky/lefthook/pre-commit hooks (+ `package.json` scripts,
     /// `.envrc`) when the leader is a hook-triggering command, surfacing
@@ -1614,6 +1621,7 @@ impl Default for Policy {
             env_guard_enabled: false,
             env_guard_sensitive_vars: Vec::new(),
             exec_guard_enabled: false,
+            block_skill_installs: false,
             hooks_guard_enabled: false,
             baseline_enabled: false,
             allowed_install_domains: Vec::new(),
@@ -2391,6 +2399,7 @@ impl Policy {
             env_guard_enabled: _,
             env_guard_sensitive_vars,
             exec_guard_enabled: _,
+            block_skill_installs: _,
             hooks_guard_enabled: _,
             baseline_enabled: _,
             allowed_install_domains: _,
@@ -2459,6 +2468,9 @@ impl Policy {
         }
         if document.top_bool("exec_guard_enabled") == Some(true) {
             self.exec_guard_enabled = true;
+        }
+        if document.top_bool("block_skill_installs") == Some(true) {
+            self.block_skill_installs = true;
         }
         if document.top_bool("hooks_guard_enabled") == Some(true) {
             self.hooks_guard_enabled = true;
@@ -2564,7 +2576,8 @@ impl Policy {
     ///   keeps MORE Info/Low. A lower value is never weaker than the default 1.
     /// * `strict_warn` and the monotonic M8/M9 guard toggles
     ///   (`iac_require_plan_before_apply`, `env_guard_enabled`,
-    ///   `exec_guard_enabled`, `hooks_guard_enabled`) — default `false`/off; a
+    ///   `exec_guard_enabled`, `hooks_guard_enabled`) and
+    ///   `block_skill_installs` — default `false`/off; a
     ///   repo can only turn them ON, which adds rules.
     ///   `context_destructive_verbs`, `env_guard_sensitive_vars` only WIDEN the
     ///   destructive/sensitive sets. `sudo_require_reason`, `sudo_session_ttl`,
@@ -3068,6 +3081,11 @@ impl Policy {
                 &self.task_gate
             ))),
         );
+        // Named only when on. Every identity that predates the switch, or
+        // leaves it off, stays valid.
+        if self.block_skill_installs {
+            projection.insert("block_skill_installs".to_string(), serde_json::json!(true));
+        }
         serde_json::Value::Object(projection)
     }
 
@@ -7784,6 +7802,7 @@ custom_rules:
             env_guard_enabled: true,
             env_guard_sensitive_vars: vec!["MY_SECRET".into()],
             exec_guard_enabled: true,
+            block_skill_installs: true,
             hooks_guard_enabled: true,
             baseline_enabled: true,
             // KEPT (C5a): the only variant is the hardened `Secure`, so a repo
@@ -7862,6 +7881,7 @@ custom_rules:
             env_guard_enabled,
             env_guard_sensitive_vars,
             exec_guard_enabled,
+            block_skill_installs,
             hooks_guard_enabled,
             baseline_enabled,
             gateway_profile,
@@ -8110,6 +8130,7 @@ custom_rules:
             "KEPT: env_guard_sensitive_vars (widens the sensitive set)"
         );
         assert!(exec_guard_enabled, "KEPT: exec_guard_enabled");
+        assert!(block_skill_installs, "KEPT: block_skill_installs");
         assert!(hooks_guard_enabled, "KEPT: hooks_guard_enabled");
         assert_eq!(
             baseline_enabled, d.baseline_enabled,
@@ -8564,6 +8585,20 @@ custom_rules:
                 "guard-field mutation must change the binding hash"
             );
         }
+
+        // The skill switch is newer than the frozen projection. Only the
+        // authorization-grade one names it, and only when it is on.
+        let mut blocked = base.clone();
+        blocked.block_skill_installs = true;
+        assert_eq!(base_hash, blocked.security_projection_hash());
+        assert_ne!(
+            base.enforcement_projection_hash(),
+            blocked.enforcement_projection_hash()
+        );
+        assert!(!base
+            .enforcement_projection()
+            .to_string()
+            .contains("block_skill_installs"));
 
         // Approval/escalation content (not just count).
         let mut a = base.clone();

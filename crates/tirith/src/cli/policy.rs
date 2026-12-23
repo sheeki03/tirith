@@ -1081,6 +1081,7 @@ const PERSONAL_CONTROL_FIELDS: &[&str] = &[
     "context_guard_enabled",
     "exec_guard_enabled",
     "hooks_guard_enabled",
+    "block_skill_installs",
     "baseline_enabled",
     "mcp_redact_injection",
     "fail_mode",

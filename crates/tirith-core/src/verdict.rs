@@ -198,6 +198,8 @@ pub enum RuleId {
     // Agent skills (`crate::skills`): folders of instructions and scripts that
     // a coding agent installs and follows. Install and run checks attach via
     // `agent_skill_install` in PATTERN_TABLE or the engine's own gate trigger.
+    /// The policy switch `block_skill_installs` refused an install or update.
+    SkillInstallBlocked,
     /// A skill could not be downloaded or read before its install. Asks.
     SkillUnverified,
     /// An exact host, repository or file hash from a malware campaign.

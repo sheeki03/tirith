@@ -1535,6 +1535,17 @@ remediation = "Re-run online so the lookup can complete, or verify the package b
 # ── Agent skills ───────────────────────────────────────────────────────
 
 [[rule]]
+id = "skill_install_blocked"
+title = "Skill installs are turned off"
+category = "ecosystem"
+severity_rationale = "High: the operator chose to refuse every agent-skill install, so the command must not run. The rule exists only while the policy switch block_skill_installs is on. It is off by default."
+description = "A command installs or updates agent skills (npx skills add, npx skills update, gh skill install, openskills install, clawhub install and similar) while block_skill_installs is true in the user, organization or repository policy. Tirith refuses it without downloading or inspecting anything."
+examples_bad = ["npx skills add example-org/skills with block_skill_installs: true"]
+examples_good = ["npx skills list", "npx skills add example-org/skills with the switch off, which inspects the skill instead"]
+false_positive_guidance = "This is a setting, not a detection. If you want skills checked and allowed instead, turn it off with `tirith policy setting block_skill_installs false` or on the dashboard's Protection page. A repository policy can turn it on but cannot turn off a user or organization setting."
+remediation = "Ask whoever set the policy, or turn the switch off for yourself if it is your own."
+
+[[rule]]
 id = "skill_unverified"
 title = "Skill could not be checked before it is installed"
 category = "ecosystem"

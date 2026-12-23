@@ -458,6 +458,10 @@ pub(crate) enum PersonalSettingChange {
         #[serde(deserialize_with = "required_nullable")]
         value: Option<bool>,
     },
+    BlockSkillInstalls {
+        #[serde(deserialize_with = "required_nullable")]
+        value: Option<bool>,
+    },
     BaselineEnabled {
         #[serde(deserialize_with = "required_nullable")]
         value: Option<bool>,
@@ -503,6 +507,7 @@ impl PersonalSettingChange {
             ContextGuardEnabled { value } => ("context_guard_enabled", serde_json::to_value(value)),
             ExecGuardEnabled { value } => ("exec_guard_enabled", serde_json::to_value(value)),
             HooksGuardEnabled { value } => ("hooks_guard_enabled", serde_json::to_value(value)),
+            BlockSkillInstalls { value } => ("block_skill_installs", serde_json::to_value(value)),
             BaselineEnabled { value } => ("baseline_enabled", serde_json::to_value(value)),
             McpRedactInjection { value } => ("mcp_redact_injection", serde_json::to_value(value)),
             FailMode { value } => ("fail_mode", serde_json::to_value(value)),

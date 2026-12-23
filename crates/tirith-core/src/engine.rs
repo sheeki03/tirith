@@ -4091,8 +4091,8 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
             // (and `taint_triggered` only fires when non-empty). See `check_taint_hot`.
             findings.extend(check_taint_hot(ctx, analyzed_input));
 
-            // Agent skills: known bad sources, local folders,
-            // and a skill script that is about to run. Downloads happen
+            // Agent skills: known bad sources, local folders, the policy
+            // switch, and a skill script that is about to run. Downloads happen
             // after the engine, in `skills::late_findings`.
             let skill_findings = crate::skills::command_findings(
                 executable_inputs().map(|(input, shell, _)| (input, shell)),

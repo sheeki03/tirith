@@ -191,7 +191,22 @@
         showDialog('Recent friction review', value);
         operationContent.prepend(paragraph(value.notice, 'notice'), paragraph(`${value.records_analyzed} recorded checks inspected. Older history uninspected: ${value.coverage.earlier_history_uninspected ? 'yes' : 'no'}.`), paragraph(value.next_action));
       })));
-    return [intro, tuning, rolloutPanel(), advancedSettings(effective), details];
+    return [intro, skillInstalls(effective), tuning, rolloutPanel(), advancedSettings(effective), details];
+  }
+  function skillInstalls(effective) {
+    const section = panel('Agent skill installs'); const control = effective.personal_controls?.block_skill_installs;
+    const known = typeof control?.effective_value === 'boolean'; const blocked = control?.effective_value === true;
+    const change = {setting:'block_skill_installs', value:!blocked};
+    const action = button(blocked ? 'Allow checked skill installs' : 'Block every skill install', () => requestDialog(() => api('/api/settings/preview', change), preview => {
+      showDialog('Review skill installs', preview); personalPlanButton(preview, () => plan({kind:'personal_setting', change}));
+    }), 'primary');
+    action.disabled = !known || control.personal_authority?.state === 'overridden';
+    section.append(badge(!known ? 'State unavailable' : blocked ? 'Every install blocked' : 'Checked before install', blocked),
+      paragraph('Skills are instructions and scripts that your coding agent follows. Tirith reads a skill before it is installed, blocks malicious ones, and asks you when it cannot read one.'),
+      paragraph('If you do not want any new skills, you can block every skill install and update. This is off unless you turn it on.', 'muted'));
+    if (control?.personal_authority?.state === 'overridden') section.append(paragraph(`Managed by ${policySource(control.personal_authority.governing_source)}. Contact its owner to change this.`, 'notice'));
+    section.append(action);
+    return section;
   }
   function rolloutPanel() {
     const section = panel('Review profile impact'); const form = element('form');
@@ -208,7 +223,7 @@
   function advancedSettings(effective) {
     const section = panel('Advanced personal settings'); const form = element('form');
     if (effective.personal_controls_omitted) section.append(paragraph('Field summaries are unavailable because this policy response is large. The effective policy details remain available, and profile previews can still show their specific fields.', 'notice'));
-    const setting = select('Setting', [['strict_warn', 'Require acknowledgement for warnings'], ['allow_bypass_env', 'Permit explicit interactive bypass'], ['allow_bypass_env_noninteractive', 'Permit explicit noninteractive bypass'], ['scan_require_complete', 'Require complete scan coverage'], ['env_guard_enabled', 'Environment guard'], ['context_guard_enabled', 'Context guard'], ['exec_guard_enabled', 'Executable guard'], ['hooks_guard_enabled', 'Repository hooks guard'], ['baseline_enabled', 'Baseline checks'], ['mcp_redact_injection', 'Redact injection in MCP output'], ['fail_mode', 'Behavior on internal check failure'], ['paranoia', 'Heuristic sensitivity'], ['rule_severity', 'Specific rule severity']]);
+    const setting = select('Setting', [['strict_warn', 'Require acknowledgement for warnings'], ['allow_bypass_env', 'Permit explicit interactive bypass'], ['allow_bypass_env_noninteractive', 'Permit explicit noninteractive bypass'], ['scan_require_complete', 'Require complete scan coverage'], ['env_guard_enabled', 'Environment guard'], ['context_guard_enabled', 'Context guard'], ['exec_guard_enabled', 'Executable guard'], ['hooks_guard_enabled', 'Repository hooks guard'], ['block_skill_installs', 'Block every agent skill install'], ['baseline_enabled', 'Baseline checks'], ['mcp_redact_injection', 'Redact injection in MCP output'], ['fail_mode', 'Behavior on internal check failure'], ['paranoia', 'Heuristic sensitivity'], ['rule_severity', 'Specific rule severity']]);
     const value = select('Personal value', []); const rule = field('Rule to customize', 'text', '', 'Exact rule ID'); const current = element('div');
     rule.input.maxLength = 128;
     const submit = element('button','Compare personal change','primary'); submit.type='submit';

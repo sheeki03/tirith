@@ -148,7 +148,7 @@ pub(crate) fn may_apply(input: &str, cwd: Option<&str>) -> bool {
         || run::may_run(input, cwd.map(Path::new))
 }
 
-/// Checks that need no network: known bad sources, local
+/// Checks that need no network: the policy switch, known bad sources, local
 /// folders, and a skill script that the command is about to run. `inputs` are
 /// the command and the shell bodies it runs. `reported` holds earlier findings,
 /// so a source given as a URL is not listed twice.
@@ -165,6 +165,21 @@ pub(crate) fn command_findings<'a>(
     let cwd = cwd.map(Path::new);
     let installs = install::installs(&commands, cwd);
     let mut findings = Vec::new();
+    if let Some(first) = installs.first().filter(|_| policy.block_skill_installs) {
+        findings.push(finding(
+            RuleId::SkillInstallBlocked,
+            Severity::High,
+            "Skill installs are turned off",
+            format!(
+                "Your policy blocks every agent skill install and update \
+                 (block_skill_installs: true), so '{}' was not checked or installed. Turn the \
+                 setting off in the dashboard, or with `tirith policy setting \
+                 block_skill_installs false`.",
+                first.named
+            ),
+            vec![text(format!("skill source: {}", first.named))],
+        ));
+    }
     let named = commands
         .iter()
         .filter(|command| !command.only_reads())
@@ -182,7 +197,7 @@ pub(crate) fn command_findings<'a>(
     }
     let deadline = Instant::now() + inspect::FOLDER_BUDGET;
     for install in &installs {
-        if is_refused(install, policy) {
+        if policy.block_skill_installs || is_refused(install, policy) {
             continue;
         }
         match &install.source {
@@ -277,6 +292,9 @@ pub fn late_findings(
     budget: Duration,
 ) -> Vec<Finding> {
     let deadline = Instant::now() + budget;
+    if policy.block_skill_installs {
+        return Vec::new();
+    }
     let mut installs: Vec<Install> = Vec::new();
     for reading in std::iter::once(input).chain(interactive_comments_reading) {
         if !may_install(reading) {

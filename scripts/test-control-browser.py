@@ -565,6 +565,33 @@ def run(binary, output):
                     page.get_by_role("button", name="Close change details").click()
                     report["checks"].append("personal_setting_preview_apply_and_undo_show_fresh_effective_values")
 
+                    # The switch that refuses every agent-skill install is off
+                    # until a person turns it on, here or in onboarding.
+                    page.get_by_role("button", name="Protection", exact=True).click()
+                    page.locator('#content[aria-busy="false"]').wait_for()
+                    skills = page.locator("#content section").filter(has=page.get_by_role("heading", name="Agent skill installs", exact=True))
+                    assert skills.get_by_text("Checked before install", exact=True).count() == 1
+                    assert "block_skill_installs" not in policy.read_text()
+                    skills.get_by_role("button", name="Block every skill install", exact=True).click()
+                    page.get_by_role("heading", name="Review skill installs", exact=True).wait_for()
+                    page.get_by_role("button", name="Create change plan", exact=True).click()
+                    page.get_by_role("button", name="Apply reviewed change", exact=True).click()
+                    page.get_by_role("button", name="Undo owned change", exact=True).wait_for(timeout=40000)
+                    assert "block_skill_installs: true" in policy.read_text()
+                    page.get_by_role("button", name="Close change details").click()
+                    page.get_by_role("button", name="Protection", exact=True).click()
+                    page.locator('#content[aria-busy="false"]').wait_for()
+                    assert skills.get_by_text("Every install blocked", exact=True).count() == 1
+                    page.screenshot(path=str(output / "skill-installs-blocked.png"), full_page=True)
+                    skills.get_by_role("button", name="Allow checked skill installs", exact=True).click()
+                    page.get_by_role("heading", name="Review skill installs", exact=True).wait_for()
+                    page.get_by_role("button", name="Create change plan", exact=True).click()
+                    page.get_by_role("button", name="Apply reviewed change", exact=True).click()
+                    page.get_by_role("button", name="Undo owned change", exact=True).wait_for(timeout=40000)
+                    assert "block_skill_installs: false" in policy.read_text()
+                    page.get_by_role("button", name="Close change details").click()
+                    report["checks"].append("skill_install_switch_is_off_by_default_and_toggles")
+
                     # Real resolver fixtures: repository tightening is a
                     # constraint, while a selected organization replaces the
                     # personal authority even for an omitted scalar field.

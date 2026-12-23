@@ -286,3 +286,44 @@ fn an_installed_bad_skill_is_caught_by_a_scan_and_before_it_runs() {
     write_skill(&other, &[("a.mjs", inert_loader())]);
     assert_eq!(check(&state, true, "node tools/a.mjs")["action"], "allow");
 }
+
+#[test]
+fn blocking_every_install_is_off_until_someone_turns_it_on() {
+    let state = state();
+    let install = "npx skills add example-org/skills";
+    let report = json(tirith(&state, &["onboard", "--json"]));
+    assert_eq!(report["tirith"]["skill_installs_blocked"], false);
+    assert!(!skill_rules(&check(&state, true, install)).contains(&"skill_install_blocked"));
+
+    let set = |value: &str| {
+        let changed = tirith(
+            &state,
+            &["policy", "setting", "block_skill_installs", value, "--json"],
+        );
+        assert!(changed.status.success(), "{changed:?}");
+    };
+    set("true");
+    for command in [
+        install,
+        "npx skills update",
+        "gh skill install example-org/skills",
+    ] {
+        let verdict = check(&state, true, command);
+        assert_eq!(verdict["action"], "block", "{command}");
+        assert!(skill_rules(&verdict).contains(&"skill_install_blocked"));
+    }
+    assert_ne!(check(&state, true, "npx skills list")["action"], "block");
+    let report = json(tirith(&state, &["onboard", "--json"]));
+    assert_eq!(report["tirith"]["skill_installs_blocked"], true);
+
+    // A repository can tighten this choice and cannot loosen it.
+    let repo = state.roots().cwd.join(".tirith");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = repo.join("policy.yaml");
+    std::fs::write(&repo, "block_skill_installs: false\n").unwrap();
+    assert_eq!(check(&state, true, install)["action"], "block");
+    set("false");
+    assert_ne!(check(&state, true, install)["action"], "block");
+    std::fs::write(&repo, "block_skill_installs: true\n").unwrap();
+    assert_eq!(check(&state, true, install)["action"], "block");
+}

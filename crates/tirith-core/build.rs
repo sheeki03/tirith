@@ -1189,6 +1189,7 @@ const EXPECTED_RULES: &[(&str, &str)] = &[
     // Runtime package lookup could not be completed (threatdb_api, post-engine).
     ("package_lookup_incomplete", "PackageLookupIncomplete"),
     // Agent skills.
+    ("skill_install_blocked", "SkillInstallBlocked"),
     ("skill_unverified", "SkillUnverified"),
     ("skill_known_malicious", "SkillKnownMalicious"),
     ("skill_hidden_code", "SkillHiddenCode"),
