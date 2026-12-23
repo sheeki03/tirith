@@ -1030,6 +1030,12 @@ static SOLANA_ARRAY_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\[(?:\s*[0-9]{1,3}\s*,){63}\s*[0-9]{1,3}\s*\]").expect("Solana keypair regex")
 });
 
+/// Exact pre-check for [`SOLANA_ARRAY_RE`]: 64 numbers need 63 commas. Most JSON
+/// has a bracket, and this regex takes longer to build than a command to check.
+fn can_hold_solana_array(input: &str) -> bool {
+    input.contains('[') && input.bytes().filter(|byte| *byte == b',').count() >= 63
+}
+
 static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\p{L}+").expect("Unicode word regex"));
 
 // BIP-39 scanning is deliberately independent of the surrounding FileScan/MCP
@@ -1231,8 +1237,8 @@ pub(crate) fn tier1_sensitive_asset_candidate(input: &str) -> bool {
         && (TIER1_ENV_ALIAS_RE.is_match(input)
             || (input.contains(['$', '%']) && SYMBOLIC_ENV_RE.is_match(input))))
         || has_registry_path_candidate(input)
-        || (input.len() >= EVM_HEX_DIGITS && TIER1_EVM_HEX_RE.is_match(input))
-        || (input.contains('[') && SOLANA_ARRAY_RE.is_match(input))
+        || (crate::util::has_hex_run(input, EVM_HEX_DIGITS) && TIER1_EVM_HEX_RE.is_match(input))
+        || (can_hold_solana_array(input) && SOLANA_ARRAY_RE.is_match(input))
 }
 
 /// Deep/file/paste scans admit checksum validation of an otherwise unlabelled
@@ -2605,7 +2611,7 @@ fn structured_secret_spans(input: &str, context: DetectionContext) -> Structured
         spans.append(&mut bip39.spans);
     }
 
-    if input.contains('[') {
+    if can_hold_solana_array(input) {
         for matched in SOLANA_ARRAY_RE.find_iter(input) {
             if is_valid_solana_keypair_array(matched.as_str()) {
                 spans.push(SensitiveSpan {

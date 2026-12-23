@@ -36,6 +36,22 @@ const MAX_RUNS: usize = 32;
 /// Programs whose file argument runs as code.
 const PROGRAMS: &str = r"node(?:js)?[\d.]*|nodemon|electron|bunx?|deno|tsx|ts-node|vite-node|swc-node|zx|jiti|p?npx|p?npm|yarn|uvx?|pipx|pythonw?[\d.]*|pypy[\d.]*|pyw?|(?:ba|z|da|k|fi)?sh|pwsh|powershell|source|perl|ruby|php|osascript|[cw]script";
 
+/// Exact pre-check for the patterns built from [`PROGRAMS`]: a path separator or
+/// one of these texts is in every match. Case folding lets a non-ASCII letter
+/// stand for `k` or `s`, so such input always goes on.
+fn may_name_program(input: &str) -> bool {
+    if !input.is_ascii() || input.contains(['/', '\\']) {
+        return true;
+    }
+    let input = input.to_ascii_lowercase();
+    [
+        "node", "electron", "bun", "deno", "tsx", "zx", "jiti", "npx", "npm", "yarn", "uv", "pipx",
+        "py", "sh", "source", "perl", "ruby", "php", "script",
+    ]
+    .iter()
+    .any(|text| input.contains(text))
+}
+
 fn is_program(name: &str) -> bool {
     static PROGRAM: Lazy<Regex> =
         Lazy::new(|| Regex::new(&format!("^(?:{PROGRAMS})$")).expect("static pattern"));
@@ -85,7 +101,7 @@ pub(super) fn may_run(input: &str, cwd: Option<&Path>) -> bool {
         Regex::new(&format!(r"(?i)[/\\]|\b(?:{PROGRAMS})\b")).expect("static pattern")
     });
     // `cd skill` and then `setup` runs `setup.bat` there.
-    if !cfg!(windows) && !RUNS.is_match(input) {
+    if !cfg!(windows) && !(may_name_program(input) && RUNS.is_match(input)) {
         return false;
     }
     let mut place = Place::new(cwd, Instant::now() + LOOKUP);
@@ -533,6 +549,23 @@ mod tests {
 
     fn check(input: &str, cwd: &Path) -> Vec<(RuleId, Severity)> {
         check_in(ShellType::Posix, input, cwd)
+    }
+
+    #[test]
+    fn the_program_pre_check_admits_every_program() {
+        let hir = regex_syntax::parse(PROGRAMS).unwrap();
+        let starts = regex_syntax::hir::literal::Extractor::new().extract(&hir);
+        let starts = starts.literals().expect("a finite set of starts");
+        assert!(starts.len() > 30, "{}", starts.len());
+        for start in starts {
+            let start = std::str::from_utf8(start.as_bytes()).unwrap();
+            assert!(may_name_program(start), "{start:?}");
+            assert!(may_name_program(&start.to_ascii_uppercase()), "{start:?}");
+        }
+        assert!(may_name_program("fi\u{17f}h setup"));
+        for ordinary in ["git status", "ls -la", "cargo test"] {
+            assert!(!may_name_program(ordinary), "{ordinary}");
+        }
     }
 
     #[test]

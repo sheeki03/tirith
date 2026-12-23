@@ -801,6 +801,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Whether `value` holds at least `len` hex digits in a row, in either case.
+pub(crate) fn has_hex_run(value: &str, len: usize) -> bool {
+    let mut run = 0;
+    value.bytes().any(|byte| {
+        run = if byte.is_ascii_hexdigit() { run + 1 } else { 0 };
+        run >= len
+    })
+}
+
 /// `value` is exactly `len` lowercase hex digits (`0-9a-f`; no uppercase).
 pub fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
@@ -878,7 +887,7 @@ pub(crate) fn thread_cpu_time() -> std::time::Duration {
 
 #[cfg(test)]
 mod encoding_tests {
-    use super::{hex, is_lower_hex, is_uuid, now_ms, sha256_hex};
+    use super::{has_hex_run, hex, is_lower_hex, is_uuid, now_ms, sha256_hex};
 
     #[test]
     fn hex_and_sha256_hex_are_lowercase() {
@@ -888,6 +897,21 @@ mod encoding_tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn a_hex_run_has_to_be_unbroken() {
+        for (value, expected) in [
+            ("", false),
+            ("abc", false),
+            ("aBc9", true),
+            ("xaBc9x", true),
+            ("ab-c9", false),
+            ("abg9ab", false),
+            ("\u{e4}bc99", true),
+        ] {
+            assert_eq!(has_hex_run(value, 4), expected, "{value:?}");
+        }
     }
 
     #[test]

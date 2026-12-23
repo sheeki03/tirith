@@ -1000,12 +1000,44 @@ fn generate_credential_patterns(out_dir: &str, providers: &[CredPattern], keys: 
         .map(|p| p.tier1_fragment.as_str())
         .collect::<Vec<_>>()
         .join("|");
+    let mut literals: Vec<String> = providers
+        .iter()
+        .chain(keys)
+        .flat_map(|p| fragment_literals(&p.id, &p.tier1_fragment))
+        .collect();
+    literals.sort();
+    literals.dedup();
     code.push_str(&format!(
         "];\nconst PRIVATE_KEY_HEADERS: [(&str, &str); {}] = {headers:?};\n\
-         pub(crate) const CREDENTIAL_TIER1_FRAGMENTS: &str = {fragments:?};\n",
+         pub(crate) const CREDENTIAL_TIER1_FRAGMENTS: &str = {fragments:?};\n\
+         pub(crate) const CREDENTIAL_TIER1_LITERALS: &[&str] = &{literals:?};\n",
         keys.len()
     ));
     fs::write(Path::new(out_dir).join("credential_patterns.rs"), code).unwrap();
+}
+
+/// The texts one of which starts every match of a Tier-1 fragment. The quick
+/// check skips the regex when none of them occurs, so a fragment without a fixed
+/// start must not build.
+fn fragment_literals(id: &str, fragment: &str) -> Vec<String> {
+    let hir = regex_syntax::parse(fragment).expect("validated tier1_fragment");
+    let literals = regex_syntax::hir::literal::Extractor::new()
+        .limit_class(10)
+        .extract(&hir);
+    let literals: Vec<String> = literals
+        .literals()
+        .unwrap_or_default()
+        .iter()
+        .map(|literal| {
+            String::from_utf8(literal.as_bytes().to_vec())
+                .unwrap_or_else(|_| panic!("tier1_fragment of '{id}' starts inside a character"))
+        })
+        .collect();
+    assert!(
+        !literals.is_empty() && literals.iter().all(|literal| literal.len() >= 2),
+        "tier1_fragment of '{id}' needs a fixed start of at least two characters"
+    );
+    literals
 }
 
 fn emit_credential_pattern(code: &mut String, pattern: &CredPattern, source: &str) {

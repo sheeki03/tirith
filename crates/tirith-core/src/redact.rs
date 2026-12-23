@@ -1,7 +1,9 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::rules::credential::{redaction_patterns, CREDENTIAL_TIER1_FRAGMENTS};
+use crate::rules::credential::{
+    redaction_patterns, CREDENTIAL_TIER1_FRAGMENTS, CREDENTIAL_TIER1_LITERALS,
+};
 
 /// Target audience for [`redact_for_audience`]. Controls WHAT is redacted on top
 /// of credentials (which are ALWAYS redacted):
@@ -125,6 +127,11 @@ static SHARE_PATTERNS: Lazy<Vec<SharePatternEntry>> = Lazy::new(|| {
 /// positive is only a candidate; the full registry still decides whether any
 /// bytes are secret.
 static SUPPORTED_SECRET_TIER1_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&supported_secret_tier1_pattern())
+        .expect("supported-secret Tier-1 regex must compile")
+});
+
+fn supported_secret_tier1_pattern() -> String {
     let fragments = [
         CREDENTIAL_TIER1_FRAGMENTS,
         // Compatibility matchers intentionally accept these provider
@@ -140,16 +147,54 @@ static SUPPORTED_SECRET_TIER1_RE: Lazy<Regex> = Lazy::new(|| {
         // remain authoritative in the full pass.
         r"(?i:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password)\b)",
     ];
-    Regex::new(&format!("(?:{})", fragments.join("|")))
-        .expect("supported-secret Tier-1 regex must compile")
-});
+    format!("(?:{})", fragments.join("|"))
+}
+
+const SENSITIVE_VALUE_CONTEXT_TIER1: &str = r"(?i:(?:\b(?:https?|wss?)://)|(?:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password|rpc[-_ ]?(?:url|endpoint)|fork[-_ ]?url|provider[-_ ]?url)\b))";
 
 static SENSITIVE_VALUE_CONTEXT_TIER1_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i:(?:\b(?:https?|wss?)://)|(?:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password|rpc[-_ ]?(?:url|endpoint)|fork[-_ ]?url|provider[-_ ]?url)\b))",
-    )
-    .expect("sensitive-value Tier-1 regex must compile")
+    Regex::new(SENSITIVE_VALUE_CONTEXT_TIER1).expect("sensitive-value Tier-1 regex must compile")
 });
+
+/// Inputs above this go straight to the regexes: one search per text would cost
+/// more than building them once.
+const SECRET_PRECHECK_MAX_BYTES: usize = 16 * 1024;
+
+/// Exact pre-check for the two regexes above. `false` means neither can match,
+/// so an ordinary command does not build them. Building both takes 3 to 4 ms at
+/// every start.
+///
+/// Every match starts with one of these texts. In non-ASCII input, case folding
+/// lets another letter stand for `k` or `s`, so that always goes to the regexes.
+fn secret_literal_candidate(input: &str) -> bool {
+    if !input.is_ascii() || input.len() > SECRET_PRECHECK_MAX_BYTES {
+        return true;
+    }
+    CREDENTIAL_TIER1_LITERALS
+        .iter()
+        .chain(&["sk-", "AKIA", "ghp_", "ghs_", "xox", "://"])
+        .any(|literal| input.contains(literal))
+        || {
+            let lowered = input.to_ascii_lowercase();
+            [
+                "authorization",
+                "private",
+                "mnemonic",
+                "seed",
+                "passphrase",
+                "password",
+                "access",
+                "jwt",
+                "secret",
+                "keystore",
+                "rpc",
+                "fork",
+                "provider",
+            ]
+            .iter()
+            .any(|word| lowered.contains(word))
+        }
+}
 
 fn sensitive_value_tier1_candidate(input: &str) -> bool {
     if input.len() > crate::sensitive_assets::MAX_BIP39_SCAN_INPUT_BYTES {
@@ -182,12 +227,13 @@ fn sensitive_value_tier1_candidate(input: &str) -> bool {
     }) || (!input.is_ascii()
         && input.chars().any(char::is_whitespace));
     has_structural_separator
-        && (SENSITIVE_VALUE_CONTEXT_TIER1_RE.is_match(input)
+        && ((secret_literal_candidate(input) && SENSITIVE_VALUE_CONTEXT_TIER1_RE.is_match(input))
             || crate::sensitive_assets::tier1_sensitive_asset_candidate_deep(input))
 }
 
 fn supported_secret_tier1_candidate(input: &str) -> bool {
-    SUPPORTED_SECRET_TIER1_RE.is_match(input) || sensitive_value_tier1_candidate(input)
+    (secret_literal_candidate(input) && SUPPORTED_SECRET_TIER1_RE.is_match(input))
+        || sensitive_value_tier1_candidate(input)
 }
 
 fn ascii_contains_ignore_case(input: &str, needle: &[u8]) -> bool {
@@ -905,6 +951,14 @@ pub(crate) fn privacy_project_durable_text(input: &str) -> String {
     });
 
     let projected = redact_supported_secrets(input);
+    // Both regexes need one of these texts or a run of 64 hex digits. Look for
+    // that first: most texts have neither, and building the regexes takes longer
+    // than everything else here.
+    let canary = projected.contains("CANARY") || projected.contains("canary_");
+    let scalar = crate::util::has_hex_run(&projected, 64);
+    if !canary && !scalar {
+        return projected;
+    }
     let mut spans = Vec::new();
     for matched in TIRITH_CANARY_TOKEN.find_iter(&projected) {
         push_redaction_span(
@@ -2013,6 +2067,67 @@ mod tests {
     /// still hold exactly the entries an eager compile kept (every shipped
     /// pattern compiles), and a lazily compiled entry must redact exactly as
     /// the eager regex does.
+    /// Every text that can start a match of the two Tier-1 regexes passes the
+    /// quick check, in either ASCII case.
+    #[test]
+    fn the_secret_pre_check_admits_every_possible_match() {
+        for pattern in [
+            supported_secret_tier1_pattern(),
+            SENSITIVE_VALUE_CONTEXT_TIER1.to_string(),
+        ] {
+            assert!(!pattern.contains("(?i)"), "only the scoped form is handled");
+            let hir = regex_syntax::parse(&pattern.replace("(?i:", "(?:")).unwrap();
+            let starts = regex_syntax::hir::literal::Extractor::new()
+                .limit_class(10)
+                .extract(&hir);
+            let starts = starts.literals().expect("a finite set of starts");
+            assert!(starts.len() >= 15, "{}", starts.len());
+            for start in starts {
+                let start = std::str::from_utf8(start.as_bytes()).unwrap();
+                assert!(secret_literal_candidate(start), "{start:?}");
+                assert!(
+                    secret_literal_candidate(&start.to_ascii_uppercase())
+                        || !Regex::new(&format!("^(?:{pattern})"))
+                            .unwrap()
+                            .is_match(&format!("{}a", start.to_ascii_uppercase())),
+                    "{start:?}"
+                );
+            }
+        }
+        assert!(secret_literal_candidate("pa\u{17f}\u{17f}word=x"));
+        assert!(secret_literal_candidate(
+            &"x".repeat(SECRET_PRECHECK_MAX_BYTES + 1)
+        ));
+        for ordinary in ["git status", "ls -la /Users/dev/projects/api", "cargo test"] {
+            assert!(!secret_literal_candidate(ordinary), "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn durable_text_still_hides_canaries_and_bare_scalars() {
+        let scalar = "1".repeat(64);
+        for (input, expected) in [
+            (format!("x {scalar} y"), "x [REDACTED:evm_private_key] y"),
+            (format!("0x{scalar}"), "[REDACTED:evm_private_key]"),
+            (format!("{scalar}1"), ""),
+            (
+                "TIRITH_CANARY_TOKEN=canary_0123456789abcdef01234567".to_string(),
+                "[REDACTED:tirith_canary]",
+            ),
+            (
+                format!("ghp_canary_{}", "a1".repeat(15)),
+                "[REDACTED:tirith_canary]",
+            ),
+        ] {
+            let projected = privacy_project_durable_text(&input);
+            if expected.is_empty() {
+                assert_eq!(projected, input, "65 digits are no scalar");
+            } else {
+                assert_eq!(projected, expected);
+            }
+        }
+    }
+
     #[test]
     fn lazily_compiled_credential_patterns_match_the_eager_registry() {
         #[derive(serde::Deserialize)]
