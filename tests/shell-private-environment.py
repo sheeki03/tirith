@@ -165,6 +165,8 @@ elif role!='ordinary':raise SystemExit(75)
             return "\n".join("set -gu " + key + " " + self.q(value) for key, value in values.items()) + "\nset -g _TIRITH_RECEIPT_SHELL_PID $fish_pid\n"
         return ("builtin unset _TIRITH_RECEIPT_INSTANCE _TIRITH_CAPTURE_LINE _TIRITH_PARSED_RECEIPT\n" +
                 "\n".join(key + "=" + self.q(value) for key, value in values.items()) +
+                # Bash creates its capture files itself: the fault is their folder.
+                ("\nTMPDIR=" + self.q(self.root / "absent") if self.family == "bash" and self.capture_failure else "") +
                 "\n_TIRITH_RECEIPT_SHELL_PID=$$\n")
 
 
@@ -210,7 +212,7 @@ def checker(fixture, outer_preexec=False):
         names = ["_tirith_trace_preserve_status", "_tirith_untraced_begin", "_tirith_untraced_run",
                  "_tirith_preexec_receipt_check", "_tirith_preexec_receipt_check_untraced",
                  "_tirith_new_capture_file", "_tirith_capture_file_is_private", "_tirith_remove_capture_file",
-                 "_tirith_read_byte_count", "_tirith_read_single_capture_line", "_tirith_parse_v3_receipt_response",
+                 "_tirith_read_single_capture_line", "_tirith_parse_v3_receipt_response",
                  "_tirith_fixed_fd_is_valid", "_tirith_open_exact_input_pipe", "_tirith_close_pending_fd",
                  "_tirith_receipt_call", "_tirith_receipt_call_untraced", "_tirith_cleanup_failed_consume",
                  "_tirith_output", "_tirith_comment_reading"]
@@ -260,18 +262,19 @@ function _tirith_verification_state; builtin printf '%s\\n' {fixture.q(STATE)}; 
     checks = [item for item in events if item["role"] == "tirith" and item["args"][:1] == ["check"]]
     owned.require(len(checks) == 1 and checks[0]["args"][-1] == fixture.command and checks[0]["stdin"] == (STATE + "\n" if fixture.verification else ""), "checker command/state bytes changed")
     if outer_preexec and fixture.capture_failure:
-        owned.require([item["role"] for item in events] == ["mktemp", "tirith", "ordinary"]
+        owned.require([item["role"] for item in events] == ["tirith", "ordinary"]
                       and "--warn-only" in checks[0]["args"] and "--execution-receipt" not in checks[0]["args"]
                       and "execution receipts unavailable" in row["stderr"],
                       "a pre-scan capture failure must leave one plain warning check and report lost evidence")
         return
-    expected_wc = 0 if fixture.family == "bash" and fixture.mode == "block" else 1
+    # Bash creates and reads the capture files itself.
+    expected_wc = 0 if fixture.family == "bash" else 1
     wc_input = "" if fixture.mode == "block" else "TIRITH_EXECUTION_RECEIPT=" + TOKEN + "\n"
-    wc_args = ["-c" if fixture.family == "bash" else "-lc"]
+    wc_args = ["-lc"]
     observed_wc = [(item["args"], item["stdin"]) for item in events if item["role"] == "wc"]
     owned.require(observed_wc == [(wc_args, wc_input)] * expected_wc, "wc arguments or capture bytes changed")
     counts = {role: sum(item["role"] == role for item in events) for role in ("mktemp", "wc", "rm", "ordinary")}
-    owned.require(counts == {"mktemp": 1 if fixture.family == "bash" else 2, "wc": expected_wc, "rm": 1, "ordinary": 1}, "required helper observers missing: " + str(counts))
+    owned.require(counts == {"mktemp": 0 if fixture.family == "bash" else 2, "wc": expected_wc, "rm": 1, "ordinary": 1}, "required helper observers missing: " + str(counts))
     receipts = [(item["args"][1], item["stdin"]) for item in events if item["role"] == "tirith" and item["args"][:1] == ["__execution-receipt"]]
     # One launch per receipt operation; Tirith retires the receipt itself.
     expected = [] if fixture.mode == "block" else [("consume", TOKEN + "\n" + fixture.command)] if fixture.mode == "allow" else [("discard", TOKEN)]
@@ -296,11 +299,14 @@ def capture_umask(fixture):
         body = f'capture="$({create})"\nresult=$?\n'
     tail = fixture.ordinary() + '\nbuiltin printf "RESULT=%s\\nCAPTURE=%s\\n" "$result" "$capture"\nbuiltin true\n'
     row, events = fixture.run("capture-umask", fixture.setup() + definitions + "\n" + body + tail)
-    expected = 0 if fixture.capture_failure is None else 7 if fixture.family == "bash" else 1
+    expected = 0 if fixture.capture_failure is None else 1
     lines = row["stdout"].splitlines()
     owned.require(len(lines) == 2 and lines[0] == "RESULT=" + str(expected), "capture status changed: " + row["stdout"])
     captures = [item for item in events if item["role"] == "mktemp"]
-    owned.require(len(captures) == 1 and captures[0]["umask"] == 0o077, "capture helper did not inherit a private umask")
+    if fixture.family == "bash":
+        owned.require(not captures, "Bash started a program to create its capture file")
+    else:
+        owned.require(len(captures) == 1 and captures[0]["umask"] == 0o077, "capture helper did not inherit a private umask")
     if fixture.capture_failure is None:
         path = Path(lines[1].removeprefix("CAPTURE="))
         owned.require(path.parent == fixture.root and path.is_file() and not path.is_symlink(), "capture file missing")

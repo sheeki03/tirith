@@ -565,18 +565,27 @@ _tirith_receipt_call() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_bash_consume_gate(bash: &Path, mode: &str) {
     let (env, mut shell) = bash_consume_session(bash, mode, true);
-    let retry = "echo retry >> effects; echo tail >> effects";
+    // In enter mode the check of a plainly allowed command consumes its own
+    // receipt. A warning keeps the second start, and with it these refusals.
+    let plain = if mode == "enter" { "" } else { " consume:0" };
+    let retry = "echo https://bit.ly/retry >> effects; echo tail >> effects";
     for (turn, line, calls, effects, observations) in [
-        (1, "echo first >> effects", "consume:0", "first\n", 1),
-        (2, retry, "consume:1 reconcile:0", "first\n", 2),
-        (3, retry, "consume:1 reconcile:1 discard:0", "first\n", 2),
-        (4, retry, "consume:0", "first\nretry\ntail\n", 3),
+        (1, "echo first >> effects", plain, "first\n", 1),
+        (2, retry, " consume:1 reconcile:0", "first\n", 2),
+        (3, retry, " consume:1 reconcile:1 discard:0", "first\n", 2),
+        (
+            4,
+            retry,
+            " consume:0",
+            "first\nhttps://bit.ly/retry\ntail\n",
+            3,
+        ),
     ] {
         shell.clear_buffer();
         shell.send_line(line);
         let output = shell.expect_any(&[":READY"], VERDICT_IDLE);
         assert!(
-            output.contains(&format!("TURN={turn} {calls}:READY")),
+            output.contains(&format!("TURN={turn}{calls}:READY")),
             "{mode} turn {turn}: unexpected receipt result or gate lost"
         );
         assert!(!output

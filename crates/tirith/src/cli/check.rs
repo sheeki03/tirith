@@ -1317,8 +1317,9 @@ fn armed_receipt_exit_code(
 /// have to start Tirith again for it. Only for a plainly allowed command, and
 /// only when the hook `asked` and the check stayed `silent`.
 ///
-/// Only zsh and fish accept the line right after this check. Bash enter mode
-/// delivers it later, and Bash preexec writes straight to the terminal.
+/// zsh and fish accept the line right after this check. Bash enter mode runs it
+/// at the next prompt and compares the command and the directory again there.
+/// Bash preexec writes straight to the terminal, so it keeps two starts.
 fn commits_its_own_receipt(
     exit_code: i32,
     approval: Option<ShellApprovalOutcome>,
@@ -1329,7 +1330,7 @@ fn commits_its_own_receipt(
 ) -> bool {
     let line_follows = matches!(
         channel,
-        ShellReceiptChannel::Zsh | ShellReceiptChannel::Fish
+        ShellReceiptChannel::Zsh | ShellReceiptChannel::Fish | ShellReceiptChannel::BashEnter
     );
     exit_code == 0 && approval.is_none() && !warn_acknowledged && line_follows && asked && silent
 }
@@ -3045,9 +3046,9 @@ mod receipt_interaction_tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn only_a_plainly_allowed_zsh_or_fish_line_commits_its_own_receipt() {
+    fn only_a_plainly_allowed_line_commits_its_own_receipt() {
         use ShellReceiptChannel::{BashEnter, BashPreexec, Fish, PowerShell, Zsh};
-        for channel in [Zsh, Fish] {
+        for channel in [Zsh, Fish, BashEnter] {
             assert!(commits_its_own_receipt(0, None, false, channel, true, true));
             for exit_code in [1, 2, 3] {
                 assert!(!commits_its_own_receipt(
@@ -3076,7 +3077,7 @@ mod receipt_interaction_tests {
                 0, None, false, channel, true, false
             ));
         }
-        for channel in [BashEnter, BashPreexec, PowerShell] {
+        for channel in [BashPreexec, PowerShell] {
             assert!(!commits_its_own_receipt(
                 0, None, false, channel, true, true
             ));

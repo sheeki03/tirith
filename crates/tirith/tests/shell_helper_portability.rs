@@ -499,7 +499,12 @@ fn non_fhs_hooks_pin_all_helpers_and_create_private_captures() {
             symlink(system_helper(helper), bin.join(helper)).unwrap();
         }
         let hook = non_fhs_hook(family, root.path());
-        let expected = ["MKTEMP", "RM", "WC"];
+        // Bash creates its capture files itself.
+        let expected: &[&str] = if family == "bash" {
+            &["RM", "WC"]
+        } else {
+            &["MKTEMP", "RM", "WC"]
+        };
         let script = if family == "fish" {
             format!(
                 r#"set -gx PATH {bin}; source {hook}
@@ -962,8 +967,18 @@ _tirith_accept_line
     }
 }
 
+fn every_bash() -> Vec<PathBuf> {
+    let bash = pty_support::modern_bash().unwrap_or_else(|| system_helper("bash"));
+    let mut candidates = vec![bash];
+    let system = Path::new("/bin/bash");
+    if system.is_file() && system != candidates[0] {
+        candidates.push(system.to_owned());
+    }
+    candidates
+}
+
 #[test]
-fn bash_receipt_byte_count_rejects_malformed_single_fields() {
+fn bash_byte_count_rejects_malformed_single_fields() {
     let root = fixture();
     let bin = root.path().join("good bin");
     executable(
@@ -984,35 +999,144 @@ esac"#,
         r#"PATH={bin}; source {hook}
 PATH=/missing-after-source
 IFS='T:190'
-builtin printf -v discard_only '%064d' 0
-builtin printf 'TIRITH_EXECUTION_RECEIPT=%s\n' "$discard_only" > "$HOME/single"
+: > "$HOME/single"
 export SAMPLE
-shopt -s nocasematch
 for SAMPLE in plain padded split_number expression nul cr extra_lf count_missing_lf failed; do
-    if _tirith_parse_v3_receipt_response "$HOME/single" 0; then
-        builtin printf 'admitted:%s\n' "$SAMPLE"
-    else
-        [[ $? == 2 && "$_TIRITH_PARSED_RECEIPT" == "$discard_only" ]] || exit 71
+    if _tirith_read_byte_count "$HOME/single"; then
+        builtin printf 'admitted:%s:%s\n' "$SAMPLE" "$byte_count"
     fi
 done
-SAMPLE=plain
-builtin printf 'tirith_execution_receipt=%s\n' "$discard_only" > "$HOME/single"
-_tirith_parse_v3_receipt_response "$HOME/single" 0
-[[ $? == 2 && -z "$_TIRITH_PARSED_RECEIPT" ]] || exit 72
-shopt -q nocasematch || exit 73
 "#,
         bin = quote(&bin),
         hook = quote(&non_fhs_hook("bash", root.path())),
     );
-    let bash = pty_support::modern_bash().unwrap_or_else(|| system_helper("bash"));
-    let mut candidates = vec![bash];
-    let system = Path::new("/bin/bash");
-    if system.is_file() && system != candidates[0] {
-        candidates.push(system.to_owned());
-    }
-    for shell in candidates {
+    for shell in every_bash() {
         let output = run(&shell, "bash", root.path(), false, &script);
-        assert_eq!(output.stdout, b"admitted:plain\nadmitted:padded\n");
+        assert_eq!(output.stdout, b"admitted:plain:90\nadmitted:padded:90\n");
+    }
+}
+
+/// Bash reads the answer of a check itself. `read` drops NUL bytes and accepts
+/// a line without an end, so the answer is compared as a whole.
+#[test]
+fn bash_accepts_only_one_exact_answer_line() {
+    let root = fixture();
+    let script = format!(
+        r#"source {hook}
+PATH=/missing-after-source
+IFS='T:190'
+file="$HOME/answer"
+builtin printf -v token '%064d' 0
+receipt="TIRITH_EXECUTION_RECEIPT=$token" committed="TIRITH_COMMITTED_RECEIPT=$token"
+shopt -s nocasematch
+ask() {{ # NAME STATUS
+    local rc=0
+    _tirith_parse_v3_receipt_response "$file" "$2" || rc=$?
+    case "$_TIRITH_PARSED_RECEIPT" in
+        "$token") kept=token ;;
+        committed|'') kept=$_TIRITH_PARSED_RECEIPT ;;
+        *) kept=unexpected ;;
+    esac
+    builtin printf '%s:%s:%s\n' "$1" "$rc" "$kept"
+}}
+builtin printf '%s\n' "$receipt" >"$file"; ask allow 0; ask warn 2; ask block 1
+builtin printf '%s' "$receipt" >"$file"; ask no_end 0
+builtin printf '%s\n\n' "$receipt" >"$file"; ask extra_line 0
+builtin printf '%s\n\0' "$receipt" >"$file"; ask nul_after 0
+builtin printf '%s\0\n' "$receipt" >"$file"; ask nul_before_end 0
+builtin printf 'TIRITH_\0%s\n' "${{receipt#TIRITH_}}" >"$file"; ask nul_inside 0
+builtin printf '%s\r\n' "$receipt" >"$file"; ask cr 0
+builtin printf 'tirith_execution_receipt=%s\n' "$token" >"$file"; ask lower_case 0
+builtin printf '%s\n' "$committed" >"$file"; ask committed 0; ask committed_warn 2; ask committed_block 1
+builtin printf '%s\n\0' "$committed" >"$file"; ask committed_nul 0
+builtin printf '%s0\n' "$committed" >"$file"; ask committed_long 0
+: >"$file"; ask empty 0; ask empty_block 1
+shopt -q nocasematch || exit 73
+"#,
+        hook = quote(&pty_support::embedded_hook("bash-hook.bash")),
+    );
+    for shell in every_bash() {
+        let output = run(&shell, "bash", root.path(), false, &script);
+        assert_eq!(
+            // Bash 3.2 ends a line at a NUL byte, later versions drop the byte.
+            String::from_utf8_lossy(&output.stdout).replace("nul_inside:2:token", "nul_inside:2:"),
+            "allow:0:token\nwarn:0:token\nblock:2:token\nno_end:2:token\n\
+             extra_line:2:token\nnul_after:2:token\nnul_before_end:2:token\n\
+             nul_inside:2:\ncr:2:\nlower_case:2:\ncommitted:0:committed\n\
+             committed_warn:2:\ncommitted_block:2:\ncommitted_nul:2:\n\
+             committed_long:2:\nempty:2:\nempty_block:1:\n",
+            "{}",
+            shell.display()
+        );
+    }
+}
+
+/// Bash creates its capture files without `mktemp`. A file is new, private and
+/// named at random. An existing name is never opened, whatever it is.
+#[test]
+fn bash_creates_private_capture_files_and_never_opens_an_existing_name() {
+    let root = fixture();
+    let script = format!(
+        r#"source {hook}
+PATH=/usr/bin:/bin
+export TMPDIR="$HOME/capture [z]*?'s"
+mkdir "$TMPDIR" || exit 70
+umask 000
+for ((i=0; i<40; i++)); do
+    first="" second=""
+    _tirith_new_capture_file first second || exit 71
+    [[ "$first" != "$second" && -f "$first" && -f "$second" && -O "$first" ]] || exit 72
+    [[ "$(ls -l "$first" "$second" | cut -c1-10 | sort -u)" == -rw------- ]] || exit 73
+done
+[[ $(ls "$TMPDIR" | wc -l) -eq 80 && $(umask) == 0000 && $- != *C* ]] || exit 74
+rm -f "$TMPDIR"/tmp*
+# Without its special meaning the variable makes every name `tmpaaaaaaaa`.
+unset SRANDOM; SRANDOM=0
+builtin printf kept >"$HOME/victim"
+name="$TMPDIR/tmpaaaaaaaa"
+for kind in file link dangling fifo directory; do
+    case $kind in
+        file) builtin printf kept >"$name" ;;
+        link) ln -s "$HOME/victim" "$name" ;;
+        dangling) ln -s "$HOME/absent" "$name" ;;
+        fifo) mkfifo "$name" ;;
+        directory) mkdir "$name" ;;
+    esac
+    before="$(ls -ld "$name")"
+    if made="$(_tirith_new_capture_file)"; then exit 75; fi
+    first="" second=""
+    if _tirith_new_capture_file first second; then exit 76; fi
+    [[ -z "$made$first$second" && "$(ls -ld "$name")" == "$before" ]] || exit 77
+    [[ $kind != file || "$(<"$name")" == kept ]] || exit 78
+    rm -rf "$name"
+done
+[[ "$(<"$HOME/victim")" == kept && ! -e "$HOME/absent" ]] || exit 79
+# One name is free, the second of the pair is not: the first file goes away.
+if _tirith_new_capture_file first second; then exit 80; fi
+[[ -z "$(ls -A "$TMPDIR")" ]] || exit 81
+_tirith_new_capture_file first && [[ "$first" == "$name" ]] || exit 82
+rm -f "$name"
+chmod 500 "$TMPDIR"
+if [[ $(id -u) -ne 0 ]] && _tirith_new_capture_file first; then exit 83; fi
+chmod 700 "$TMPDIR"
+for TMPDIR in relative "$HOME/absent" "$HOME/victim" "$HOME/"$'line\nend'; do
+    if _tirith_new_capture_file first; then exit 84; fi
+done
+builtin printf done
+"#,
+        hook = quote(&pty_support::embedded_hook("bash-hook.bash")),
+    );
+    for shell in every_bash() {
+        let output = run(&shell, "bash", root.path(), false, &script);
+        assert_eq!(
+            output.stdout,
+            b"done",
+            "{}: {}",
+            shell.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir(root.path().join("capture [z]*?'s")).unwrap();
+        fs::remove_file(root.path().join("victim")).unwrap();
     }
 }
 
@@ -1250,6 +1374,7 @@ if [[ $FAMILY == bash ]]; then
     READLINE_POINT=${#READLINE_LINE}
     set -ax
     _tirith_enter
+    if [[ $SAMPLE == committed_changed ]]; then cd "$HOME/fixed" || exit 74; fi
     _tirith_prompt_hook
 else
     zle() {
@@ -1406,7 +1531,7 @@ command "$HOME/good bin/ordinary"
         let notes = String::from_utf8_lossy(&output.stderr);
         for (when, note) in [
             ("committed_note", "tirith: a note from the commit"),
-            ("committed_changed", "command changed after receipt commit"),
+            ("committed_changed", " changed after receipt commit"),
         ] {
             assert_eq!(notes.contains(note), sample == when, "{context}: {notes}");
         }
@@ -1454,7 +1579,7 @@ command "$HOME/good bin/ordinary"
                 }
                 ("fish", false) => "sh mktemp mktemp check wc rm:2",
                 ("zsh", false) => "check",
-                (_, false) => "mktemp mktemp check wc rm:2 consume",
+                ("bash", false) => "check rm:2",
                 _ => unreachable!(),
             };
             assert_eq!(events.join(" "), expected, "{family}");
@@ -1668,7 +1793,7 @@ print -r -- "$ended $finished"
     /// exact answer for the unchanged line, and never starts a second operation.
     #[test]
     fn a_committed_answer_needs_no_second_start() {
-        for (family, shell) in enter_shells().filter(|(family, _)| *family != "bash") {
+        for (family, shell) in enter_shells() {
             for sample in [
                 "committed",
                 "committed_note",
@@ -1718,9 +1843,11 @@ print -r -- "$ended $finished"
         }
     }
 
+    /// Bash has no `mktemp` answer to distrust: see
+    /// `bash_creates_private_capture_files_and_never_opens_an_existing_name`.
     #[test]
     fn invalid_capture_pairs_are_rolled_back_before_check() {
-        for (family, shell) in enter_shells() {
+        for (family, shell) in enter_shells().filter(|(family, _)| *family != "bash") {
             for sample in [
                 "partial",
                 "duplicate",
@@ -1744,7 +1871,7 @@ print -r -- "$ended $finished"
 
     #[test]
     fn invalid_first_capture_cannot_borrow_the_second_frame() {
-        for (family, shell) in enter_shells() {
+        for (family, shell) in enter_shells().filter(|(family, _)| *family != "bash") {
             for sample in ["first_no_lf", "first_nul", "first_partial"] {
                 // Some shells stop before calling mktemp a second time.
                 // submit also requires complete rollback of every creation.
@@ -1759,6 +1886,10 @@ print -r -- "$ended $finished"
     fn either_capture_cleanup_failure_retires_without_delivery() {
         for (family, shell) in enter_shells() {
             for sample in ["stdout", "stderr", "residue", "failed_count"] {
+                // Bash checks the answer itself, so there is no count to fail.
+                if family == "bash" && sample == "failed_count" {
+                    continue;
+                }
                 let events = submit(family, &shell, sample);
                 let operations: Vec<_> = events
                     .iter()
@@ -1770,11 +1901,12 @@ print -r -- "$ended $finished"
                         )
                     })
                     .collect();
-                assert_eq!(
-                    operations,
-                    ["check", "wc", "rm:2", "discard"],
-                    "{family} {sample}"
-                );
+                let expected: &[&str] = if family == "bash" {
+                    &["check", "rm:2", "discard"]
+                } else {
+                    &["check", "wc", "rm:2", "discard"]
+                };
+                assert_eq!(operations, expected, "{family} {sample}");
             }
         }
     }

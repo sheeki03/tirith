@@ -76,7 +76,7 @@ unset TIRITH_INTEGRATION_VERSION TIRITH_INTEGRATION_SHELL
 # Clear attacker-controllable env vars before any hooks are installed.
 # A pre-set value would be eval'd on the first prompt.
 unset _TIRITH_PENDING_EVAL
-unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND
+unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND _TIRITH_PENDING_CWD
 unset _TIRITH_RECEIPT_INSTANCE _TIRITH_RECEIPT_SHELL_PID _TIRITH_RECEIPT_FAMILY \
   _TIRITH_CAPTURE_LINE _TIRITH_PARSED_RECEIPT _TIRITH_RECEIPT_REGISTER_ERROR \
   _TIRITH_UNRESOLVED_RECEIPT _TIRITH_UNRESOLVED_RECEIPT_CWD _TIRITH_PIPE_BYTES
@@ -205,37 +205,42 @@ _tirith_resolve_helper() {
   return 1
 }
 
-_TIRITH_MKTEMP_BIN="$(_tirith_resolve_helper mktemp /usr/bin/mktemp /bin/mktemp)" || _TIRITH_MKTEMP_BIN=""
 _TIRITH_RM_BIN="$(_tirith_resolve_helper rm /bin/rm /usr/bin/rm)" || _TIRITH_RM_BIN=""
 _TIRITH_MKDIR_BIN="$(_tirith_resolve_helper mkdir /bin/mkdir /usr/bin/mkdir)" || _TIRITH_MKDIR_BIN=""
 _TIRITH_WC_BIN="$(_tirith_resolve_helper wc /usr/bin/wc /bin/wc)" || _TIRITH_WC_BIN=""
 _TIRITH_STTY_BIN="$(_tirith_resolve_helper stty /bin/stty /usr/bin/stty)" || _TIRITH_STTY_BIN=""
 
 # Print one private pathname, or assign one or two caller-local destinations.
-# Share the umask subshell for a pair, but read each mktemp stream separately:
-# a missing LF, embedded NUL or failed writer must not borrow the other's frame.
+# Bash creates the files itself. Under noclobber, `>` opens a new name with
+# O_EXCL, and the umask makes the file private: the same promise mktemp gives,
+# without starting a program for each file. The subshell keeps the umask, the
+# option and the user's $RANDOM sequence out of the interactive shell.
+# SRANDOM (Bash 5.1) is the system's random source; older versions use RANDOM,
+# and a guessed name can only make this fail, never open somebody else's file.
+# An existing name is skipped before the open, so a FIFO cannot block it.
+# Keep comments out of the subshell: Bash 3.2 reads their quotes as syntax.
 _tirith_new_capture_file() {
-  [[ "$_TIRITH_MKTEMP_BIN" == /* && "$_TIRITH_RM_BIN" == /* ]] || return 1
-  local base="${TMPDIR:-/tmp}" batch frame file suffix create_rc=0 read_rc i wanted=1
+  [[ "$_TIRITH_RM_BIN" == /* ]] || return 1
+  local base="${TMPDIR:-/tmp}" batch file suffix create_rc=0 i try wanted=1
   [[ "$base" == /* && "$base" != *[$'\r\n']* && -d "$base" ]] || return 1
   local prefix="${base%/}/tmp"
   [[ $# -ne 2 ]] || wanted=2
   batch="$(
-    builtin set -o pipefail
-    builtin umask 077 || exit 1
-    # On Bash 4.2+ the reader can run in this already isolated subshell.
-    if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
-      builtin set +m
-      builtin shopt -s lastpipe || exit 1
-    fi
+    builtin umask 077 && builtin set -C || exit 1
+    letters=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
     for ((i=0; i<wanted; i++)); do
-      builtin exec "$_TIRITH_MKTEMP_BIN" "${prefix}XXXXXXXX" 2>/dev/null | {
-        read_rc=0
-        IFS= builtin read -r -d '' frame || read_rc=$?
-        file="${frame%%$'\n'*}"
-        builtin printf '%s\n' "$file" || exit 1
-        [[ $read_rc -eq 1 && ( -z "$frame" || "$frame" == "$file"$'\n' ) ]]
-      } || exit $?
+      for ((try=0; try<8; try++)); do
+        file="$prefix"
+        while [[ ${#file} -lt $((${#prefix} + 8)) ]]; do
+          suffix="${SRANDOM:-$RANDOM}"
+          file+="${letters:suffix % 62:1}"
+        done
+        [[ -e "$file" || -L "$file" ]] && continue
+        { builtin : > "$file"; } 2>/dev/null || continue
+        builtin printf '%s\n' "$file"
+        continue 2
+      done
+      exit 1
     done
   )" || create_rc=$?
   if [[ -z "$batch" ]]; then
@@ -355,8 +360,8 @@ _tirith_read_byte_count() {
 # returned in `_TIRITH_CAPTURE_LINE`; empty, unterminated, or multi-line files
 # fail closed.
 _tirith_read_single_capture_line() {
-  local file="$1" line="" count=0 terminated=0 read_rc=0 byte_count="" expected_bytes=0
-  builtin export -n line
+  local file="$1" line="" count=0 terminated=0 read_rc=0 frame=""
+  builtin export -n line frame
   builtin unset _TIRITH_CAPTURE_LINE
   _TIRITH_CAPTURE_LINE=""
   _tirith_capture_file_is_private "$file" || return 1
@@ -375,15 +380,19 @@ _tirith_read_single_capture_line() {
     [[ $count -gt 1 || $read_rc -ne 0 ]] && break
   done < "$file"
   [[ $count -eq 1 && $terminated -eq 1 ]] || return 1
-  _tirith_read_byte_count "$file" || return 1
-  expected_bytes=$((${#_TIRITH_CAPTURE_LINE} + 1))
-  [[ "$byte_count" == "$expected_bytes" ]]
+  # `read` drops NUL bytes from a line. Read the file once more up to its first
+  # NUL: status 1 means the end came first, and then every byte is in `frame`.
+  read_rc=0
+  LC_ALL=C IFS= builtin read -r -d '' frame < "$file" || read_rc=$?
+  [[ $read_rc -eq 1 && "$frame" == "$_TIRITH_CAPTURE_LINE"$'\n' ]]
 }
 
 # Parse the complete protocol-v3 stdout contract for one receipt-enabled check.
 # Returns 0 for an executable rc=0/2 response carrying exactly one already-armed
 # token, 1 for a valid rc=1 block with empty stdout, and 2 for every malformed or
 # unsupported rc/stdout combination. A recoverable token is exposed for cleanup.
+# When the check consumed its own receipt (see `_TIRITH_RECEIPT_COMMIT`), the word
+# `committed` stands in for the token: nothing is left to consume or to discard.
 _tirith_parse_v3_receipt_response() {
   local file="$1" check_rc="$2" line_ok=0 restore_nocase=0
   builtin unset _TIRITH_PARSED_RECEIPT
@@ -400,6 +409,9 @@ _tirith_parse_v3_receipt_response() {
   fi
   if [[ "$_TIRITH_CAPTURE_LINE" =~ ^TIRITH_EXECUTION_RECEIPT=([0-9a-f]{64})$ ]]; then
     _TIRITH_PARSED_RECEIPT="${BASH_REMATCH[1]}"
+  elif [[ "$check_rc" == 0 && $line_ok -eq 1 \
+          && "$_TIRITH_CAPTURE_LINE" =~ ^TIRITH_COMMITTED_RECEIPT=[0-9a-f]{64}$ ]]; then
+    _TIRITH_PARSED_RECEIPT=committed
   fi
   [[ $restore_nocase -eq 0 ]] || builtin shopt -s nocasematch
   case "$check_rc" in
@@ -600,7 +612,7 @@ _tirith_receipt_call_untraced() {
   local action="$1" channel="$2" token="$3" command_text="${4:-}"
   builtin export -n token command_text
   case "$action" in
-    discard) [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 && -n "$token" ]] || return 0 ;;
+    discard) [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 && -n "$token" && "$token" != committed ]] || return 0 ;;
     reconcile) [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 && -n "$token" ]] || return 1 ;;
     consume) [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 && -n "$token" && -n "$command_text" ]] || return 1 ;;
     *) return 1 ;;
@@ -2118,7 +2130,7 @@ _tirith_prompt_hook_untraced() {
       local failed_pending_receipt="${_TIRITH_PENDING_RECEIPT:-}"
       builtin export -n failed_pending_receipt
       unset _TIRITH_PENDING_EVAL
-      unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND
+      unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND _TIRITH_PENDING_CWD
       if [[ -n "$failed_pending_receipt" ]]; then
         _tirith_receipt_call discard bash-enter "$failed_pending_receipt" || true
       fi
@@ -2132,8 +2144,9 @@ _tirith_prompt_hook_untraced() {
   builtin export -n pending_receipt
   local pending_command="${_TIRITH_PENDING_COMMAND:-}"
   builtin export -n pending_command
+  local pending_cwd="${_TIRITH_PENDING_CWD:-}"
   unset _TIRITH_PENDING_EVAL
-  unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND
+  unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND _TIRITH_PENDING_CWD
 
   if [[ -n "$pending_receipt" ]]; then
     if [[ $_TIRITH_RECEIPT_PROTOCOL -ne 3 \
@@ -2144,7 +2157,14 @@ _tirith_prompt_hook_untraced() {
       _tirith_degrade_to_preexec "deferred command state did not match its receipt"
       return 1
     fi
-    if ! _tirith_receipt_call consume bash-enter "$pending_receipt" "$pending_command"; then
+    if [[ "$pending_receipt" == committed ]]; then
+      # The check spent the receipt for this command in this directory. Another
+      # PROMPT_COMMAND entry can run in between, so compare what it can change.
+      if [[ "$PWD" != "$pending_cwd" ]] || ! _tirith_receipt_parent_context_is_valid; then
+        _tirith_output "tirith: directory changed after receipt commit; command not executed with conservative unresolved line-acceptance evidence"
+        return 1
+      fi
+    elif ! _tirith_receipt_call consume bash-enter "$pending_receipt" "$pending_command"; then
       _tirith_cleanup_failed_consume bash-enter "$pending_receipt" no
       return 1
     fi
@@ -2476,6 +2496,7 @@ _tirith_queue_enter_delivery() {
   _TIRITH_PENDING_COMMAND="$cmd"
   # Commit marker: publish only after both command copies are complete.
   if [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 ]]; then
+    _TIRITH_PENDING_CWD="$PWD"
     _TIRITH_PENDING_RECEIPT="$receipt_token"
   fi
 
@@ -2483,7 +2504,7 @@ _tirith_queue_enter_delivery() {
   # returns. If any keymap cannot be armed, roll the delivery back while the
   # command can still be put visibly into Readline for a safe retry.
   if ! _tirith_enter_arm_accept; then
-    unset _TIRITH_PENDING_EVAL _TIRITH_PENDING_COMMAND _TIRITH_PENDING_RECEIPT
+    unset _TIRITH_PENDING_EVAL _TIRITH_PENDING_COMMAND _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_CWD
     _tirith_receipt_call discard bash-enter "$receipt_token" || true
     READLINE_LINE="$cmd"
     READLINE_POINT=${#cmd}
@@ -2561,7 +2582,7 @@ if [[ "$_TIRITH_BASH_MODE" == "enter" ]] && [[ $- == *i* ]]; then
             || -n "${_TIRITH_PENDING_RECEIPT:-}" ]]; then
         _tirith_receipt_call discard bash-enter "${_TIRITH_PENDING_RECEIPT:-}"
         unset _TIRITH_PENDING_EVAL
-        unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND
+        unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND _TIRITH_PENDING_CWD
         _tirith_degrade_to_preexec "previous command not delivered (check shell history)"
         return  # READLINE_LINE stays intact
       fi
@@ -2622,7 +2643,9 @@ if [[ "$_TIRITH_BASH_MODE" == "enter" ]] && [[ $- == *i* ]]; then
           _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
           builtin command "$_TIRITH_BIN" check "${check_args[@]}" >|"$stdout_file" 2>|"$errfile" <<<"$_tirith_verification_capture" || rc=$?
       else
-        _TIRITH_HOOK=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+        # `_TIRITH_RECEIPT_COMMIT` lets an allowed command without any message
+        # consume its receipt inside this call. An older binary ignores it.
+        _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
           _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
           _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
           _TIRITH_INTERACTIVE_COMMENTS="$comment_reading" \
@@ -2653,6 +2676,9 @@ if [[ "$_TIRITH_BASH_MODE" == "enter" ]] && [[ $- == *i* ]]; then
               _tirith_output ""
               _tirith_output "command> $escaped_line"
               [[ -n "$output" ]] && _tirith_output "$output"
+            elif [[ "$receipt_token" == committed && -n "$output" ]]; then
+              # Only the commit itself can have written something here.
+              _tirith_output "$output"
             fi
             ;;
           1)
@@ -2980,7 +3006,7 @@ _tirith_exit_summary_untraced() {
   local pending_receipt="${_TIRITH_PENDING_RECEIPT:-}"
   builtin export -n pending_receipt
   unset _TIRITH_PENDING_EVAL
-  unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND
+  unset _TIRITH_PENDING_RECEIPT _TIRITH_PENDING_COMMAND _TIRITH_PENDING_CWD
   [[ -n "$pending_receipt" ]] && _tirith_receipt_call discard bash-enter "$pending_receipt"
   [[ -n "${TIRITH_SESSION_ID:-}" ]] || return
   local _sd="${XDG_STATE_HOME:-$HOME/.local/state}/tirith"
