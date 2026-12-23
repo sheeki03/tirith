@@ -72,6 +72,9 @@ mod android_clipboard {
     }
 }
 
+/// On macOS, the same surface without linking AppKit into every start.
+#[cfg(target_os = "macos")]
+use crate::macos::clipboard as arboard;
 /// On Android, resolve every `arboard::…` path in this module to the shim above;
 /// on all other targets this alias is compiled out and the real crate is used.
 #[cfg(target_os = "android")]

@@ -56,6 +56,8 @@ pub mod lexical_path;
 pub mod license;
 pub mod location;
 pub mod lsp_profiles;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod mcp;
 pub mod mcp_lock;
 pub mod network;

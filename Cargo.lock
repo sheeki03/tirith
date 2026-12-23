@@ -3489,6 +3489,7 @@ dependencies = [
  "landlock",
  "libc",
  "lopdf",
+ "objc2",
  "object",
  "once_cell",
  "owo-colors",

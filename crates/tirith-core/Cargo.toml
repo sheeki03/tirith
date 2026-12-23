@@ -61,7 +61,8 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # Socket-based DNS with cancellable async lookups. The resolver worker in
 # `network::dns` drives this on a private current-thread runtime so core callers
 # retain a synchronous API without using libc's non-interruptible resolver.
-hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+# Its `system-config` feature is enabled below, for every system but macOS.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 csv = { workspace = true }
 owo-colors = { workspace = true }
@@ -170,8 +171,16 @@ seccompiler = { version = "0.4", default-features = false }
 
 # arboard has no Android backend. The clipboard wrapper reports NoBackend
 # on Android while the existing desktop backends remain unchanged.
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "macos")))'.dependencies]
 arboard = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config"] }
+
+# On macOS both crates above link AppKit and SystemConfiguration, which every
+# start then loads. `src/macos.rs` loads them only when they are used.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
 
 [build-dependencies]
 toml = "0.8"

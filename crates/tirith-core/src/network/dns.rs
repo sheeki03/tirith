@@ -173,6 +173,45 @@ where
     complete_answer(v4.iter().chain(&v6).flat_map(LookupIp::iter)).map(LookupAnswer::Addresses)
 }
 
+#[cfg(any(
+    all(unix, not(any(target_os = "android", target_os = "macos"))),
+    target_os = "windows"
+))]
+fn system_builder() -> Result<ResolverBuilder<TokioRuntimeProvider>, NetError> {
+    TokioResolver::builder_tokio()
+}
+
+/// What `builder_tokio` does, without linking the libraries it reads the
+/// settings with.
+#[cfg(target_os = "macos")]
+fn system_builder() -> Result<ResolverBuilder<TokioRuntimeProvider>, String> {
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+
+    let settings = crate::macos::dns_settings()?;
+    let servers = settings
+        .servers
+        .into_iter()
+        .map(|address| {
+            let mut server = NameServerConfig::udp_and_tcp(address);
+            if let Some(port) = settings.port {
+                for connection in &mut server.connections {
+                    connection.port = port;
+                }
+            }
+            server
+        })
+        .collect();
+    let search = settings
+        .search
+        .iter()
+        .map(|domain| domain.parse::<Name>().map_err(|error| error.to_string()))
+        .collect::<Result<_, _>>()?;
+    Ok(TokioResolver::builder_with_config(
+        ResolverConfig::from_parts(None, search, servers),
+        TokioRuntimeProvider::default(),
+    ))
+}
+
 struct SystemLookup {
     resolver: TokioResolver,
     // DNSBL uses Hickory's own hosts handling and bounded prefix semantics.
@@ -184,7 +223,7 @@ impl SystemLookup {
     // command-line process never has, and panics without one.
     #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
     fn from_system(dual_stack: bool) -> Result<Self, String> {
-        let builder = TokioResolver::builder_tokio()
+        let builder = system_builder()
             .map_err(|error| format!("failed to load system DNS config: {error}"))?;
         Self::build(builder, dual_stack)
     }
