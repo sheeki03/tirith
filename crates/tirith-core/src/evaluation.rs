@@ -141,7 +141,7 @@ impl FrozenEvaluation {
         observe: impl FnOnce(&AnalysisContext, &Policy) -> ObservedAnalysis,
     ) -> Self {
         let observed = observe(&context, policy);
-        let (runtime_threat_findings, runtime_threat_complete) =
+        let (mut runtime_threat_findings, mut runtime_threat_complete) =
             crate::threatdb_api::capture_cached_enrichment(
                 &context.input,
                 context.interactive_comments_reading().as_deref(),
@@ -149,6 +149,19 @@ impl FrozenEvaluation {
                 &policy.threat_intel,
                 captured_at,
             );
+        // A preview reads an earlier skill inspection and never starts one.
+        let skills = crate::skills::late_findings(
+            &context.input,
+            context.interactive_comments_reading().as_deref(),
+            context.shell,
+            policy,
+            crate::threatdb_api::RuntimeThreatNetwork::CacheOnly,
+            crate::skills::INSTALL_BUDGET,
+        );
+        runtime_threat_complete &= !skills
+            .iter()
+            .any(|finding| finding.rule_id == RuleId::SkillUnverified);
+        runtime_threat_findings.extend(skills);
         Self {
             identity: uuid::Uuid::new_v4().to_string(),
             captured_at,
@@ -331,6 +344,7 @@ fn incomplete(rule: RuleId) -> bool {
         rule,
         RuleId::AnalysisIncomplete
             | RuleId::PackageLookupIncomplete
+            | RuleId::SkillUnverified
             | RuleId::OutputAnalysisOverflow
             | RuleId::WrapperChainTooDeep
     )

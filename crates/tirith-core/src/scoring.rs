@@ -349,7 +349,8 @@ pub fn is_threat_intel_rule(rule_id: RuleId) -> bool {
         | RuleId::AnalysisIncomplete
         // A runtime package lookup that did not complete is not an indicator.
         | RuleId::PackageLookupIncomplete
-        // Skill structure, not indicator matches.
+        // Skill structure and coverage, not indicator matches.
+        | RuleId::SkillUnverified
         | RuleId::SkillHiddenCode
         | RuleId::SkillBundledModules
         | RuleId::SkillRunsOnInstall

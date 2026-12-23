@@ -606,11 +606,11 @@ fn handle_request_with_analysis(
     // An honored bypass skipped analysis, so it skips every late lookup too
     // (#284).
     if !verdict.bypass_honored {
-        let mut late_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
+        let mut late_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             &ctx.input,
             ctx.interactive_comments_reading().as_deref(),
             shell_type,
-            &policy.threat_intel,
+            &policy,
             RuntimeThreatMode::Daemon,
             if req.offline {
                 RuntimeThreatNetwork::CacheOnly

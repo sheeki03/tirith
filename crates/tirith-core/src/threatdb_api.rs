@@ -158,7 +158,7 @@ pub enum RuntimeThreatNetwork {
 }
 
 impl RuntimeThreatNetwork {
-    fn from_offline(offline: bool) -> Self {
+    pub fn from_offline(offline: bool) -> Self {
         if offline {
             Self::CacheOnly
         } else {
@@ -874,6 +874,59 @@ pub fn enrich_command_readings_with_network(
     })
 }
 
+/// Everything a command check looks up after the engine, for callers that hold
+/// the resolved policy: packages and URLs
+/// ([`enrich_command_readings_with_network`]), then the agent skills the
+/// command would install ([`crate::skills::late_findings`]).
+pub fn enrich_command_for_policy(
+    input: &str,
+    interactive_comments_reading: Option<&str>,
+    shell: ShellType,
+    policy: &policy::Policy,
+    mode: RuntimeThreatMode,
+    network: RuntimeThreatNetwork,
+) -> Vec<Finding> {
+    let packages = || {
+        enrich_command_readings_with_network(
+            input,
+            interactive_comments_reading,
+            shell,
+            &policy.threat_intel,
+            mode,
+            network,
+        )
+    };
+    let mut readings = std::iter::once(input).chain(interactive_comments_reading);
+    if !readings.any(crate::skills::may_install) {
+        return packages();
+    }
+    // Both ask the network, and whoever waits for the answer has one limit for
+    // them together. The daemon's client gives up after five seconds.
+    let budget = match mode {
+        RuntimeThreatMode::Inline => crate::skills::INSTALL_BUDGET,
+        RuntimeThreatMode::Daemon => Duration::from_secs(4),
+    };
+    std::thread::scope(|scope| {
+        let skills = scope.spawn(|| {
+            crate::skills::late_findings(
+                input,
+                interactive_comments_reading,
+                shell,
+                policy,
+                network,
+                budget,
+            )
+        });
+        let mut findings = packages();
+        findings.extend(
+            skills
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        );
+        findings
+    })
+}
+
 /// The input as typed, then the interactive-comments reading when there is
 /// one.
 fn readings<'a>(input: &'a str, interactive_comments_reading: Option<&'a str>) -> Vec<&'a str> {
@@ -1279,15 +1332,15 @@ fn cache_path(kind: &str, key: &str) -> Option<PathBuf> {
     )
 }
 
-#[cfg(test)]
-fn load_cache<T: DeserializeOwned>(kind: &str, key: &str, ttl_secs: u64) -> Option<T> {
+/// One saved entry, read outside a capture with the same validation.
+pub(crate) fn load_cache<T: DeserializeOwned>(kind: &str, key: &str, ttl_secs: u64) -> Option<T> {
     let cache = CacheReadContext::new(unix_now(), Duration::from_secs(5));
     cache
         .load(kind, key, ttl_secs, cache.budget.deadline)
         .map(|entry| entry.value)
 }
 
-fn store_cache<T: Serialize>(kind: &str, key: &str, value: &T) {
+pub(crate) fn store_cache<T: Serialize>(kind: &str, key: &str, value: &T) {
     store_cache_at(kind, key, value, unix_now());
 }
 

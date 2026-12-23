@@ -537,6 +537,7 @@ fn write_analysis_coverage_note(verdict: &Verdict, mut w: impl Write) -> std::io
             finding.rule_id,
             RuleId::AnalysisIncomplete
                 | RuleId::PackageLookupIncomplete
+                | RuleId::SkillUnverified
                 | RuleId::OutputAnalysisOverflow
                 | RuleId::WrapperChainTooDeep
         )

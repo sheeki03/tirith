@@ -1535,6 +1535,17 @@ remediation = "Re-run online so the lookup can complete, or verify the package b
 # ── Agent skills ───────────────────────────────────────────────────────
 
 [[rule]]
+id = "skill_unverified"
+title = "Skill could not be checked before it is installed"
+category = "ecosystem"
+severity_rationale = "Medium, and it asks: a skill Tirith could not read is not proven bad, but a skill directs an agent, so the install waits for a person. Where nobody can answer, the command is refused."
+description = "Tirith downloads a skill as data and reads it before the install command runs. This finding means it could not read all of it: Tirith is offline, the source did not answer in time, the source is a private repository, another code host, a registry name or a shell variable, the archive is too large or damaged, or the command updates skills without naming them."
+examples_bad = ["npx skills update", "npx skills add https://gitlab.com/example-group/skills", "npx skills add example-org/private-skills"]
+examples_good = ["npx skills add example-org/skills when the repository is public and readable"]
+false_positive_guidance = "Expected for private repositories, code hosts other than GitHub, proxies that block direct access, and updates. Clone the source and run `tirith scan` on it, then install from the local folder, which Tirith can read. To stop the question, lower skill_unverified to LOW in severity_overrides."
+remediation = "Read the skill before you approve it, or install it from a local folder that you have scanned."
+
+[[rule]]
 id = "skill_known_malicious"
 title = "Known malicious skill source"
 category = "threatintel"

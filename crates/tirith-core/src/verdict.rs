@@ -196,7 +196,10 @@ pub enum RuleId {
     PackageLookupIncomplete,
 
     // Agent skills (`crate::skills`): folders of instructions and scripts that
-    // a coding agent installs and follows.
+    // a coding agent installs and follows. Install and run checks attach via
+    // `agent_skill_install` in PATTERN_TABLE or the engine's own gate trigger.
+    /// A skill could not be downloaded or read before its install. Asks.
+    SkillUnverified,
     /// An exact host, repository or file hash from a malware campaign.
     SkillKnownMalicious,
     /// A skill's script unpacks encoded text and runs it. High when the script
@@ -2312,7 +2315,9 @@ pub fn retained_finding_indices_for_output(findings: &[Finding]) -> Vec<usize> {
                     finding.severity == Severity::High
                         || matches!(
                             finding.rule_id,
-                            RuleId::AnalysisIncomplete | RuleId::PackageLookupIncomplete
+                            RuleId::AnalysisIncomplete
+                                | RuleId::PackageLookupIncomplete
+                                | RuleId::SkillUnverified
                         )
                 }
             };

@@ -1036,6 +1036,7 @@ const ALL_RULE_IDS: &[&str] = &[
     "threat_safe_browsing",
     "package_lookup_incomplete",
     // Agent skills
+    "skill_unverified",
     "skill_known_malicious",
     "skill_hidden_code",
     "skill_bundled_modules",
@@ -1731,7 +1732,7 @@ rule_id_variant_registry! {
     ThreatOsvVulnerable, ThreatCisaKev, ThreatSuspiciousPackage, ThreatSafeBrowsing,
     PackageLookupIncomplete,
     // Agent skills
-    SkillKnownMalicious, SkillHiddenCode,
+    SkillUnverified, SkillKnownMalicious, SkillHiddenCode,
     SkillBundledModules, SkillRunsOnInstall,
     // Package reputation rules (M6 ch6)
     PackageNotFoundInRegistry, PackageMaintainerChangeRecent, PackageOwnershipTransferred,

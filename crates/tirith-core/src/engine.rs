@@ -47,7 +47,7 @@ fn proven_findings(findings: Vec<Finding>, best_effort: bool) -> Vec<Finding> {
 /// A returned body is `best_effort` when it or an enclosing body is (see
 /// [`crate::extract::ExecutableBody::best_effort`]); the incompleteness flag
 /// never reflects coverage inside such a body.
-fn collect_nested_executable_inputs(
+pub(crate) fn collect_nested_executable_inputs(
     input: &str,
     shell: ShellType,
 ) -> (Vec<crate::extract::ExecutableBody>, bool) {
@@ -2997,7 +2997,7 @@ fn urls_associated_with_finding(
 /// Raw URL evidence can be shared by distinct client occurrences. Suppression
 /// must cover every retained interpretation, rather than allowing the first
 /// generic/loopback match to authorize a curl DNS destination with equal text.
-fn finding_url_is_allowlisted(
+pub(crate) fn finding_url_is_allowlisted(
     policy: &Policy,
     finding: &Finding,
     raw: &str,
@@ -4090,6 +4090,16 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
             // M10 ch3 — taint check. Always-on but near-noop on an empty store
             // (and `taint_triggered` only fires when non-empty). See `check_taint_hot`.
             findings.extend(check_taint_hot(ctx, analyzed_input));
+
+            // Agent skills: known bad sources, and local folders. Downloads happen
+            // after the engine, in `skills::late_findings`.
+            let skill_findings = crate::skills::command_findings(
+                executable_inputs().map(|(input, shell, _)| (input, shell)),
+                ctx.cwd.as_deref(),
+                &policy,
+                &findings,
+            );
+            findings.extend(skill_findings);
 
             // M11 ch1 — command-card attestation. ATTESTATION-ONLY: never changes
             // another finding's action. See `check_command_card_hot`.

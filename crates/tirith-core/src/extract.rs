@@ -5026,6 +5026,7 @@ pub(crate) fn is_incompleteness_finding(finding: &crate::verdict::Finding) -> bo
         finding.rule_id,
         crate::verdict::RuleId::AnalysisIncomplete
             | crate::verdict::RuleId::PackageLookupIncomplete
+            | crate::verdict::RuleId::SkillUnverified
     )
 }
 

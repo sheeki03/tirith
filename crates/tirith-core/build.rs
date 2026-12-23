@@ -596,6 +596,16 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         notes: "Package manager install commands — trigger threat DB lookup",
     },
     PatternEntry {
+        id: "agent_skill_install",
+        tier1_exec_fragments: &[
+            // Runners (`npx skills add`) are covered by `package_install`.
+            r"(?i:\b(?:skills|add-skill|openskills|clawhub)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+\S)",
+            r"(?i:\b(?:gh|openclaw)(?:\.exe|\.cmd)?['\x22]?\s+['\x22]?skills?\b)",
+        ],
+        tier1_paste_only_fragments: &[],
+        notes: "Commands that install or update agent skills",
+    },
+    PatternEntry {
         id: "install_command",
         tier1_exec_fragments: &[
             // Tier-1 gate only; the install-command rules tokenize subcommands/flags.
@@ -1179,6 +1189,7 @@ const EXPECTED_RULES: &[(&str, &str)] = &[
     // Runtime package lookup could not be completed (threatdb_api, post-engine).
     ("package_lookup_incomplete", "PackageLookupIncomplete"),
     // Agent skills.
+    ("skill_unverified", "SkillUnverified"),
     ("skill_known_malicious", "SkillKnownMalicious"),
     ("skill_hidden_code", "SkillHiddenCode"),
     ("skill_bundled_modules", "SkillBundledModules"),

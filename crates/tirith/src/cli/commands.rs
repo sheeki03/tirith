@@ -1057,7 +1057,22 @@ fn analyze_command(
         cdpath_inherited: tirith_core::engine::cdpath_env_active(),
         interactive_comments: true,
     };
-    engine::analyze_returning_policy(&ctx)
+    let (mut verdict, policy) = engine::analyze_returning_policy(&ctx);
+    // A manifest can name a skill install like any other command.
+    if !verdict.bypass_honored {
+        let late = tirith_core::skills::late_findings(
+            command,
+            ctx.interactive_comments_reading().as_deref(),
+            RUN_SHELL,
+            &policy,
+            tirith_core::threatdb_api::RuntimeThreatNetwork::from_offline(
+                super::offline_env_active(),
+            ),
+            tirith_core::skills::INSTALL_BUDGET,
+        );
+        tirith_core::escalation::merge_late_findings(&mut verdict, late, &policy);
+    }
+    (verdict, policy)
 }
 
 /// Build the platform shell command for `command`. The shell family MUST match

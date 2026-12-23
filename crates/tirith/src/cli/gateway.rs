@@ -4553,7 +4553,19 @@ fn gateway_analysis_context(
 fn analyze_gateway_command(
     ctx: &AnalysisContext,
 ) -> (tirith_core::verdict::Verdict, tirith_core::policy::Policy) {
-    engine::analyze_without_bypass_returning_policy(ctx)
+    let (mut verdict, policy) = engine::analyze_without_bypass_returning_policy(ctx);
+    let late = tirith_core::skills::late_findings(
+        &ctx.input,
+        ctx.interactive_comments_reading().as_deref(),
+        ctx.shell,
+        &policy,
+        tirith_core::threatdb_api::RuntimeThreatNetwork::from_offline(
+            crate::cli::offline_env_active(),
+        ),
+        tirith_core::skills::INSTALL_BUDGET,
+    );
+    tirith_core::escalation::merge_late_findings(&mut verdict, late, &policy);
+    (verdict, policy)
 }
 
 #[allow(clippy::too_many_arguments)]

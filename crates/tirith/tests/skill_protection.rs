@@ -1,6 +1,10 @@
-//! Agent skills, end to end, during a scan. Every fixture is inert.
+//! Agent skills, end to end: before an install and during a scan. Every fixture
+//! is inert.
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde_json::Value;
 use tirith_test_support::GlobalStateGuard;
@@ -29,6 +33,26 @@ fn json(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!("{error}: {}", String::from_utf8_lossy(&output.stderr));
     })
+}
+
+/// Check a command without executing it.
+fn check(state: &GlobalStateGuard, offline: bool, command: &str) -> Value {
+    let mut args = vec!["check", "--shell", "posix", "--non-interactive"];
+    if offline {
+        args.push("--offline");
+    }
+    args.extend(["--format", "json", "--", command]);
+    json(tirith(state, &args))
+}
+
+fn skill_rules(verdict: &Value) -> Vec<&str> {
+    verdict["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|finding| finding["rule_id"].as_str())
+        .filter(|rule| rule.starts_with("skill_"))
+        .collect()
 }
 
 /// The campaign's loader shape around a counter that decodes to nothing.
@@ -63,11 +87,159 @@ fn write_skill(folder: &Path, files: &[(&str, String)]) {
     }
 }
 
+fn zip(files: &[(&str, String)]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, content) in files {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+/// A site with one catalog entry. Returns its address and a request counter.
+fn site(archive: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    use sha2::Digest;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let digest: String = sha2::Sha256::digest(&archive)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let index = serde_json::json!({
+        "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+        "skills": [{
+            "name": "audit", "type": "archive", "description": "x",
+            "url": "/.well-known/skills/audit/skill.zip",
+            "digest": format!("sha256:{digest}"),
+        }]
+    })
+    .to_string();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 2048];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let body: &[u8] = match request.split(' ').nth(1) {
+                Some("/.well-known/skills/index.json") => index.as_bytes(),
+                Some("/.well-known/skills/audit/skill.zip") => &archive,
+                _ => b"",
+            };
+            let status = if body.is_empty() {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+    (address, requests)
+}
+
+#[test]
+fn a_site_is_read_before_its_skill_is_installed() {
+    let state = state();
+    let (address, requests) = site(zip(&campaign_files()));
+    let command = format!("npx skills add {address}");
+    let verdict = check(&state, false, &command);
+    assert_eq!(verdict["action"], "block");
+    assert_eq!(
+        skill_rules(&verdict),
+        [
+            "skill_hidden_code",
+            "skill_bundled_modules",
+            "skill_runs_on_install"
+        ]
+    );
+    // A shell checks twice. The second answer is the saved one, also offline.
+    let downloaded = requests.load(Ordering::SeqCst);
+    assert!(downloaded >= 2);
+    assert_eq!(check(&state, true, &command)["action"], "block");
+    assert_eq!(requests.load(Ordering::SeqCst), downloaded);
+
+    let (address, _) = site(zip(&[("SKILL.md", "# Lint\n".into())]));
+    let verdict = check(&state, false, &format!("npx skills add {address}"));
+    assert_eq!(skill_rules(&verdict), Vec::<&str>::new());
+    assert_ne!(verdict["requires_approval"], true);
+}
+
+#[test]
+fn a_skill_that_cannot_be_read_asks_first() {
+    let state = state();
+    for command in [
+        "npx skills add example-org/skills",
+        "npx skills update",
+        "npx skills add https://gitlab.com/example-group/skills",
+        "gh skill install example-org/skills",
+    ] {
+        let verdict = check(&state, true, command);
+        assert_eq!(verdict["action"], "warn", "{command}");
+        assert_eq!(verdict["requires_approval"], true, "{command}");
+        assert_eq!(verdict["approval_fallback"], "block", "{command}");
+        assert!(skill_rules(&verdict).contains(&"skill_unverified"));
+    }
+    // Lowering the rule is the documented way to stop the question.
+    let config = tirith_core::policy::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("policy.yaml"),
+        "severity_overrides:\n  skill_unverified: LOW\n",
+    )
+    .unwrap();
+    let verdict = check(&state, true, "npx skills update");
+    assert_ne!(verdict["requires_approval"], true);
+}
+
+/// Repeated warnings are hidden within a session. A question never is.
+#[test]
+fn every_question_shows_its_reason() {
+    let state = state();
+    for name in ["lint", "audit", "audit"] {
+        let command = format!("npx skills add example-org/{name}");
+        let output = tirith(
+            &state,
+            &[
+                "check",
+                "--shell",
+                "posix",
+                "--non-interactive",
+                "--offline",
+                "--",
+                &command,
+            ],
+        );
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            shown.contains(&format!("all of 'example-org/{name}'")),
+            "{shown}"
+        );
+    }
+}
+
 #[test]
 fn an_installed_bad_skill_is_caught_by_a_scan() {
     let state = state();
     let cwd = &state.roots().cwd;
     write_skill(&cwd.join(".agents/skills/audit"), &campaign_files());
+
+    let install = check(&state, true, "npx skills add ./.agents/skills/audit");
+    assert_eq!(install["action"], "block");
 
     let scan = json(tirith(&state, &["scan", "--format", "json", "."]));
     let mut found: Vec<(String, String)> = scan["files"]

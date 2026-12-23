@@ -75,6 +75,10 @@ fn build_display_verdict<'a>(
         ) {
             continue;
         }
+        // Each skill is a new question, and a question needs its reason.
+        if tirith_core::skills::asks(finding) {
+            continue;
+        }
 
         // Only URL evidence needs the command's client-specific interpretations.
         let contextual_urls = if finding
@@ -559,11 +563,11 @@ fn run_inner(request: Request, network: RuntimeThreatNetwork, hook: Option<Agent
     // An honored bypass reaches here only on the receipt path. It skipped
     // analysis, so it also skips the runtime lookups (#284).
     if let Some(ctx) = local.filter(|_| !raw_verdict.bypass_honored) {
-        let runtime_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
+        let runtime_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             cmd,
             ctx.interactive_comments_reading().as_deref(),
             shell_type,
-            &policy.threat_intel,
+            &policy,
             RuntimeThreatMode::Inline,
             network,
         );
@@ -2820,11 +2824,11 @@ fn prepare_receipt_consumption(
     raw_verdict.agent_origin = Some(tirith_core::agent_origin::resolve_cli_origin(true));
     // An honored bypass skipped analysis, so it skips the runtime lookups too.
     if !raw_verdict.bypass_honored {
-        let runtime_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
+        let runtime_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             command,
             analysis.interactive_comments_reading().as_deref(),
             context.shell(),
-            &policy.threat_intel,
+            &policy,
             RuntimeThreatMode::Inline,
             network,
         );

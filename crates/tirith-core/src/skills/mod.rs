@@ -1,21 +1,42 @@
 //! Agent skills: folders of instructions and scripts that a coding agent
 //! installs, reads and follows. A skill is third-party code that skips every
-//! package-registry check, so Tirith looks at its files during a scan
-//! ([`file_findings`]) and at the addresses in a command ([`url_findings`]).
+//! package-registry check, so Tirith looks at one at two moments:
+//!
+//! 1. before a command installs it ([`late_findings`] downloads it as data);
+//! 2. when a scan walks over it ([`file_findings`]).
 //!
 //! Nothing here executes, extracts or installs anything. The rules and their
 //! limits are described in the skill section of `docs/implementation-plan.md`.
 
-// The check before an install uses the rest of it.
+mod archive;
+// The check before a script runs uses the rest of it.
 #[allow(dead_code)]
+mod commands;
+mod fetch;
 mod inspect;
+mod install;
 pub mod known;
 mod signals;
 mod source;
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::verdict::{Evidence, Finding, RuleId, Severity};
+use crate::approval::ApprovalMetadata;
+use crate::policy::Policy;
+use crate::threatdb_api::RuntimeThreatNetwork;
+use crate::tokenize::ShellType;
+use crate::verdict::{Evidence, Finding, RuleId, Severity, Verdict};
+
+use inspect::Inspection;
+use install::Install;
+use source::Source;
+
+/// How long [`late_findings`] may take. Agent hooks stop waiting after ten
+/// seconds, so an inspection ends sooner.
+pub const INSTALL_BUDGET: Duration = Duration::from_secs(5);
+/// How long a confirmation waits before the command is refused.
+const CONFIRMATION_SECS: u64 = 120;
 
 fn finding(
     rule_id: RuleId,
@@ -59,6 +80,19 @@ fn known_source_finding(named: &str) -> Finding {
     )
 }
 
+fn unverified_finding(named: &str, reason: &str) -> Finding {
+    finding(
+        RuleId::SkillUnverified,
+        Severity::Medium,
+        "Skill could not be checked before it is installed",
+        format!(
+            "Tirith could not read all of '{named}': {reason}. A skill tells your agent what to \
+             run, so continue only if you trust this source."
+        ),
+        vec![text(format!("not checked: {reason}"))],
+    )
+}
+
 /// Whether an allowlist entry itself names a listed source. An entry for all of
 /// GitHub does not vouch for a repository on it that distributed malware.
 pub(crate) fn names_known_source(pattern: &str) -> bool {
@@ -67,6 +101,118 @@ pub(crate) fn names_known_source(pattern: &str) -> bool {
     let host = address.as_ref().and_then(url::Url::host_str);
     known::site(host.unwrap_or(pattern.trim_start_matches("*.")))
         || known::names_repository(pattern)
+}
+
+/// Whether the source is known to be malicious and the policy lets that stand,
+/// so the command is refused and there is nothing left to look at.
+fn is_refused(install: &Install, policy: &Policy) -> bool {
+    let known = || known_source_finding(&install.named);
+    let lowered = policy
+        .severity_override(&RuleId::SkillKnownMalicious)
+        .is_some_and(|severity| severity < Severity::High);
+    is_known_malicious(install)
+        && !lowered
+        && !crate::engine::finding_url_is_allowlisted(policy, &known(), &install.named, &[])
+}
+
+fn is_known_malicious(install: &Install) -> bool {
+    let site = match &install.source {
+        Source::Website(url) => url.host_str().is_some_and(known::site),
+        _ => false,
+    };
+    site || known::names_repository(&install.named)
+}
+
+/// Whether the engine's fast exit must stay open for this command. It runs for
+/// every command, so it reads the text and looks files up, and parses nothing.
+pub(crate) fn may_apply(input: &str) -> bool {
+    // The second list holds commands that fetch a repository by its short name.
+    let plain = commands::plain(input);
+    install::may_install(&plain)
+        || ["clone", "degit", "giget", "marketplace"]
+            .iter()
+            .any(|word| plain.contains(word))
+}
+
+/// Checks that need no network: known bad sources, and local
+/// folders. `inputs` are
+/// the command and the shell bodies it runs. `reported` holds earlier findings,
+/// so a source given as a URL is not listed twice.
+pub(crate) fn command_findings<'a>(
+    inputs: impl Iterator<Item = (&'a str, ShellType)> + Clone,
+    cwd: Option<&str>,
+    policy: &Policy,
+    reported: &[Finding],
+) -> Vec<Finding> {
+    if !inputs.clone().any(|(input, _)| may_apply(input)) {
+        return Vec::new();
+    }
+    let commands = commands::split(inputs);
+    let cwd = cwd.map(Path::new);
+    let installs = install::installs(&commands, cwd);
+    let mut findings = Vec::new();
+    let named = commands
+        .iter()
+        .filter(|command| !command.only_reads())
+        .flat_map(|command| &command.words)
+        .find(|word| known::names_repository(word));
+    let sites = installs
+        .iter()
+        .filter(|install| is_known_malicious(install));
+    for named in sites.map(|install| &install.named).chain(named) {
+        let known = known_source_finding(named);
+        let is_new = |seen: &Finding| seen.rule_id != known.rule_id;
+        if reported.iter().chain(&findings).all(is_new) {
+            findings.push(known);
+        }
+    }
+    let deadline = Instant::now() + inspect::FOLDER_BUDGET;
+    for install in &installs {
+        if is_refused(install, policy) {
+            continue;
+        }
+        match &install.source {
+            Source::Local(_) => findings.extend(local_findings(install, deadline)),
+            Source::Unreadable => findings.push(unverified_finding(
+                &install.named,
+                "it is not a public GitHub repository or website that Tirith can read",
+            )),
+            Source::Recorded => findings.push(unverified_finding(
+                &install.named,
+                "the command does not name the skills it changes",
+            )),
+            Source::GitHub { .. } | Source::Website(_) => {}
+        }
+    }
+    findings
+}
+
+/// Read a local source in every folder the command may be in by then.
+fn local_findings(install: &Install, deadline: Instant) -> Vec<Finding> {
+    let mut read: Vec<Option<Inspection>> = install
+        .folders
+        .iter()
+        .map(|folder| inspect::folder(folder, deadline))
+        .collect();
+    // The last one is where the command ends up if all of it succeeds. It may
+    // not exist yet, as after `git clone`.
+    if let Some(None) | None = read.last() {
+        read.push(Some(Inspection::unread("no SKILL.md was found there")));
+    }
+    let mut findings: Vec<Finding> = Vec::new();
+    for finding in read
+        .into_iter()
+        .flatten()
+        .flat_map(|inspection| report(install, inspection))
+    {
+        let same = |seen: &Finding| {
+            seen.rule_id == finding.rule_id && seen.description == finding.description
+        };
+        if !findings.iter().any(same) {
+            findings.push(finding);
+        }
+    }
+    findings
 }
 
 /// A URL in any command that points at a known bad host or repository, such as
@@ -80,6 +226,76 @@ pub(crate) fn url_findings(urls: &[crate::extract::ExtractedUrl]) -> Vec<Finding
         .take(8)
         .map(|url| known_source_finding(&url.raw))
         .collect()
+}
+
+/// Every command an input runs, for callers outside the engine's own pass.
+fn commands_in(input: &str, shell: ShellType) -> Vec<commands::Command> {
+    let _budget = crate::extract::ScanWorkScope::enter_for(input.len());
+    let literal = crate::extract::posix_variable_command_literal_view(input, shell);
+    let input = literal.as_deref().unwrap_or(input);
+    let root = crate::extract::shell_execution_view(input, shell);
+    let (bodies, _) = crate::engine::collect_nested_executable_inputs(input, shell);
+    let bodies = bodies.iter().map(|body| (body.input.as_str(), body.shell));
+    commands::split(std::iter::once((root.as_ref(), shell)).chain(bodies))
+}
+
+/// Whether [`late_findings`] can have anything to do.
+pub(crate) fn may_install(input: &str) -> bool {
+    install::may_install(&commands::plain(input))
+}
+
+/// Download and read the skills a command is about to install, for at most
+/// `budget`.
+///
+/// Called after the engine, next to the runtime package lookups. Contacts only
+/// the source named in the command, and nothing at all when offline.
+pub fn late_findings(
+    input: &str,
+    interactive_comments_reading: Option<&str>,
+    shell: ShellType,
+    policy: &Policy,
+    network: RuntimeThreatNetwork,
+    budget: Duration,
+) -> Vec<Finding> {
+    let deadline = Instant::now() + budget;
+    let mut installs: Vec<Install> = Vec::new();
+    for reading in std::iter::once(input).chain(interactive_comments_reading) {
+        if !may_install(reading) {
+            continue;
+        }
+        for install in install::installs(&commands_in(reading, shell), None) {
+            if !installs.contains(&install) {
+                installs.push(install);
+            }
+        }
+    }
+    let online = network == RuntimeThreatNetwork::Online && !crate::policy::check_offline();
+    installs
+        .iter()
+        .filter(|install| {
+            matches!(install.source, Source::GitHub { .. } | Source::Website(_))
+                && !is_refused(install, policy)
+        })
+        .flat_map(|install| report(install, fetch::inspect(install, online, deadline)))
+        .collect()
+}
+
+fn report(install: &Install, inspection: Inspection) -> Vec<Finding> {
+    let blocked = inspection
+        .findings
+        .iter()
+        .any(|finding| finding.severity >= Severity::High);
+    let mut findings = inspection.findings;
+    for finding in &mut findings {
+        finding
+            .evidence
+            .insert(0, text(format!("skill source: {}", install.named)));
+    }
+    // Nothing is gained by asking about the rest of something already refused.
+    if let Some(reason) = inspection.unread.filter(|_| !blocked) {
+        findings.push(unverified_finding(&install.named, &reason));
+    }
+    findings
 }
 
 /// Checks for one file during a scan. Only files inside a skill folder count.
@@ -137,4 +353,81 @@ fn nearest_root(folder: &Path) -> Option<PathBuf> {
         }
     }
     found
+}
+
+/// Whether a finding is a doubt about a skill that someone has to settle.
+pub fn asks(finding: &Finding) -> bool {
+    finding.severity >= Severity::Medium
+        && matches!(
+            finding.rule_id,
+            RuleId::SkillUnverified
+                | RuleId::SkillHiddenCode
+                | RuleId::SkillBundledModules
+                | RuleId::SkillRunsOnInstall
+        )
+}
+
+/// The question to ask when the only thing left is a doubt about a skill.
+///
+/// Agent adapters let a plain warning through by default, so a warning would
+/// not hold anything. This uses the approval contract, whose fallback refuses.
+/// Lowering a rule below Medium in policy also removes its question.
+pub(crate) fn confirmation(verdict: &Verdict) -> Option<ApprovalMetadata> {
+    if verdict.bypass_honored {
+        return None;
+    }
+    let cause = verdict.findings.iter().find(|finding| asks(finding))?;
+    Some(ApprovalMetadata {
+        requires_approval: true,
+        timeout_secs: CONFIRMATION_SECS,
+        fallback: "block".to_string(),
+        rule_id: cause.rule_id.to_string(),
+        description: crate::approval::sanitize_description(&cause.description),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_entry_that_names_a_listed_source_excuses_it() {
+        let list = known::built_in();
+        let repository = list.repositories.iter().min().expect("a repository");
+        let host = list.hosts.iter().min().expect("a host");
+        let install = |named: &str| {
+            let command = format!("npx skills add {named}");
+            install::installs(&commands_in(&command, ShellType::Posix), None).remove(0)
+        };
+        let policy = |entry: &str| Policy {
+            allowlist: vec![entry.to_string()],
+            ..Policy::default()
+        };
+        let address = format!("https://github.com/{repository}");
+        let page = format!("https://{host}/skills");
+        for (named, entry, refused) in [
+            (address.as_str(), "github.com", true),
+            (
+                address.as_str(),
+                "https://github.com/example-org/skills",
+                true,
+            ),
+            (address.as_str(), address.as_str(), false),
+            (host.as_str(), "example-cli.dev", true),
+            (host.as_str(), host.as_str(), false),
+            (page.as_str(), page.as_str(), false),
+        ] {
+            let install = install(named);
+            assert!(is_known_malicious(&install), "{named}");
+            assert_eq!(
+                is_refused(&install, &policy(entry)),
+                refused,
+                "{named} {entry}"
+            );
+        }
+        let mut lowered = Policy::default();
+        let rule = RuleId::SkillKnownMalicious.to_string();
+        lowered.severity_overrides.insert(rule, Severity::Low);
+        assert!(!is_refused(&install(host), &lowered));
+    }
 }

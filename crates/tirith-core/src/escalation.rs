@@ -637,9 +637,15 @@ fn apply_approval_rules(
             || (!policy.approval_rules.is_empty()
                 && crate::approval::matching_rules(effective, policy)
                     .next()
-                    .is_some());
+                    .is_some())
+            || crate::skills::confirmation(effective).is_some();
     }
     if let Some(meta) = crate::approval::check_approval(effective, policy) {
+        crate::approval::apply_approval(effective, &meta);
+        causal_rule_ids.insert(meta.rule_id);
+    }
+    // A doubt about a skill holds the command with no policy written for it.
+    if let Some(meta) = crate::skills::confirmation(effective) {
         crate::approval::apply_approval(effective, &meta);
         causal_rule_ids.insert(meta.rule_id);
     }

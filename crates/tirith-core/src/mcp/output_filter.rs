@@ -1389,6 +1389,7 @@ fn is_injection_seed_rule(rule_id: RuleId) -> bool {
         | RuleId::MassFileDeletion
         | RuleId::AnalysisIncomplete
         | RuleId::PackageLookupIncomplete
+        | RuleId::SkillUnverified
         | RuleId::SkillKnownMalicious
         | RuleId::SkillHiddenCode
         | RuleId::SkillBundledModules
