@@ -3645,14 +3645,16 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
     let quoted = super::shell_profile::shell_quote(&hook_path_text, "bash");
     // Kiro blocks on exit 2 and relays stderr to the agent as the reason.
     let command = python_hook_command(&quoted_python_bin(opts)?, &quoted, missing_python_exit_2);
+    // The name of the shell tool differs by Kiro version and platform. Match
+    // every tool, and let the hook pick out the shell ones.
     let agent = serde_json::json!({
-        "description": "Tirith security guard: intercepts execute_bash tool calls and blocks dangerous commands.",
+        "description": "Tirith security guard: checks shell commands and blocks dangerous ones.",
         "tools": ["*"],
         "includeMcpJson": true,
         "hooks": {
             "preToolUse": [
                 {
-                    "matcher": "execute_bash",
+                    "matcher": "*",
                     "command": command
                 }
             ]
@@ -3663,6 +3665,28 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
         &agent_path,
         write_root,
         &agent_str,
+        opts.force,
+        opts.dry_run,
+    )?;
+
+    // Kiro CLI 3 also runs the hooks of this directory, for every agent.
+    let every_agent = serde_json::json!({
+        "version": "v1",
+        "hooks": [
+            {
+                "name": "tirith-security",
+                "description": "Tirith security guard: checks shell commands and blocks dangerous ones.",
+                "trigger": "PreToolUse",
+                "action": {"type": "command", "command": command},
+                "timeout": 30
+            }
+        ]
+    });
+    let every_agent_path = hooks_dir.join("tirith-security.json");
+    write_owned_config(
+        &every_agent_path,
+        write_root,
+        &serde_json::to_string_pretty(&every_agent).map_err(|e| format!("serialize: {e}"))?,
         opts.force,
         opts.dry_run,
     )?;
@@ -3682,6 +3706,7 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
     eprintln!();
     eprintln!("tirith: Kiro CLI setup complete");
     eprintln!("  Agent file: {}", agent_path.display());
+    eprintln!("  Hook file: {}", every_agent_path.display());
     if created_new_workspace {
         eprintln!(
             "  Note: created a new Kiro workspace rooted at {} (no ancestor .kiro/ found).",
@@ -3694,12 +3719,14 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
     if matches!(opts.scope, Scope::Project) {
         eprintln!("  Note: project-scope agent uses an absolute hook path (machine-specific).");
         eprintln!(
-            "  Add {} and {} to .gitignore for shared repos, or prefer --scope user.",
+            "  Add {}, {} and {} to .gitignore for shared repos, or prefer --scope user.",
             agent_path.display(),
+            every_agent_path.display(),
             hook_path.display()
         );
     }
-    eprintln!("  To use: kiro-cli --agent tirith-security  (or merge the hooks block from");
+    eprintln!("  Kiro CLI 3 or later: the hook file covers every agent.");
+    eprintln!("  Kiro CLI 2: kiro-cli --agent tirith-security  (or merge the hooks block from");
     eprintln!(
         "  {} into your existing custom agent).",
         agent_path.display()
@@ -8161,9 +8188,24 @@ mod tests {
             assert_eq!(v["tools"], serde_json::json!(["*"]));
             assert_eq!(v["includeMcpJson"], true);
             let entry = &v["hooks"]["preToolUse"][0];
-            assert_eq!(entry["matcher"], "execute_bash");
+            assert_eq!(entry["matcher"], "*");
 
             let cmd = entry["command"].as_str().expect("command is string");
+            let raw = std::fs::read_to_string(
+                home.join(".kiro")
+                    .join("hooks")
+                    .join("tirith-security.json"),
+            )
+            .unwrap();
+            let every_agent: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(every_agent["version"], "v1");
+            let every_agent = &every_agent["hooks"][0];
+            assert_eq!(every_agent["trigger"], "PreToolUse");
+            assert_eq!(
+                every_agent["action"],
+                json!({"type": "command", "command": cmd})
+            );
+            assert!(every_agent.get("matcher").is_none(), "it sees every tool");
             let path_part = unquote_posix(hook_command_adapter(
                 cmd,
                 &quoted_python_bin(&opts).unwrap(),

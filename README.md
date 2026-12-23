@@ -911,7 +911,7 @@ released in 0.4.0:
 | Vercel Labs fx | `tirith setup fx` | MCP only | Trusted user profile only |
 | Gemini CLI | `tirith setup gemini-cli --with-mcp` | Blocking `BeforeTool`; MCP optional | Project default or user |
 | Grok Build | `tirith setup grok-build` | POSIX `PreToolUse` plus MCP; host can fail open on hook error/timeout | Project default or user |
-| Kiro CLI | `tirith setup kiro` | Blocking agent-scoped `preToolUse` hook | Project default or user; the Tirith-enabled agent must be loaded |
+| Kiro CLI | `tirith setup kiro` | Blocking `preToolUse` hook | Project default or user; Kiro CLI 2 also needs the Tirith-enabled agent |
 | OMP / Oh My Pi | `tirith setup omp` | Blocking `tool_call` guard plus MCP | User/profile only |
 | OpenClaw | `tirith setup openclaw` | Blocking `before_tool_call` plugin | Project default or user |
 | OpenCode | `tirith setup opencode` | MCP only | Project default or user |

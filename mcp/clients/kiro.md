@@ -2,15 +2,26 @@
 
 ## How it works
 
-Kiro CLI (the rebrand of Amazon Q Developer CLI) defines hooks inside
-agent JSON files. Tirith ships a dedicated agent named `tirith-security`
-that intercepts `execute_bash` tool calls, runs `tirith check --json`,
-and exits with code `2` to block on a finding (Kiro relays stderr to the
-LLM as the block reason).
+Kiro CLI (the rebrand of Amazon Q Developer CLI) runs hooks from two places.
+Kiro CLI 3 [reads `.kiro/hooks/`](https://kiro.dev/docs/hooks/) in the
+workspace and in your home directory, and applies them to every agent. Kiro
+CLI 2 runs only the hooks inside the agent in use. `tirith setup kiro` writes
+both: a hook file, and an agent named `tirith-security`.
 
-**Hook file:** `~/.kiro/hooks/kiro-hook.py` (user) or `<workspace>/.kiro/hooks/kiro-hook.py` (project)
+The hook checks shell tool calls with `tirith check --json` and exits with code
+`2` to block on a finding (Kiro relays stderr to the LLM as the block reason).
+It knows the shell tool as `execute_bash`, `execute_cmd`, `execute_pwsh`,
+`run_command` and `shell`. Other tools pass.
 
-**Agent file:** `~/.kiro/agents/tirith-security.json` or `<workspace>/.kiro/agents/tirith-security.json`
+These files, all under `~/.kiro/` (user) or `<workspace>/.kiro/` (project):
+
+- `hooks/kiro-hook.py`, the hook script
+- `hooks/tirith-security.json`, for every agent of Kiro CLI 3
+- `agents/tirith-security.json`, the agent for Kiro CLI 2
+
+**Not tried in a live Kiro session.** That needs a Kiro account. The files follow
+Kiro's documentation, and the repository tests the hook with the documented
+input. Do the [verification](#verification) once in your version.
 
 **Output contract:**
 - Allow: silent exit 0
@@ -58,8 +69,8 @@ tirith uses an absolute interpreter and hook path
 For project scope this means `.kiro/agents/tirith-security.json`
 is local-only state:
 
-- Add `.kiro/agents/tirith-security.json` and `.kiro/hooks/kiro-hook.py`
-  to `.gitignore` for shared repos.
+- Add `.kiro/agents/tirith-security.json`, `.kiro/hooks/tirith-security.json`
+  and `.kiro/hooks/kiro-hook.py` to `.gitignore` for shared repos.
 - Or instruct teammates to run `tirith setup kiro --scope project`
   themselves.
 - For shared repos, **prefer `--scope user`** to sidestep this entirely.
@@ -69,9 +80,11 @@ the tirith install path.
 
 ## Using the agent
 
-Kiro hooks are scoped to the agent that loads them. Tirith's
-`tirith-security` agent is one option among many — Kiro doesn't document a
-"global hooks" mechanism that applies to every agent. Two options:
+Kiro CLI 3 or later needs no special agent: the hook file covers all of them.
+An interactive chat uses version 3 by default since 3.0.0, but a headless run
+that names no version [uses version 2](https://kiro.dev/docs/cli/agent-harness/).
+
+Kiro CLI 2 runs only the hooks of the agent in use. Two options:
 
 1. **Switch to the tirith-security agent** when you want shell-command
    protection:
@@ -89,7 +102,7 @@ Kiro hooks are scoped to the agent that loads them. Tirith's
      "hooks": {
        "preToolUse": [
          {
-           "matcher": "execute_bash",
+           "matcher": "*",
            "command": "/absolute/path/to/python3 /absolute/path/to/kiro-hook.py"
          }
        ]
@@ -112,13 +125,13 @@ chmod +x ~/.kiro/hooks/kiro-hook.py
 
 cat > ~/.kiro/agents/tirith-security.json <<'EOF'
 {
-  "description": "Tirith security guard: intercepts execute_bash tool calls and blocks dangerous commands.",
+  "description": "Tirith security guard: checks shell commands and blocks dangerous ones.",
   "tools": ["*"],
   "includeMcpJson": true,
   "hooks": {
     "preToolUse": [
       {
-        "matcher": "execute_bash",
+        "matcher": "*",
         "command": "if [ -x /absolute/path/to/python3 ]; then exec /absolute/path/to/python3 /Users/you/.kiro/hooks/kiro-hook.py; fi; [ \"${TIRITH_FAIL_OPEN:-}\" = 1 ] && exit 0; echo 'tirith: configured Python interpreter is unavailable' >&2; exit 2"
       }
     ]
@@ -131,6 +144,23 @@ Use an absolute interpreter path: Kiro does not resolve `python3` from its
 runtime PATH. The command has the same shape as the one `tirith setup kiro`
 writes on Linux and macOS. It exits 2 when the interpreter is missing, because
 Kiro runs the tool when a hook command fails with any other code.
+
+For Kiro CLI 3, `tirith setup kiro` also writes
+`~/.kiro/hooks/tirith-security.json` with the same command:
+
+```json
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "tirith-security",
+      "trigger": "PreToolUse",
+      "action": { "type": "command", "command": "<the command above>" },
+      "timeout": 30
+    }
+  ]
+}
+```
 
 `tools: ["*"]` preserves default tool access. `includeMcpJson: true`
 preserves your existing MCP server registrations. Both fields are
