@@ -32,6 +32,9 @@ input. Do the [verification](#verification) once in your version.
   `TIRITH_FAIL_OPEN=1`. On Windows the generated command runs the pinned
   interpreter directly, without this check, so a moved or removed interpreter
   makes the hook fail open there until `tirith setup kiro` is run again.
+- Windows: Kiro does not say which shell runs a hook, so setup writes a command
+  that `cmd.exe` and PowerShell both understand. That needs a Python and a Kiro
+  folder whose paths have no space or special character. Setup refuses others.
 
 ## Quick Setup (Recommended)
 

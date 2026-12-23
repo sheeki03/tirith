@@ -990,12 +990,16 @@ fn gather_agent_adapters_with(
             template: (template, placeholders),
             setup_dir,
         } = candidate;
-        if std::fs::symlink_metadata(&path).is_err() {
+        // A registration without its script is an install that broke, too.
+        let registrations = registrations_of(tool, &path);
+        let exists = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok();
+        if !exists(&path) && !registrations.iter().any(exists) {
             continue;
         }
         let current = read_hook_text(&path).is_some_and(|installed| {
             rendered_adapter_matches(Some(tool), &installed, template, placeholders)
-        }) && !(tool == "claude-code" && claude_registration_is_partial(&path));
+        }) && !(tool == "claude-code" && claude_registration_is_partial(&path))
+            && registrations.iter().all(|file| names_script(file, &path));
         let path = path.display().to_string();
         let state = if current {
             AdapterState::Current
@@ -1020,6 +1024,30 @@ fn gather_agent_adapters_with(
         }
     }
     reports
+}
+
+/// The files that make a host run this script, where setup owns the whole file.
+/// The script alone cannot show that one of them is gone.
+fn registrations_of(tool: &str, script: &std::path::Path) -> Vec<PathBuf> {
+    let Some(hooks) = script.parent() else {
+        return Vec::new();
+    };
+    match tool {
+        "copilot-cli" => vec![hooks.join("tirith-security.json")],
+        // The hook file is for every agent of Kiro CLI 3, the agent for Kiro CLI 2.
+        "kiro" => vec![
+            hooks.join("tirith-security.json"),
+            hooks.with_file_name("agents").join("tirith-security.json"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn names_script(registration: &std::path::Path, script: &std::path::Path) -> bool {
+    let name = script.file_name().and_then(std::ffi::OsStr::to_str);
+    read_hook_text(registration)
+        .zip(name)
+        .is_some_and(|(text, name)| text.contains(name))
 }
 
 /// Whether the settings beside this Claude Code hook register it for only some
@@ -4138,6 +4166,58 @@ mod tests {
                     reports.iter().all(|report| report.tool != absent),
                     "{absent}: {reports:?}"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn an_adapter_that_lost_a_registration_or_its_script_is_stale() {
+        with_fake_env(false, |home, _cwd| {
+            let state = |tool: &str| {
+                gather_agent_adapters_with(home, None)
+                    .into_iter()
+                    .find(|report| report.tool == tool)
+                    .map(|report| report.state)
+            };
+            let kiro = home.join(".kiro");
+            let copilot = crate::cli::setup::copilot_home(home);
+            for (tool, script, text, registrations) in [
+                (
+                    "kiro",
+                    kiro.join("hooks/kiro-hook.py"),
+                    crate::assets::KIRO_HOOK_PY,
+                    vec![
+                        kiro.join("hooks/tirith-security.json"),
+                        kiro.join("agents/tirith-security.json"),
+                    ],
+                ),
+                (
+                    "copilot-cli",
+                    copilot.join("hooks/copilot-cli-hook.py"),
+                    crate::assets::COPILOT_HOOK_PY,
+                    vec![copilot.join("hooks/tirith-security.json")],
+                ),
+            ] {
+                assert_eq!(state(tool), None, "{tool}: nothing installed");
+                write_executable(&script, text);
+                let name = script.file_name().unwrap().to_str().unwrap().to_string();
+                let restore = || {
+                    for file in &registrations {
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        std::fs::write(file, format!(r#"{{"command":"python3 {name}"}}"#)).unwrap();
+                    }
+                };
+                restore();
+                assert_eq!(state(tool), Some(AdapterState::Current), "{tool}");
+                for file in &registrations {
+                    std::fs::write(file, "{}").unwrap();
+                    assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: emptied");
+                    std::fs::remove_file(file).unwrap();
+                    assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: removed");
+                    restore();
+                }
+                std::fs::remove_file(&script).unwrap();
+                assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: no script");
             }
         });
     }
