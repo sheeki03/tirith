@@ -586,7 +586,7 @@ fn assert_bash_consume_gate(bash: &Path, mode: &str) {
         let output = shell.expect_any(&[":READY"], VERDICT_IDLE);
         assert!(
             output.contains(&format!("TURN={turn}{calls}:READY")),
-            "{mode} turn {turn}: unexpected receipt result or gate lost"
+            "{mode} turn {turn}: unexpected receipt result or gate lost: {output:?}"
         );
         assert!(!output
             .as_bytes()

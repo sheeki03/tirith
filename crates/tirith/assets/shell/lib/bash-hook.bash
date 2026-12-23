@@ -2194,7 +2194,7 @@ _tirith_prompt_hook_untraced() {
 # PROMPT_COMMAND entry before the hook could change the directory, the policy or
 # a link, so the decision must then be made again at delivery, in a second start.
 _tirith_prompt_hook_is_first() {
-  local first="${PROMPT_COMMAND[*]:0:1}"
+  local first="${PROMPT_COMMAND[0]:-}"
   [[ "$first" =~ ^[[:space:]]*_tirith_prompt_hook[[:space:]]*(\;|$) ]]
 }
 
