@@ -4,7 +4,8 @@
 # version and the slow evidence suites.
 #
 #   scripts/check.sh          format, lint, policy, fixtures and decision tests
-#   scripts/check.sh --full   the same, then every workspace test
+#   scripts/check.sh --full   the same, then every workspace test and the live
+#                             zsh, fish and Bash sessions, which cargo skips
 #
 # Every check runs even if an earlier one fails. A missing tool is reported as
 # not run and makes the script fail, because a skipped check is not a pass.
@@ -52,6 +53,7 @@ check 'decision contracts' cargo test --locked -p tirith-core \
   --test golden_fixtures --test c00_contracts --test policy_integration --test c19_cross_cutting
 if ((full)); then
   check 'every workspace test' cargo test --workspace --locked --no-fail-fast
+  check 'live shell sessions' cargo test --locked -p tirith --test shell_conformance -- --ignored live_sessions
 fi
 
 if ((${#failed[@]} + ${#missing[@]} == 0)); then

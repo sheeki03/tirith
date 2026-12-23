@@ -2591,6 +2591,7 @@ mod live_sessions {
             assert!(binary.is_absolute());
             let mut env = pty_support::fixture_helpers::shell_env(hook);
             env.set("FIXTURE_LINE", EFFECT)
+                .set("FIXTURE_PREFLIGHT", EFFECT)
                 .set("TIRITH_SESSION_ID", INHERITED);
             let channel = if family == "bash" {
                 env.set(
@@ -2667,7 +2668,7 @@ test "$FIXTURE_CHANNEL" != bash-enter || test "$TIRITH_BASH_EFFECTIVE_MODE" = en
 test "$_TIRITH_RECEIPT_SHELL_PID" = "{pid}" || exit 12
 test ! -e "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.execution" || exit 13
 test ! -f ./transport || source ./transport || exit 17
-command "$FIXTURE_BIN" check --offline --no-daemon --non-interactive --shell {dialect} -- "$FIXTURE_LINE" || exit 14
+command "$FIXTURE_BIN" check --offline --no-daemon --non-interactive --shell {dialect} -- "$FIXTURE_PREFLIGHT" || exit 14
 test ! -e "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.execution" || exit 18
 builtin printf '%s\n%s\nready\n' "$TIRITH_SESSION_ID" "{pid}" >> "{report}"
 "#
@@ -3147,7 +3148,9 @@ builtin bind -x '"\C-xq": fixture_editor_ready'
     // accept the line. Only constant stage names cross the terminal. In the two
     // transfer schedules, a private FIFO moves the actual authority directly
     // from one registered shell to another; no credential file or argv.
-    const LINE: &str = "fixture_effect";
+    // An ordinary command's check consumes its own receipt and leaves no gap to
+    // hold. A warning keeps the second start, and with it an armed receipt.
+    const LINE: &str = "fixture_effect https://bit.ly/fixture";
     const POSIX_TRANSPORT: &str = r#"
 if [[ $_TIRITH_RECEIPT_FAMILY == zsh ]]; then
     functions[fixture_native]=$functions[_tirith_receipt_call]
@@ -3382,7 +3385,7 @@ end
             let mut pending = receipt_records(registry).filter(|r| r["session_id"] == owner.id);
             let armed = pending.next().expect("armed owner receipt");
             assert!(pending.next().is_none());
-            assert!(armed["state"]["status"] == "armed" && armed["action"] == "allow");
+            assert!(armed["state"]["status"] == "armed" && armed["action"] == "warn");
             assert!(armed["command_sha256"] == format!("{:x}", Sha256::digest(LINE)));
             assert!(armed["hook_instance_sha256"] == owner.issued["secret_sha256"]);
             assert!(record(&owner.capability) == owner.issued);
@@ -3782,7 +3785,7 @@ policy:
         let response: Value = serde_json::from_str(answers.next().unwrap()).unwrap();
         assert!(answers.next().is_none());
         assert!(response["id"] == 2 && response.get("error").is_none());
-        assert!(response["result"]["structuredContent"]["action"] == "allow");
+        assert!(response["result"]["structuredContent"]["action"] == "warn");
         let completed = strict_ledger(&owner.ledger);
         assert!(completed["session_id"] == owner.id);
         assert!(completed["unresolved"] == handoff.history["unresolved"]);
