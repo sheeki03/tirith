@@ -1,21 +1,21 @@
 //! Agent skills: folders of instructions and scripts that a coding agent
 //! installs, reads and follows. A skill is third-party code that skips every
-//! package-registry check, so Tirith looks at one at two moments:
+//! package-registry check, so Tirith looks at one at three moments:
 //!
 //! 1. before a command installs it ([`late_findings`] downloads it as data);
-//! 2. when a scan walks over it ([`file_findings`]).
+//! 2. when a scan walks over it ([`file_findings`]);
+//! 3. when a command is about to run one of its scripts ([`command_findings`]).
 //!
 //! Nothing here executes, extracts or installs anything. The rules and their
 //! limits are described in the skill section of `docs/implementation-plan.md`.
 
 mod archive;
-// The check before a script runs uses the rest of it.
-#[allow(dead_code)]
 mod commands;
 mod fetch;
 mod inspect;
 mod install;
 pub mod known;
+mod run;
 mod signals;
 mod source;
 
@@ -93,6 +93,19 @@ fn unverified_finding(named: &str, reason: &str) -> Finding {
     )
 }
 
+fn unread_script_finding(script: &str, reason: &str) -> Finding {
+    finding(
+        RuleId::SkillUnverified,
+        Severity::Medium,
+        "Skill script could not be checked before it runs",
+        format!(
+            "'{script}' belongs to an agent skill and Tirith could not read all of its code: \
+             {reason}. Continue only if you trust this skill."
+        ),
+        vec![text(format!("not checked: {reason}"))],
+    )
+}
+
 /// Whether an allowlist entry itself names a listed source. An entry for all of
 /// GitHub does not vouch for a repository on it that distributed malware.
 pub(crate) fn names_known_source(pattern: &str) -> bool {
@@ -125,17 +138,18 @@ fn is_known_malicious(install: &Install) -> bool {
 
 /// Whether the engine's fast exit must stay open for this command. It runs for
 /// every command, so it reads the text and looks files up, and parses nothing.
-pub(crate) fn may_apply(input: &str) -> bool {
+pub(crate) fn may_apply(input: &str, cwd: Option<&str>) -> bool {
     // The second list holds commands that fetch a repository by its short name.
     let plain = commands::plain(input);
     install::may_install(&plain)
         || ["clone", "degit", "giget", "marketplace"]
             .iter()
             .any(|word| plain.contains(word))
+        || run::may_run(input, cwd.map(Path::new))
 }
 
-/// Checks that need no network: known bad sources, and local
-/// folders. `inputs` are
+/// Checks that need no network: known bad sources, local
+/// folders, and a skill script that the command is about to run. `inputs` are
 /// the command and the shell bodies it runs. `reported` holds earlier findings,
 /// so a source given as a URL is not listed twice.
 pub(crate) fn command_findings<'a>(
@@ -144,7 +158,7 @@ pub(crate) fn command_findings<'a>(
     policy: &Policy,
     reported: &[Finding],
 ) -> Vec<Finding> {
-    if !inputs.clone().any(|(input, _)| may_apply(input)) {
+    if !inputs.clone().any(|(input, _)| may_apply(input, cwd)) {
         return Vec::new();
     }
     let commands = commands::split(inputs);
@@ -184,6 +198,11 @@ pub(crate) fn command_findings<'a>(
             Source::GitHub { .. } | Source::Website(_) => {}
         }
     }
+    // An installer is an interpreter too, and its source was just read.
+    let runs = commands.into_iter().filter(|command| {
+        installs.is_empty() || install::installs(std::slice::from_ref(command), cwd).is_empty()
+    });
+    findings.extend(run::findings(&runs.collect::<Vec<_>>(), cwd));
     findings
 }
 

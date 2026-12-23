@@ -60,6 +60,10 @@ impl Judged {
     pub(super) fn is_code(self) -> bool {
         self.known || self.hidden == Some(Hidden::CarriedCode)
     }
+
+    pub(super) fn is_too_large(self) -> bool {
+        self.too_large
+    }
 }
 
 /// Judge a file by its content. `script` says that it runs: its name tells, or

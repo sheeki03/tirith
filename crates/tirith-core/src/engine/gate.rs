@@ -44,7 +44,10 @@ pub(super) fn other_triggers(ctx: &AnalysisContext, policy: &Policy, custom: boo
             let card = ctx.card_ref.as_deref().is_some_and(|p| !p.is_empty());
             let manifest =
                 crate::commands_manifest::CommandsManifest::exists_for(ctx.cwd.as_deref());
-            policy.exec_guard_enabled || taint || card || manifest
+            // A skill's script runs through a plain `node` or `python3`, which
+            // no pattern should slow down. Look for the skill instead.
+            let skill = || crate::skills::may_apply(&ctx.input, ctx.cwd.as_deref());
+            policy.exec_guard_enabled || taint || card || manifest || skill()
         }
         ScanContext::Paste => {
             // A custom seed or an obfuscated built-in can lack every coarse

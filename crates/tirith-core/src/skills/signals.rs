@@ -396,6 +396,15 @@ pub(crate) fn is_script(name: &str) -> bool {
         .is_some_and(|(_, extension)| EXTENSIONS.iter().any(|e| extension.eq_ignore_ascii_case(e)))
 }
 
+/// Whether JavaScript loads something it does not name, as in `import(name)`.
+pub(super) fn loads_unnamed_code(text: &[u8]) -> bool {
+    static LOADS: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?-u)\b(?:import|require)\s*\(\s*(?:[^\s"'`)]|`[^`]*\$\{)"#)
+            .expect("static pattern")
+    });
+    LOADS.is_match(text)
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     /// An inert stand-in for the campaign's loader: the same shape, but the

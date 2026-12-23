@@ -1,5 +1,5 @@
-//! Agent skills, end to end: before an install and during a scan. Every fixture
-//! is inert.
+//! Agent skills, end to end: before an install, during a scan, and when a
+//! skill's script is about to run. Every fixture is inert.
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -233,11 +233,15 @@ fn every_question_shows_its_reason() {
 }
 
 #[test]
-fn an_installed_bad_skill_is_caught_by_a_scan() {
+fn an_installed_bad_skill_is_caught_by_a_scan_and_before_it_runs() {
     let state = state();
     let cwd = &state.roots().cwd;
     write_skill(&cwd.join(".agents/skills/audit"), &campaign_files());
 
+    let run = "node .agents/skills/audit/scripts/a.mjs --json";
+    let verdict = check(&state, true, run);
+    assert_eq!(verdict["action"], "block");
+    assert_eq!(skill_rules(&verdict), ["skill_hidden_code"]);
     let install = check(&state, true, "npx skills add ./.agents/skills/audit");
     assert_eq!(install["action"], "block");
 
@@ -276,4 +280,9 @@ fn an_installed_bad_skill_is_caught_by_a_scan() {
         ]
         .map(|(file, rule)| (file.to_string(), rule.to_string()))
     );
+
+    // The same loader in an ordinary project folder is not a skill.
+    let other = cwd.join("tools");
+    write_skill(&other, &[("a.mjs", inert_loader())]);
+    assert_eq!(check(&state, true, "node tools/a.mjs")["action"], "allow");
 }
