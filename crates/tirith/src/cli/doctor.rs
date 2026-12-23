@@ -210,18 +210,29 @@ fn run_fix(yes: bool) -> i32 {
     }
 
     if let Some(log) = tirith_core::audit::audit_log_path() {
-        use tirith_core::audit::repair::{log_obstacle, set_foreign_log_aside, LogObstacle};
-        if log_obstacle(&log) == Some(LogObstacle::OtherOwner) {
-            println!("Fix: Set aside the audit log that belongs to another account");
+        use tirith_core::audit::repair::{log_obstacle, set_log_aside, LogObstacle};
+        let obstacle = log_obstacle(&log);
+        let foreign = obstacle == Some(LogObstacle::OtherOwner);
+        if foreign || obstacle == Some(LogObstacle::TooLarge) {
+            println!(
+                "Fix: Set aside the audit log that {}",
+                if foreign {
+                    "belongs to another account"
+                } else {
+                    "is over the size limit"
+                }
+            );
             println!("  {}", log.display());
             println!("  The old file is renamed, not deleted. The next check starts a new log.");
             #[cfg(unix)]
-            println!(
-                "  To go on with the old records instead, answer no and take the log and its \
-                 .head file over with `sudo chown`."
-            );
+            if foreign {
+                println!(
+                    "  To go on with the old records instead, answer no and take the log and \
+                     its .head file over with `sudo chown`."
+                );
+            }
             if confirm("  Set it aside?", yes) {
-                match set_foreign_log_aside(&log) {
+                match set_log_aside(&log) {
                     Ok(result) if result.log_stays => {
                         println!("  Only the receipt was foreign. Your log stays in use.");
                         println!("  The old receipt is {}.head", result.kept_as.display());

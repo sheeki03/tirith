@@ -1,10 +1,11 @@
 //! Why the audit log cannot be written, and the repair for a log that belongs
-//! to another account.
+//! to another account or is over the size limit.
 //!
 //! tirith appends only to a log that the current user owns. A first check from
 //! an administrator or `sudo` shell can leave a log that belongs to somebody
-//! else; from then on nothing is recorded. The reasons here are categories:
-//! they never carry a path, a command or an account name.
+//! else; from then on nothing is recorded. A log from a version without a size
+//! limit can be too large for this one. The reasons here are categories: they
+//! never carry a path, a command or an account name.
 
 use std::fs;
 use std::io;
@@ -59,10 +60,10 @@ impl LogObstacle {
     /// What the user can do about it.
     pub fn remedy(self) -> &'static str {
         match self {
-            Self::OtherOwner => "Run `tirith doctor --fix`; it keeps the old file.",
-            Self::NotARegularFile | Self::TooLarge => {
-                "Move it away from the log path that `tirith doctor` shows."
+            Self::OtherOwner | Self::TooLarge => {
+                "Run `tirith doctor --fix`; it keeps the old file."
             }
+            Self::NotARegularFile => "Move it away from the log path that `tirith doctor` shows.",
             Self::NotWritable => "Allow your account to read and write it.",
             Self::FolderNotWritable => {
                 "Give your account write access to it; `tirith doctor` shows the log path."
@@ -169,7 +170,7 @@ fn belongs_to_another(_path: &Path) -> bool {
     false
 }
 
-/// The result of [`set_foreign_log_aside`].
+/// The result of [`set_log_aside`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct SetAside {
     /// Where the log is now, or would be: a receipt has the same name with
@@ -179,27 +180,37 @@ pub struct SetAside {
     pub log_stays: bool,
 }
 
-/// Rename a log that belongs to another account, so that the next check starts
-/// one that the current user owns.
+/// Rename a log that belongs to another account or is over the size limit, so
+/// that the next check starts one that tirith can write.
 ///
 /// Nothing is copied: records that another account could have written are not
 /// this user's history. If only the receipt is foreign, the log stays, except
 /// for a signed log, which is not valid without its receipt.
-pub fn set_foreign_log_aside(path: &Path) -> Result<SetAside, String> {
-    if log_obstacle(path) != Some(LogObstacle::OtherOwner) {
-        return Err("the audit log does not belong to another account".into());
+pub fn set_log_aside(path: &Path) -> Result<SetAside, String> {
+    match log_obstacle(path) {
+        Some(LogObstacle::OtherOwner) => set_aside(path, "other-owner", &belongs_to_another),
+        Some(LogObstacle::TooLarge) => set_aside(path, "too-large", &is_too_large),
+        _ => Err("the audit log does not need to be set aside".into()),
     }
-    set_aside(path, &belongs_to_another)
 }
 
-fn set_aside(path: &Path, foreign: &dyn Fn(&Path) -> bool) -> Result<SetAside, String> {
+fn is_too_large(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.len() > MAX_AUDIT_LOG_BYTES)
+}
+
+/// `unusable` tells whether tirith has to give up a file, the log or its receipt.
+fn set_aside(
+    path: &Path,
+    reason: &str,
+    unusable: &dyn Fn(&Path) -> bool,
+) -> Result<SetAside, String> {
     require_own_folder(path)?;
     let head = head_path(path);
-    let log_is_foreign = foreign(path);
-    let log_stays = !log_is_foreign && !is_signed(path);
+    let log_is_unusable = unusable(path);
+    let log_stays = !log_is_unusable && !is_signed(path);
 
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".other-owner-{}", uuid::Uuid::new_v4().simple()));
+    name.push(format!(".{reason}-{}", uuid::Uuid::new_v4().simple()));
     let kept_as = PathBuf::from(name);
     let kept_head = head_path(&kept_as);
 
@@ -215,7 +226,7 @@ fn set_aside(path: &Path, foreign: &dyn Fn(&Path) -> bool) -> Result<SetAside, S
             .map_err(|error| format!("cannot rename the old audit log: {error}"))
             .and_then(|()| {
                 // A second repair may have finished first, and this is the new log.
-                if log_is_foreign && !foreign(&kept_as) {
+                if log_is_unusable && !unusable(&kept_as) {
                     if !path.exists() {
                         let _ = fs::rename(&kept_as, path);
                     }
@@ -329,7 +340,7 @@ mod tests {
         assert_eq!(log_obstacle(&directory.path().join("new/log.jsonl")), None);
         private_file(&path);
         assert_eq!(log_obstacle(&path), None);
-        assert!(set_foreign_log_aside(&path).is_err());
+        assert!(set_log_aside(&path).is_err());
         assert!(path.exists());
         assert_eq!(
             log_obstacle(directory.path()),
@@ -456,7 +467,7 @@ mod tests {
             let head = fs::read(head_path(&path)).unwrap();
 
             let foreign = was(&path);
-            let result = set_aside(&path, &foreign).unwrap();
+            let result = set_aside(&path, "other-owner", &foreign).unwrap();
             assert!(!result.log_stays);
             assert!(!path.exists() && !head_path(&path).exists());
             assert_eq!(fs::read(&result.kept_as).unwrap(), log);
@@ -470,6 +481,34 @@ mod tests {
         }
 
         #[test]
+        fn a_log_over_the_limit_is_kept_and_a_new_one_starts() {
+            let mut state = GlobalStateGuard::new().expect("isolate process-global test state");
+            state.set_env("TIRITH_LOG", "1");
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("log.jsonl");
+            append_chain(&path, &["Allow", "Block"]);
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(MAX_AUDIT_LOG_BYTES + 1).unwrap();
+            assert_eq!(log_obstacle(&path), Some(LogObstacle::TooLarge));
+
+            let result = set_log_aside(&path).unwrap();
+            assert!(!result.log_stays);
+            assert!(result.kept_as.to_str().unwrap().contains(".too-large-"));
+            assert_eq!(
+                fs::metadata(&result.kept_as).unwrap().len(),
+                MAX_AUDIT_LOG_BYTES + 1
+            );
+            assert!(head_path(&result.kept_as).exists());
+            assert!(!path.exists() && !head_path(&path).exists());
+
+            append_chain(&path, &["Warn"]);
+            assert_eq!(log_obstacle(&path), None);
+            let report = verify_audit_log(&path, None);
+            assert!(report.ok, "{:?}", report.problems);
+            assert_eq!(report.total_lines, 1);
+        }
+
+        #[test]
         fn a_foreign_receipt_alone_leaves_the_log_in_use() {
             let mut state = GlobalStateGuard::new().expect("isolate process-global test state");
             state.set_env("TIRITH_LOG", "1");
@@ -477,7 +516,7 @@ mod tests {
             let path = directory.path().join("log.jsonl");
             append_chain(&path, &["Allow", "Block"]);
             let foreign = was(&head_path(&path));
-            let result = set_aside(&path, &foreign).unwrap();
+            let result = set_aside(&path, "other-owner", &foreign).unwrap();
             assert!(result.log_stays);
             assert!(head_path(&result.kept_as).exists() && !result.kept_as.exists());
             append_chain(&path, &["Warn"]);
@@ -494,7 +533,7 @@ mod tests {
             fs::write(head_path(&path), b"receipt").unwrap();
             // Foreign when first asked, the user's own after the rename.
             let asked = std::cell::Cell::new(false);
-            let error = set_aside(&path, &|_| !asked.replace(true)).unwrap_err();
+            let error = set_aside(&path, "other-owner", &|_| !asked.replace(true)).unwrap_err();
             assert!(error.contains("meanwhile"), "{error}");
             assert_eq!(names(directory.path()), ["log.jsonl", "log.jsonl.head"]);
             assert_eq!(fs::read(&path).unwrap(), b"new");
@@ -508,7 +547,7 @@ mod tests {
             fs::write(folder.join("log.jsonl"), b"").unwrap();
             let link = directory.path().join("link");
             std::os::unix::fs::symlink(&folder, &link).unwrap();
-            assert!(set_aside(&link.join("log.jsonl"), &|_| true).is_err());
+            assert!(set_aside(&link.join("log.jsonl"), "other-owner", &|_| true).is_err());
             assert_eq!(names(&folder), ["log.jsonl"]);
         }
     }
