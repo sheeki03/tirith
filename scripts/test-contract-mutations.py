@@ -85,9 +85,9 @@ def _required_files(root):
     yield root / CORE / "assets/keys/threatdb-verify.pub"
     yield root / CORE / "assets/dashboard/template.html"
     for name in ("bip39_english.txt", "confusables.txt", "credential_patterns.toml",
-                 "known_domains.csv", "ocr_confusions.tsv", "popular_repos.csv",
-                 "prompt_injection_seeds.txt", "public_suffix_list.dat", "rule_explanations.toml",
-                 "share_patterns.toml", "text_confusables.txt"):
+                 "known_domains.csv", "malicious_skill_sources.txt", "ocr_confusions.tsv",
+                 "popular_repos.csv", "prompt_injection_seeds.txt", "public_suffix_list.dat",
+                 "rule_explanations.toml", "share_patterns.toml", "text_confusables.txt"):
         yield root / CORE / "assets/data" / name
 
 
