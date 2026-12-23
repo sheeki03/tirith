@@ -1314,23 +1314,31 @@ fn armed_receipt_exit_code(
 }
 
 /// Whether this check may consume its own receipt, so that the hook does not
-/// have to start Tirith again for it.
+/// have to start Tirith again for it. Only for a plainly allowed command, and
+/// only when the hook `asked` and the check stayed `silent`.
 ///
 /// Only zsh and fish accept the line right after this check. Bash enter mode
 /// delivers it later, and Bash preexec writes straight to the terminal.
-///
-/// The hook must ask for it, and the check must not have written anything: a
-/// message or a warning belongs on the terminal before the command is
-/// committed, and the hook shows it only on the way with two starts. With an
-/// empty file here, everything in it later comes from the commit itself.
-fn may_commit_in_this_process(channel: ShellReceiptChannel) -> bool {
-    if !matches!(
+fn commits_its_own_receipt(
+    exit_code: i32,
+    approval: Option<ShellApprovalOutcome>,
+    warn_acknowledged: bool,
+    channel: ShellReceiptChannel,
+    asked: bool,
+    silent: bool,
+) -> bool {
+    let line_follows = matches!(
         channel,
         ShellReceiptChannel::Zsh | ShellReceiptChannel::Fish
-    ) || std::env::var_os("_TIRITH_RECEIPT_COMMIT").as_deref() != Some("1".as_ref())
-    {
-        return false;
-    }
+    );
+    exit_code == 0 && approval.is_none() && !warn_acknowledged && line_follows && asked && silent
+}
+
+/// Whether the hook captures stderr in a file and this check wrote nothing to
+/// it. Then whatever the hook finds there later comes from the commit, and the
+/// hook shows it. What happens to a check's own message stays the business of
+/// the way with two starts.
+fn captured_stderr_is_empty() -> bool {
     #[cfg(unix)]
     {
         // SAFETY: `fstat` fills the zeroed structure, which is plain data.
@@ -1375,11 +1383,16 @@ fn publish_armed_receipt(
     // The same consumption the hook would start next, with its fresh decision
     // and every durable step. If it fails, the hook gets the receipt as usual:
     // its own attempt then recovers, reports and refuses exactly as before.
-    let committed = exit_code == 0
-        && approval.is_none()
-        && !warn_acknowledged
-        && may_commit_in_this_process(channel)
-        && commit_receipt(token, channel, command).is_ok();
+    let asked =
+        std::env::var_os("_TIRITH_RECEIPT_COMMIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let committed = commits_its_own_receipt(
+        exit_code,
+        approval,
+        warn_acknowledged,
+        channel,
+        asked,
+        captured_stderr_is_empty(),
+    ) && commit_receipt(token, channel, command).is_ok();
 
     // Both frames have the same length, which the hooks check.
     let kind = if committed {
@@ -2176,6 +2189,37 @@ impl Drop for ScopedPromptSignals {
     }
 }
 
+/// Holds back Ctrl-C and the other terminal signals during a few durable
+/// writes, then lets them act as usual. The mask keeps them away from this
+/// thread. The handlers catch one that reaches another thread, and a child
+/// started meanwhile does not inherit them.
+#[cfg(unix)]
+struct DeferredSignals {
+    // Drop order: first the dispositions, then the mask.
+    caught: ScopedPromptSignals,
+    mask: ThreadSignalMask,
+}
+
+#[cfg(unix)]
+impl DeferredSignals {
+    fn begin() -> Result<Self, String> {
+        Ok(Self {
+            caught: ScopedPromptSignals::install()?,
+            mask: ThreadSignalMask::block(&OWNED_PROMPT_SIGNALS)?,
+        })
+    }
+
+    /// Does not return if a held signal ends the process.
+    fn deliver(mut self) -> Result<(), String> {
+        let caught = self.caught.finish()?;
+        self.mask.restore()?;
+        match caught {
+            Some(signal) => ScopedPromptSignals::propagate(signal),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(unix)]
 struct TerminalModeGuard {
     fd: RawFd,
@@ -2930,20 +2974,32 @@ pub fn consume_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 
 
 /// Decide about `command` again, consume its armed receipt and retire it.
 fn commit_receipt(token: &str, channel: ShellReceiptChannel, command: &str) -> Result<(), String> {
+    // In the check's own process, look again at what the first decision may
+    // keep for a while. A separate process has nothing to forget.
+    tirith_core::threatdb::ThreatDb::recheck_cache();
+    tirith_core::context_detect::invalidate_cache();
     let context = execution_state::shell_execution_receipt_context(token, channel)
         .map_err(|error| format!("failed to open shell execution receipt: {error}"))?;
     let prepared =
         prepare_receipt_consumption_with_network(command, &context, RuntimeThreatNetwork::Online)
             .map_err(|error| format!("failed to refresh shell execution decision: {error}"))?;
-    execution_state::consume_shell_execution_receipt(
+    // Ctrl-C between two of these writes would leave a receipt that nobody can
+    // finish: the hook may not even know its token yet.
+    #[cfg(unix)]
+    let signals = DeferredSignals::begin()?;
+    let consumed = execution_state::consume_shell_execution_receipt(
         token,
         channel,
         command,
         prepared,
         execution_state::DEFAULT_GATE_LOCK_TIMEOUT,
-    )
-    .map_err(|error| format!("failed to consume shell execution receipt: {error}"))?;
-    retire_receipt_best_effort(token, channel);
+    );
+    if consumed.is_ok() {
+        retire_receipt_best_effort(token, channel);
+    }
+    #[cfg(unix)]
+    signals.deliver()?;
+    consumed.map_err(|error| format!("failed to consume shell execution receipt: {error}"))?;
     Ok(())
 }
 
@@ -2987,6 +3043,45 @@ mod webhook_dispatch_tests {
 mod receipt_interaction_tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn only_a_plainly_allowed_zsh_or_fish_line_commits_its_own_receipt() {
+        use ShellReceiptChannel::{BashEnter, BashPreexec, Fish, PowerShell, Zsh};
+        for channel in [Zsh, Fish] {
+            assert!(commits_its_own_receipt(0, None, false, channel, true, true));
+            for exit_code in [1, 2, 3] {
+                assert!(!commits_its_own_receipt(
+                    exit_code, None, false, channel, true, true
+                ));
+            }
+            for approval in [
+                ShellApprovalOutcome::Granted,
+                ShellApprovalOutcome::Rejected,
+                ShellApprovalOutcome::TimedOut,
+            ] {
+                assert!(!commits_its_own_receipt(
+                    0,
+                    Some(approval),
+                    false,
+                    channel,
+                    true,
+                    true
+                ));
+            }
+            assert!(!commits_its_own_receipt(0, None, true, channel, true, true));
+            assert!(!commits_its_own_receipt(
+                0, None, false, channel, false, true
+            ));
+            assert!(!commits_its_own_receipt(
+                0, None, false, channel, true, false
+            ));
+        }
+        for channel in [BashEnter, BashPreexec, PowerShell] {
+            assert!(!commits_its_own_receipt(
+                0, None, false, channel, true, true
+            ));
+        }
+    }
 
     fn dlp(patterns: &[String]) -> tirith_core::redact::CompiledCustomPatterns {
         tirith_core::redact::CompiledCustomPatterns::new_silent(patterns)

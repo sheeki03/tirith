@@ -7,6 +7,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use sha2::{Digest, Sha256};
+
 #[path = "pty_support/mod.rs"]
 mod pty_support;
 
@@ -1233,6 +1235,7 @@ set +a
 if [[ $FAMILY == zsh ]]; then
     case $SAMPLE in
         native|allow|legacy|recover|committed*) ;;
+        errreturn) setopt errreturn ;;
         no_module) zmodload -u zsh/system zsh/files || exit 67 ;;
         *) _TIRITH_V3_BUILTINS=0 ;;
     esac
@@ -1387,6 +1390,7 @@ command "$HOME/good bin/ordinary"
                 | "legacy"
                 | "no_module"
                 | "helpers"
+                | "errreturn"
                 | "committed"
                 | "committed_note"
         );
@@ -1518,6 +1522,7 @@ command "$HOME/good bin/ordinary"
         let policy = root.join(".tirith");
         fs::create_dir(&policy).unwrap();
         fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("kept")).unwrap();
         let hook = quote(&pty_support::embedded_hook("zsh-hook.zsh"));
         let script = format!(
             r#"export TIRITH_OFFLINE=1 PATH="$HOME/good bin:$PATH"
@@ -1530,6 +1535,8 @@ ask() {{ # NAME REQUEST CHANNEL STDERR COMMAND
     command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
     --execution-receipt $channel -- "$1" >"$HOME/answer" 2>>$to
   IFS= read -r line <"$HOME/answer"
+  # A later receipt may reclaim this one, so keep what the test reads.
+  [[ $name != silent ]] || cp -R "$HOME/answer" "$XDG_STATE_HOME/tirith/sessions/execution-receipts" "$HOME/kept/"
   kind=${{line%%=*}}
   # A spent receipt authorizes nothing. An armed one still works exactly once.
   if _tirith_receipt_call consume "${{line#*=}}" "$PWD" "$1" 2>/dev/null; then spent=no; else spent=yes; fi
@@ -1559,6 +1566,101 @@ print -r -- 'fail_mode: {{broken' >"$HOME/.tirith/policy.yaml"
              told\n",
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        // The answer names the receipt that was committed, not just any refusal.
+        let answer = fs::read_to_string(root.join("kept/answer")).unwrap();
+        let token = answer
+            .strip_prefix("TIRITH_COMMITTED_RECEIPT=")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .unwrap();
+        let receipt = receipts(&root.join("kept/execution-receipts"))
+            .into_iter()
+            .find(|(name, _)| *name == format!("{:x}.json", Sha256::digest(token)))
+            .expect("committed receipt")
+            .1;
+        assert_eq!(receipt["state"]["status"], "acknowledged");
+        assert_eq!(receipt["state"]["outcome"]["status"], "committed");
+    }
+
+    fn receipts(directory: &Path) -> Vec<(String, serde_json::Value)> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .map(|path| {
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Ctrl-C or a closed terminal can end the check at any moment. A receipt
+    /// between its durable steps would then stay for good: the shell does not
+    /// know its token, and cleanup never removes an unfinished consumption.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_interrupted_check_leaves_no_unfinished_consumption() {
+        let Some(zsh) = pty_support::zsh_bin() else {
+            return;
+        };
+        let fixture = fixture();
+        let root = fixture.path();
+        fs::remove_file(root.join("good bin/tirith")).unwrap();
+        symlink(pty_support::tirith_bin(), root.join("good bin/tirith")).unwrap();
+        let hook = quote(&pty_support::embedded_hook("zsh-hook.zsh"));
+        // The first run is left alone and gives the length of the others.
+        let script = format!(
+            r#"export TIRITH_OFFLINE=1 PATH="$HOME/good bin:$PATH"
+source {hook}
+[[ $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 70
+zmodload zsh/datetime zsh/zselect
+float began length=0
+integer i pause ended=0 finished=0
+for (( i = 0; i <= 40; i++ )); do
+  : >"$HOME/err"
+  began=$EPOCHREALTIME
+  _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE=$_TIRITH_RECEIPT_INSTANCE \
+    _TIRITH_RECEIPT_SHELL_PID=$_TIRITH_RECEIPT_SHELL_PID _TIRITH_RECEIPT_FAMILY=$_TIRITH_RECEIPT_FAMILY \
+    command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
+    --execution-receipt zsh -- 'printf fine' >"$HOME/answer" 2>"$HOME/err" &
+  if (( i )); then
+    # The commit is the second half of the check.
+    pause=$(( 100 * length * (0.4 + 0.6 * i / 40) ))
+    zselect -t $pause
+    kill -TERM $! 2>/dev/null
+  fi
+  if wait $!; then
+    (( ++finished, i ? 0 : (length = EPOCHREALTIME - began) ))
+  else
+    (( $? == 143 )) || exit 71
+    (( ++ended ))
+  fi
+done
+print -r -- "$ended $finished"
+"#
+        );
+        let output = run(&zsh, "zsh", root, true, &script);
+        let counts = String::from_utf8_lossy(&output.stdout);
+        let mut counts = counts.split_whitespace().map(|n| n.parse::<u32>().unwrap());
+        let (ended, finished) = (counts.next().unwrap(), counts.next().unwrap());
+        assert_eq!(ended + finished, 41);
+        assert!(
+            ended >= 5 && finished >= 1,
+            "{ended} ended, {finished} finished"
+        );
+        let states: Vec<_> = receipts(&root.join("state/tirith/sessions/execution-receipts"))
+            .iter()
+            .map(|(_, receipt)| receipt["state"]["status"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(states.iter().any(|state| state == "acknowledged"));
+        assert!(
+            !states.iter().any(|state| state == "consuming"),
+            "{states:?}"
         );
     }
 
@@ -1601,6 +1703,18 @@ print -r -- 'fail_mode: {{broken' >"$HOME/.tirith/policy.yaml"
                     "{sample}"
                 );
             }
+        }
+    }
+
+    /// `setopt errreturn` ends a function at its first failing command. The end
+    /// of a capture file is not a failure.
+    #[test]
+    fn zsh_errreturn_still_delivers_an_allowed_command() {
+        for (family, shell) in enter_shells().filter(|(family, _)| *family == "zsh") {
+            assert_eq!(
+                submit(family, &shell, "errreturn").join(" "),
+                "check consume"
+            );
         }
     }
 

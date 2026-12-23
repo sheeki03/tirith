@@ -2696,6 +2696,14 @@ impl ThreatDb {
             let _ = ThreatDbCache::shared();
         }
     }
+
+    /// Compare the installed file with the opened one at the next lookup,
+    /// however recent the last comparison is. Reads nothing itself.
+    pub fn recheck_cache() {
+        if let Some(cache) = CACHE.get() {
+            cache.recheck();
+        }
+    }
 }
 
 // Internal parsed record (borrows from DB data).
@@ -3127,6 +3135,10 @@ impl ThreatDbCache {
             }
         }
         self.visible()
+    }
+
+    fn recheck(&self) {
+        self.last_mtime_check.store(0, Ordering::Relaxed);
     }
 
     fn visible(&self) -> Option<Arc<ThreatDb>> {
@@ -5917,7 +5929,10 @@ pub(crate) mod tests {
 
         let preferred_overlay = ThreatDb::supplemental_path_v2().unwrap();
         write_cache_test_overlay(&preferred_overlay, "new-package", 100_000_000);
-        cache.last_mtime_check.store(0, Ordering::Relaxed);
+        // Within the interval an ordinary lookup keeps the opened database. A
+        // second decision in the same process asks for the comparison first.
+        assert!(Arc::ptr_eq(&cache.get().unwrap(), &after_primary));
+        cache.recheck();
         let after_overlay = cache.get().unwrap();
         assert!(after_overlay
             .check_package(Ecosystem::Npm, "new-package", None)

@@ -380,9 +380,11 @@ _tirith_v3_counts_match() {
     if builtin sysopen -r -o nofollow -u capture_fd -- "$1" 2>/dev/null; then
       while (( ${#counts} <= $3 )); do
         chunk=""
-        builtin sysread -i "$capture_fd" -s $(( $3 + 1 - ${#counts} )) chunk 2>/dev/null
-        read_status=$?
-        (( read_status == 0 )) || break
+        # Not a bare command: with ERR_RETURN its status 5 would end this check.
+        builtin sysread -i "$capture_fd" -s $(( $3 + 1 - ${#counts} )) chunk 2>/dev/null || {
+          read_status=$?
+          break
+        }
         counts+="$chunk"
       done
       exec {capture_fd}>&-
