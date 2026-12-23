@@ -22582,6 +22582,8 @@ fn status_guarded_via_exported_signal_exits_zero() {
     }
     let out = tirith()
         .env("HOME", &profile_dir)
+        // Hook detection starts from the login shell. Containers often leave it unset.
+        .env("SHELL", "/bin/bash")
         .env_remove("TIRITH_STATUS")
         .env("TIRITH_BASH_EFFECTIVE_PROTECTION", "blocks")
         .args(["status"])
