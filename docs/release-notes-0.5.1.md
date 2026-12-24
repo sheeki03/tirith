@@ -87,7 +87,9 @@ Tirith reads a command before it runs. It cannot follow everything:
   scheduler;
 - a start-up file that is changed in place or written by a download tool;
 - code inside an `npx -c` string, and values that a command builds while it runs;
-- in PowerShell, some commands that do not stand at the start of a statement.
+- in PowerShell, some commands that do not stand at the start of a statement;
+- text that an agent types into a running shell in several pieces. Each piece is
+  checked on its own.
 
 The [known gaps of 0.5.0](https://github.com/sheeki03/tirith/blob/v0.5.1/docs/release-notes-0.5.0.md#known-gaps)
 that are not named above still apply.
