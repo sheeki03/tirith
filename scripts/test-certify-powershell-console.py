@@ -536,6 +536,29 @@ class EvidenceControls(unittest.TestCase):
             with self.subTest(control=control), self.assertRaisesRegex(ValueError, 'wrapped-input'):
                 editor.validate_editor(report['results'], report['final_effects'])
 
+    def test_only_a_brief_windows_refusal_is_read_again(self):
+        class Shared:
+            def __init__(self, refusals, error=PermissionError):
+                self.refusals, self.error, self.reads = refusals, error, 0
+
+            def read_text(self, encoding):
+                self.reads += 1
+                if self.reads <= self.refusals:
+                    raise self.error('refused')
+                return '{"generation":2}'
+
+        brief = Shared(3)
+        self.assertEqual(editor.read_fixture(brief, retry=True), '{"generation":2}')
+        self.assertEqual(brief.reads, 4)
+        lasting = Shared(10 ** 6)
+        with self.assertRaises(PermissionError):
+            editor.read_fixture(lasting, retry=True, seconds=.1)
+        self.assertGreater(lasting.reads, 1)
+        for file, retry in ((Shared(1), False), (Shared(1, FileNotFoundError), True)):
+            with self.subTest(retry=retry), self.assertRaises(file.error):
+                editor.read_fixture(file, retry=retry)
+            self.assertEqual(file.reads, 1)
+
     def test_lingering_descendants_or_undrained_terminal_invalidate_results(self):
         for key in ('leader_reaped', 'job_empty', 'console_closed', 'output_drained'):
             with self.subTest(key=key):

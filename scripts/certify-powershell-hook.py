@@ -102,8 +102,22 @@ def state_script(hook, executable, output):
     )
 
 
+def read_fixture(path, *, retry=os.name == 'nt', seconds=2):
+    # Windows can refuse a reader for a moment while the writer still closes
+    # or renames the file. Wait only for that refusal, and only briefly: a
+    # file that stays unreadable, or any other error, is still a failure.
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return path.read_text(encoding='utf-8-sig')
+        except PermissionError:
+            if not retry or time.monotonic() >= deadline:
+                raise
+        time.sleep(.025)
+
+
 def read_json(path):
-    return json.loads(path.read_text(encoding='utf-8-sig'))
+    return json.loads(read_fixture(path))
 
 
 def hook_load_records(path):
@@ -932,7 +946,7 @@ def effects(path):
     if not file.exists():
         return []
     require(file.stat().st_size <= 1024, 'oversized command effects')
-    return file.read_text(encoding='utf-8-sig').splitlines()
+    return read_fixture(file).splitlines()
 
 
 class TerminalTrace(bytearray):
@@ -1042,7 +1056,7 @@ def exercise_interactions(terminal, observation, controls, report):
         if not decisions.exists():
             return []
         require(decisions.stat().st_size <= 1024, 'oversized decision effects')
-        return decisions.read_text(encoding='utf-8-sig').splitlines()
+        return read_fixture(decisions).splitlines()
 
     # No URL is opened. Write-Output exposes the lookalike-TLD finding to the
     # real checker, while Add-Content distinguishes approval from execution.
