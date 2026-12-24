@@ -1418,6 +1418,12 @@ fn publish_armed_receipt(
         ));
         return 1;
     }
+    // The hooks show this with a warning, or after a commit.
+    if matches!(receipt_cwd(), Ok(None)) {
+        receipt_diagnostic(format_args!(
+            "the current directory was deleted, so no project policy applies here"
+        ));
+    }
     exit_code
 }
 
@@ -2897,21 +2903,30 @@ pub(super) fn prepare_receipt_consumption_with_network(
     })
 }
 
+/// The path of the shell's directory, or `None` once that was deleted. No path
+/// leads to a project policy then, so the user's own policy decides, here as in
+/// the first check.
+fn receipt_cwd() -> Result<Option<String>, String> {
+    match std::env::current_dir() {
+        Ok(cwd) => Ok(Some(cwd.display().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("resolve shell receipt working directory: {error}")),
+    }
+}
+
 fn prepare_receipt_consumption(
     command: &str,
     context: &ShellReceiptContext,
     network: RuntimeThreatNetwork,
 ) -> Result<PreparedExecution, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| format!("resolve shell receipt working directory: {error}"))?;
-    let cwd_string = cwd.display().to_string();
+    let cwd = receipt_cwd()?;
     let analysis = AnalysisContext {
         input: command.to_string(),
         shell: context.shell(),
         scan_context: ScanContext::Exec,
         raw_bytes: None,
         interactive: context.interactive(),
-        cwd: Some(cwd_string),
+        cwd,
         file_path: None,
         repo_root: None,
         is_config_override: false,

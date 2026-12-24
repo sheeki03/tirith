@@ -638,17 +638,24 @@ fn current_hook_instance(
     Ok(instance)
 }
 
+/// A shell can outlive its directory, and then no path leads there. Refusing
+/// would refuse every command, `cd` included (#303). The system still knows the
+/// directory itself, and its number stays taken while the shell is in it.
+/// `$PWD` is no substitute: another directory may have that name by now.
 #[cfg(unix)]
 fn current_cwd_binding_sha256(token: &str) -> Result<String, String> {
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
 
-    let cwd = std::env::current_dir()
-        .map_err(|error| format!("resolve shell receipt working directory: {error}"))?;
-    Ok(secret_seal(
-        token,
-        "tirith-shell-cwd-binding-v1",
-        &serde_json::Value::String(hex::encode(cwd.as_os_str().as_bytes())),
-    ))
+    let failed = |error| format!("resolve shell receipt working directory: {error}");
+    let identity = match std::env::current_dir() {
+        Ok(cwd) => serde_json::Value::String(hex::encode(cwd.as_os_str().as_bytes())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let directory = std::fs::metadata(".").map_err(failed)?;
+            serde_json::json!({ "removed": [directory.dev(), directory.ino()] })
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    Ok(secret_seal(token, "tirith-shell-cwd-binding-v1", &identity))
 }
 
 #[cfg(not(unix))]
@@ -8547,6 +8554,28 @@ mod tests {
                 "tampered receipt lock was deleted"
             );
         });
+    }
+
+    #[test]
+    fn a_removed_directory_is_bound_by_itself_and_not_by_its_old_name() {
+        let mut environment = GlobalStateGuard::new().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("work");
+        let binding = || current_cwd_binding_sha256("token").unwrap();
+        fs::create_dir(&path).unwrap();
+        environment.set_cwd(&path).unwrap();
+        let named = binding();
+        fs::remove_dir(&path).unwrap();
+        assert!(std::env::current_dir().is_err());
+        let removed = binding();
+        assert_ne!(removed, named);
+
+        // The name now leads to a new directory, but the shell isn't in it.
+        fs::create_dir(&path).unwrap();
+        assert_eq!(binding(), removed);
+        environment.set_cwd(&path).unwrap();
+        assert_ne!(binding(), removed);
+        assert_ne!(current_cwd_binding_sha256("other").unwrap(), binding());
     }
 
     #[test]

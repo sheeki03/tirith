@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- zsh, fish and Bash's enter mode refused every command, even `cd`, once the current directory was deleted, also when it was created again (#303). In zsh and fish, renaming it did the same. Tirith now goes on deciding there. No project policy can be found in a deleted directory, so your own policy applies, and Tirith says so.
 - Enter answers a warning prompt in Bash's enter mode. Bash had switched off the translation of that key, so the prompt showed `^M` and waited; only Ctrl-J answered.
 - `tirith doctor` reports the Kiro and Copilot CLI adapters as stale when the file that registers them, or the script itself, is missing or no longer names it. It looked only at the script. `tirith doctor --fix` writes both again.
 - Ctrl-C or a closing terminal at the moment when Tirith consumed an execution receipt could leave that receipt unfinished for good. 256 of them stopped every further command. These signals now wait for the few writes to finish.

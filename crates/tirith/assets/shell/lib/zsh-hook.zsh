@@ -243,6 +243,8 @@ _tirith_receipt_discard_or_retain() {
   fi
   if [[ -z "${_TIRITH_UNRESOLVED_RECEIPT:-}" ]]; then
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT="$token"
+    # Tried again later, when `.` may be elsewhere. Only the name is left then.
+    [[ "$original_cwd" == . ]] && original_cwd="$PWD"
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT_CWD="$original_cwd"
   fi
   return 1
@@ -576,7 +578,9 @@ _tirith_accept_line() {
   [[ $_TIRITH_RECEIPT_PROTOCOL -ne 3 ]] || check_args+=(--execution-receipt zsh)
   check_args+=(-- "$buf")
   if [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 ]]; then
-    local outfile="" receipt_cwd="$PWD"
+    # The directory itself, not its name: $PWD names nothing, or another
+    # directory, once this one was renamed, deleted or replaced (#303).
+    local outfile="" receipt_cwd="."
     if ! _tirith_v3_new_capture_file errfile outfile; then
       [[ -n "$errfile" ]] && _tirith_v3_remove_capture_files "$errfile" >/dev/null 2>&1
       _tirith_output "tirith: secure execution-receipt capture unavailable; command blocked. tirith: recovery: open a separate terminal with zsh -f, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."

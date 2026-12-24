@@ -140,6 +140,17 @@ or a guarantee of blocking. PowerShell provides PSReadLine preflight only.
 Even a committed receipt records a shell-boundary observation, not proof that
 every component of a compound command executed.
 
+### The current directory was deleted, renamed or replaced
+
+Tirith up to 0.5.0 refuses every command in such a shell, with `resolve shell
+receipt working directory: No such file or directory` or `execution receipt
+remains unresolved`. `cd` and `TIRITH=0` are refused too. Open a new terminal.
+
+Later versions go on checking. After a rename nothing changes. In a deleted
+directory, no path leads to a project's `.tirith/policy.yaml`, so only your own
+policy, or the one your organization set, applies. Tirith says so with each
+command. Run `cd` to leave, and `cd "$PWD"` if the directory was created again.
+
 ## Known issue: a full disk locks a zsh or fish shell out of every command
 
 **Who this affects.** zsh and fish. Bash is not affected: on the same failure it

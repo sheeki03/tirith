@@ -198,6 +198,8 @@ function _tirith_receipt_discard_or_retain
     end
     if not set -q _TIRITH_UNRESOLVED_RECEIPT; or test -z "$_TIRITH_UNRESOLVED_RECEIPT"
         set -gu _TIRITH_UNRESOLVED_RECEIPT "$token"
+        # Tried again later, when `.` may be elsewhere. Only the name is left then.
+        test "$original_cwd" = .; and set original_cwd "$PWD"
         set -gu _TIRITH_UNRESOLVED_RECEIPT_CWD "$original_cwd"
     end
     return 1
@@ -564,7 +566,9 @@ function _tirith_check_command
     # Redirect both stdout and stderr to temp files instead of using command substitution —
     # fish 4.0+ changed terminal mode handling for external commands in key bindings,
     # and command substitution (set -l x (cmd)) can hang in that context.
-    set -lu receipt_cwd "$PWD"
+    # The directory itself, not its name: $PWD names nothing, or another
+    # directory, once this one was renamed, deleted or replaced (#303).
+    set -lu receipt_cwd .
     set -l captures (_tirith_v3_new_capture_file pair)
     if test $status -ne 0; or test (count $captures) -ne 2
         set -l purpose preflight
