@@ -136,7 +136,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build compiler
         id: build
@@ -648,7 +648,7 @@ jobs:
       # error) cannot skip the v1 publish that old clients depend on.
       - name: Publish release (v1 + legacy manifest)
         id: publish_legacy
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.THREATDB_RELEASE_TAG }}
           prerelease: true
@@ -927,7 +927,7 @@ jobs:
         # clients keep updating. The v2 index file is only generated when the gate
         # is on, so fail_on_unmatched_files stays meaningful here.
         if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.THREATDB_RELEASE_TAG }}
           prerelease: true
@@ -945,7 +945,7 @@ jobs:
       - name: Publish release (retained non-discovery v2 baseline)
         id: publish_baseline
         if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.THREATDB_RELEASE_TAG }}
           prerelease: true
@@ -961,7 +961,7 @@ jobs:
       - name: Publish release (signed generation index commit point)
         id: publish_index
         if: ${{ env.ENABLE_THREATDB_V2 == 'true' }}
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.THREATDB_RELEASE_TAG }}
           prerelease: true
@@ -1258,7 +1258,7 @@ jobs:
 
       - name: Retain operational evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: threatdb-operations-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
