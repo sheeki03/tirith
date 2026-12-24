@@ -343,12 +343,7 @@ fn is_raw_remote_manifest(url: &str) -> bool {
         return true;
     }
     // GitHub release / archive tarballs posing as installers.
-    if host == "github.com"
-        && (lower.contains("/archive/") || lower.contains("/releases/download/"))
-    {
-        return true;
-    }
-    false
+    host == "github.com" && (lower.contains("/archive/") || lower.contains("/releases/download/"))
 }
 
 // ── repo_add_from_pipe ───────────────────────────────────────────────────────

@@ -425,12 +425,7 @@ pub fn filter_records(records: &[AuditRecord], filter: &AuditFilter) -> Vec<Audi
                     return false;
                 }
             }
-            if !filter.rule_ids.is_empty()
-                && !r.rule_ids.iter().any(|rid| filter.rule_ids.contains(rid))
-            {
-                return false;
-            }
-            true
+            filter.rule_ids.is_empty() || r.rule_ids.iter().any(|rid| filter.rule_ids.contains(rid))
         })
         .cloned()
         .collect()

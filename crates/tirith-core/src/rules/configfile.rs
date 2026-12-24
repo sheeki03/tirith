@@ -960,11 +960,7 @@ fn is_sensitive_bind_source(src: &str) -> bool {
     };
     let path = normalized.trim_end_matches('/');
 
-    if crate::sensitive_assets::is_sensitive_bind_path(path) {
-        return true;
-    }
-
-    false
+    crate::sensitive_assets::is_sensitive_bind_path(path)
 }
 
 /// Lexically normalize a devcontainer host path without reading the host

@@ -19697,10 +19697,7 @@ fn is_non_destination_flag_value(
                 }
             }
             let current = crate::rules::command::normalize_shell_token(&args[arg_index], shell);
-            if current.starts_with("--auth=") {
-                return true;
-            }
-            false
+            current.starts_with("--auth=")
         }
         "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => {
             if arg_index == 0 {
