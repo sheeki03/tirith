@@ -105,6 +105,14 @@ Custom-rule compilation, regex retention, recent-log reads, and legacy session
 correlation perform less repeated work. The
 [0.4.2 release notes](release-notes-0.4.2.md) describe the fixes and upgrade steps.
 
+## Published: 0.5.1
+
+A security and reliability patch for the 0.5 line. It closes gaps in command
+detection, makes the Claude Code, VS Code and Copilot CLI hooks check every shell
+tool, and fixes shells that refused every command after their folder was deleted.
+The [0.5.1 release notes](release-notes-0.5.1.md) describe the fixes and upgrade
+steps.
+
 ## Published: 0.5.0
 
 A minor release: it removes and changes `tirith-core` library API, so it is

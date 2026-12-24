@@ -1,13 +1,14 @@
 # Compatibility and Stability
 
-This matrix describes Tirith 0.5.0. The
-[0.5.0 release notes](release-notes-0.5.0.md) cover what that release changes
-and how to upgrade, and the [0.4.0 release notes](release-notes-0.4.0.md)
+This matrix describes Tirith 0.5.1. The
+[0.5.1 release notes](release-notes-0.5.1.md) cover what that release changes
+and how to upgrade, the [0.5.0 release notes](release-notes-0.5.0.md) describe
+the 0.5 line, and the [0.4.0 release notes](release-notes-0.4.0.md)
 summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
 
-## Unreleased compatibility changes
+## Compatibility changes in 0.5.1
 
 **CLI callers:** In human output, built-in `Safer:` guidance for a download
 piped to an interpreter now starts on its own line. This layout change does

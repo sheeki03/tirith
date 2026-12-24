@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25
+
+A security and reliability patch: no `tirith-core` library API is removed. Installed agent hooks are not rewritten by a binary upgrade; run `tirith setup <host> --force` again for Claude Code, VS Code and Copilot CLI. See the [release notes](docs/release-notes-0.5.1.md).
+
 ### Fixed
 
 - zsh, fish and Bash's enter mode refused every command, even `cd`, once the current directory was deleted, also when it was created again (#303). In zsh and fish, renaming it did the same. Tirith now goes on deciding there. It keeps the policy of the project that the directory was in, for commands and for pasted text.
