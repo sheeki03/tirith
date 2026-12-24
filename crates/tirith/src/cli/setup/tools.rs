@@ -3611,10 +3611,27 @@ pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows can report a folder in its long form, `\\?\C:\dir`. Drop that prefix
+/// where the ordinary form names the same file: on a drive, within the ordinary
+/// length limit, and with no part ending in a dot, which Windows would remove.
+fn ordinary_windows_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.as_bytes().get(1..3) == Some(br":\")
+                && rest.len() < 260
+                && !rest.split('\\').any(|part| part.ends_with('.')) =>
+        {
+            rest
+        }
+        _ => path,
+    }
+}
+
 /// One command line that `cmd.exe` and PowerShell both run as written. Kiro does
 /// not say which of them runs a hook on Windows, and lets the tool run when the
 /// hook cannot start. No form of a path with a space or a quote suits both.
 fn kiro_windows_command(python: &str, script: &str) -> Result<String, String> {
+    let [python, script] = [python, script].map(ordinary_windows_path);
     let plain = |path: &str| {
         path.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, ':' | '\\' | '/' | '.' | '_' | '-' | '~'))
@@ -8035,6 +8052,16 @@ mod tests {
         &rest[..end]
     }
 
+    /// How a Kiro command names Python: quoted on Unix, plain on Windows, where
+    /// a quoted program is not a command in PowerShell.
+    fn kiro_python(opts: &SetupOpts) -> String {
+        if cfg!(windows) {
+            test_python_bin().to_string()
+        } else {
+            quoted_python_bin(opts).unwrap()
+        }
+    }
+
     fn unquote_posix(s: &str) -> String {
         let trimmed = s.trim();
         if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
@@ -8165,7 +8192,11 @@ mod tests {
         with_fake_env(false, |home, _cwd| {
             setup_copilot_cli(&opts_for(Scope::User)).unwrap();
 
-            let hook = home.join(".copilot/hooks/copilot-cli-hook.py");
+            // One `join` per part, so that the separators match on Windows.
+            let hook = home
+                .join(".copilot")
+                .join("hooks")
+                .join("copilot-cli-hook.py");
             assert!(hook.exists());
             let raw =
                 std::fs::read_to_string(home.join(".copilot/hooks/tirith-security.json")).unwrap();
@@ -8202,7 +8233,16 @@ mod tests {
             kiro_windows_command(r"C:\Python313\python.exe", script).unwrap(),
             r"C:\Python313\python.exe C:\Users\dev~1\.kiro\hooks\kiro-hook.py"
         );
+        assert_eq!(
+            kiro_windows_command(r"\\?\C:\py\python.exe", r"\\?\D:\work\.kiro\kiro-hook.py")
+                .unwrap(),
+            r"C:\py\python.exe D:\work\.kiro\kiro-hook.py"
+        );
+        let long = format!(r"\\?\C:\{}\kiro-hook.py", "a".repeat(260));
         for (python, script) in [
+            (r"C:\py\python.exe", long.as_str()),
+            (r"C:\py\python.exe", r"\\?\C:\a.\kiro-hook.py"),
+            (r"C:\py\python.exe", r"\\?\UNC\server\share\kiro-hook.py"),
             (r"C:\Program Files\Python\python.exe", script),
             (
                 r"C:\py\python.exe",
@@ -8272,10 +8312,7 @@ mod tests {
                 json!({"type": "command", "command": cmd})
             );
             assert!(every_agent.get("matcher").is_none(), "it sees every tool");
-            let path_part = unquote_posix(hook_command_adapter(
-                cmd,
-                &quoted_python_bin(&opts).unwrap(),
-            ));
+            let path_part = unquote_posix(hook_command_adapter(cmd, &kiro_python(&opts)));
             let expected = hook.display().to_string();
             assert_eq!(
                 path_part, expected,
@@ -8298,10 +8335,7 @@ mod tests {
             let cmd = v["hooks"]["preToolUse"][0]["command"]
                 .as_str()
                 .expect("command is string");
-            let path_part = unquote_posix(hook_command_adapter(
-                cmd,
-                &quoted_python_bin(&opts).unwrap(),
-            ));
+            let path_part = unquote_posix(hook_command_adapter(cmd, &kiro_python(&opts)));
             let path = std::path::Path::new(&path_part);
             assert!(
                 path.is_absolute(),
