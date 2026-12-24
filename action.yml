@@ -26,11 +26,11 @@ runs:
     # (fail-closed). Install cosign first so the signed path is available; this
     # keeps the action from needing TIRITH_ALLOW_UNSIGNED.
     - name: Install cosign
-      uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       with:
         # Keep the detached .sig/.pem verification contract used by current
         # Tirith releases; Cosign 3 defaults to the incompatible bundle format.
-        cosign-release: v2.6.1
+        cosign-release: v2.6.6
     - name: Install tirith
       shell: bash
       env:

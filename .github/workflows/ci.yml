@@ -218,7 +218,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lint the standalone qualification workspace
         run: cargo clippy --locked --manifest-path tools/qualification/rust/Cargo.toml --all-targets -- -D warnings
@@ -272,7 +272,7 @@ jobs:
 
       # A status function suppresses the implicit success() check. Require the
       # actual prerequisites, not a green result from an unrelated suite.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: node
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         with:
@@ -322,7 +322,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         with:
           toolchain: ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: cache
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
       - name: Windows qualification runner contracts
@@ -595,7 +595,7 @@ jobs:
       - name: Retain shell privacy and acknowledgment evidence
         id: keep_shell
         if: always() && steps.evidence.outcome == 'success' && matrix.name == 'Linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shell-privacy-and-receipts-${{ env.QUALIFICATION_ID }}
           path: ${{ env.NATIVE_ROOT }}/retain/shell
@@ -603,7 +603,7 @@ jobs:
       - name: Retain disconnected Linux evidence including partial observations
         id: keep_offline
         if: always() && matrix.name == 'Linux' && steps.evidence.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: offline-effects-${{ env.QUALIFICATION_ID }}
           path: ${{ env.NATIVE_ROOT }}/retain/offline
@@ -612,7 +612,7 @@ jobs:
       - name: Retain native update coordination evidence
         id: keep_unix
         if: always() && steps.evidence.outcome == 'success' && matrix.name != 'Windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: service-coordination-${{ env.QUALIFICATION_ID }}
           path: ${{ env.NATIVE_ROOT }}/retain/unix
@@ -621,7 +621,7 @@ jobs:
       - name: Retain Windows native qualification evidence
         id: keep_windows
         if: always() && steps.evidence.outcome == 'success' && matrix.name == 'Windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-workspace-native-evidence-${{ env.QUALIFICATION_ID }}
           path: ${{ env.NATIVE_ROOT }}/retain/windows
@@ -630,7 +630,7 @@ jobs:
       - name: Retain native PowerShell target evidence
         id: keep_targets
         if: always() && steps.evidence.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powershell-targets-${{ env.QUALIFICATION_ID }}
           path: ${{ env.NATIVE_ROOT }}/retain/targets
@@ -639,7 +639,7 @@ jobs:
       - name: Retain PowerShell native qualification evidence
         id: keep_hook
         if: always() && steps.evidence.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powershell-native-${{ env.QUALIFICATION_ID }}
           path: ${{ env.NATIVE_ROOT }}/retain/hook
@@ -764,7 +764,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Bash hook suites on ${{ env.BASH_VERSION_UNDER_TEST }}
         env:
           TIRITH_CERTIFY_SHELLS: bash,zsh,fish
@@ -790,7 +790,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: "1.89.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +1.89.0 test --workspace --locked --no-fail-fast
       - name: Test the standalone qualification workspace at its Rust floor
         if: github.event_name != 'workflow_dispatch'
@@ -819,7 +819,7 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Point Cargo and cc at the NDK toolchain
         run: |
           set -euo pipefail
@@ -857,7 +857,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Keep this version equal to the one in dependency-health.yml.
       - id: install
         run: cargo install cargo-deny --version "=0.20.2" --locked
@@ -930,7 +930,7 @@ jobs:
             sha256sum secondary.txt > SHA256SUMS.secondary
           )
       - name: Upload primary fixture
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-artifact-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}-primary
           path: artifact-roundtrip-primary/
@@ -938,7 +938,7 @@ jobs:
           retention-days: 1
       - name: Upload secondary fixture
         if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-artifact-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}-secondary
           path: artifact-roundtrip-secondary/
@@ -952,7 +952,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download fixture
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ci-artifact-roundtrip-${{ github.run_id }}-${{ needs.artifact-roundtrip-produce.outputs.attempt }}-*
           path: artifact-roundtrip
@@ -980,11 +980,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install the release-compatible Cosign CLI
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: v2.6.1
+          cosign-release: v2.6.6
       - name: Verify the pinned Cosign CLI version
-        run: cosign version | grep --fixed-strings 'GitVersion' | grep --fixed-strings 'v2.6.1'
+        run: cosign version | grep --fixed-strings 'GitVersion' | grep --fixed-strings 'v2.6.6'
       - name: Prepare a publication-free multi-platform image context
         run: |
           set -euo pipefail
@@ -994,15 +994,15 @@ jobs:
           cp -R crates/tirith/assets/shell/. docker-ci-smoke/shell/
           cp Dockerfile docker-ci-smoke/
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4.3.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           image: tonistiigi/binfmt:qemu-v9.2.0@sha256:ea2f0dd74e74f101df59f9a6b31d0960994060c7982a921cbceecee0f1841125
           platforms: arm64
           cache-image: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the release image without publishing
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker-ci-smoke
           platforms: linux/amd64,linux/arm64
