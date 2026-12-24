@@ -13,7 +13,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 ### Start here
 
 1. Read this [handoff](#handoff-pause), the [checkpoint](#current-checkpoint) and the [queue](#10-execution-order-and-working-procedure).
-2. Identify the subject before reading any result. The last hosted observations are `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` on Rust 1.83 and `2af0abb5475c9c65010c252e6c348d045531b92b` on Rust 1.89, the [fourteenth hosted attempt](#fourteenth-hosted-attempt). The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
+2. Identify the subject before reading any result. The last hosted observations are `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` on Rust 1.83 and `2af0abb5475c9c65010c252e6c348d045531b92b` on Rust 1.89, the [fourteenth hosted attempt](#fourteenth-hosted-attempt). The [fifteenth](#fifteenth-hosted-attempt) had two failures in tests. The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
 3. The checkout currently on `release/v0.4.1` is historical. Do not use it as the development subject, and do not transfer its tests to 0.5 work.
 4. Keep dirty local work separate from frozen evidence. Uncommitted files are not a candidate SHA.
 
@@ -30,6 +30,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted on its own, only with skill protection on top in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
 | Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. All 27 jobs passed in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
 | Speed work | `owner/latency-b6d15a24` | On top of skill protection. [Six changes and one correction](#speed-work-on-the-next-minor-line) to the time per command, tested at `880b829f`, then [later work](#work-after-the-speed-commits), tested at `80c1d9b2`. Pushed on 2026-12-24. With four corrections it passed all 27 jobs in the [fourteenth hosted attempt](#fourteenth-hosted-attempt). |
+| Fix for #303 | `owner/folder-lockout-2af0abb5` | On top of the speed work. Its first form is the subject of the [fifteenth hosted attempt](#fifteenth-hosted-attempt). |
 | Isolated Rust 1.89 proposal | `a524f5c9..a7a72ff5` | Source of the new graph. Superseded by the next minor line. |
 
 ### Frozen evidence already collected
@@ -101,7 +102,8 @@ Still open, and still blocking a successor release:
 | Decision | Recommendation and reason |
 |---|---|
 | Push of the [speed work](#speed-work-on-the-next-minor-line) and [what followed](#work-after-the-speed-commits) | Approved on 2026-12-24, in separate commits, for the hosted checks of Windows, Linux x86_64 and Android. Done: [all 27 jobs passed](#fourteenth-hosted-attempt) at the second attempt. |
-| Release on Rust 1.89 | Yes, as the next minor line. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
+| Pull requests of the owner for this work | Approved on 2026-12-24. #305 has skill protection, #306 the speed work, and a third the fix for #303. They wait for 0.5.1, a patch release on Rust 1.83. |
+| Release on Rust 1.89 | Yes, as the next minor line, after 0.5.1. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
 | Exception for RUSTSEC-2026-0491 | Do not extend it. It is valid up to and including **2026-12-26** and exists only on the Rust 1.83 integration branch. The next minor line does not need it. |
 | New ThreatDB pins | Approved on 2026-12-23 and [adopted on the speed branch](#4-threatdb-recovery). They reach users only with a merge of this branch, because the OpenSSF pin needs its compiler. |
 | The 26 pending contract rows | They need independent acceptance on `main`. |
@@ -525,6 +527,17 @@ The upload job needs a protected `main`, so the repository has no stored CodeQL 
 | Android | Compiled and linked. No device run |
 
 [CodeQL](https://github.com/sheeki03/tirith/actions/runs/51554604440) again gave 220 and one results. What the [twelfth attempt](#twelfth-hosted-attempt) does not establish, this one does not establish either.
+
+### Fifteenth hosted attempt
+
+**2026-12-24 UTC · Rust 1.89 · hosted, not qualifying.** Subject `5bc3bf0d614ba6f720f5fda9f66ae7165f06b44c` on `qualification/rust-20261224-5bc3bf`: the previous subject with the first fix for #303, ten updated actions and Cosign 2.6.6. [The run](https://github.com/sheeki03/tirith/actions/runs/51566800633) passed 25 of 27 jobs. The Rust 1.89.0 workspace passed 10,937 tests and Windows 9,188 tests, none failed.
+
+| Failed job | Cause | Correction |
+|---|---|---|
+| Linux workspace: 10,936 passed, one failed | A race in the test that interrupts checks. A check removes the finished receipt of the one before it. When the last ones were all cut off, none was left to find | `14cfb53f`: the last check runs undisturbed |
+| macOS workspace: 10,823 passed, one failed | A race in the session test. It asked for the session of a zsh that had already ended, and macOS does not answer that | `14cfb53f`: the fixture creates the session itself and does not ask |
+
+Tirith was right in both. The Linux race was in the thirteenth and fourteenth subjects too and did not show there; the macOS one is older. [CodeQL](https://github.com/sheeki03/tirith/actions/runs/51566800511) passed. A review of the same subject changed the #303 fix afterwards, in `1b99b7dd`, so this run does not cover the final form. The pull request does.
 
 ### Earlier control results
 
@@ -1391,7 +1404,7 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 | #261 | Build portability shipped. Keep Android device/runtime and release asset qualification distinct from cross-compilation. |
 | #266 | Fix shipped; request KDE kio-fuse confirmation. Keep genuine policy errors fail-closed. |
 | #272 | Plugin and [catalog update](https://github.com/NousResearch/hermes-agent/pull/148337) shipped. The [isolated installed-host checks](#installed-host-observations) exclude the legacy gate. Keep the upstream loader fixture incompatibility and duplicate-enforcement risk separate from plugin behavior. |
-| #303 | Reproduced on signed 0.5.0 and corrected. zsh, fish and Bash enter mode refused every command, `cd` included, once the current directory was deleted. A rename did the same in zsh and fish. A receipt now names a deleted directory by device and inode, and the hooks pass the directory itself instead of `$PWD`. [Shell tests](../crates/tirith/tests/shell_conformance.rs) rename, delete, swap and recreate it, then require an allowed, a warned and a refused command. No project policy can be found there, so Tirith names that gap. Local runs, not hosted: Linux ARM64 10,897 passed, two failed for want of a kernel option; macOS 10,807 passed, seven failed because the session replaces `rm`, and those seven pass on Linux. |
+| #303 | Reproduced on signed 0.5.0 and corrected. zsh, fish and Bash enter mode refused every command, `cd` included, once the current directory was deleted. A rename did the same in zsh and fish. A receipt now names a deleted directory by device and inode, and the hooks pass the directory itself instead of `$PWD`. [Shell tests](../crates/tirith/tests/shell_conformance.rs) rename, delete, swap and recreate it, then require an allowed, a warned and a refused command. In a deleted directory the project's policy still applies, found by the name in `$PWD`. A receipt that a hook could not use can be ended from any directory. Local runs of the first form, `5bc3bf0d`: Linux ARM64 10,897 passed, two failed for want of a kernel option; macOS 10,807 passed, seven failed because the session replaces `rm`, and those seven pass on Linux. |
 | #280 | Defer Packslip metadata until artifact naming, verification and rollback contracts are stable. |
 
 **Adapter acceptance matrix for #288 and INV-03/04.** Cross the [stable check contract](compatibility.md) with each supported host's [decision protocol](../mcp/clients/mcp-only-agents.md). Exercise schemas 3 and 4, actual refusal and a harmless allowed control. Capture host/version, response category and side-effect count, not command text.
