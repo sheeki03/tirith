@@ -7,10 +7,11 @@ the source below, is loaded into the driver, the shell and Tirith. It records
 program starts, writes to regular files, lock acquisitions with their waiting
 time, and new sessions. Nothing it sees is a timing sample.
 
-Apple's own programs refuse such a library. So each observed start must report
-back. A program that does not must be one of LEAVES, which start nothing and
-whose output does not go to a file here. Anything else ends as "incomplete":
-in particular /bin/zsh, /bin/bash and /bin/sh. Use a shell from elsewhere, for
+Apple's own programs refuse such a library while System Integrity Protection is
+on, and are never given it here. So each observed start must report back. A
+program that does not must be one of LEAVES, which start nothing and whose
+output does not go to a file here. Anything else ends as "incomplete": in
+particular /bin/zsh, /bin/bash and /bin/sh. Use a shell from elsewhere, for
 example the one Homebrew builds. Never read an incomplete run as zero.
 
 The report holds counters only: no arguments, paths, environment or contents.
@@ -131,15 +132,24 @@ REPLACE(o_setsid, setsid);
 static pid_t o_fork(void) { pid_t id = fork(); if (id > 0) note('F', 0, id, 0, 0); return id; }
 REPLACE(o_fork, fork);
 
+/* Apple's own programs drop the library. With System Integrity Protection off,
+   as on hosted runners, some take it and others then fail to start. Never offer
+   it to them, so that a run means the same on every Mac. */
+static int apples(const char *file) {
+    static const char *folders[] = {"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/System/", NULL};
+    for (int i = 0; folders[i]; i++) if (!strncmp(file, folders[i], strlen(folders[i]))) return 1;
+    return 0;
+}
 /* The child gets the library again even when its environment was cleared. */
-static char **environment(char *const given[]) {
+static char **environment(const char *file, char *const given[]) {
     size_t count = 0; while (given && given[count]) count++;
     char **copy = calloc(count + 2, sizeof *copy), *entry = NULL;
     if (!copy || asprintf(&entry, "DYLD_INSERT_LIBRARIES=%s", library) < 0) abort();
     size_t used = 0;
     for (size_t i = 0; i < count; i++)
         if (strncmp(given[i], "DYLD_INSERT_LIBRARIES=", 22)) copy[used++] = given[i];
-    copy[used] = entry; return copy;
+    if (!apples(file)) copy[used] = entry;
+    return copy;
 }
 
 /* Apple programs that start nothing. The last flag says whether their output
@@ -178,7 +188,7 @@ static int o_posix_spawn(pid_t *pid, const char *file, const posix_spawn_file_ac
     if (flags & POSIX_SPAWN_SETEXEC) { note('?', 0, 0, 0, 0); return posix_spawn(pid, file, actions, attributes, argv, envp); }
     /* Where its output goes is hidden in the file actions, unless there are none. */
     if (kind && (actions || regular(1) || regular(2))) kind = 0;
-    int result = posix_spawn(&child, file, actions, attributes, args, environment(envp ? envp : *_NSGetEnviron()));
+    int result = posix_spawn(&child, file, actions, attributes, args, environment(file, envp ? envp : *_NSGetEnviron()));
     if (result == 0) {
         note('L', kind, child, 0, 0);
         if (flags & POSIX_SPAWN_SETSID) note('D', 0, child, 0, 0);
@@ -192,7 +202,7 @@ REPLACE(o_posix_spawn, posix_spawn);
 static int o_execve(const char *file, char *const argv[], char *const envp[]) {
     char kind; char *const *args = prepared(file, argv, &kind);
     if (kind && (regular(1) || regular(2))) kind = 0;
-    char **with = environment(envp);
+    char **with = environment(file, envp);
     note('L', kind, getpid(), 0, 0);
     int result = execve(file, args, with);
     note('C', 0, getpid(), 0, 0); return result;
