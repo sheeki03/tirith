@@ -35,6 +35,7 @@ Environment:
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -208,6 +209,8 @@ def _approval_reason(verdict, stdout):
 SHELL_TOOLS = ("bash", "powershell")
 # These send text to a shell session that is already running.
 SHELL_INPUT_TOOLS = ("write_bash", "write_powershell")
+# How such a call presses a key.
+KEYS = re.compile(r"{(?:enter|up|down|left|right|backspace)}")
 
 
 def _extract_command(data):
@@ -248,8 +251,9 @@ def _extract_command(data):
         return ("deny", "tirith: toolArgs did not decode to an object — blocked for safety")
     if tool in SHELL_INPUT_TOOLS:
         # GitHub's tool reference does not name the field that holds the text,
-        # so check every text field. `{enter}` is how a call presses Enter.
-        text = "\n".join(value for value in args.values() if isinstance(value, str))
+        # so check every text field. Keys alone type no text.
+        fields = [value for value in args.values() if isinstance(value, str)]
+        text = "\n".join(value for value in fields if KEYS.sub("", value).strip())
         text = text.replace("{enter}", "\n")
         return ("check", text) if text.strip() else ("allow", None)
     cmd = args.get("command")

@@ -134,8 +134,10 @@ The hook intercepts the Copilot CLI `preToolUse` event for `bash` and (on
 Windows) `powershell` tool calls, and for `write_bash` and `write_powershell`.
 It extracts the command from the JSON-encoded `toolArgs` field, passes it to
 `tirith check --json`, and decides as below. Text for a running shell is
-checked on its own: what an earlier call already typed is not part of it. A
-call without a tool name is denied.
+checked on its own: what an earlier call already typed is not part of it. Keys
+alone, such as `{down}{enter}`, are allowed. Text that no shell could read, such
+as an answer with a single apostrophe, is denied. A call without a tool name is
+denied.
 
 - Exit 0 from tirith: silent allow, unless the JSON has
   `requires_approval: true`, then deny.

@@ -171,7 +171,8 @@ Expected: blocked by Tirith.
 ## Hook decision logic
 
 The `PreToolUse` hook handles `run_in_terminal`, shell tools with names such as
-`Bash`, `shell` and `terminal`, and every other call that carries a command. For
+`Bash`, `shell` and `terminal`, and every other call that carries a command,
+as text or as a list of words. For
 `create_and_run_task` it puts the new task's command and arguments together as
 VS Code does. `run_task` starts a task that already exists and names it only by
 its label, so the hook **cannot check what that task runs**. The command goes to
