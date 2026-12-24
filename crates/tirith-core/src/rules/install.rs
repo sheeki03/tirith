@@ -76,14 +76,13 @@ fn resolve_command(seg: &tokenize::Segment, shell: ShellType) -> Option<(String,
         if base == "tirith" {
             return Some(resolve_tirith(args, shell));
         }
-        let inner_index = match base.as_str() {
-            "sudo" | "doas" => wrapper_inner_index_sudo,
-            "env" => wrapper_inner_index_env,
-            "command" | "exec" | "nohup" => wrapper_inner_index_command,
-            "time" => wrapper_inner_index_time,
+        let inner_idx = match base.as_str() {
+            "sudo" | "doas" => wrapper_inner_index_sudo(args, shell),
+            "env" => wrapper_inner_index_env(args, shell),
+            "command" | "exec" | "nohup" => wrapper_inner_index_command(args, shell),
+            "time" => wrapper_inner_index_time(args, shell),
             _ => return Some((base, args)),
         };
-        let inner_idx = inner_index(&shell_word_values(args, shell));
         let idx = inner_idx?;
         let inner = args.get(idx)?;
         base = cmd_base(inner, shell);
@@ -94,14 +93,15 @@ fn resolve_command(seg: &tokenize::Segment, shell: ShellType) -> Option<(String,
 /// Index of the wrapped command word after a `sudo`/`doas` leader. Steps past
 /// flags (value-taking ones consume their value) and leading `VAR=val`
 /// assignments. Returns `None` when no command word follows.
-fn wrapper_inner_index_sudo(args: &[String]) -> Option<usize> {
+fn wrapper_inner_index_sudo(args: &[String], shell: ShellType) -> Option<usize> {
     let value_short = ["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-D", "-R", "-T"];
     let value_long = [
         "--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type",
     ];
     let mut idx = 0;
     while idx < args.len() {
-        let a = args[idx].as_str();
+        let a = shell_word_value(&args[idx], shell);
+        let a = a.as_ref();
         if a == "--" {
             idx += 1;
             break;
@@ -134,10 +134,11 @@ fn wrapper_inner_index_sudo(args: &[String]) -> Option<usize> {
 /// `extract::resolve_env_command`): `--unset`/`--chdir`/`--split-string` and
 /// `-u`/`-C`/`-S` take a value unless joined with `=`. After a `--`, the next
 /// non-assignment token is the command.
-fn wrapper_inner_index_env(args: &[String]) -> Option<usize> {
+fn wrapper_inner_index_env(args: &[String], shell: ShellType) -> Option<usize> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = args[idx].as_str();
+        let a = shell_word_value(&args[idx], shell);
+        let a = a.as_ref();
         if a == "--" {
             idx += 1;
             break;
@@ -166,7 +167,7 @@ fn wrapper_inner_index_env(args: &[String]) -> Option<usize> {
     }
     // After `--`: skip any remaining assignments, then the command word.
     while idx < args.len() {
-        if tokenize::is_env_assignment(&args[idx]) {
+        if tokenize::is_env_assignment(&shell_word_value(&args[idx], shell)) {
             idx += 1;
             continue;
         }
@@ -178,10 +179,11 @@ fn wrapper_inner_index_env(args: &[String]) -> Option<usize> {
 /// Index of the wrapped command word after a `command`, `exec` or `nohup`
 /// leader. `command` only takes flags (`-p`, `-v`, `-V`); after them (or a
 /// `--`) comes the command (mirrors `extract::resolve_command_wrapper`).
-fn wrapper_inner_index_command(args: &[String]) -> Option<usize> {
+fn wrapper_inner_index_command(args: &[String], shell: ShellType) -> Option<usize> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = args[idx].as_str();
+        let a = shell_word_value(&args[idx], shell);
+        let a = a.as_ref();
         if a == "--" {
             idx += 1;
             break;
@@ -198,10 +200,11 @@ fn wrapper_inner_index_command(args: &[String]) -> Option<usize> {
 /// Index of the wrapped command word after a `time` leader. Steps past flags,
 /// with `-f`/`--format`/`-o`/`--output` consuming a following value (mirrors
 /// `extract::resolve_time_wrapper`). Returns `None` when no command word follows.
-fn wrapper_inner_index_time(args: &[String]) -> Option<usize> {
+fn wrapper_inner_index_time(args: &[String], shell: ShellType) -> Option<usize> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = args[idx].as_str();
+        let a = shell_word_value(&args[idx], shell);
+        let a = a.as_ref();
         if a == "--" {
             idx += 1;
             break;
@@ -2745,6 +2748,21 @@ mod tests {
             ShellType::Posix,
             RuleId::UnsignedRepoTrust,
         ));
+    }
+
+    #[test]
+    fn a_long_wrapper_chain_costs_one_pass() {
+        let input = format!(
+            "{}apt-get install --allow-unauthenticated pkg",
+            "sudo ".repeat(4_000)
+        );
+        let started = std::time::Instant::now();
+        assert!(has(&input, ShellType::Posix, RuleId::UnsignedRepoTrust));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
