@@ -13,7 +13,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 ### Start here
 
 1. Read this [handoff](#handoff-pause), the [checkpoint](#current-checkpoint) and the [queue](#10-execution-order-and-working-procedure).
-2. Identify the subject before reading any result. The last hosted observations are `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` on Rust 1.83 and `85f8b9160a7cd4e3e60d2d6561112452f46f0cfc` on Rust 1.89, the [twelfth hosted attempt](#twelfth-hosted-attempt). The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
+2. Identify the subject before reading any result. The last hosted observations are `2ad6e2a5a94312fe0d37d9b890d6896cbf389084` on Rust 1.83 and `2af0abb5475c9c65010c252e6c348d045531b92b` on Rust 1.89, the [fourteenth hosted attempt](#fourteenth-hosted-attempt). The last local subjects are `8dcc998bfabe3090983ecdf207108f55d003ee18` on Rust 1.83, `7051e317ef422e4ae7e080442f16cb8eda7358f5` on the [next-minor branch](#next-minor-branch) and the tip of `owner/skill-protection-7051e317` with [skill protection](#12-agent-skill-protection). None is a shipping artifact.
 3. The checkout currently on `release/v0.4.1` is historical. Do not use it as the development subject, and do not transfer its tests to 0.5 work.
 4. Keep dirty local work separate from frozen evidence. Uncommitted files are not a candidate SHA.
 
@@ -29,7 +29,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Separate #295 patch | Five-file correction from `6f406e88` | Local 31 checks only. Not CI-08 admission. |
 | Next minor line | `owner/next-189-d859c55c`, tested at `7051e317ef422e4ae7e080442f16cb8eda7358f5` | Local owner work on Rust 1.89, from `d859c55c`. Contains the floor change, the review corrections and the adapter fixes. Not hosted on its own, only with skill protection on top in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
 | Agent skill protection | `owner/skill-protection-7051e317` | On top of the next minor line: five fixes from its [second review](#second-review-of-the-next-minor-line) and [five feature commits](#12-agent-skill-protection). They replace the single local commit `e0e31f0e`, which was never pushed. All 27 jobs passed in the [twelfth hosted attempt](#twelfth-hosted-attempt). |
-| Speed work | `owner/latency-b6d15a24` | On top of skill protection. [Six changes and one correction](#speed-work-on-the-next-minor-line) to the time per command, tested at `880b829f`, then [later work](#work-after-the-speed-commits), tested at `80c1d9b2`. Pushed on 2026-12-24; its hosted checks are pending. |
+| Speed work | `owner/latency-b6d15a24` | On top of skill protection. [Six changes and one correction](#speed-work-on-the-next-minor-line) to the time per command, tested at `880b829f`, then [later work](#work-after-the-speed-commits), tested at `80c1d9b2`. Pushed on 2026-12-24. With four corrections it passed all 27 jobs in the [fourteenth hosted attempt](#fourteenth-hosted-attempt). |
 | Isolated Rust 1.89 proposal | `a524f5c9..a7a72ff5` | Source of the new graph. Superseded by the next minor line. |
 
 ### Frozen evidence already collected
@@ -70,11 +70,11 @@ Done enough to hand over, not enough to release:
 - [Agent skill protection](#12-agent-skill-protection) is built and was reviewed twice, by different reviewers. Every reported problem is corrected or listed as a limit.
 - The private review brief exists and stays unsent.
 - The [speed work](#speed-work-on-the-next-minor-line) of 2026-12-23 made ordinary commands much faster in local measurements. No qualified speedup exists, because the full cohorts on dedicated machines are missing.
-- [Later work on the same branch](#work-after-the-speed-commits) starts Tirith once in Bash too, adopts the reviewed ThreatDB pins, adds a macOS resource collector and tests two agent hooks in the real Copilot program.
+- [Later work on the same branch](#work-after-the-speed-commits) starts Tirith once in Bash too, adopts the reviewed ThreatDB pins, adds a macOS resource collector and tests two agent hooks in the real Copilot program. It passed all 27 jobs in the [fourteenth hosted attempt](#fourteenth-hosted-attempt).
 
 Still open, and still blocking a successor release:
 
-- The same hosted result on the exact release candidate. The [twelfth hosted attempt](#twelfth-hosted-attempt) passed on a branch. Android has no device run.
+- The same hosted result on the exact release candidate. The [fourteenth hosted attempt](#fourteenth-hosted-attempt) passed on a branch. Android has no device run.
 - Publication of the new ThreatDB pins. They are [adopted on the speed branch](#4-threatdb-recovery); `main` and the published database still use the old ones.
 - Checked publication and rollback before any branch-protection change.
 - Independently accepted inventory on prior `main`. All 26 pending contract rows stay pending.
@@ -100,7 +100,7 @@ Still open, and still blocking a successor release:
 
 | Decision | Recommendation and reason |
 |---|---|
-| Push of the [speed work](#speed-work-on-the-next-minor-line) and [what followed](#work-after-the-speed-commits) | Approved on 2026-12-24, in separate commits, for the hosted checks of Windows, Linux x86_64 and Android. |
+| Push of the [speed work](#speed-work-on-the-next-minor-line) and [what followed](#work-after-the-speed-commits) | Approved on 2026-12-24, in separate commits, for the hosted checks of Windows, Linux x86_64 and Android. Done: [all 27 jobs passed](#fourteenth-hosted-attempt) at the second attempt. |
 | Release on Rust 1.89 | Yes, as the next minor line. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
 | Exception for RUSTSEC-2026-0491 | Do not extend it. It is valid up to and including **2026-12-26** and exists only on the Rust 1.83 integration branch. The next minor line does not need it. |
 | New ThreatDB pins | Approved on 2026-12-23 and [adopted on the speed branch](#4-threatdb-recovery). They reach users only with a merge of this branch, because the OpenSSF pin needs its compiler. |
@@ -498,6 +498,33 @@ The upload job needs a protected `main`, so the repository has no stored CodeQL 
 [CodeQL](https://github.com/sheeki03/tirith/actions/runs/51275193810) again gave 220 and one results. Later commits on `owner/skill-protection-7051e317` change only this file.
 
 **What this does not establish.** Every contract index is still in bootstrap mode, and the 26 rows are pending. No timing cohort, Android device, installed Scoop or live editor was involved. A branch run is not evidence for `main`, a release candidate or a shipping artifact.
+
+### Thirteenth hosted attempt
+
+**2026-12-24 UTC · Rust 1.89 · hosted, not qualifying.** Subject `da3c742fa9e992364618e6bd5313f252d8c620a0` on `qualification/rust-20261224-da3c74`. It adds the [speed work](#speed-work-on-the-next-minor-line) and [what followed it](#work-after-the-speed-commits). [The run](https://github.com/sheeki03/tirith/actions/runs/51543300556) passed 24 of 27 jobs. The Linux and Rust 1.89.0 workspaces each passed 10,933 tests, none failed.
+
+| Failed job | Cause | Correction |
+|---|---|---|
+| Windows workspace: 9,183 passed, five failed | One fault in Tirith: setup refused a Kiro folder that Windows reports in its long form, `\\?\C:\…`. Four test mistakes: two expected a quoted Python, one mixed path separators, one flushed a file that was open only for reading | `2121f0f4`, `2af0abb5` |
+| PowerShell 7 console on Windows | The test driver read a file while its rename was still finishing. Tirith had decided correctly | `1b1ae875`: only this Windows refusal is tried again, for at most two seconds |
+| macOS workspace | All 10,820 Rust tests passed. The [collector's own test](../scripts/test-shell-resource-observer-macos.py) failed, because System Integrity Protection is off on that Mac | `3a753cea`, see [the collector](#work-after-the-speed-commits) |
+
+[CodeQL](https://github.com/sheeki03/tirith/actions/runs/51543300486) gave 220 and one results, as before.
+
+### Fourteenth hosted attempt
+
+**2026-12-24 UTC · Rust 1.89 · hosted, not qualifying.** Subject `2af0abb5475c9c65010c252e6c348d045531b92b` on `qualification/rust-20261224-2af0ab`: the previous subject with its four corrections. [The run](https://github.com/sheeki03/tirith/actions/runs/51554604720) passed **all 27 jobs**.
+
+| Job | Result |
+|---|---|
+| Linux x86_64 workspace | 10,933 passed, none failed, 88 ignored |
+| macOS workspace | 10,820 passed, none failed, 88 ignored |
+| Windows workspace | 9,188 passed, none failed, 18 ignored |
+| Rust 1.89.0 workspace, Linux | 10,933 passed, none failed, 88 ignored |
+| Clippy, Cargo Deny, contracts, PowerShell consoles | Passed |
+| Android | Compiled and linked. No device run |
+
+[CodeQL](https://github.com/sheeki03/tirith/actions/runs/51554604440) again gave 220 and one results. What the [twelfth attempt](#twelfth-hosted-attempt) does not establish, this one does not establish either.
 
 ### Earlier control results
 
@@ -958,7 +985,7 @@ The third row is Copilot's rule, not a fault in the hook, but setup did not say 
 
 #### The macOS collector
 
-[The collector](../scripts/shell-resource-observer-macos.py) counts inside each process through a small library that it loads into the driver, the shell and Tirith. It needs no administrator rights. Apple's own programs refuse such a library, so it cannot follow `/bin/zsh`: the run then ends as incomplete, never as zero. [Its test](../scripts/test-shell-resource-observer-macos.py) compares the counts with programs whose work is known.
+[The collector](../scripts/shell-resource-observer-macos.py) counts inside each process through a small library that it loads into the driver, the shell and Tirith. It needs no administrator rights. Apple's own programs refuse such a library, so it cannot follow `/bin/zsh`: the run then ends as incomplete, never as zero. With System Integrity Protection off, as on GitHub's Macs, they accept it and then lose it when they start another program, so a count could be too low and still look complete. The collector therefore never offers it to Apple's programs (`3a753cea`). [Its test](../scripts/test-shell-resource-observer-macos.py) compares the counts with programs whose work is known.
 
 With it, the release harness ran on macOS for the first time: `04e279b9` against the signed 0.5.0, profile `default`, three pairs. It was scaled down to 10 sessions per arm instead of 100, on a Mac in use, with a threat database that the harness calls stale. The harness itself ends with "no speed claim".
 
@@ -1009,7 +1036,7 @@ Not covered by the reviewer: Linux, Windows, live agents, and the one-start path
 
 #### Checks of the later work
 
-All on `80c1d9b2`, unless a row says otherwise. Nothing was hosted.
+Local runs, all on `80c1d9b2` unless a row says otherwise. The hosted runs came later, in the [thirteenth](#thirteenth-hosted-attempt) and [fourteenth](#fourteenth-hosted-attempt) attempts.
 
 | Check | Result |
 |---|---|
@@ -1017,7 +1044,7 @@ All on `80c1d9b2`, unless a row says otherwise. Nothing was hosted.
 | Linux ARM64 in Docker | 10,893 passed, 2 failed, 87 skipped. The two need a kernel option that the container lacks |
 | Live terminal sessions, at `04e279b9` | 10 of 10 on macOS and on Linux |
 | Clippy 1.100.1 | Clean on macOS and Linux |
-| Windows | Compiles, tests included. They were not run |
+| Windows | Compiles, tests included. They ran only [on GitHub](#fourteenth-hosted-attempt) |
 | Contract replay | Callers and decisions replayed, four of four planted faults caught. A bootstrap observation, so still `incomplete` |
 | Repository checks | 51 of 51 passed |
 
