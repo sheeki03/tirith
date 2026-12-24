@@ -198,8 +198,6 @@ function _tirith_receipt_discard_or_retain
     end
     if not set -q _TIRITH_UNRESOLVED_RECEIPT; or test -z "$_TIRITH_UNRESOLVED_RECEIPT"
         set -gu _TIRITH_UNRESOLVED_RECEIPT "$token"
-        # Tried again later, when `.` may be elsewhere. Only the name is left then.
-        test "$original_cwd" = .; and set original_cwd "$PWD"
         set -gu _TIRITH_UNRESOLVED_RECEIPT_CWD "$original_cwd"
     end
     return 1

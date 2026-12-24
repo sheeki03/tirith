@@ -243,8 +243,6 @@ _tirith_receipt_discard_or_retain() {
   fi
   if [[ -z "${_TIRITH_UNRESOLVED_RECEIPT:-}" ]]; then
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT="$token"
-    # Tried again later, when `.` may be elsewhere. Only the name is left then.
-    [[ "$original_cwd" == . ]] && original_cwd="$PWD"
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT_CWD="$original_cwd"
   fi
   return 1

@@ -1247,14 +1247,9 @@ case "$role" in
             __execution-receipt:consume|__execution-receipt:discard|__execution-receipt:reconcile)
                 event "$2"
                 if [ "$FAMILY" != bash ]; then
-                    # The directory itself, and only its name once a retry may
-                    # come from another directory.
-                    if [ "$ACTIVE" = first ]; then
-                        [ "$4" = . ] && [ . -ef "$FRAME_CWD" ] || fail cwd
-                    else
-                        [ "$4" = "$FRAME_CWD" ] || fail cwd
-                    fi
-                    [ "$3" = --cwd ] || fail cwd
+                    # The directory itself, never its name.
+                    [ "$3" = --cwd ] && [ "$4" = . ] || fail cwd
+                    [ "$ACTIVE" != first ] || [ . -ef "$FRAME_CWD" ] || fail cwd
                 fi
                 if [ "$2" = consume ]; then
                     for file in "$TMPDIR"/tmp*; do [ ! -e "$file" ] || fail cleanup; done

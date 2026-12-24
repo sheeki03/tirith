@@ -3307,19 +3307,29 @@ fn ensure_receipt_context(
     token: &str,
     expected_channel: ShellReceiptChannel,
 ) -> Result<(), String> {
-    expected_channel.hook_family()?;
-    if !current_session_matches(receipt) {
-        return Err("shell execution receipt belongs to a different shell session".to_string());
-    }
-    if receipt.channel != expected_channel {
-        return Err("shell execution receipt belongs to a different hook channel".to_string());
-    }
+    ensure_receipt_owner(receipt, expected_channel)?;
     let expected_cwd_binding = receipt
         .cwd_binding_sha256
         .as_deref()
         .ok_or_else(|| "shell receipt lacks its exact working-directory binding".to_string())?;
     if current_cwd_binding_sha256(token)? != expected_cwd_binding {
         return Err("shell execution receipt belongs to a different working directory".to_string());
+    }
+    Ok(())
+}
+
+/// Enough to end a receipt, which permits nothing. The directory may be gone by
+/// then, and a receipt that cannot be ended refuses every later command.
+fn ensure_receipt_owner(
+    receipt: &ShellReceipt,
+    expected_channel: ShellReceiptChannel,
+) -> Result<(), String> {
+    expected_channel.hook_family()?;
+    if !current_session_matches(receipt) {
+        return Err("shell execution receipt belongs to a different shell session".to_string());
+    }
+    if receipt.channel != expected_channel {
+        return Err("shell execution receipt belongs to a different hook channel".to_string());
     }
     let instance = current_hook_instance(expected_channel, &receipt.session_id)?;
     if sha256_hex(instance.as_bytes()) != receipt.hook_instance_sha256 {
@@ -4337,7 +4347,7 @@ pub fn discard_shell_execution_receipt(
     let mut locked = lock_receipt(token)?;
     // Discard is non-authorizing cleanup. Permit a context-bound expired
     // Prepared/Armed receipt to become terminal instead of wedging its hook.
-    ensure_receipt_context(&locked.receipt, token, expected_channel)?;
+    ensure_receipt_owner(&locked.receipt, expected_channel)?;
     match locked.receipt.state {
         ReceiptState::Prepared | ReceiptState::Armed { .. } => {
             let now = terminal_time(&locked.receipt)?;
@@ -4595,7 +4605,7 @@ pub fn reconcile_shell_execution_receipt(
     // Reconciliation never authorizes a transition. It may inspect an expired
     // Consuming/Committed receipt through the bounded recovery-retention window
     // so a lost acknowledgement cannot wedge the shell forever.
-    ensure_receipt_context(&locked.receipt, token, expected_channel)?;
+    ensure_receipt_owner(&locked.receipt, expected_channel)?;
     let (
         observation,
         evidence_id,
@@ -8576,6 +8586,47 @@ mod tests {
         environment.set_cwd(&path).unwrap();
         assert_ne!(binding(), removed);
         assert_ne!(current_cwd_binding_sha256("other").unwrap(), binding());
+    }
+
+    /// The directory may be gone when a hook ends a receipt it could not use.
+    #[test]
+    fn a_receipt_can_be_ended_but_not_used_from_another_directory() {
+        isolated_state(|_, session_id| {
+            let command = "printf elsewhere";
+            for end in ["discard", "reconcile"] {
+                let policy = Policy::default();
+                let token = create(&allow_verdict(), &policy, command, session_id, false);
+                arm_allow(&token);
+                if end == "reconcile" {
+                    let mut prepared = prepare(&allow_verdict(), &policy, command, session_id);
+                    force_consuming(&token, &mut prepared);
+                }
+                {
+                    let mut moved = lock_receipt(&token).unwrap();
+                    moved.receipt.cwd_binding_sha256 = Some("0".repeat(64));
+                    moved.publish().unwrap();
+                }
+                let used = shell_execution_receipt_context(&token, ShellReceiptChannel::Zsh);
+                assert_eq!(
+                    used.map(|_| ()).unwrap_err(),
+                    "shell execution receipt belongs to a different working directory"
+                );
+                if end == "discard" {
+                    discard_shell_execution_receipt(&token, ShellReceiptChannel::Zsh).unwrap();
+                } else {
+                    assert!(!reconcile_shell_execution_receipt(
+                        &token,
+                        ShellReceiptChannel::Zsh,
+                        DEFAULT_GATE_LOCK_TIMEOUT
+                    )
+                    .unwrap());
+                }
+                assert!(matches!(
+                    lock_receipt(&token).unwrap().receipt.state,
+                    ReceiptState::Discarded { .. }
+                ));
+            }
+        });
     }
 
     #[test]

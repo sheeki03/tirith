@@ -308,9 +308,7 @@ fn run_inner(request: Request, network: RuntimeThreatNetwork, hook: Option<Agent
         Err(_) => is_terminal::is_terminal(std::io::stderr()),
     });
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = shell_directory();
 
     // Check TIRITH=0 bypass early so it works regardless of daemon/local path.
     let bypass_requested = std::env::var("TIRITH")
@@ -1417,12 +1415,6 @@ fn publish_armed_receipt(
             "failed to publish armed shell execution receipt: {error}"
         ));
         return 1;
-    }
-    // The hooks show this with a warning, or after a commit.
-    if matches!(receipt_cwd(), Ok(None)) {
-        receipt_diagnostic(format_args!(
-            "the current directory was deleted, so no project policy applies here"
-        ));
     }
     exit_code
 }
@@ -2816,10 +2808,7 @@ fn retire_receipt_best_effort(token: &str, channel: ShellReceiptChannel) {
     let _ = execution_state::acknowledge_shell_execution_receipt(token, channel);
 }
 
-pub fn discard_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 {
-    if let Err(code) = enter_receipt_cwd(cwd) {
-        return code;
-    }
+pub fn discard_receipt(channel: ShellReceiptChannel) -> i32 {
     let bytes = match read_receipt_stdin() {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2855,10 +2844,7 @@ pub fn acknowledge_receipt_compat() -> i32 {
     0
 }
 
-pub fn reconcile_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 {
-    if let Err(code) = enter_receipt_cwd(cwd) {
-        return code;
-    }
+pub fn reconcile_receipt(channel: ShellReceiptChannel) -> i32 {
     let bytes = match read_receipt_stdin() {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2903,15 +2889,17 @@ pub(super) fn prepare_receipt_consumption_with_network(
     })
 }
 
-/// The path of the shell's directory, or `None` once that was deleted. No path
-/// leads to a project policy then, so the user's own policy decides, here as in
-/// the first check.
-fn receipt_cwd() -> Result<Option<String>, String> {
-    match std::env::current_dir() {
-        Ok(cwd) => Ok(Some(cwd.display().to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("resolve shell receipt working directory: {error}")),
-    }
+/// The path of the shell's directory. A deleted one has none, but the name that
+/// the shell knows still leads to the project around it, and so to its policy.
+fn shell_directory() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .or_else(|| {
+            std::env::var_os("PWD")
+                .map(std::path::PathBuf::from)
+                .filter(|name| name.is_absolute())
+        })
+        .map(|path| path.display().to_string())
 }
 
 fn prepare_receipt_consumption(
@@ -2919,7 +2907,7 @@ fn prepare_receipt_consumption(
     context: &ShellReceiptContext,
     network: RuntimeThreatNetwork,
 ) -> Result<PreparedExecution, String> {
-    let cwd = receipt_cwd()?;
+    let cwd = shell_directory();
     let analysis = AnalysisContext {
         input: command.to_string(),
         shell: context.shell(),

@@ -1309,10 +1309,16 @@ PROMPT_COMMAND="change;$PROMPT_COMMAND"
 }
 
 /// #303: a build or another window can rename, delete or replace the directory
-/// a shell is in. Tirith must go on deciding there, and must not refuse the
-/// `cd` that leaves it.
+/// a shell is in. Tirith must go on deciding there, also by the policy of the
+/// project around it, and must not refuse the `cd` that leaves it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_usable_after_its_directory_changes(env: &IsolatedEnv, mut shell: PtySession) {
+    std::fs::create_dir(env.workdir.join(".tirith")).unwrap();
+    std::fs::write(
+        env.workdir.join(".tirith/policy.yaml"),
+        "blocklist: [refused.example]\n",
+    )
+    .unwrap();
     for change in ["renamed", "deleted", "swapped", "recreated"] {
         let at = |name: &str| env.workdir.join(format!("{change}-{name}"));
         let here = at("here");
@@ -1331,27 +1337,24 @@ fn assert_usable_after_its_directory_changes(env: &IsolatedEnv, mut shell: PtySe
         if matches!(change, "swapped" | "recreated") {
             std::fs::create_dir(&here).unwrap();
         }
-        // A project's rules can't be found without a path. Never silently.
-        let deleted = matches!(change, "deleted" | "recreated");
         for (name, text) in [("allowed", "plain"), ("warned", "https://bit.ly/x")] {
             shell.wait_idle(QUIET, SETTLE_MAX);
             shell.clear_buffer();
             shell.send_line(&format!("echo {text} >> '{}'", at(name).display()));
             let written = wait_for_marker(&at(name), text, MARKER_MAX);
             assert_eq!(written, format!("{text}\n"), "{change}: {name}");
-            shell.wait_idle(QUIET, SETTLE_MAX);
-            let said = shell.output().contains("no project policy applies here");
-            assert_eq!(said, deleted, "{change}: {name}: {}", shell.output());
         }
-        shell.wait_idle(QUIET, SETTLE_MAX);
-        shell.clear_buffer();
-        shell.send_line(&format!(
-            "printf true | sh && touch '{}'",
-            at("blocked").display()
-        ));
-        shell.expect("BLOCKED");
-        shell.wait_idle(QUIET, SETTLE_MAX);
-        assert!(!at("blocked").exists(), "{change}: a block still holds");
+        for (name, command) in [
+            ("blocked", "printf true | sh"),
+            ("project", "echo https://refused.example/x"),
+        ] {
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            shell.clear_buffer();
+            shell.send_line(&format!("{command} && touch '{}'", at(name).display()));
+            shell.expect("BLOCKED");
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            assert!(!at(name).exists(), "{change}: {name}: a block still holds");
+        }
     }
     shell.close();
 }
