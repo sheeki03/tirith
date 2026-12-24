@@ -1319,13 +1319,19 @@ fn assert_usable_after_its_directory_changes(env: &IsolatedEnv, mut shell: PtySe
         "blocklist: [refused.example]\n",
     )
     .unwrap();
-    for change in ["renamed", "deleted", "swapped", "recreated"] {
+    for change in ["renamed", "deleted", "swapped", "recreated", "linked"] {
         let at = |name: &str| env.workdir.join(format!("{change}-{name}"));
         let here = at("here");
         std::fs::create_dir(&here).unwrap();
+        // Outside the project, a link is all that the shell knows of `here`.
+        let mut entry = here.clone();
+        if change == "linked" {
+            entry = env.home.join("linked");
+            std::os::unix::fs::symlink(&here, &entry).unwrap();
+        }
         shell.send_line(&format!(
             "cd '{}' && printf entered >> '{}'",
-            here.display(),
+            entry.display(),
             at("entered").display()
         ));
         wait_for_marker(&at("entered"), "entered", MARKER_MAX);
@@ -1343,6 +1349,11 @@ fn assert_usable_after_its_directory_changes(env: &IsolatedEnv, mut shell: PtySe
             shell.send_line(&format!("echo {text} >> '{}'", at(name).display()));
             let written = wait_for_marker(&at(name), text, MARKER_MAX);
             assert_eq!(written, format!("{text}\n"), "{change}: {name}");
+            if name == "warned" {
+                // A repeated warning is only counted.
+                let first = change == "renamed";
+                shell.expect(if first { "shortened_url" } else { "suppressed" });
+            }
         }
         for (name, command) in [
             ("blocked", "printf true | sh"),

@@ -2910,11 +2910,7 @@ pub(super) fn prepare_receipt_consumption_with_network(
 fn shell_directory() -> Option<String> {
     std::env::current_dir()
         .ok()
-        .or_else(|| {
-            std::env::var_os("PWD")
-                .map(std::path::PathBuf::from)
-                .filter(|name| name.is_absolute())
-        })
+        .or_else(execution_state::directory_named_by_shell)
         .map(|path| path.display().to_string())
 }
 

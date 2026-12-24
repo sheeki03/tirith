@@ -658,22 +658,56 @@ fn current_cwd_binding_sha256(token: &str) -> Result<String, String> {
     Ok(secret_seal(token, "tirith-shell-cwd-binding-v1", &identity))
 }
 
+/// The real path of the directory that `$PWD` names, even if nothing is there.
+/// The shell may have reached it through a link that now leads nowhere, and only
+/// the real path has the project around it as a parent.
+#[cfg(unix)]
+pub fn directory_named_by_shell() -> Option<std::path::PathBuf> {
+    let name = std::path::PathBuf::from(std::env::var_os("PWD")?);
+    name.is_absolute().then(|| real_path_of_lost(name))
+}
+
+/// Windows cannot delete the directory that a process is in.
+#[cfg(not(unix))]
+pub fn directory_named_by_shell() -> Option<std::path::PathBuf> {
+    let name = std::path::PathBuf::from(std::env::var_os("PWD")?);
+    name.is_absolute().then_some(name)
+}
+
+#[cfg(unix)]
+fn real_path_of_lost(mut path: std::path::PathBuf) -> std::path::PathBuf {
+    // As many links as Linux follows in one path.
+    for _ in 0..40 {
+        let Some((real, rest)) = path.ancestors().find_map(|parent| {
+            let rest = path.strip_prefix(parent).ok()?;
+            Some((parent.canonicalize().ok()?, rest))
+        }) else {
+            break;
+        };
+        let mut rest = rest.components();
+        let Some(first) = rest.next() else {
+            return real;
+        };
+        let first = real.join(first);
+        let link = std::fs::read_link(&first);
+        let found = link.is_ok();
+        // A relative target starts at the folder of the link.
+        let mut next = link.map_or(first, |target| real.join(target));
+        next.extend(rest);
+        path = next;
+        if !found {
+            break;
+        }
+    }
+    path
+}
+
 /// The binding of the directory that `$PWD` names, even if nothing is there.
 #[cfg(unix)]
 fn named_cwd_binding_sha256(token: &str) -> Option<String> {
     use std::os::unix::ffi::OsStrExt as _;
 
-    let name = std::path::PathBuf::from(std::env::var_os("PWD")?);
-    if !name.is_absolute() {
-        return None;
-    }
-    // Receipts hold the real path. Resolve what is left of this one.
-    let path = name.ancestors().find_map(|parent| {
-        let real = parent.canonicalize().ok()?;
-        let rest = name.strip_prefix(parent).ok()?;
-        Some(real.components().chain(rest.components()).collect())
-    });
-    let path: std::path::PathBuf = path?;
+    let path = directory_named_by_shell()?;
     let identity = serde_json::Value::String(hex::encode(path.as_os_str().as_bytes()));
     Some(secret_seal(token, "tirith-shell-cwd-binding-v1", &identity))
 }
@@ -8626,6 +8660,35 @@ mod tests {
         assert_ne!(current_cwd_binding_sha256("other").unwrap(), binding());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_path_is_resolved_through_every_link_that_is_left() {
+        use std::os::unix::fs::symlink;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("project/kept")).unwrap();
+        fs::create_dir(root.join("home")).unwrap();
+        symlink(root.join("project"), root.join("home/project")).unwrap();
+        symlink("../project/gone", root.join("home/relative")).unwrap();
+        symlink(root.join("home/relative"), root.join("home/twice")).unwrap();
+        symlink("circle", root.join("home/circle")).unwrap();
+        for (name, real) in [
+            ("home/project/gone/deep", "project/gone/deep"),
+            ("home/relative", "project/gone"),
+            ("home/relative/deep", "project/gone/deep"),
+            ("home/twice/deep", "project/gone/deep"),
+            ("home/project/kept", "project/kept"),
+            ("project/gone", "project/gone"),
+            ("home/circle/deep", "home/circle/deep"),
+        ] {
+            assert_eq!(
+                real_path_of_lost(root.join(name)),
+                root.join(real),
+                "{name}"
+            );
+        }
+    }
+
     /// The directory may be gone when a hook ends a receipt it could not use.
     #[cfg(unix)]
     #[test]
@@ -8633,8 +8696,8 @@ mod tests {
         isolated_state_with_guard(|temporary, session_id, environment| {
             let command = "printf elsewhere";
             let real = temporary.path().canonicalize().unwrap();
-            let alias = real.join("alias");
-            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            std::os::unix::fs::symlink(&real, real.join("alias")).unwrap();
+            std::os::unix::fs::symlink("gone/work", real.join("to-work")).unwrap();
             let refusal = "shell execution receipt belongs to a different working directory";
             for end in ["discard", "reconcile"] {
                 let policy = Policy::default();
@@ -8666,8 +8729,14 @@ mod tests {
                     environment.set_env("PWD", other);
                     assert_eq!(end_it().unwrap_err(), refusal);
                 }
-                // The shell may know the directory by a link in its path.
-                environment.set_env("PWD", alias.join("gone/work"));
+                // The shell may know the directory by a link in its path, or by
+                // one to the directory itself.
+                let link = if end == "discard" {
+                    "alias/gone/work"
+                } else {
+                    "to-work"
+                };
+                environment.set_env("PWD", real.join(link));
                 let used = shell_execution_receipt_context(&token, ShellReceiptChannel::Zsh);
                 assert_eq!(used.map(|_| ()).unwrap_err(), refusal);
                 end_it().unwrap();
