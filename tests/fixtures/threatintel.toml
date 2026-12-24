@@ -708,6 +708,33 @@ expected_action = "allow"
 expected_rules = []
 forbidden_rules = ["threat_malicious_package", "threat_unresolved_malicious_package"]
 
+# `-w` takes a workspace in npm. For pnpm it is the switch for the workspace
+# root, and so is `-W` for yarn.
+[[fixture]]
+name = "pnpm_add_to_the_workspace_root"
+min_milestone = 1
+input = "pnpm add -w evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "pnpm_workspace_root_before_the_subcommand"
+min_milestone = 1
+input = "pnpm -w add evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "yarn_add_to_the_workspace_root"
+min_milestone = 1
+input = "yarn add -W evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
 # `npm run <script>` is package.json indirection. A script may be NAMED after a
 # malicious package without being one, and this grammar never reads package.json.
 [[fixture]]

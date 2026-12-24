@@ -485,14 +485,14 @@ fn operation_for(launcher: NpmLauncher, subcommand: &str) -> NpmOperation {
     }
 }
 
-/// Flags for npm/yarn/pnpm installs that consume the next argument.
+/// Flags for npm/yarn/pnpm installs that consume the next argument. Only npm's
+/// `-w` does so too: pnpm's `-w` and yarn's `-W` are switches.
 const NPM_ARG_FLAGS: &[&str] = &[
     "--registry",
     "--tag",
     "--scope",
     "--otp",
     "--workspace",
-    "-w",
     "--prefix",
 ];
 
@@ -507,7 +507,9 @@ fn parse_install_body(
     while index < args.len() {
         let mut arg = args[index].as_str();
         if arg.starts_with('-') {
-            if NPM_ARG_FLAGS.contains(&arg.to_lowercase().as_str()) {
+            if NPM_ARG_FLAGS.contains(&arg)
+                || (arg == "-w" && launcher.manager() == NpmManager::Npm)
+            {
                 index += 1;
             }
             let Some((word, _)) = attached_command_word(launcher, arg) else {
@@ -1351,7 +1353,7 @@ const BUN_VALUE_LONG_OPTIONS: &[&str] = &[
 ];
 
 /// Short options with a value, as pnpm, yarn and bun are read here.
-const SHORT_VALUE_OPTIONS: &[&str] = &["-c", "-w", "-n", "-C", "-L", "-m"];
+const SHORT_VALUE_OPTIONS: &[&str] = &["-c", "-n", "-C", "-L", "-m"];
 
 fn split_option_takes_value(launcher: NpmLauncher, arg: &str) -> bool {
     if SHORT_VALUE_OPTIONS.contains(&arg)
@@ -1924,6 +1926,24 @@ mod tests {
                 NpmOperation::Install,
                 "operation for {command:?}"
             );
+        }
+    }
+
+    /// `-w` takes a workspace in npm. In pnpm it is the switch for the
+    /// workspace root, and so is `-W` in yarn.
+    #[test]
+    fn the_workspace_root_switch_does_not_hide_the_package() {
+        for command in [
+            "pnpm add -w left-pad",
+            "pnpm add left-pad -w",
+            "pnpm -w add left-pad",
+            "pnpm add -wD left-pad",
+            "yarn add -W left-pad",
+            "yarn -W add left-pad",
+            "npm install -w web left-pad",
+            "npm -w web install left-pad",
+        ] {
+            assert_eq!(names(command), vec!["left-pad"], "packages for {command:?}");
         }
     }
 

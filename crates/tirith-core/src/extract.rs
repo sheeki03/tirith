@@ -19094,7 +19094,6 @@ fn package_option_value(args: &[String], index: usize, shell: ShellType) -> bool
             | "--cwd"
             | "--config"
             | "-c"
-            | "-w"
             | "-C"
     )
 }
@@ -19128,7 +19127,6 @@ fn first_package_runner_operand(args: &[String], start: usize, shell: ShellType)
                     | "--cwd"
                     | "--config"
                     | "-c"
-                    | "-w"
                     | "-C"
             ) {
                 2
@@ -21598,6 +21596,21 @@ mod tests {
                 urls.iter().any(|url| url.parsed.host() == Some("4.1.0.11")),
                 "{shell:?}: {urls:?}"
             );
+        }
+    }
+
+    /// pnpm's `-w` and yarn's `-W` are switches, so the word behind them is a
+    /// package. npm's `-w` takes a workspace.
+    #[test]
+    fn a_package_behind_the_workspace_root_switch_is_not_a_destination() {
+        for input in [
+            "pnpm add -w typescript@5.6.2",
+            "pnpm dlx -w typescript@5.6.2",
+            "yarn add -W typescript@5.6.2",
+            "npm install -w web.app typescript@5.6.2",
+        ] {
+            let urls = extract_urls(input, ShellType::Posix);
+            assert!(urls.is_empty(), "{input}: {urls:?}");
         }
     }
 
