@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GitHub Copilot CLI preToolUse hook — runs tirith check on bash tool calls.
+"""GitHub Copilot CLI preToolUse hook — runs tirith check on shell tool calls.
 
 Reads JSON from stdin (Copilot CLI hook protocol), parses the bash command
 out of the JSON-encoded `toolArgs` field, and delegates to `tirith check
@@ -212,33 +212,36 @@ def _extract_command(data):
     `toolArgs` is a JSON-encoded *string* containing {"command": "..."}.
 
     Returns a (kind, value) tuple:
-      ("allow", None)   — not a bash tool call, silent allow
-      ("deny", reason)  — bash tool call with malformed payload, fail-closed
-      ("check", cmd)    — bash tool call with extractable command, scan it
+      ("allow", None)   — not a shell tool call, silent allow
+      ("deny", reason)  — shell tool call with malformed payload, fail-closed
+      ("check", cmd)    — shell tool call with extractable command, scan it
 
-    The tri-state separation matters: collapsing 'not bash' and 'malformed
-    bash payload' into a single None would let a bash call with a broken
+    Copilot CLI runs shell commands with `bash` on Unix and `powershell` on
+    Windows.
+
+    The tri-state separation matters: collapsing 'not a shell' and 'malformed
+    shell payload' into a single None would let a shell call with a broken
     toolArgs slip through, which is the exact case this hook is meant to
     guard against.
     """
-    if data.get("toolName") != "bash":
+    if data.get("toolName") not in ("bash", "powershell"):
         return ("allow", None)
     raw = data.get("toolArgs", "")
     if isinstance(raw, str):
         try:
             args = json.loads(raw)
         except json.JSONDecodeError:
-            return ("deny", "tirith: malformed toolArgs JSON for bash tool — blocked for safety")
+            return ("deny", "tirith: malformed toolArgs JSON for shell tool — blocked for safety")
     elif isinstance(raw, dict):
         args = raw
     else:
-        return ("deny", "tirith: unexpected toolArgs type for bash tool — blocked for safety")
+        return ("deny", "tirith: unexpected toolArgs type for shell tool — blocked for safety")
     if not isinstance(args, dict):
         return ("deny", "tirith: toolArgs did not decode to an object — blocked for safety")
     cmd = args.get("command")
     if isinstance(cmd, str) and cmd.strip():
         return ("check", cmd)
-    return ("deny", "tirith: missing or empty 'command' in bash toolArgs — blocked for safety")
+    return ("deny", "tirith: missing or empty 'command' in shell toolArgs — blocked for safety")
 
 
 def main():
@@ -261,7 +264,7 @@ def main():
 
     kind, value = _extract_command(data)
     if kind == "allow":
-        # Not a bash tool call — silent allow.
+        # Not a shell tool call — silent allow.
         sys.exit(0)
     if kind == "deny":
         _hook_event("malformed_payload")
@@ -282,7 +285,7 @@ def main():
                 "--json",
                 "--non-interactive",
                 "--shell",
-                "posix",
+                "powershell" if data["toolName"] == "powershell" else "posix",
                 "--",
                 command,
             ],

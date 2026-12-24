@@ -46,6 +46,31 @@ copies the gateway config, and merges the MCP entry. Re-run is safe
 **Note:** If your `settings.json` already has a `"hooks"` key, `tirith setup`
 cannot auto-merge and will print the hook entry for you to add manually.
 
+### Check that VS Code loads the hook
+
+Setup writes the hook entry to `.vscode/settings.json`. The
+[VS Code hook documentation](https://code.visualstudio.com/docs/copilot/customization/hooks)
+lists other places, such as `.github/hooks/*.json`, and does not list that file
+(checked 2026-12-22). A fork can differ. **Until you have seen the hook refuse a
+command in your editor, assume that it is not loaded.**
+
+To test it, ask the agent, not the integrated terminal, to run the command under
+[Verification](#verification). If it is not refused, copy the same hook entry
+into `.github/hooks/tirith.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "type": "command", "command": "<the command from .vscode/settings.json>" }
+    ]
+  }
+}
+```
+
+Then test again. This second registration has not been qualified on a live
+VS Code host.
+
 ## Manual Setup
 
 If you prefer to configure manually:

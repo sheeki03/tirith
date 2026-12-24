@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tirith security hook for VS Code (PreToolUse)
 # Same protocol as Claude Code but implemented as a shell script.
-# Filters on hook_event_name == PreToolUse and tool_name matching shell tools.
+# Checks every PreToolUse call that carries a command, and denies a known shell
+# tool that carries none.
 # A warning is never an approval: by default it is answered without a
 # permissionDecision (VS Code's own confirmation rules apply), with the
 # warning in systemMessage (user) and additionalContext (model).
@@ -47,7 +48,8 @@ PY_TELEMETRY
   return 0
 }
 
-SHELL_TOOL_PATTERN="^(Bash|bash|shell|sh|zsh|terminal|Terminal|terminal_exec|terminalExec)$"
+# VS Code's own terminal tool is run_in_terminal.
+SHELL_TOOL_PATTERN="^(run_in_terminal|Bash|bash|shell|sh|zsh|terminal|Terminal|terminal_exec|terminalExec)$"
 
 deny() {
   "$TIRITH_PYTHON" -I -S -c "
@@ -73,9 +75,9 @@ fi
 INPUT=$(cat) || true  # guard: cat failure → empty string → deny path below
 
 # Extract event, tool name, command state, and command from stdin JSON. The
-# state line is "ok" only for a non-empty string command; anything else (a
-# missing, null, non-string, or blank command, or a non-object tool_input) is
-# "invalid" and a matched shell tool is denied below without a check.
+# state line is "ok" only for a non-empty string command. A missing or blank
+# command is "none", and any other value is "invalid". A known shell tool is
+# denied below without a check unless its command is "ok".
 PARSED=$("$TIRITH_PYTHON" -I -S -c "
 import sys, json
 try:
@@ -88,7 +90,8 @@ try:
     # One line each, so a newline in a name cannot shift the fields below.
     print(str(event).replace('\r', ' ').replace('\n', ' '))
     print(str(tool).replace('\r', ' ').replace('\n', ' '))
-    print('ok' if ok else 'invalid')
+    blank = not isinstance(ti, dict) or cmd is None or isinstance(cmd, str)
+    print('ok' if ok else 'none' if blank else 'invalid')
     print(cmd if ok else '')
 except Exception:
     print('')
@@ -110,11 +113,13 @@ TOOL=$(echo "$PARSED" | sed -n '2p')
 COMMAND_STATE=$(echo "$PARSED" | sed -n '3p')
 COMMAND=$(echo "$PARSED" | tail -n +4)
 
-# Only intercept PreToolUse + shell tools
+# Only intercept PreToolUse. A host can rename its tools or add one, such as
+# send_to_terminal, so any call that carries a command is checked. A blank one
+# from another tool only presses Enter.
 if [ "$EVENT" != "PreToolUse" ]; then
   exit 0
 fi
-if ! echo "$TOOL" | grep -qE "$SHELL_TOOL_PATTERN"; then
+if [ "$COMMAND_STATE" = "none" ] && ! echo "$TOOL" | grep -qE "$SHELL_TOOL_PATTERN"; then
   exit 0
 fi
 # A shell tool call without a string command cannot be checked; it is not a

@@ -1,5 +1,5 @@
 //! Owned Claude command-handler edits. Other settings, matchers and hooks are
-//! preserved semantically; the one owned handler has an exact pre/postimage.
+//! preserved semantically; each owned handler has an exact pre/postimage.
 //!
 //! [`PreparedClaude`] is the recommended-setup Claude step. It writes the same
 //! bytes as `tirith setup claude-code --scope user` (shared command helper,
@@ -21,9 +21,23 @@ const MAX_MATCHERS: usize = 128;
 const MAX_HANDLERS: usize = 128;
 const MARKER: &str = "tirith-check.py";
 
+/// The Claude Code tools that run a shell command. `Bash` keeps an entry of its
+/// own: existing registrations stay valid, and other hooks on that entry are
+/// not widened to more tools.
+pub(super) const SHELL_MATCHERS: [&str; 2] = ["Bash", "Monitor|PowerShell"];
+
+fn bash_matcher() -> String {
+    SHELL_MATCHERS[0].into()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnedClaudeHandler {
+    #[serde(default = "bash_matcher")]
+    matcher: String,
+    /// The same handler for the other shell tools. Absent in older journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_tools: Option<Box<OwnedClaudeHandler>>,
     before: Option<Value>,
     after: Value,
     created_hooks: bool,
@@ -121,7 +135,7 @@ fn validate_activation(document: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn select(document: &Value) -> Result<Selection, String> {
+fn select(document: &Value, name: &str) -> Result<Selection, String> {
     let Some(hooks) = document.get("hooks") else {
         return Ok(Selection::default());
     };
@@ -140,9 +154,12 @@ fn select(document: &Value) -> Result<Selection, String> {
         let matcher = matcher
             .as_object()
             .ok_or("Claude matcher must be an object")?;
-        let is_bash = matcher.get("matcher").and_then(Value::as_str) == Some("Bash");
-        if is_bash && selected.matcher.replace(matcher_index).is_some() {
-            return Err("multiple Claude Bash matchers require manual review".into());
+        let tools = matcher.get("matcher").and_then(Value::as_str);
+        let is_named = tools == Some(name);
+        if is_named && selected.matcher.replace(matcher_index).is_some() {
+            return Err(format!(
+                "multiple Claude {name} matchers require manual review"
+            ));
         }
         let handlers = matcher
             .get("hooks")
@@ -162,7 +179,10 @@ fn select(document: &Value) -> Result<Selection, String> {
             {
                 continue;
             }
-            if !is_bash
+            if !is_named && tools.is_some_and(|tools| SHELL_MATCHERS.contains(&tools)) {
+                continue;
+            }
+            if !is_named
                 || selected.handler.replace(handler_index).is_some()
                 || handler.get("type").and_then(Value::as_str) != Some("command")
             {
@@ -189,10 +209,25 @@ impl OwnedClaudeHandler {
         if intended_command.len() > 16 * 1024 || !intended_command.contains(MARKER) {
             return Err("invalid prepared Claude command".into());
         }
-        let value = document(before)?;
+        let mut value = document(before)?;
         validate_activation(&value)?;
-        let selection = select(&value)?;
-        let before = handler(&value, &selection).cloned();
+        let [bash, other] = SHELL_MATCHERS;
+        let mut owned = Self::capture_entry(&value, bash, intended_command, accepted_legacy)?;
+        // The second entry goes on top of the first, and undo reverses that.
+        owned.edit(&mut value, false)?;
+        let other = Self::capture_entry(&value, other, intended_command, accepted_legacy)?;
+        owned.other_tools = Some(Box::new(other));
+        Ok(owned)
+    }
+
+    fn capture_entry(
+        value: &Value,
+        matcher: &str,
+        intended_command: &str,
+        accepted_legacy: &[String],
+    ) -> Result<Self, String> {
+        let selection = select(value, matcher)?;
+        let before = handler(value, &selection).cloned();
         if let Some(previous) = &before {
             let command = previous["command"]
                 .as_str()
@@ -222,6 +257,8 @@ impl OwnedClaudeHandler {
             .expect("selected handler is an object")
             .insert("command".into(), Value::String(intended_command.into()));
         Ok(Self {
+            matcher: matcher.into(),
+            other_tools: None,
             before,
             after,
             created_hooks: value.get("hooks").is_none(),
@@ -230,19 +267,29 @@ impl OwnedClaudeHandler {
         })
     }
 
+    fn entries(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.other_tools.as_deref())
+    }
+
     pub(crate) fn is_noop(&self) -> bool {
-        self.before.as_ref() == Some(&self.after)
+        self.entries()
+            .all(|entry| entry.before.as_ref() == Some(&entry.after))
     }
 
     pub(crate) fn matches(&self, current: Option<&str>, after: bool) -> Result<bool, String> {
         let value = document(current)?;
-        let selection = select(&value)?;
-        Ok(handler(&value, &selection)
-            == if after {
-                Some(&self.after)
+        for entry in self.entries() {
+            let selection = select(&value, &entry.matcher)?;
+            let expected = if after {
+                Some(&entry.after)
             } else {
-                self.before.as_ref()
-            })
+                entry.before.as_ref()
+            };
+            if handler(&value, &selection) != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn transform(
@@ -263,7 +310,29 @@ impl OwnedClaudeHandler {
             );
         }
         let mut value = document(current)?;
-        let selection = select(&value)?;
+        if undo {
+            if let Some(other) = &self.other_tools {
+                other.edit(&mut value, true)?;
+            }
+            self.edit(&mut value, true)?;
+        } else {
+            for entry in self.entries() {
+                entry.edit(&mut value, false)?;
+            }
+        }
+        // Same serialization as the explicit `merge_claude_settings` writer
+        // (pretty JSON, no trailing newline), so both paths write equal bytes.
+        let output =
+            serde_json::to_string_pretty(&value).map_err(|_| "cannot serialize Claude settings")?;
+        if output.len() > MAX_SETTINGS_BYTES {
+            return Err("resulting Claude settings exceed one MiB".into());
+        }
+        Ok(Some(output))
+    }
+
+    /// Apply or undo this entry alone.
+    fn edit(&self, value: &mut Value, undo: bool) -> Result<(), String> {
+        let selection = select(value, &self.matcher)?;
         let replacement = if undo {
             self.before.as_ref()
         } else {
@@ -283,7 +352,7 @@ impl OwnedClaudeHandler {
         let matcher = match selection.matcher {
             Some(index) => index,
             None => {
-                event.push(json!({"matcher":"Bash","hooks":[]}));
+                event.push(json!({"matcher":self.matcher,"hooks":[]}));
                 event.len() - 1
             }
         };
@@ -296,7 +365,7 @@ impl OwnedClaudeHandler {
                 handlers.remove(index);
             }
             (None, Some(replacement)) => handlers.push(replacement.clone()),
-            (None, None) => unreachable!("matching absence returned unchanged"),
+            (None, None) => {}
         }
         if undo
             && self.created_matcher
@@ -313,14 +382,7 @@ impl OwnedClaudeHandler {
         if undo && self.created_hooks && hooks.is_empty() {
             root.remove("hooks");
         }
-        // Same serialization as the explicit `merge_claude_settings` writer
-        // (pretty JSON, no trailing newline), so both paths write equal bytes.
-        let output =
-            serde_json::to_string_pretty(&value).map_err(|_| "cannot serialize Claude settings")?;
-        if output.len() > MAX_SETTINGS_BYTES {
-            return Err("resulting Claude settings exceed one MiB".into());
-        }
-        Ok(Some(output))
+        Ok(())
     }
 }
 
@@ -333,19 +395,23 @@ fn read(path: &Path, home: &Path) -> Result<Option<String>, String> {
         .transpose()
 }
 
-/// SHA-256 of the hook script that `tirith setup claude-code` wrote in
-/// v0.4.0, v0.4.1 and v0.4.2 (identical bytes in all three). Recommended setup
-/// replaces exactly this script in place, and undo restores it byte for byte.
-/// Any other existing content is manual and is refused.
-const SHIPPED_HOOK_SHA256: &str =
-    "78363cadc752fcf26fa20aa6cf34c215403d9905f555b33743cdb4fd032772af";
+/// SHA-256 of each hook script that a released `tirith setup claude-code`
+/// wrote. Recommended setup replaces exactly these scripts in place, and undo
+/// restores them byte for byte. Any other existing content is manual and is
+/// refused. Add the old hash here whenever the embedded script changes.
+const SHIPPED_HOOK_SHA256: [&str; 2] = [
+    // v0.4.0, v0.4.1 and v0.4.2
+    "78363cadc752fcf26fa20aa6cf34c215403d9905f555b33743cdb4fd032772af",
+    // v0.5.0
+    "77b62d635b487d5281bac602e8a07df9bf75ce7b8c2824e934159b0a08ec5295",
+];
 
 fn is_shipped_hook(text: &str) -> bool {
-    tirith_core::util::sha256_hex(text.as_bytes()) == SHIPPED_HOOK_SHA256
+    SHIPPED_HOOK_SHA256.contains(&tirith_core::util::sha256_hex(text.as_bytes()).as_str())
 }
 
 /// The personal Claude step of recommended setup: stage the embedded hook
-/// script, then activate the owned Bash handler in `~/.claude/settings.json`.
+/// script, then activate the owned shell-tool handlers in `~/.claude/settings.json`.
 pub(crate) struct PreparedClaude {
     pub snapshot: EffectivePolicySnapshot,
     home: PathBuf,
@@ -420,7 +486,7 @@ impl PreparedClaude {
         // would exit 0 and silently allow every Bash call. Leave the state
         // alone and point at the explicit repair instead.
         if handler.before.is_some() && before_hook.is_none() {
-            return Err("Claude settings already run the Tirith hook script, but the script is missing (Claude is blocking every Bash call); run `tirith setup claude-code` to restore it, then retry".into());
+            return Err("Claude settings already run the Tirith hook script, but the script is missing (Claude is blocking every shell command); run `tirith setup claude-code` to restore it, then retry".into());
         }
         snapshot.revalidate_inputs().map_err(|e| e.to_string())?;
         Ok(Self {
@@ -458,7 +524,7 @@ impl PreparedClaude {
                 scope_root: self.home.clone(),
                 edit: Edit::ClaudeHandler(self.handler.clone()),
                 activation: true,
-                description: "Configure the owned synchronous Claude Bash command handler".into(),
+                description: "Configure the owned synchronous Claude shell command handlers".into(),
             },
         ];
         Ok((
@@ -473,7 +539,7 @@ impl PreparedClaude {
     pub(crate) fn projection(&self) -> serde_json::Value {
         // Canonical protocol facts only. Private config bytes and paths stay in
         // the prepared object/journal, never the browser.
-        serde_json::json!({"kind":"claude_setup_preview","scope":"user","tool_scope":"Bash","host":"claude-code","applied":false,"reload_required":true,"verified_blocking":false,"verification_source":"configuration_only","preserves_unrelated_settings":true})
+        serde_json::json!({"kind":"claude_setup_preview","scope":"user","tool_scope":SHELL_MATCHERS.join("|"),"host":"claude-code","applied":false,"reload_required":true,"verified_blocking":false,"verification_source":"configuration_only","preserves_unrelated_settings":true})
     }
 }
 
@@ -519,6 +585,39 @@ mod tests {
             serde_json::from_str::<Value>(&before).unwrap()
         );
     }
+    #[test]
+    fn an_older_registration_gains_the_other_shell_tools_and_undo_restores_it() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let manual = json!({"type":"command","command":"echo manual"});
+        let ours = json!({"type":"command","command":COMMAND});
+        let before = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[manual, ours]}]}});
+        let text = before.to_string();
+        let edit = OwnedClaudeHandler::capture(Some(&text), COMMAND, &[]).unwrap();
+        assert!(!edit.is_noop());
+        let after = edit.transform(Some(&text), false).unwrap().unwrap();
+        // The other hook on `Bash` is not widened to the new tools.
+        assert_eq!(
+            serde_json::from_str::<Value>(&after).unwrap()["hooks"]["PreToolUse"],
+            json!([
+                {"matcher":"Bash","hooks":[manual, ours]},
+                {"matcher":"Monitor|PowerShell","hooks":[ours]},
+            ])
+        );
+        let again = OwnedClaudeHandler::capture(Some(&after), COMMAND, &[]).unwrap();
+        assert!(again.is_noop());
+        let undone = edit.transform(Some(&after), true).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&undone).unwrap(), before);
+        // A journal written before the second entry existed still undoes.
+        let mut journal =
+            serde_json::to_value(OwnedClaudeHandler::capture(None, COMMAND, &[]).unwrap()).unwrap();
+        journal.as_object_mut().unwrap().remove("other_tools");
+        journal.as_object_mut().unwrap().remove("matcher");
+        let old: OwnedClaudeHandler = serde_json::from_value(journal).unwrap();
+        let applied = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[ours]}]}});
+        let undone = old.transform(Some(&applied.to_string()), true).unwrap();
+        assert_eq!(undone.as_deref(), Some("{}"));
+    }
+
     #[test]
     fn duplicate_or_ambiguous_configuration_is_refused() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();

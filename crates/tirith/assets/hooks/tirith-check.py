@@ -6,7 +6,8 @@ Reads JSON from stdin, extracts the command, and delegates to
 format; setup sets TIRITH_HOOK_PROTOCOL to select another host's event names,
 decision envelope, and exit-code contract:
 
-  claude-code (default) — PreToolUse/Bash, {"hookSpecificOutput": {...}}, exit 0
+  claude-code (default) — PreToolUse/Bash, Monitor or PowerShell,
+                          {"hookSpecificOutput": {...}}, exit 0
   grok-build            — pre_tool_use/run_terminal_command, {"decision": ...}
   cline                 — PreToolUse/execute_command or run_commands,
                           {"cancel": bool, ...}
@@ -623,7 +624,13 @@ def main():
             "Bash",
         )
     else:
-        is_shell_pretool = event == "PreToolUse" and tool == "Bash"
+        # Setup routes Bash, Monitor and PowerShell here. A host may route
+        # other tools too: check any that carries a command, not only the
+        # names known today.
+        is_shell_pretool = event == "PreToolUse" and (
+            tool in ("Bash", "PowerShell")
+            or (isinstance(tool_input, dict) and "command" in tool_input)
+        )
     if not is_shell_pretool:
         if proto == "cline":
             # Cline parses stdout for every hook invocation; a silent success
@@ -660,7 +667,8 @@ def main():
         if not isinstance(command, str) or not command.strip():
             fail_closed("tirith: no command found in hook input — blocked for safety")
             return
-        command_specs = [(command, None, ["posix"])]
+        shell = "powershell" if proto == "claude-code" and tool == "PowerShell" else "posix"
+        command_specs = [(command, None, [shell])]
 
     # Locate tirith binary
     tirith_bin = os.environ.get("TIRITH_BIN") or shutil.which("tirith") or "tirith"
@@ -684,7 +692,8 @@ def main():
                 result = _run_check(tirith_bin, rendered, shell, env, remaining)
             except FileNotFoundError:
                 fail_closed(
-                    f"tirith: {tirith_bin} not found — install tirith or set TIRITH_FAIL_OPEN=1"
+                    f"tirith: {tirith_bin} not found — install tirith or point TIRITH_BIN at it. "
+                    "TIRITH_FAIL_OPEN=1 lets commands run unchecked"
                 )
                 return
             except subprocess.TimeoutExpired:

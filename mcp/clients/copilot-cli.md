@@ -4,7 +4,7 @@
 
 GitHub Copilot CLI loads JSON hook configs from `.github/hooks/*.json` in
 its current working directory. Tirith installs a `preToolUse` hook that
-intercepts `bash` tool calls, runs `tirith check --json`, and returns a
+intercepts `bash` and `powershell` tool calls, runs `tirith check --json`, and returns a
 deny decision if a finding fires.
 
 **Hook file:** `.github/hooks/copilot-cli-hook.py`
@@ -111,11 +111,11 @@ Expected: runs normally with no interference.
 |----------|---------|--------|
 | `TIRITH_BIN` | `tirith` (from PATH) | Override tirith binary path |
 | `TIRITH_HOOK_WARN_ACTION` | `allow` | `allow` passes warnings with no decision (silent exit 0), `ask` asks you to confirm, `deny` blocks them; any other value blocks |
-| `TIRITH_FAIL_OPEN` | unset | Set to `1` to allow commands when tirith is missing or errors, or when the hook input is empty, unparseable, or a `bash` call carries no command string |
+| `TIRITH_FAIL_OPEN` | unset | Set to `1` to allow commands when tirith is missing or errors, or when the hook input is empty, unparseable, or a shell call carries no command string |
 
 ## Decision logic
 
-The hook intercepts the Copilot CLI `preToolUse` event for `bash` tool
+The hook intercepts the Copilot CLI `preToolUse` event for `bash` and (on Windows) `powershell` tool
 calls. It extracts the command from the JSON-encoded `toolArgs` field,
 passes it to `tirith check --json`, and:
 
@@ -141,7 +141,7 @@ passes it to `tirith check --json`, and:
   default). Set `TIRITH_FAIL_OPEN=1` for fail-open.
 
 `TIRITH_FAIL_OPEN=1` covers the cases where no verdict exists: checker errors,
-hook input that is empty or cannot be parsed, and a `bash` call whose
+hook input that is empty or cannot be parsed, and a shell call whose
 `toolArgs` is malformed or carries no command string. It never overrides a
 block, a deferred block, or a required approval or acknowledgement. A `TIRITH=0`
 bypass that user or org policy honors (`allow_bypass_env_noninteractive: true`,
