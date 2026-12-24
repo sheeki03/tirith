@@ -531,6 +531,8 @@ fn the_copilot_adapter_checks_both_shell_tools() {
         ("write_bash", CRITICAL_COMMAND, true),
         ("write_bash", enter.as_str(), true),
         ("write_bash", "y{enter}", false),
+        ("write_bash", "{down}{down}{enter}", false),
+        ("write_bash", "{backspace}{up}", false),
         ("write_bash", "", false),
         (
             "write_powershell",
