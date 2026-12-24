@@ -21,6 +21,7 @@ const ENTRY_ROOM: u64 = 64 * 1024;
 /// Something about the log, its receipt or their folder that stops appends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LogObstacle {
     OtherOwner,
     NotARegularFile,
@@ -172,6 +173,7 @@ fn belongs_to_another(_path: &Path) -> bool {
 
 /// The result of [`set_log_aside`].
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SetAside {
     /// Where the log is now, or would be: a receipt has the same name with
     /// `.head` added.
