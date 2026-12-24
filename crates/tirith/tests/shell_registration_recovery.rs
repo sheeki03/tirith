@@ -951,6 +951,62 @@ mod drift {
         pairs.report("caller", (3, 12));
     }
 
+    /// #303: the directory can be lost after the check. The receipt is then of
+    /// no use, but its shell must be able to end it, or it refuses everything.
+    #[test]
+    fn a_receipt_of_a_lost_directory_can_be_ended_but_not_used() {
+        const LOST: &str = "receipt belongs to a different working directory";
+        let image = tirith_bin();
+        for channel in CHANNELS {
+            for loss in [
+                "rmdir work",
+                "rmdir work; mkdir work",
+                "mv work moved",
+                "mv work moved; mkdir work",
+            ] {
+                for operation in ["consume", "discard"] {
+                    let env = isolated();
+                    fs::remove_dir(env.workdir.join(".git")).unwrap();
+                    let arm = Armed::issue(&env, &image, channel, INPUT, true);
+                    // Like a hook: enter, lose the directory, then ask from it.
+                    let mut shell = arm.bound_child(Path::new("/bin/sh"));
+                    shell
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PWD", "/")
+                        .args([
+                            "-c",
+                            r#"cd "$1" && (cd .. && eval "$2") && shift 2 && exec "$@""#,
+                        ])
+                        .arg("sh")
+                        .arg(&env.workdir)
+                        .arg(loss)
+                        .arg(&image)
+                        .args(["__execution-receipt", operation, "--cwd", "."])
+                        .args(["--channel", channel]);
+                    if operation == "consume" {
+                        arm.refused(&mut shell, Some(INPUT), LOST);
+                        continue;
+                    }
+                    let mut elsewhere = arm.request(operation);
+                    elsewhere
+                        .current_dir(&env.home)
+                        .env("PWD", &env.home)
+                        .args(["--cwd", "."]);
+                    arm.refused(&mut elsewhere, None, LOST);
+                    let ended = arm.send(&mut shell, None);
+                    assert!(
+                        ended.status.success() && ended.stderr.is_empty(),
+                        "{channel}, {loss}: {}",
+                        String::from_utf8_lossy(&ended.stderr)
+                    );
+                    let receipt: serde_json::Value =
+                        serde_json::from_slice(&fs::read(arm.receipt().0).unwrap()).unwrap();
+                    assert_ne!(receipt["state"]["status"], "armed");
+                }
+            }
+        }
+    }
+
     fn private_copy(source: &Path, directory: &Path) -> u64 {
         fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
         let target = directory.join("tirith");

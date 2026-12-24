@@ -309,7 +309,7 @@ enum ExecutionReceiptAction {
     Reconcile {
         #[arg(long, value_enum)]
         channel: ShellReceiptChannelArg,
-        /// Accepted from the hooks and not needed: ending a receipt permits nothing
+        /// Working directory the receipt was bound to (default: current directory)
         #[arg(long)]
         cwd: Option<std::path::PathBuf>,
     },
@@ -317,7 +317,7 @@ enum ExecutionReceiptAction {
     Discard {
         #[arg(long, value_enum)]
         channel: ShellReceiptChannelArg,
-        /// Accepted from the hooks and not needed: ending a receipt permits nothing
+        /// Working directory the receipt was bound to (default: current directory)
         #[arg(long)]
         cwd: Option<std::path::PathBuf>,
     },
@@ -8355,11 +8355,11 @@ fn run_shell(command: ShellCommands) -> i32 {
             ExecutionReceiptAction::Consume { channel, cwd } => {
                 cli::check::consume_receipt(channel.into(), cwd.as_deref())
             }
-            ExecutionReceiptAction::Reconcile { channel, cwd: _ } => {
-                cli::check::reconcile_receipt(channel.into())
+            ExecutionReceiptAction::Reconcile { channel, cwd } => {
+                cli::check::reconcile_receipt(channel.into(), cwd.as_deref())
             }
-            ExecutionReceiptAction::Discard { channel, cwd: _ } => {
-                cli::check::discard_receipt(channel.into())
+            ExecutionReceiptAction::Discard { channel, cwd } => {
+                cli::check::discard_receipt(channel.into(), cwd.as_deref())
             }
             ExecutionReceiptAction::Acknowledge { channel: _ } => {
                 cli::check::acknowledge_receipt_compat()

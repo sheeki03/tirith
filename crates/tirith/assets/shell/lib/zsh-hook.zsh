@@ -225,6 +225,7 @@ _tirith_unresolved_receipt_cleanup() {
   builtin setopt localoptions noxtrace noallexport
   local -h +x token="${_TIRITH_UNRESOLVED_RECEIPT:-}"
   local -h +x original_cwd="${_TIRITH_UNRESOLVED_RECEIPT_CWD:-}"
+  [[ "$original_cwd" == "$PWD" ]] && original_cwd="."
   [[ -n "$token" ]] || return 0
   if _tirith_receipt_call reconcile "$token" "$original_cwd" \
      || _tirith_receipt_call discard "$token" "$original_cwd"; then
@@ -243,6 +244,8 @@ _tirith_receipt_discard_or_retain() {
   fi
   if [[ -z "${_TIRITH_UNRESOLVED_RECEIPT:-}" ]]; then
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT="$token"
+    # Tried again later, when `.` may be elsewhere. Only the name is left then.
+    [[ "$original_cwd" == . ]] && original_cwd="$PWD"
     builtin typeset -g +x _TIRITH_UNRESOLVED_RECEIPT_CWD="$original_cwd"
   fi
   return 1
