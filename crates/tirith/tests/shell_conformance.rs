@@ -1924,6 +1924,43 @@ fn fish_blocked_command_does_not_execute() {
     );
 }
 
+/// Fish 4 runs the line on Ctrl-Enter, Ctrl-M and Ctrl-J too, when the terminal
+/// reports them as keys of their own.
+#[test]
+fn fish_checks_every_key_that_runs_the_line() {
+    let mut env = IsolatedEnv::new();
+    let Some(mut shell) = fish_session(&mut env) else {
+        eprintln!("skipping: fish not installed");
+        return;
+    };
+    let mut keys = vec!["\r", "\n"];
+    let version = std::process::Command::new(fish_bin().unwrap())
+        .arg("--version")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&version.stdout).contains("version 3.") {
+        keys.extend(["\x1b[13;5u", "\x1b[109;5u", "\x1b[106;5u"]);
+    }
+    for (index, key) in keys.into_iter().enumerate() {
+        let ran = env.workdir.join(format!("ran-{index}"));
+        for (command, runs) in [("printf true | sh", false), ("true", true)] {
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            shell.clear_buffer();
+            shell.send_raw(format!("{command} && echo ran >> '{}'", ran.display()).as_bytes());
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            shell.send_raw(key.as_bytes());
+            if runs {
+                assert_eq!(wait_for_marker(&ran, "ran", MARKER_MAX), "ran\n", "{key:?}");
+            } else {
+                shell.expect("BLOCKED");
+                shell.wait_idle(QUIET, SETTLE_MAX);
+                assert!(!ran.exists(), "{key:?} runs the line without a check");
+            }
+        }
+    }
+    shell.close();
+}
+
 /// Contract (e): a *warned* command still executes in fish and runs once.
 #[test]
 fn fish_warned_command_executes_once() {

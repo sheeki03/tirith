@@ -863,9 +863,15 @@ end
 function _tirith_bind_enter
     # Fish 4 names \r "enter". Fish 3 interprets that name as five
     # ordinary keystrokes and would submit text while it was being typed.
+    set -l keys \r \n
+    # Fish 4 runs the line on these too, in a terminal that reports them.
+    if string match -qr '^([4-9]|[1-9]\d)\b' -- "$version"
+        set -a keys ctrl-enter ctrl-m
+    end
     for mode in default insert replace
-        builtin bind -M "$mode" \r _tirith_check_command
-        builtin bind -M "$mode" \n _tirith_check_command
+        for key in $keys
+            builtin bind -M "$mode" $key _tirith_check_command
+        end
     end
 end
 
