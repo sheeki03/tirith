@@ -2595,6 +2595,16 @@ fn enter_receipt_cwd(cwd: Option<&Path>) -> Result<(), i32> {
     }
 }
 
+/// The same for ending a receipt, which also accepts the name in `$PWD`. A
+/// directory that was asked for replaces that name, as `cd` would.
+fn enter_receipt_cwd_to_end(cwd: Option<&Path>) -> Result<(), i32> {
+    enter_receipt_cwd(cwd)?;
+    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
+        std::env::set_var("PWD", cwd);
+    }
+    Ok(())
+}
+
 /// Retire a receipt whose terminal outcome this process just observed. Hooks
 /// used to send a separate `acknowledge` call after every successful consume,
 /// discard or reconcile; doing it here saves that process launch. It stays best
@@ -2604,7 +2614,10 @@ fn retire_receipt_best_effort(token: &str, channel: ShellReceiptChannel) {
     let _ = execution_state::acknowledge_shell_execution_receipt(token, channel);
 }
 
-pub fn discard_receipt(channel: ShellReceiptChannel) -> i32 {
+pub fn discard_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 {
+    if let Err(code) = enter_receipt_cwd_to_end(cwd) {
+        return code;
+    }
     let bytes = match read_receipt_stdin() {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2640,7 +2653,10 @@ pub fn acknowledge_receipt_compat() -> i32 {
     0
 }
 
-pub fn reconcile_receipt(channel: ShellReceiptChannel) -> i32 {
+pub fn reconcile_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 {
+    if let Err(code) = enter_receipt_cwd_to_end(cwd) {
+        return code;
+    }
     let bytes = match read_receipt_stdin() {
         Ok(bytes) => bytes,
         Err(error) => {

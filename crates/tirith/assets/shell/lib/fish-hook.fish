@@ -182,6 +182,7 @@ function _tirith_unresolved_receipt_cleanup
     set -l fish_trace
     set -l token "$_TIRITH_UNRESOLVED_RECEIPT"
     set -l original_cwd "$_TIRITH_UNRESOLVED_RECEIPT_CWD"
+    test "$original_cwd" = "$PWD"; and set original_cwd .
     test -n "$token"; or return 0
     if _tirith_receipt_call reconcile "$token" "$original_cwd"
         or _tirith_receipt_call discard "$token" "$original_cwd"
@@ -201,6 +202,8 @@ function _tirith_receipt_discard_or_retain
     end
     if not set -q _TIRITH_UNRESOLVED_RECEIPT; or test -z "$_TIRITH_UNRESOLVED_RECEIPT"
         set -g _TIRITH_UNRESOLVED_RECEIPT "$token"
+        # Tried again later, when `.` may be elsewhere. Only the name is left then.
+        test "$original_cwd" = .; and set original_cwd "$PWD"
         set -g _TIRITH_UNRESOLVED_RECEIPT_CWD "$original_cwd"
     end
     return 1

@@ -492,6 +492,26 @@ fn current_cwd_binding_sha256(token: &str) -> Result<String, String> {
     Ok(secret_seal(token, "tirith-shell-cwd-binding-v1", &identity))
 }
 
+/// The binding of the directory that `$PWD` names, even if nothing is there.
+#[cfg(unix)]
+fn named_cwd_binding_sha256(token: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let name = std::path::PathBuf::from(std::env::var_os("PWD")?);
+    if !name.is_absolute() {
+        return None;
+    }
+    // Receipts hold the real path. Resolve what is left of this one.
+    let path = name.ancestors().find_map(|parent| {
+        let real = parent.canonicalize().ok()?;
+        let rest = name.strip_prefix(parent).ok()?;
+        Some(real.components().chain(rest.components()).collect())
+    });
+    let path: std::path::PathBuf = path?;
+    let identity = serde_json::Value::String(hex::encode(path.as_os_str().as_bytes()));
+    Some(secret_seal(token, "tirith-shell-cwd-binding-v1", &identity))
+}
+
 #[cfg(not(unix))]
 fn current_cwd_binding_sha256(token: &str) -> Result<String, String> {
     let cwd = std::env::current_dir()
@@ -3006,8 +3026,26 @@ fn ensure_receipt_context(
     Ok(())
 }
 
-/// Enough to end a receipt, which permits nothing. The directory may be gone by
-/// then, and a receipt that cannot be ended refuses every later command.
+/// Ending a receipt permits nothing, but still takes its directory. That one may
+/// be gone by now, and a receipt that cannot be ended refuses every later
+/// command. Then the name that the shell has for it must be the receipt's.
+fn ensure_receipt_may_end(
+    receipt: &ShellReceipt,
+    token: &str,
+    expected_channel: ShellReceiptChannel,
+) -> Result<(), String> {
+    let entered = ensure_receipt_context(receipt, token, expected_channel);
+    #[cfg(unix)]
+    if entered.is_err() {
+        ensure_receipt_owner(receipt, expected_channel)?;
+        let named = named_cwd_binding_sha256(token);
+        if named.is_some() && named == receipt.cwd_binding_sha256 {
+            return Ok(());
+        }
+    }
+    entered
+}
+
 fn ensure_receipt_owner(
     receipt: &ShellReceipt,
     expected_channel: ShellReceiptChannel,
@@ -3562,7 +3600,7 @@ pub fn discard_shell_execution_receipt(
     let mut locked = lock_receipt(token)?;
     // Discard is non-authorizing cleanup. Permit a context-bound expired
     // Prepared/Armed receipt to become terminal instead of wedging its hook.
-    ensure_receipt_owner(&locked.receipt, expected_channel)?;
+    ensure_receipt_may_end(&locked.receipt, token, expected_channel)?;
     match locked.receipt.state {
         ReceiptState::Prepared | ReceiptState::Armed { .. } => {
             locked.receipt.state = ReceiptState::Discarded {
@@ -3745,7 +3783,7 @@ pub fn acknowledge_shell_execution_receipt(
     expected_channel: ShellReceiptChannel,
 ) -> Result<(), String> {
     let mut locked = lock_receipt(token)?;
-    ensure_receipt_context(&locked.receipt, token, expected_channel)?;
+    ensure_receipt_may_end(&locked.receipt, token, expected_channel)?;
     let outcome = match &locked.receipt.state {
         ReceiptState::Committed {
             observation,
@@ -3798,7 +3836,7 @@ pub fn reconcile_shell_execution_receipt(
     // Reconciliation never authorizes a transition. It may inspect an expired
     // Consuming/Committed receipt through the bounded recovery-retention window
     // so a lost acknowledgement cannot wedge the shell forever.
-    ensure_receipt_owner(&locked.receipt, expected_channel)?;
+    ensure_receipt_may_end(&locked.receipt, token, expected_channel)?;
     let (
         observation,
         evidence_id,
@@ -6683,10 +6721,15 @@ mod tests {
     }
 
     /// The directory may be gone when a hook ends a receipt it could not use.
+    #[cfg(unix)]
     #[test]
-    fn a_receipt_can_be_ended_but_not_used_from_another_directory() {
-        isolated_state(|_, session_id| {
+    fn a_receipt_of_a_lost_directory_can_be_ended_by_its_name_but_not_used() {
+        isolated_state_with_guard(|temporary, session_id, environment| {
             let command = "printf elsewhere";
+            let real = temporary.path().canonicalize().unwrap();
+            let alias = real.join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            let refusal = "shell execution receipt belongs to a different working directory";
             for end in ["discard", "reconcile"] {
                 let policy = Policy::default();
                 let token = create(&allow_verdict(), &policy, command, session_id, false);
@@ -6695,26 +6738,33 @@ mod tests {
                     let mut prepared = prepare(&allow_verdict(), &policy, command, session_id);
                     force_consuming(&token, &mut prepared);
                 }
+                environment.set_env("PWD", real.join("gone/work"));
                 {
-                    let mut moved = lock_receipt(&token).unwrap();
-                    moved.receipt.cwd_binding_sha256 = Some("0".repeat(64));
-                    moved.publish().unwrap();
+                    let mut lost = lock_receipt(&token).unwrap();
+                    lost.receipt.cwd_binding_sha256 = named_cwd_binding_sha256(&token);
+                    lost.publish().unwrap();
                 }
-                let used = shell_execution_receipt_context(&token, ShellReceiptChannel::Zsh);
-                assert_eq!(
-                    used.map(|_| ()).unwrap_err(),
-                    "shell execution receipt belongs to a different working directory"
-                );
-                if end == "discard" {
-                    discard_shell_execution_receipt(&token, ShellReceiptChannel::Zsh).unwrap();
-                } else {
-                    assert!(!reconcile_shell_execution_receipt(
+                let end_it = || {
+                    if end == "discard" {
+                        return discard_shell_execution_receipt(&token, ShellReceiptChannel::Zsh);
+                    }
+                    let committed = reconcile_shell_execution_receipt(
                         &token,
                         ShellReceiptChannel::Zsh,
-                        DEFAULT_GATE_LOCK_TIMEOUT
-                    )
-                    .unwrap());
+                        DEFAULT_GATE_LOCK_TIMEOUT,
+                    )?;
+                    assert!(!committed);
+                    Ok(())
+                };
+                for other in [real.as_path(), &real.join("gone"), Path::new("gone/work")] {
+                    environment.set_env("PWD", other);
+                    assert_eq!(end_it().unwrap_err(), refusal);
                 }
+                // The shell may know the directory by a link in its path.
+                environment.set_env("PWD", alias.join("gone/work"));
+                let used = shell_execution_receipt_context(&token, ShellReceiptChannel::Zsh);
+                assert_eq!(used.map(|_| ()).unwrap_err(), refusal);
+                end_it().unwrap();
                 assert!(matches!(
                     lock_receipt(&token).unwrap().receipt.state,
                     ReceiptState::Discarded { .. }
