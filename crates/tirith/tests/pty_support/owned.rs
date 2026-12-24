@@ -90,6 +90,15 @@ impl Leader {
         }
     }
 
+    /// For a child that called `setsid` before its program started, where a
+    /// failure would have failed the spawn. Asking later is a race: macOS does
+    /// not answer for a child that has already ended.
+    pub fn of_own_session(child: Box<dyn portable_pty::Child + Send + Sync>) -> Self {
+        let mut leader = Self::new(child);
+        leader.group = leader.pid > 0;
+        leader
+    }
+
     pub fn valid_group(&self) -> bool {
         self.group
     }

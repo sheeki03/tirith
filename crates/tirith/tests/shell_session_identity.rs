@@ -49,7 +49,7 @@ impl Startup {
         let startup = Self {
             pid: child.id(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            child: owned::Leader::new(Box::new(child)),
+            child: owned::Leader::of_own_session(Box::new(child)),
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             child,
             root,

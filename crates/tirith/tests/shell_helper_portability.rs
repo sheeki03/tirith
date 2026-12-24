@@ -1754,7 +1754,8 @@ print -r -- 'fail_mode: {{broken' >"$HOME/.tirith/policy.yaml"
         fs::remove_file(root.join("good bin/tirith")).unwrap();
         symlink(pty_support::tirith_bin(), root.join("good bin/tirith")).unwrap();
         let hook = quote(&pty_support::embedded_hook("zsh-hook.zsh"));
-        // The first run is left alone and gives the length of the others.
+        // The first run is left alone and gives the length of the others. So is
+        // the last one: its receipt is still there, for no later run removes it.
         let script = format!(
             r#"export TIRITH_OFFLINE=1 PATH="$HOME/good bin:$PATH"
 source {hook}
@@ -1762,14 +1763,14 @@ source {hook}
 zmodload zsh/datetime zsh/zselect
 float began length=0
 integer i pause ended=0 finished=0
-for (( i = 0; i <= 40; i++ )); do
+for (( i = 0; i <= 41; i++ )); do
   : >"$HOME/err"
   began=$EPOCHREALTIME
   _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE=$_TIRITH_RECEIPT_INSTANCE \
     _TIRITH_RECEIPT_SHELL_PID=$_TIRITH_RECEIPT_SHELL_PID _TIRITH_RECEIPT_FAMILY=$_TIRITH_RECEIPT_FAMILY \
     command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell posix \
     --execution-receipt zsh -- 'printf fine' >"$HOME/answer" 2>"$HOME/err" &
-  if (( i )); then
+  if (( i > 0 && i <= 40 )); then
     # The commit is the second half of the check.
     pause=$(( 100 * length * (0.4 + 0.6 * i / 40) ))
     zselect -t $pause
@@ -1789,9 +1790,9 @@ print -r -- "$ended $finished"
         let counts = String::from_utf8_lossy(&output.stdout);
         let mut counts = counts.split_whitespace().map(|n| n.parse::<u32>().unwrap());
         let (ended, finished) = (counts.next().unwrap(), counts.next().unwrap());
-        assert_eq!(ended + finished, 41);
+        assert_eq!(ended + finished, 42);
         assert!(
-            ended >= 5 && finished >= 1,
+            ended >= 5 && finished >= 2,
             "{ended} ended, {finished} finished"
         );
         let states: Vec<_> = receipts(&root.join("state/tirith/sessions/execution-receipts"))
