@@ -22,7 +22,9 @@
 //! file is only read for `tirith sudo session status` and never affects outcomes.
 
 use crate::policy::Policy;
-use crate::rules::command::{shell_word_value, shell_word_values, unwrap_one_interpreter_layer};
+use crate::rules::command::{
+    shell_word_value, shell_word_values, strip_outer_quotes, unwrap_one_interpreter_layer,
+};
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 use std::collections::BTreeMap;
@@ -1204,7 +1206,8 @@ fn is_home_path(path: &str) -> bool {
 /// symlinks. Root/home escape attempts are rejected instead of normalized into
 /// a potentially benign spelling.
 fn normalize_lexical_path(path: &str) -> Result<Option<String>, ()> {
-    let path = path.trim();
+    // With a variable in it (`-o"/etc/$NAME"`) the path still has its quotes.
+    let path = strip_outer_quotes(path).trim();
     if path.contains('\0') {
         return Err(());
     }

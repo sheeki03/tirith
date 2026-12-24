@@ -6256,7 +6256,9 @@ fn check_network_destination(
         }
 
         for arg in shell_word_values(&args, shell) {
-            let trimmed = arg.trim();
+            // Next to a variable (`"http://host/"$X`) the address still has its
+            // quotes.
+            let trimmed = arg.trim().trim_matches(['\'', '"']);
             if trimmed.starts_with('-') {
                 // `--url=http://evil.com` style — URL is wedged into the flag value.
                 if let Some((_flag, value)) = trimmed.split_once('=') {

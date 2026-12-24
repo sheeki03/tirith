@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 
 use crate::policy::Policy;
-use crate::rules::command::{shell_word_value, shell_word_values};
+use crate::rules::command::{shell_word_value, shell_word_values, strip_outer_quotes};
 use crate::rules::shared::is_critical_label;
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
@@ -437,7 +437,8 @@ fn matches_sensitive(src: &str) -> bool {
 /// home expansions are represented as `~`, repeated separators and `.` are
 /// collapsed, and a `..` that would escape the absolute/home root is rejected.
 fn normalize_bind_source(src: &str) -> Result<String, ()> {
-    let src = src.trim();
+    // Next to a variable (`"/etc":$TARGET`) the source still has its quotes.
+    let src = strip_outer_quotes(src).trim();
     let (root, tail) = if let Some(tail) = src.strip_prefix("${HOME}/") {
         ("~", tail)
     } else if let Some(tail) = src.strip_prefix("$HOME/") {
