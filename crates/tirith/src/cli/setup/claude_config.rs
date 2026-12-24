@@ -537,9 +537,10 @@ impl PreparedClaude {
         // A Tirith handler whose script is missing fails closed today (the
         // interpreter exits 2, Claude blocks). Undo keeps that pre-existing
         // handler but publishes an empty script for a created file, which
-        // would exit 0 and silently allow every Bash call. Leave the state
-        // alone and point at the explicit repair instead.
-        if handler.before.is_some() && before_hook.is_none() {
+        // would exit 0 and silently allow every call of its tools. Leave the
+        // state alone and point at the explicit repair instead.
+        let active = handler.entries().any(|entry| entry.before.is_some());
+        if active && before_hook.is_none() {
             return Err("Claude settings already run the Tirith hook script, but the script is missing (Claude is blocking every shell command); run `tirith setup claude-code` to restore it, then retry".into());
         }
         snapshot.revalidate_inputs().map_err(|e| e.to_string())?;
@@ -985,6 +986,22 @@ mod tests {
             written(home)
         });
         let legacy = format!(r#"{PYTHON} "$HOME/.claude/hooks/tirith-check.py""#);
+        // The same holds when only the entry for the other shell tools is left.
+        crate::cli::test_harness::with_fake_env(true, |home, _| {
+            explicit_setup(PYTHON);
+            let settings = home.join(".claude/settings.json");
+            let mut document: Value =
+                serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+            let entries = document["hooks"]["PreToolUse"].as_array_mut().unwrap();
+            entries.retain(|entry| entry["matcher"] != "Bash");
+            assert_eq!(entries.len(), 1);
+            std::fs::write(&settings, document.to_string()).unwrap();
+            let hook = home.join(".claude/hooks/tirith-check.py");
+            std::fs::remove_file(&hook).unwrap();
+            let error = prepared(home).map(|_| ()).unwrap_err();
+            assert!(error.contains("tirith setup claude-code"), "{error}");
+            assert!(!hook.exists());
+        });
         for command in [None, Some(legacy)] {
             crate::cli::test_harness::with_fake_env(true, |home, _| {
                 explicit_setup(PYTHON);
