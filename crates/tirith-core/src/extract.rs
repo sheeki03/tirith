@@ -17437,10 +17437,9 @@ fn scan_powershell_fragment_at_hashtable_depth(
 
         let is_call = byte == b'&' && tokenize::powershell_ampersand_is_call(&raw[..i]);
         let is_dot_source = byte == b'.'
-            && raw
-                .get(i + 1..)
-                .and_then(|suffix| suffix.chars().next())
-                .is_some_and(char::is_whitespace)
+            && tokenize::powershell_dot_is_source(
+                raw.get(i + 1..).and_then(|suffix| suffix.chars().next()),
+            )
             && tokenize::powershell_ampersand_is_call(&raw[..i]);
         if is_call || is_dot_source {
             let operand = skip_powershell_whitespace(raw, i + 1);
@@ -18721,7 +18720,8 @@ fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionS
             }
             push_literal_powershell_expression(&direct_args, &mut scan);
         }
-        if direct == "." {
+        // A script block operand is not a file: the scan recovered its body.
+        if direct == "." && !direct_args.first().is_some_and(|arg| arg.starts_with('{')) {
             match direct_args
                 .first()
                 .and_then(|arg| static_wrapper_word(arg, ShellType::PowerShell))

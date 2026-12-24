@@ -426,19 +426,19 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "httpie",
-        tier1_exec_fragments: &[r"(?:^|\s)https?\s"],
+        tier1_exec_fragments: &[r"(?:^|[\s&])https?\s"],
         tier1_paste_only_fragments: &[],
         notes: "HTTPie CLI download command (http/https)",
     },
     PatternEntry {
         id: "xh",
-        tier1_exec_fragments: &[r"(?:^|\s)xh\s"],
+        tier1_exec_fragments: &[r"(?:^|[\s&])xh\s"],
         tier1_paste_only_fragments: &[],
         notes: "xh CLI download command (HTTPie-compatible)",
     },
     PatternEntry {
         id: "ssh_connect",
-        tier1_exec_fragments: &[r"(?:^|\s)ssh\s"],
+        tier1_exec_fragments: &[r"(?:^|[\s&])ssh\s"],
         tier1_paste_only_fragments: &[],
         notes: "SSH connection — trigger threat DB IP lookup",
     },

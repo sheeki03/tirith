@@ -816,6 +816,10 @@ pub(crate) fn normalize_cmd_base(raw: &str, shell: ShellType) -> String {
         return String::new();
     }
     let normalized = normalize_shell_token(raw.trim(), shell);
+    if shell == ShellType::PowerShell && normalized == "&" && raw.trim() != "&" {
+        // An escaped or quoted `&` names a command; it is not the call operator.
+        return raw.trim().to_string();
+    }
     let normalized = if shell == ShellType::Cmd {
         normalized.trim_start_matches('@')
     } else {

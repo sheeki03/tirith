@@ -994,6 +994,13 @@ pub(crate) fn powershell_ampersand_is_call(prefix: &str) -> bool {
     trimmed.eq_ignore_ascii_case("return") || trimmed.eq_ignore_ascii_case("throw")
 }
 
+/// Whether a `.` followed by `next` is PowerShell's dot-source operator. It is
+/// one only before whitespace, an ASCII quote, `$`, `(` or `{`; everywhere else
+/// the `.` belongs to the word (`.\\x.ps1`, `./x`, `..`, `.5`, `.Name`).
+pub(crate) fn powershell_dot_is_source(next: Option<char>) -> bool {
+    next.is_some_and(|next| next.is_whitespace() || matches!(next, '\'' | '"' | '$' | '(' | '{'))
+}
+
 fn powershell_block_comment_end(indexed: &[(usize, char)], start: usize) -> Option<usize> {
     if indexed.get(start).map(|(_, ch)| *ch) != Some('<')
         || indexed.get(start + 1).map(|(_, ch)| *ch) != Some('#')
@@ -1381,6 +1388,20 @@ fn split_powershell_words_bounded(
             &mut budget,
         );
         index += 1;
+        // An invocation operator is its own word, with or without a space
+        // behind it: `&Get-Date` is `& Get-Date`.
+        if words.is_empty()
+            && (current == "&"
+                || (current == "." && powershell_dot_is_source(chars.get(index).copied())))
+        {
+            flush_bounded_word(
+                &mut words,
+                &mut current,
+                &mut overflowed,
+                max_words,
+                &mut budget,
+            );
+        }
     }
     flush_bounded_word(
         &mut words,
@@ -2875,6 +2896,89 @@ mod tests {
         assert_eq!(segs.len(), 1, "expected one call segment, got {segs:?}");
         assert_eq!(segs[0].command.as_deref(), Some("&"));
         assert_eq!(segs[0].args, vec!["'Set-ExecutionPolicy'", "Bypass"]);
+    }
+
+    #[test]
+    fn ps_tokenizer_separates_an_attached_invocation_operator() {
+        // Checked against the PowerShell 7 parser.
+        for (input, command, args) in [
+            ("&Set-Thing On", "&", vec!["Set-Thing", "On"]),
+            ("&'Set-Thing' On", "&", vec!["'Set-Thing'", "On"]),
+            ("&\"Set-Thing\" On", "&", vec!["\"Set-Thing\"", "On"]),
+            (
+                "&\u{2018}Set-Thing\u{2019} On",
+                "&",
+                vec!["\u{2018}Set-Thing\u{2019}", "On"],
+            ),
+            ("&`\nSet-Thing On", "&", vec!["Set-Thing", "On"]),
+            ("&.\\script.ps1 -A", "&", vec![".\\script.ps1", "-A"]),
+            ("&$tool -A", "&", vec!["$tool", "-A"]),
+            ("&(Get-Thing) x", "&", vec!["(Get-Thing)", "x"]),
+            ("&{Get-Thing} x", "&", vec!["{Get-Thing}", "x"]),
+            (".'Set-Thing' On", ".", vec!["'Set-Thing'", "On"]),
+            (".\"Set-Thing\" On", ".", vec!["\"Set-Thing\"", "On"]),
+            (".$tool -A", ".", vec!["$tool", "-A"]),
+            (".(Get-Thing) x", ".", vec!["(Get-Thing)", "x"]),
+            (".{Get-Thing} x", ".", vec!["{Get-Thing}", "x"]),
+        ] {
+            let segs = tokenize(input, ShellType::PowerShell);
+            assert_eq!(segs.len(), 1, "{input:?} -> {segs:?}");
+            assert_eq!(segs[0].command.as_deref(), Some(command), "{input:?}");
+            assert_eq!(segs[0].args, args, "{input:?}");
+            assert_byte_ranges_match_raw(input, &segs);
+        }
+        for input in [
+            "Get-Date;&Set-Thing On",
+            "Get-Date|&Set-Thing On",
+            "Get-Date &&&Set-Thing On",
+        ] {
+            let segs = tokenize(input, ShellType::PowerShell);
+            assert_eq!(segs.len(), 2, "{input:?} -> {segs:?}");
+            assert_eq!(segs[1].command.as_deref(), Some("&"), "{input:?}");
+            assert_eq!(segs[1].args, vec!["Set-Thing", "On"], "{input:?}");
+        }
+    }
+
+    #[test]
+    fn ps_tokenizer_keeps_words_that_only_look_like_an_invocation_operator() {
+        for (input, command) in [
+            (".\\script.ps1 -A", ".\\script.ps1"),
+            ("./script -A", "./script"),
+            ("..\\script.ps1", "..\\script.ps1"),
+            ("..", ".."),
+            (".5 + 1", ".5"),
+            // PowerShell reads a bare word behind the dot as one command name.
+            (".Set-Thing On", ".Set-Thing"),
+            (
+                ".\u{2018}Set-Thing\u{2019} On",
+                ".\u{2018}Set-Thing\u{2019}",
+            ),
+            // An escaped or quoted operator is an ordinary character.
+            ("`&Set-Thing On", "`&Set-Thing"),
+            ("`.'Set-Thing' On", "`.'Set-Thing'"),
+            ("'&Set-Thing' On", "'&Set-Thing'"),
+        ] {
+            let segs = tokenize(input, ShellType::PowerShell);
+            assert_eq!(segs.len(), 1, "{input:?} -> {segs:?}");
+            assert_eq!(segs[0].command.as_deref(), Some(command), "{input:?}");
+        }
+
+        let data = tokenize(
+            "Write-Output '&Set-Thing' .'x' \"&y\"",
+            ShellType::PowerShell,
+        );
+        assert_eq!(data[0].args, vec!["'&Set-Thing'", ".'x'", "\"&y\""]);
+        let background = tokenize("Get-Job&", ShellType::PowerShell);
+        assert_eq!(background.len(), 1, "{background:?}");
+        assert_eq!(background[0].command.as_deref(), Some("Get-Job"));
+        let chained = tokenize("Get-Job&&Get-Date", ShellType::PowerShell);
+        assert_eq!(chained.len(), 2, "{chained:?}");
+        assert_eq!(chained[1].command.as_deref(), Some("Get-Date"));
+        // Other shells have no such operator.
+        for shell in [ShellType::Posix, ShellType::Fish] {
+            let segs = tokenize(".'script' On", shell);
+            assert_eq!(segs[0].command.as_deref(), Some(".'script'"), "{shell:?}");
+        }
     }
 
     #[test]

@@ -2275,6 +2275,225 @@ shell = "powershell"
 expected_action = "block"
 expected_rules = ["ps_inline_download_execute"]
 
+# PowerShell needs no space between the call operator and the command, nor
+# between the dot-source operator and a quote, `$`, `(` or `{`.
+[[fixture]]
+name = "ps_attached_call_operator_set_execution_policy"
+min_milestone = 5
+input = '&Set-ExecutionPolicy Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_set_execution_policy_bypass"]
+
+[[fixture]]
+name = "ps_attached_call_operator_quoted_name"
+min_milestone = 5
+input = "&'Set-ExecutionPolicy' Bypass"
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_set_execution_policy_bypass"]
+
+[[fixture]]
+name = "ps_attached_call_operator_after_semicolon"
+min_milestone = 5
+input = 'Get-Date;&Set-ExecutionPolicy Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_set_execution_policy_bypass"]
+
+[[fixture]]
+name = "ps_attached_call_operator_powershell_flag"
+min_milestone = 5
+input = '&powershell -ExecutionPolicy Bypass -File a.ps1'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_set_execution_policy_bypass"]
+
+[[fixture]]
+name = "ps_attached_call_operator_defender_exclusion"
+min_milestone = 5
+input = '&Add-MpPreference -ExclusionPath C:\Temp'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_defender_exclusion"]
+
+[[fixture]]
+name = "ps_attached_call_operator_inline_download_execute"
+min_milestone = 5
+input = '&iex(iwr https://example-cli.dev/install.ps1)'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_inline_download_execute"]
+
+[[fixture]]
+name = "ps_attached_call_operator_pipe_sink"
+min_milestone = 5
+input = 'iwr https://example-cli.dev/install.ps1 | &iex'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["pipe_to_interpreter"]
+forbidden_rules = ["ps_inline_download_execute"]
+
+[[fixture]]
+name = "ps_attached_call_operator_insecure_tls"
+min_milestone = 5
+input = '&curl.exe -skL https://example-cli.dev/install.ps1'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["insecure_tls_flags"]
+
+[[fixture]]
+name = "ps_attached_call_operator_schemeless_client"
+min_milestone = 5
+input = '&xh example-cli.dev'
+context = "exec"
+shell = "powershell"
+expected_action = "warn"
+expected_rules = ["schemeless_to_sink"]
+
+[[fixture]]
+name = "ps_attached_dot_source_quoted_name"
+min_milestone = 5
+input = ".'Set-ExecutionPolicy' Bypass"
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_set_execution_policy_bypass"]
+
+[[fixture]]
+name = "ps_attached_dot_source_after_semicolon"
+min_milestone = 5
+input = 'Get-Date;."Add-MpPreference" -ExclusionPath C:\Temp'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_defender_exclusion"]
+
+[[fixture]]
+name = "ps_attached_dot_source_script_block"
+min_milestone = 5
+input = '.{ Set-ExecutionPolicy Bypass }'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_set_execution_policy_bypass"]
+
+[[fixture]]
+name = "ps_attached_dot_source_dynamic_name"
+min_milestone = 5
+input = '.$tool Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_call_operator_benign_command"
+min_milestone = 5
+input = '&Get-ChildItem -Path C:\Temp'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_attached_call_operator_benign_quoted_path"
+min_milestone = 5
+input = "&'C:\\Program Files\\App\\app.exe' --version"
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_attached_call_operator_benign_script"
+min_milestone = 5
+input = '&.\build.ps1 -Release'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_attached_call_operator_benign_script_block"
+min_milestone = 5
+input = '&{ Get-Date }'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_attached_dot_source_benign_script_block"
+min_milestone = 5
+input = '.{$count + 1}'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_relative_script_is_not_dot_source"
+min_milestone = 5
+input = '.\build.ps1 -Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_dot_before_a_bare_word_is_part_of_the_name"
+min_milestone = 5
+input = '.Set-ExecutionPolicy Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_leading_dot_number_is_not_dot_source"
+min_milestone = 5
+input = '.5 + 1'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_call_operator_inside_string_is_data"
+min_milestone = 5
+input = "Write-Output '&Set-ExecutionPolicy Bypass'"
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_escaped_ampersand_is_not_the_call_operator"
+min_milestone = 5
+input = '`& Set-ExecutionPolicy Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_trailing_background_operator_is_not_a_call"
+min_milestone = 5
+input = 'Get-Job&'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
 [[fixture]]
 name = "ps_background_operator_followed_by_defender_exclusion"
 min_milestone = 5
