@@ -688,7 +688,7 @@ pub(crate) fn normalize_shell_token(input: &str, shell: ShellType) -> String {
 /// The word a program receives for one argv word of the source: quotes and
 /// escapes removed and the pieces joined, so `/"ho"me` compares as `/home`.
 /// Globs, a leading `~` and a leading `$HOME` stay as they are written; the
-/// path rules know them.
+/// path rules know them. bash's `$"text"` is read as `"text"`.
 ///
 /// When the source does not give the value (another live expansion, an open
 /// quote), or when a quoted `$` or `~` would look live without its quotes, the
@@ -708,6 +708,11 @@ pub(crate) fn shell_word_value(raw: &str, shell: ShellType) -> Cow<'_, str> {
     {
         return Cow::Borrowed(raw);
     }
+    if shell == ShellType::Posix {
+        if let Some(plain) = without_translation_marks(raw) {
+            return Cow::Owned(shell_word_value(&plain, shell).into_owned());
+        }
+    }
     let joined = |word: &str| {
         word_text_is_known(word, shell, false)
             .then(|| normalize_shell_token(word, shell))
@@ -718,6 +723,42 @@ pub(crate) fn shell_word_value(raw: &str, shell: ShellType) -> Cow<'_, str> {
         None => joined(raw).filter(|value| raw.starts_with('~') || !value.starts_with('~')),
     };
     value.map_or_else(|| Cow::Borrowed(strip_outer_quotes(raw)), Cow::Owned)
+}
+
+/// `raw` without the `$` of each bash `$"text"`, which marks a text to be
+/// translated; `None` when there is no such mark.
+fn without_translation_marks(raw: &str) -> Option<String> {
+    if !raw.contains("$\"") {
+        return None;
+    }
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    // The quote that ends the open piece, and whether `\` escapes in it.
+    let mut open: Option<(char, bool)> = None;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && open.is_none_or(|(_, escapes)| escapes) {
+            plain.push(ch);
+            plain.extend(chars.next());
+            continue;
+        }
+        match (open, ch, chars.peek()) {
+            (Some((end, _)), _, _) if ch == end => open = None,
+            (Some(_), _, _) => {}
+            (None, '$', Some('"')) => continue,
+            // `$'text'`, and the process id `$$`.
+            (None, '$', Some(&next @ ('\'' | '$'))) => {
+                open = (next == '\'').then_some((next, true));
+                plain.push(ch);
+                plain.extend(chars.next());
+                continue;
+            }
+            (None, '"', _) => open = Some((ch, true)),
+            (None, '\'', _) => open = Some((ch, false)),
+            (None, _, _) => {}
+        }
+        plain.push(ch);
+    }
+    (plain.len() < raw.len()).then_some(plain)
 }
 
 /// [`shell_word_value`] of every word of an argv.
@@ -16394,6 +16435,9 @@ mod tests {
             (ShellType::Posix, r#"~/".bashrc""#, "~/.bashrc"),
             (ShellType::Posix, r#""$HOME"/.ssh"#, "$HOME/.ssh"),
             (ShellType::Posix, r#""${HOME}/.s"sh"#, "${HOME}/.ssh"),
+            (ShellType::Posix, r#"$"--privileged""#, "--privileged"),
+            (ShellType::Posix, r#"--pri$"vileged""#, "--privileged"),
+            (ShellType::Posix, r#"$"$HOME/.ssh""#, "$HOME/.ssh"),
             (ShellType::Fish, r"/ho\me", "/home"),
             (ShellType::Fish, "/'home'", "/home"),
             (ShellType::PowerShell, "--pri`vileged", "--privileged"),
@@ -16421,6 +16465,15 @@ mod tests {
             (ShellType::Fish, r#"(mktemp -d)/"x""#, r#"(mktemp -d)/"x""#),
             (ShellType::PowerShell, r#""${PWD}:/src""#, "${PWD}:/src"),
             (ShellType::Cmd, r#""%CD%":/src"#, r#""%CD%":/src"#),
+            (ShellType::Posix, r#"$"/etc/$NAME""#, "/etc/$NAME"),
+            // `$"` that does not start a piece, or in a shell without it.
+            (ShellType::Posix, r#""5$""#, "5$"),
+            (ShellType::Posix, r#"$$"x""#, r#"$$"x""#),
+            (ShellType::Posix, r#"\$"x""#, r#"\$"x""#),
+            (ShellType::Posix, r#"'a$"b"'"#, r#"a$"b""#),
+            (ShellType::Posix, r#"$'\'$"b"'"#, r#"$'\'$"b"'"#),
+            (ShellType::Fish, r#"$"x""#, r#"$"x""#),
+            (ShellType::PowerShell, r#"$"x""#, r#"$"x""#),
             // An open quote.
             (ShellType::Posix, r#""docker"#, r#""docker"#),
             // A quoted `$` or `~` is text: joined, it would look live.

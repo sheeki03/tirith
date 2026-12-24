@@ -7346,3 +7346,102 @@ input = 'tar -xf x.tar -C"/opt/$NAME"'
 context = "exec"
 expected_action = "allow"
 expected_rules = []
+
+# ── bash `$"..."` ──────────────────────────────────────────────────────────
+# bash reads `$"--privileged"` as `"--privileged"`.
+
+[[fixture]]
+name = "translated_string_docker_privileged"
+min_milestone = 1
+input = 'docker run $"--privileged" alpine'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "translated_string_docker_privileged_inside_word"
+min_milestone = 1
+input = 'docker run --pri$"vileged" alpine'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "translated_string_docker_mount_source"
+min_milestone = 1
+input = 'docker run -v $"/etc":/x alpine'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_sensitive_bind_mount"]
+
+[[fixture]]
+name = "translated_string_docker_mount_source_next_to_variable"
+min_milestone = 1
+input = 'docker run -v $"/etc":$TARGET alpine'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_sensitive_bind_mount"]
+
+[[fixture]]
+name = "translated_string_sudo_tee_target"
+min_milestone = 1
+input = 'echo x | sudo tee $"/etc/hosts"'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_tee_system_file"]
+
+[[fixture]]
+name = "translated_string_tar_root"
+min_milestone = 1
+input = 'tar -xf x.tar -C $"/"'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "translated_string_curl_insecure"
+min_milestone = 1
+input = 'curl $"-k" https://example-cli.dev/x'
+context = "exec"
+expected_action = "block"
+expected_rules = ["insecure_tls_flags"]
+
+[[fixture]]
+name = "translated_string_terraform_auto_approve"
+min_milestone = 1
+input = 'terraform apply $"-auto-approve"'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "translated_string_echo_allowed"
+min_milestone = 1
+input = 'echo $"Hello world"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "translated_string_docker_environment_value_allowed"
+min_milestone = 1
+input = 'docker run -e $"MODE=--privileged" alpine'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "translated_string_docker_data_mount_allowed"
+min_milestone = 1
+input = 'docker run -v $"/srv/data":/x alpine'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "translated_string_tar_opt_allowed"
+min_milestone = 1
+input = 'tar -xf x.tar -C $"/opt/app"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
