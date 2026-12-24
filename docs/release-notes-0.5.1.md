@@ -1,0 +1,136 @@
+# Tirith 0.5.1 release notes
+
+Tirith 0.5.1 is a security and reliability patch for the 0.5 line. It closes
+several ways to get a dangerous command past the check, makes the agent hooks
+cover every shell tool of Claude Code, VS Code and Copilot CLI, and fixes shells
+that refused every command after their folder was deleted. It adds no command
+and removes nothing.
+
+The [0.5.0 release notes](https://github.com/sheeki03/tirith/blob/v0.5.1/docs/release-notes-0.5.0.md)
+describe the 0.5 line. The
+[CHANGELOG](https://github.com/sheeki03/tirith/blob/v0.5.1/CHANGELOG.md) lists
+every change in detail.
+
+**Everyone on 0.5.0 or older should upgrade.**
+
+## Read this before upgrading
+
+- **Refresh your agent hooks.** A binary upgrade does not rewrite them, and the
+  old ones miss shell tools. Run setup again with `--force`, in each place where
+  you installed the hook:
+  - `tirith setup claude-code --force`: older hooks check only `Bash`, not the
+    `Monitor` and `PowerShell` tools.
+  - `tirith setup vscode --force`: the older hook knew the wrong tool names, and
+    VS Code may never have loaded it.
+    [Check that your editor loads it](https://github.com/sheeki03/tirith/blob/v0.5.1/mcp/clients/vscode.md#check-that-vs-code-loads-the-hook).
+  - `tirith setup copilot-cli --force`: on Windows, the older hook did not run.
+- **Check that Tirith still records.** Run `tirith doctor`. If the audit log
+  belongs to another account or is above 256 MB, nothing has been recorded since
+  then. Commands were still checked and blocked. `tirith doctor --fix` renames
+  the old log and starts a new one. It deletes nothing.
+- **Open a new terminal** after the upgrade, so that the new shell hook loads.
+- **Some commands block or warn now that 0.5.0 allowed.** The ones you are most
+  likely to notice:
+  - a script run by a shell behind `sudo` and another wrapper, such as
+    `sudo env A=1 bash install.sh` or `sudo timeout 60 bash install.sh`. It
+    blocks as `sudo bash install.sh` already did;
+  - `terraform apply -auto-approve` behind `sudo` or `env` warns;
+  - `sudo tar -C /` and unpacking into `/etc`, `/usr` or your home directory
+    itself warns;
+  - a `curl` or `wget` command whose options come from a variable that Tirith
+    cannot read blocks as incomplete analysis;
+  - in PowerShell, a script block or file started with `&` or `.` is judged by
+    its content, or blocks if the content cannot be read.
+
+## Security fixes
+
+- **Commands in several parts.** Tirith follows a decoded file to the command
+  that runs it, a start-up file through its usual spellings, a network
+  connection to the shell that uses it, and an upload option or secret through a
+  variable of the same command.
+- **Quotes inside a word.** The sudo, container, delete, Terraform/Pulumi, SSH,
+  cloud and install rules compare each word as the program receives it. Before,
+  quotes or an escape in the middle of a word could hide it.
+- **Wrappers behind `sudo`.** The command that runs in the end is judged.
+- **PowerShell.** The call and dot-source operators are found without a space
+  behind them, and before commands that run a script block.
+- **npm and npx.** Options in front of the package are read as npm reads them, so
+  the right package is looked up. `pnpm add -w` and `yarn add -W` look up their
+  package too.
+- **Lefthook.** `tirith hooks scan` and the hook guard read every configuration
+  file that Lefthook accepts, not only YAML in the repository root.
+- **GNU `parallel`** is analyzed as a command runner.
+- **SVG files.** `tirith scan` resolves encoded script links as a browser does.
+- **Audit log.** The cause of a log that cannot be written is named and can be
+  repaired, and a record that was cut off no longer damages the next one.
+- **Offline mode** makes no audit upload and posts no webhook.
+
+## Other fixes
+
+- zsh, fish and Bash's enter mode keep working after the current folder is
+  deleted, created again or renamed
+  ([#303](https://github.com/sheeki03/tirith/issues/303)).
+- In Fish 3, typing the letters `enter` no longer counts as the Enter key.
+- Enter answers a warning prompt in Bash's enter mode.
+- The `Safer:` advice starts on its own line
+  ([#295](https://github.com/sheeki03/tirith/issues/295)).
+- Some false alarms are gone: a pinned npm version behind options is not
+  reported as an IP address, and in PowerShell `docker build --build-arg CTX=.
+  $dir` and `where.exe $name` pass.
+
+## Known gaps
+
+Tirith reads a command before it runs. It cannot follow everything:
+
+- decoded text that is kept in a variable and written to a file later;
+- a file that another program than a shell runs, for example a build tool or a
+  scheduler;
+- a start-up file that is changed in place or written by a download tool;
+- code inside an `npx -c` string, and values that a command builds while it runs;
+- in PowerShell, some commands that do not stand at the start of a statement.
+
+The [known gaps of 0.5.0](https://github.com/sheeki03/tirith/blob/v0.5.1/docs/release-notes-0.5.0.md#known-gaps)
+that are not named above still apply.
+
+Twelve recent RustSec advisories name libraries in this release, and their fixes
+need a newer Rust version than the 0.5 line supports. None is in code that
+Tirith uses; the CHANGELOG gives the reason for each. The next minor release
+updates these libraries.
+
+## Upgrade
+
+Use the package manager that owns your installation:
+
+```bash
+npm install -g tirith@0.5.1
+cargo install tirith --version 0.5.1 --locked
+brew update && brew upgrade tirith
+```
+
+```powershell
+scoop update
+scoop update tirith
+choco upgrade tirith --version=0.5.1
+```
+
+Standalone installations can use `tirith update`, which verifies the release
+before replacing the executable. Signed platform archives, the installer,
+Debian/RPM packages, and verification material are available from
+[GitHub Releases](https://github.com/sheeki03/tirith/releases/tag/v0.5.1).
+Homebrew core, Chocolatey community moderation and distribution packages such as
+nixpkgs may update later; if your package manager does not offer 0.5.1 yet, use
+the project tap or a signed GitHub release artifact.
+
+After updating, open a new terminal (not `exec $SHELL`), then run:
+
+```bash
+tirith --version
+tirith doctor                                 # marks outdated hooks STALE, names a log that cannot be written
+tirith setup <host> --scope <scope> --force   # each STALE one
+tirith threat-db update
+```
+
+Run `tirith doctor` from your home directory, and again inside each project
+where you ran setup. Restart each agent host after refreshing its hook.
+
+Thanks to everyone who reported these problems.
