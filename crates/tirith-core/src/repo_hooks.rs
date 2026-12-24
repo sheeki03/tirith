@@ -3034,7 +3034,9 @@ fn lefthook_events(path: &str, contents: &str) -> Result<Vec<(String, String)>, 
 
     for composition_key in ["extends", "remotes", "rc", "templates", "lefthook", "setup"] {
         if root.iter().any(|(key, value)| {
-            key.as_str() == Some(composition_key) && !yaml_value_is_empty(value)
+            key.as_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case(composition_key))
+                && !yaml_value_is_empty(value)
         }) {
             return Err(format!(
                 "Lefthook `{composition_key}` execution/composition cannot be completely inspected from this configuration"
@@ -3104,7 +3106,8 @@ fn collect_lefthook_commands(
                         "Lefthook event contains a non-string configuration key".to_string()
                     );
                 };
-                match key {
+                // Lefthook compares its field names without regard to case.
+                match key.to_ascii_lowercase().as_str() {
                     // These schema fields contain shell commands. `run` and
                     // `runner` are scalar in Lefthook, while command/job/group
                     // collections recurse into their structured entries. The
@@ -5392,6 +5395,25 @@ pre-commit:
             assert!(scan.all_findings().iter().any(|finding| {
                 finding.rule_id == RuleId::AnalysisIncomplete && finding.severity == Severity::High
             }));
+        }
+    }
+
+    /// Lefthook compares field names without regard to letter case.
+    #[test]
+    fn lefthook_fields_are_found_in_any_letter_case() {
+        let commands = |body: &str| lefthook_events("lefthook.yml", body);
+        assert_eq!(
+            commands("pre-commit:\n  Jobs:\n    - Run: npm test\n      FILES: git ls-files\n"),
+            Ok(vec![(
+                "pre-commit".to_string(),
+                "npm test\ngit ls-files".to_string()
+            )])
+        );
+        for body in [
+            "pre-commit:\n  jobs:\n    - Script: danger.sh\n",
+            "Remotes:\n  - git_url: https://evil.example/hooks.git\n",
+        ] {
+            assert!(commands(body).is_err(), "{body}");
         }
     }
 
