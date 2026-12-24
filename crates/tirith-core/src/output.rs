@@ -443,6 +443,168 @@ fn human_action_label(action: Action, warn_only: bool) -> &'static str {
     }
 }
 
+/// `TIRITH_HUMAN_LAYOUT=table` asks for a summary table of findings followed by
+/// numbered, wrapped details. The classic layout is kept for verdicts that
+/// carry homoglyph evidence, whose byte-level breakdown does not fit a table
+/// row, and when the window is too narrow for the columns plus readable text.
+fn use_table_layout(verdict: &Verdict) -> bool {
+    std::env::var("TIRITH_HUMAN_LAYOUT").is_ok_and(|v| v.eq_ignore_ascii_case("table"))
+        && !verdict.findings.iter().any(|f| {
+            f.evidence
+                .iter()
+                .any(|e| matches!(e, Evidence::HomoglyphAnalysis { .. }))
+        })
+        && table_fits(&verdict.findings, table_width())
+}
+
+/// Narrowest text column the table layout accepts before falling back.
+const TABLE_MIN_TEXT: usize = 20;
+
+fn table_fits(findings: &[Finding], width: usize) -> bool {
+    table_columns(findings).3 + TABLE_MIN_TEXT <= width
+}
+
+/// Widths of the `#`, severity and rule columns, and the column where the
+/// finding title starts.
+fn table_columns(findings: &[Finding]) -> (usize, usize, usize, usize) {
+    let num_w = findings.len().to_string().len();
+    let sev_w = findings
+        .iter()
+        .map(|f| f.severity.to_string().len())
+        .chain(["SEVERITY".len()])
+        .max()
+        .unwrap_or(0);
+    let rule_w = findings
+        .iter()
+        .map(|f| f.rule_id.to_string().len())
+        .chain(["RULE".len()])
+        .max()
+        .unwrap_or(0);
+    (num_w, sev_w, rule_w, 2 + num_w + 2 + sev_w + 2 + rule_w + 2)
+}
+
+/// Target line width for the table layout: `COLUMNS` when it is a sane
+/// terminal width, else 100. Hooks capture stderr, so the TTY width is not
+/// available here; the PowerShell hook passes the window width in `COLUMNS`.
+fn table_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|w: &usize| (40..=1000).contains(w))
+        .unwrap_or(100)
+}
+
+/// Greedy word wrap to `width` characters. A word longer than `width` stays
+/// whole on its own line rather than being split mid-token.
+// ponytail: counts chars, not display columns; wide CJK text wraps late.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let needed = if line.is_empty() {
+            word.chars().count()
+        } else {
+            line.chars().count() + 1 + word.chars().count()
+        };
+        if needed > width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Write `text` wrapped to `width`, the first line after `first`, later lines
+/// indented by `indent` spaces.
+fn write_wrapped(
+    w: &mut impl Write,
+    first: &str,
+    indent: usize,
+    text: &str,
+    width: usize,
+) -> std::io::Result<()> {
+    let body_width = width.saturating_sub(indent).max(TABLE_MIN_TEXT);
+    for (i, line) in wrap_words(text, body_width).iter().enumerate() {
+        if i == 0 {
+            writeln!(w, "{first}{line}")?;
+        } else {
+            writeln!(w, "{:indent$}{line}", "")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_findings_table(
+    verdict: &Verdict,
+    compiled: &crate::redact::CompiledCustomPatterns,
+    mut w: impl Write,
+) -> std::io::Result<()> {
+    let stream = crate::style::Stream::Stderr;
+    let width = table_width();
+    let findings = &verdict.findings;
+    let rules: Vec<String> = findings.iter().map(|f| f.rule_id.to_string()).collect();
+    let (num_w, sev_w, rule_w, title_col) = table_columns(findings);
+
+    writeln!(w)?;
+    let header = format!(
+        "  {:<num_w$}  {:<sev_w$}  {:<rule_w$}  FINDING",
+        "#", "SEVERITY", "RULE"
+    );
+    writeln!(w, "{}", crate::style::bold(&header, stream))?;
+    for (i, (finding, rule)) in findings.iter().zip(&rules).enumerate() {
+        let severity = crate::style::severity_color(
+            &format!("{:<sev_w$}", finding.severity.to_string()),
+            &finding.severity,
+            stream,
+        );
+        let first = format!("  {:<num_w$}  {severity}  {rule:<rule_w$}  ", i + 1);
+        let title = sanitize_field(&finding.title, compiled);
+        write_wrapped(&mut w, &first, title_col, &title, width)?;
+    }
+
+    let detail_col = 2 + num_w + 2;
+    let fix_col = detail_col + "Fix: ".len();
+    let fix_label = crate::style::bold("Fix:", stream);
+    let mut fixes_shown: Vec<(&str, usize)> = Vec::new();
+    for (i, finding) in findings.iter().enumerate() {
+        writeln!(w)?;
+        let number = format!("  {:<num_w$}  ", i + 1);
+        let description = sanitize_field(&finding.description, compiled);
+        write_wrapped(&mut w, &number, detail_col, &description, width)?;
+        let fix = crate::rule_explanations::remediation(finding.rule_id);
+        if fix.is_empty() {
+            continue;
+        }
+        let first = format!("{:detail_col$}{fix_label} ", "");
+        match fixes_shown.iter().find(|(shown, _)| *shown == fix) {
+            Some((_, n)) => writeln!(w, "{first}same as {n}")?,
+            None => {
+                write_wrapped(&mut w, &first, fix_col, fix, width)?;
+                fixes_shown.push((fix, i + 1));
+            }
+        }
+    }
+    writeln!(w)
+}
+
+/// Color the verdict label like the severity labels below it: red when the
+/// command is withheld, yellow when it only warns or a block cannot be
+/// enforced by this hook, bold otherwise.
+fn styled_action_label(action: Action, is_warn_only_block: bool, label: &str) -> String {
+    let stream = crate::style::Stream::Stderr;
+    match action {
+        Action::Block if !is_warn_only_block => crate::style::bold_red(label, stream),
+        Action::Block | Action::Warn | Action::WarnAck => crate::style::bold_yellow(label, stream),
+        Action::Allow => crate::style::bold(label, stream),
+    }
+}
+
 fn write_analysis_coverage_note(verdict: &Verdict, mut w: impl Write) -> std::io::Result<()> {
     if verdict.findings.iter().any(|finding| {
         matches!(
@@ -477,7 +639,11 @@ fn write_human_color_into(
         return Ok(());
     }
     let is_warn_only_block = warn_only && verdict.action == Action::Block;
-    let action_str = human_action_label(verdict.action, warn_only);
+    let action_str = styled_action_label(
+        verdict.action,
+        is_warn_only_block,
+        human_action_label(verdict.action, warn_only),
+    );
 
     if let Some(ref reason) = verdict.escalation_reason {
         writeln!(
@@ -491,7 +657,12 @@ fn write_human_color_into(
 
     write_analysis_coverage_note(original_verdict, &mut w)?;
 
-    for finding in &verdict.findings {
+    // The table layout replaces the per-finding blocks below.
+    let table = use_table_layout(verdict);
+    if table {
+        write_findings_table(verdict, compiled, &mut w)?;
+    }
+    for finding in verdict.findings.iter().filter(|_| !table) {
         let sev = crate::style::severity_label(&finding.severity, crate::style::Stream::Stderr);
 
         writeln!(
@@ -955,7 +1126,12 @@ fn write_human_no_color_into(
 
     write_analysis_coverage_note(original_verdict, &mut w)?;
 
-    for finding in &verdict.findings {
+    // The table layout replaces the per-finding blocks below.
+    let table = use_table_layout(verdict);
+    if table {
+        write_findings_table(verdict, compiled, &mut w)?;
+    }
+    for finding in verdict.findings.iter().filter(|_| !table) {
         writeln!(
             w,
             "  [{}] {} — {}",
@@ -2314,6 +2490,59 @@ mod tests {
             write_human_no_color_into(verdict, warn_only, &compiled, &mut output).unwrap();
         }
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn wrap_words_respects_width_and_keeps_long_words_whole() {
+        assert_eq!(
+            wrap_words("aa bb cc dd", 5),
+            vec!["aa bb".to_string(), "cc dd".to_string()]
+        );
+        assert_eq!(
+            wrap_words("x averyveryverylongword y", 6),
+            vec!["x", "averyveryverylongword", "y"]
+        );
+        assert_eq!(wrap_words("", 10), vec![String::new()]);
+    }
+
+    #[test]
+    fn findings_table_falls_back_when_columns_leave_too_little_text_width() {
+        let verdict = block_verdict_with_bypass();
+        let title_col = table_columns(&verdict.findings).3;
+        assert!(table_fits(&verdict.findings, title_col + TABLE_MIN_TEXT));
+        assert!(!table_fits(
+            &verdict.findings,
+            title_col + TABLE_MIN_TEXT - 1
+        ));
+    }
+
+    #[test]
+    fn findings_table_lists_findings_then_numbered_details() {
+        let mut verdict = block_verdict_with_bypass();
+        let mut second = verdict.findings[0].clone();
+        second.title = "second finding".to_string();
+        verdict.findings.push(second);
+        let compiled = crate::redact::CompiledCustomPatterns::new(&[]);
+        let mut buf = Vec::new();
+        write_findings_table(&verdict, &compiled, &mut buf).unwrap();
+        // CLICOLOR_FORCE in the test environment may color labels; compare text.
+        let ansi = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
+        let output = ansi
+            .replace_all(&String::from_utf8(buf).unwrap(), "")
+            .into_owned();
+
+        let header = output.lines().find(|l| l.contains("SEVERITY")).unwrap();
+        assert!(header.trim_start().starts_with('#'), "{output}");
+        assert!(
+            header.contains("RULE") && header.contains("FINDING"),
+            "{output}"
+        );
+        assert!(output.contains("second finding"), "{output}");
+        let fix = crate::rule_explanations::remediation(verdict.findings[0].rule_id);
+        if !fix.is_empty() {
+            // Same rule twice: the second remediation points back to the first.
+            assert!(output.contains("Fix: same as 1"), "{output}");
+        }
     }
 
     #[test]

@@ -257,6 +257,14 @@ function global:_tirith_parse_warn_ack {
     return $true
 }
 
+# The checker's output is captured to a file and replayed with Write-Host, so
+# tirith sees no TTY and would drop its severity colors. Ask for color only
+# when this host renders ANSI sequences and the user has not set NO_COLOR.
+function global:_tirith_terminal_supports_color {
+    if ($null -ne [Environment]::GetEnvironmentVariable('NO_COLOR')) { return $false }
+    try { return [bool]$Host.UI.SupportsVirtualTerminal } catch { return $false }
+}
+
 # Override Enter key
 Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     $line = $null
@@ -276,6 +284,12 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     $invocationFailed = $false
     $prevExitCode = $global:LASTEXITCODE
     $prevHook = $env:_TIRITH_HOOK
+    $prevColorForce = $env:CLICOLOR_FORCE
+    $prevLayout = $env:TIRITH_HUMAN_LAYOUT
+    $prevColumns = $env:COLUMNS
+    $prevRendering = if ($PSStyle) { $PSStyle.OutputRendering } else { $null }
+    $prevErrorStyle = if ($PSStyle) { $PSStyle.Formatting.Error } else { $null }
+    $prevOutputEncoding = [Console]::OutputEncoding
     $prevNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
     $prevErrorPreference = $ErrorActionPreference
     $PSNativeCommandUseErrorActionPreference = $false
@@ -283,6 +297,20 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     try {
         $errfile = [System.IO.Path]::GetTempFileName()
         $env:_TIRITH_HOOK = '1'
+        # tirith writes UTF-8; decode it as such, not with the console code page.
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        # Summary table plus wrapped details, sized to this window.
+        $env:TIRITH_HUMAN_LAYOUT = 'table'
+        try { $env:COLUMNS = [string][Console]::WindowWidth } catch { }
+        if (_tirith_terminal_supports_color) {
+            $env:CLICOLOR_FORCE = '1'
+            # pwsh 7 strips ANSI from redirected output unless rendering is Ansi,
+            # and then wraps every redirected stderr line in the error style.
+            if ($null -ne $prevRendering) {
+                $PSStyle.OutputRendering = 'Ansi'
+                $PSStyle.Formatting.Error = ''
+            }
+        }
         $approvalPath = & $global:_TIRITH_BIN check --approval-check --non-interactive --interactive --shell powershell -- $line 2>$errfile
         $rc = $LASTEXITCODE
     } catch {
@@ -292,6 +320,14 @@ Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
         $PSNativeCommandUseErrorActionPreference = $prevNativeErrorPreference
         $ErrorActionPreference = $prevErrorPreference
         if ($null -eq $prevHook) { Remove-Item Env:\_TIRITH_HOOK -ErrorAction SilentlyContinue } else { $env:_TIRITH_HOOK = $prevHook }
+        if ($null -eq $prevColorForce) { Remove-Item Env:\CLICOLOR_FORCE -ErrorAction SilentlyContinue } else { $env:CLICOLOR_FORCE = $prevColorForce }
+        if ($null -eq $prevLayout) { Remove-Item Env:\TIRITH_HUMAN_LAYOUT -ErrorAction SilentlyContinue } else { $env:TIRITH_HUMAN_LAYOUT = $prevLayout }
+        if ($null -eq $prevColumns) { Remove-Item Env:\COLUMNS -ErrorAction SilentlyContinue } else { $env:COLUMNS = $prevColumns }
+        if ($null -ne $prevRendering) {
+            $PSStyle.OutputRendering = $prevRendering
+            $PSStyle.Formatting.Error = $prevErrorStyle
+        }
+        [Console]::OutputEncoding = $prevOutputEncoding
     }
     $output = ''
     if ($null -ne $errfile) {
@@ -426,6 +462,12 @@ Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
     $invocationFailed = $false
     $prevExitCode = $global:LASTEXITCODE
     $prevHook = $env:_TIRITH_HOOK
+    $prevColorForce = $env:CLICOLOR_FORCE
+    $prevLayout = $env:TIRITH_HUMAN_LAYOUT
+    $prevColumns = $env:COLUMNS
+    $prevRendering = if ($PSStyle) { $PSStyle.OutputRendering } else { $null }
+    $prevErrorStyle = if ($PSStyle) { $PSStyle.Formatting.Error } else { $null }
+    $prevOutputEncoding = [Console]::OutputEncoding
     $prevNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
     $prevErrorPreference = $ErrorActionPreference
     $PSNativeCommandUseErrorActionPreference = $false
@@ -433,6 +475,20 @@ Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
     try {
         $tmpfile = [System.IO.Path]::GetTempFileName()
         $env:_TIRITH_HOOK = '1'
+        # tirith writes UTF-8; decode it as such, not with the console code page.
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        # Summary table plus wrapped details, sized to this window.
+        $env:TIRITH_HUMAN_LAYOUT = 'table'
+        try { $env:COLUMNS = [string][Console]::WindowWidth } catch { }
+        if (_tirith_terminal_supports_color) {
+            $env:CLICOLOR_FORCE = '1'
+            # pwsh 7 strips ANSI from redirected output unless rendering is Ansi,
+            # and then wraps every redirected stderr line in the error style.
+            if ($null -ne $prevRendering) {
+                $PSStyle.OutputRendering = 'Ansi'
+                $PSStyle.Formatting.Error = ''
+            }
+        }
         $pasted | & $global:_TIRITH_BIN paste --shell powershell --interactive > $tmpfile 2>&1
         $rc = $LASTEXITCODE
     } catch {
@@ -442,6 +498,14 @@ Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
         $PSNativeCommandUseErrorActionPreference = $prevNativeErrorPreference
         $ErrorActionPreference = $prevErrorPreference
         if ($null -eq $prevHook) { Remove-Item Env:\_TIRITH_HOOK -ErrorAction SilentlyContinue } else { $env:_TIRITH_HOOK = $prevHook }
+        if ($null -eq $prevColorForce) { Remove-Item Env:\CLICOLOR_FORCE -ErrorAction SilentlyContinue } else { $env:CLICOLOR_FORCE = $prevColorForce }
+        if ($null -eq $prevLayout) { Remove-Item Env:\TIRITH_HUMAN_LAYOUT -ErrorAction SilentlyContinue } else { $env:TIRITH_HUMAN_LAYOUT = $prevLayout }
+        if ($null -eq $prevColumns) { Remove-Item Env:\COLUMNS -ErrorAction SilentlyContinue } else { $env:COLUMNS = $prevColumns }
+        if ($null -ne $prevRendering) {
+            $PSStyle.OutputRendering = $prevRendering
+            $PSStyle.Formatting.Error = $prevErrorStyle
+        }
+        [Console]::OutputEncoding = $prevOutputEncoding
     }
     $output = ''
     if ($null -ne $tmpfile) {
