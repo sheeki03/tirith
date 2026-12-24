@@ -396,6 +396,13 @@ pub(crate) fn is_script(name: &str) -> bool {
         .is_some_and(|(_, extension)| EXTENSIONS.iter().any(|e| extension.eq_ignore_ascii_case(e)))
 }
 
+/// JavaScript or TypeScript, judged by name.
+pub(super) fn is_javascript(name: &str) -> bool {
+    const EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| EXTENSIONS.iter().any(|e| extension.eq_ignore_ascii_case(e)))
+}
+
 /// Whether JavaScript loads something it does not name, as in `import(name)`.
 pub(super) fn loads_unnamed_code(text: &[u8]) -> bool {
     static LOADS: Lazy<Regex> = Lazy::new(|| {

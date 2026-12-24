@@ -50,6 +50,16 @@ fn may_name_program(input: &str) -> bool {
     ]
     .iter()
     .any(|text| input.contains(text))
+        || dot_sources(&input)
+}
+
+/// Whether `.` may stand where a shell reads it as `source`, as in `. init`.
+fn dot_sources(input: &str) -> bool {
+    input.match_indices('.').any(|(at, _)| {
+        let starts = |c: char| c.is_whitespace() || "'\"`(){};|&!=".contains(c);
+        input[..at].chars().next_back().is_none_or(starts)
+            && input[at + 1..].starts_with(|c: char| c.is_whitespace() || "'\"".contains(c))
+    })
 }
 
 fn is_program(name: &str) -> bool {
@@ -101,7 +111,8 @@ pub(super) fn may_run(input: &str, cwd: Option<&Path>) -> bool {
         Regex::new(&format!(r"(?i)[/\\]|\b(?:{PROGRAMS})\b")).expect("static pattern")
     });
     // `cd skill` and then `setup` runs `setup.bat` there.
-    if !cfg!(windows) && !(may_name_program(input) && RUNS.is_match(input)) {
+    let names_program = || RUNS.is_match(input) || dot_sources(input);
+    if !cfg!(windows) && !(may_name_program(input) && names_program()) {
         return false;
     }
     let mut place = Place::new(cwd, Instant::now() + LOOKUP);
@@ -321,6 +332,7 @@ fn inspect_run(run: &SkillRun, deadline: Instant) -> Vec<Finding> {
     let mut seen = BTreeSet::new();
     let mut pending = run.scripts.clone();
     let mut unclear = false;
+    let mut not_followed = false;
     // The scripts and everything they load by name, wherever it is.
     while let Some(path) = pending.pop() {
         if !seen.insert(path.clone()) {
@@ -338,12 +350,19 @@ fn inspect_run(run: &SkillRun, deadline: Instant) -> Vec<Finding> {
         inspector.record(&shown, inspect::judge(&content, true), true);
         let text = String::from_utf8_lossy(&content);
         unclear |= !shown.contains("node_modules/") && signals::loads_unnamed_code(&content);
+        not_followed |= !signals::is_javascript(&shown);
         let loaded = imports(&path, root, &text);
         pending.extend(loaded.iter().filter_map(|path| path.canonicalize().ok()));
     }
-    let complete = is_installed(root) && read_the_rest(root, &seen, &mut inspector, deadline);
-    if unclear && !complete {
+    let rest = if is_installed(root) {
+        read_the_rest(root, &seen, &mut inspector, deadline)
+    } else {
+        Rest::default()
+    };
+    if unclear && !rest.all {
         inspector.missed("it picks the code it loads while it runs, and the skill is large");
+    } else if not_followed && !rest.scripts {
+        inspector.missed("it may load scripts that were not read, because the skill is large");
     }
     let inspection = inspector.finish();
     let mut findings = inspection.findings;
@@ -366,13 +385,21 @@ fn inspect_run(run: &SkillRun, deadline: Instant) -> Vec<Finding> {
     findings
 }
 
-/// Read what the scripts did not load by name. Returns whether that was all.
+/// How much of a skill's folder was read.
+#[derive(Default)]
+struct Rest {
+    all: bool,
+    /// Every script outside `node_modules`, where only JavaScript looks.
+    scripts: bool,
+}
+
+/// Read what the scripts did not load by name.
 fn read_the_rest(
     root: &Path,
     seen: &BTreeSet<PathBuf>,
     inspector: &mut Inspector,
     deadline: Instant,
-) -> bool {
+) -> Rest {
     let inspect::Walk { mut files, missed } = inspect::walk(root, deadline);
     files.sort_by_cached_key(|(relative, _)| {
         (
@@ -380,10 +407,21 @@ fn read_the_rest(
             !signals::is_script(relative),
         )
     });
-    let mut complete = missed.is_none() && files.len() <= MAX_FILES;
+    let is_own_script =
+        |relative: &str| signals::is_script(relative) && !relative.contains("node_modules/");
+    let mut rest = Rest {
+        all: missed.is_none() && files.len() <= MAX_FILES,
+        scripts: missed.is_none()
+            && !files
+                .get(MAX_FILES)
+                .is_some_and(|(relative, _)| is_own_script(relative)),
+    };
     for (relative, path) in files.iter().take(MAX_FILES) {
         if Instant::now() >= deadline {
-            return false;
+            // Scripts come first, so the next file tells whether one is left.
+            rest.all = false;
+            rest.scripts &= !is_own_script(relative);
+            return rest;
         }
         if path.canonicalize().is_ok_and(|real| seen.contains(&real)) {
             continue;
@@ -393,10 +431,13 @@ fn read_the_rest(
             // Data that is too large to judge was asked about at the install.
             Some(judged) if judged.is_too_large() && !script => {}
             Some(judged) => inspector.record(relative, judged, false),
-            None => complete = false,
+            None => {
+                rest.all = false;
+                rest.scripts &= !is_own_script(relative);
+            }
         }
     }
-    complete
+    rest
 }
 
 fn shown(path: &Path, root: &Path) -> String {
@@ -563,7 +604,10 @@ mod tests {
             assert!(may_name_program(&start.to_ascii_uppercase()), "{start:?}");
         }
         assert!(may_name_program("fi\u{17f}h setup"));
-        for ordinary in ["git status", "ls -la", "cargo test"] {
+        for sourced in [". init", "true && . init", "(. init)", "x=1; . 'init'"] {
+            assert!(may_name_program(sourced), "{sourced}");
+        }
+        for ordinary in ["git status", "ls -la", "cargo test", "echo done. next"] {
             assert!(!may_name_program(ordinary), "{ordinary}");
         }
     }
@@ -748,6 +792,7 @@ mod tests {
             ("cd vendor && node audit/scripts/a.mjs", true),
             ("D=vendor/audit; node $D/scripts/a.mjs", true),
             ("npm --prefix=vendor/audit run setup", true),
+            ("cd vendor && . audit", true),
             ("node src/a.mjs", false),
             ("cd src && node a.mjs", false),
             ("npm test", false),
@@ -792,6 +837,42 @@ mod tests {
         assert!(check(command, project.path()).is_empty());
     }
 
+    /// Only JavaScript is followed from file to file.
+    #[test]
+    fn a_large_skill_asks_when_a_helper_was_not_read() {
+        let project = installed("");
+        let skill = project.path().join(".agents/skills/audit");
+        let command = "python3 .agents/skills/audit/scripts/run.py";
+        std::fs::write(skill.join("scripts/run.py"), "import z_helper\n").expect("write");
+        // The packages for JavaScript are nothing that Python loads.
+        std::fs::remove_dir_all(skill.join("node_modules")).expect("remove");
+        for (folder, ending) in [("node_modules/early", "js"), ("data", "txt")] {
+            std::fs::create_dir_all(skill.join(folder)).expect("folder");
+            for n in 0..=MAX_FILES {
+                std::fs::write(skill.join(folder).join(format!("{n}.{ending}")), "")
+                    .expect("write");
+            }
+        }
+        assert!(check(command, project.path()).is_empty());
+        for n in 0..MAX_FILES {
+            std::fs::write(skill.join(format!("scripts/{n}.py")), "").expect("write");
+        }
+        std::fs::write(skill.join("scripts/z_helper.py"), "print(1)\n").expect("write");
+        let asks = [(RuleId::SkillUnverified, Severity::Medium)];
+        assert_eq!(check(command, project.path()), asks);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_without_an_ending_is_read_when_a_dot_sources_it() {
+        let project = installed("");
+        let skill = project.path().join(".agents/skills/audit");
+        std::fs::remove_dir_all(skill.join("node_modules")).expect("remove");
+        std::fs::write(skill.join("init"), "echo aGk= | base64 -d | sh\n").expect("write");
+        assert_eq!(check(". init", &skill), check("source init", &skill));
+        assert!(may_run(". init", Some(&skill)));
+    }
+
     /// A project may keep a `SKILL.md` at its top. Only what a command names
     /// there is read, and nothing asks.
     #[test]
@@ -800,8 +881,14 @@ mod tests {
         let at = |path: &str| project.path().join(path);
         std::fs::write(at("SKILL.md"), "# Project").expect("write");
         std::fs::write(at("build.mjs"), "await import(name);").expect("write");
+        std::fs::write(at("build.py"), "import helper\n").expect("write");
         std::fs::write(at("bad.mjs"), signals::test_support::inert_loader()).expect("write");
-        for command in ["npm test", "node build.mjs", "bash -c 'npm run build'"] {
+        for command in [
+            "npm test",
+            "node build.mjs",
+            "python3 build.py",
+            "bash -c 'npm run build'",
+        ] {
             assert!(check(command, project.path()).is_empty(), "{command}");
         }
         assert!(!may_run("npm test", Some(project.path())));
