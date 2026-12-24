@@ -733,20 +733,24 @@ function _tirith_check_command
 end
 
 function _tirith_bind_enter
-    # Fish 4 names \r "enter", so \r covers it. Fish 3 reads that name as five
-    # ordinary letters and would submit the line while a word is being typed.
-    set -l keys \r \n
     # Fish 4 runs the line on these too, in a terminal that reports them.
+    set -l reported
     if string match -qr '^([4-9]|[1-9]\d)\b' -- "$version"
-        set -a keys ctrl-enter ctrl-m
+        set reported ctrl-enter ctrl-m
     end
-    for key in $keys
-        # Default/emacs mode
-        bind $key _tirith_check_command
-        # Vi insert, normal and replace mode. No -m insert, which freezes the
-        # input in Ghostty.
-        for mode in insert default replace
-            bind -M $mode $key _tirith_check_command 2>/dev/null
+    # No -m insert, which freezes the input in Ghostty.
+    for mode in default insert replace
+        # Fish 4 names \r "enter", so \r covers it. Fish 3 reads that name as
+        # five ordinary letters and would submit the line while one is typed.
+        for key in \r \n
+            builtin bind -M $mode $key _tirith_check_command 2>/dev/null
+        end
+        for key in $reported
+            # A binding of the user stays, unless it runs the line.
+            set -l own (builtin bind -M $mode --user $key 2>/dev/null)
+            if test -z "$own"; or string match -q '*execute*' -- $own
+                builtin bind -M $mode $key _tirith_check_command
+            end
         end
     end
 end

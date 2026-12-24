@@ -1632,7 +1632,8 @@ fn fish_checks_every_key_that_runs_the_line() {
         .arg("--version")
         .output()
         .unwrap();
-    if !String::from_utf8_lossy(&version.stdout).contains("version 3.") {
+    let fish_4 = !String::from_utf8_lossy(&version.stdout).contains("version 3.");
+    if fish_4 {
         keys.extend(["\x1b[13;5u", "\x1b[109;5u", "\x1b[106;5u"]);
     }
     for (index, key) in keys.into_iter().enumerate() {
@@ -1650,6 +1651,23 @@ fn fish_checks_every_key_that_runs_the_line() {
                 shell.wait_idle(QUIET, SETTLE_MAX);
                 assert!(!ran.exists(), "{key:?} runs the line without a check");
             }
+        }
+    }
+    if fish_4 {
+        // A key that the user bound to something else keeps doing that.
+        for (binding, kept) in [
+            ("commandline -i X", "yes"),
+            ("commandline -f execute", "no"),
+        ] {
+            let marker = env.workdir.join(format!("kept-{kept}"));
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            shell.send_line(&format!(
+                "bind ctrl-enter '{binding}'; _tirith_bind_enter; \
+                 string match -q '*{binding}*' -- (bind --user ctrl-enter); \
+                 and echo yes > '{0}'; or echo no > '{0}'",
+                marker.display()
+            ));
+            assert_eq!(wait_for_marker(&marker, kept, MARKER_MAX).trim(), kept);
         }
     }
     shell.close();
