@@ -735,18 +735,20 @@ end
 function _tirith_bind_enter
     # Fish 4 names \r "enter", so \r covers it. Fish 3 reads that name as five
     # ordinary letters and would submit the line while a word is being typed.
-    # Default/emacs mode
-    bind \r _tirith_check_command
-    bind \n _tirith_check_command
-    # Vi insert mode
-    bind -M insert \r _tirith_check_command 2>/dev/null
-    bind -M insert \n _tirith_check_command 2>/dev/null
-    # Vi default/normal mode (no -m insert to avoid Ghostty input freeze)
-    bind -M default \r _tirith_check_command 2>/dev/null
-    bind -M default \n _tirith_check_command 2>/dev/null
-    # Vi replace mode (no -m insert to avoid Ghostty input freeze)
-    bind -M replace \r _tirith_check_command 2>/dev/null
-    bind -M replace \n _tirith_check_command 2>/dev/null
+    set -l keys \r \n
+    # Fish 4 runs the line on these too, in a terminal that reports them.
+    if string match -qr '^([4-9]|[1-9]\d)\b' -- "$version"
+        set -a keys ctrl-enter ctrl-m
+    end
+    for key in $keys
+        # Default/emacs mode
+        bind $key _tirith_check_command
+        # Vi insert, normal and replace mode. No -m insert, which freezes the
+        # input in Ghostty.
+        for mode in insert default replace
+            bind -M $mode $key _tirith_check_command 2>/dev/null
+        end
+    end
 end
 
 # Bind immediately
