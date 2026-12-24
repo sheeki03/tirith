@@ -2036,6 +2036,9 @@ impl TerminalModeGuard {
             .map_err(|error| format!("read controlling-terminal mode: {error}"))?;
         let mut interactive = original;
         interactive.c_lflag |= libc::ICANON | libc::ECHO;
+        // Readline turns this off, and Enter would then not end the answer.
+        interactive.c_iflag |= libc::ICRNL;
+        interactive.c_iflag &= !(libc::IGNCR | libc::INLCR);
         tcsetattr_retry(fd, &interactive)
             .map_err(|error| format!("set controlling-terminal interaction mode: {error}"))?;
         Ok(Self {
@@ -3201,11 +3204,13 @@ mod receipt_interaction_tests {
 
         let mut noncanonical = tcgetattr_retry(fd).unwrap();
         noncanonical.c_lflag &= !(libc::ICANON | libc::ECHO);
+        noncanonical.c_iflag &= !libc::ICRNL;
         tcsetattr_retry(fd, &noncanonical).unwrap();
         let original = tcgetattr_retry(fd).unwrap();
 
         let mut guard = TerminalModeGuard::activate(fd).unwrap();
         let active = tcgetattr_retry(fd).unwrap();
+        assert_ne!(active.c_iflag & libc::ICRNL, 0, "Enter ends the answer");
         assert_eq!(
             active.c_lflag & (libc::ICANON | libc::ECHO),
             libc::ICANON | libc::ECHO
