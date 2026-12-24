@@ -399,9 +399,11 @@ control, and it is broader than its name suggests.
 
 `crates/tirith-core/src/npm_command.rs` is one grammar replacing four divergent
 private copies. It covers the `npm`, `npx`, `pnpm`, `pnpx`, `yarn`, `bun`, and
-`bunx` launchers (`npm_command.rs:78-89`), including `dlx`, `exec`, `ci`, and the
+`bunx` launchers (`npm_command.rs:83-93`), including `dlx`, `exec`, `ci`, and the
 common install misspellings, and it distinguishes `pnpm exec` (local binary)
-from `pnpm dlx` (fetch and run).
+from `pnpm dlx` (fetch and run). Options of `npm` and `npx` are read as npm 10.8
+to 12.2 reads them. When npm versions disagree about an option, or npm does not
+know it, the packages of both readings are looked up.
 
 `corepack` is not modelled. The token appears nowhere in `npm_command.rs` or in
 the tier-1 pattern table, so a `corepack pnpm@x dlx <pkg>` invocation is not

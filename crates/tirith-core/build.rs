@@ -616,7 +616,9 @@ const PATTERN_TABLE: &[PatternEntry] = &[
             // The fetch-and-run half of the npm family (`crate::npm_command`).
             // Every form the shared grammar recognizes needs a fragment here or
             // it is gated out of exec context and never reaches tier 3.
-            r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:exec|x)\b)",
+            // npm takes any number of options with values before the
+            // subcommand, and `--yes=exec` leaves `exec` as one.
+            r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s(?s:.*)\b(?:exec|x|install|i|add)\b)",
             r"(?i:\bpnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\byarn(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\bbun(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}x\b)",
