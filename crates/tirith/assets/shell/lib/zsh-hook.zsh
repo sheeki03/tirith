@@ -412,7 +412,9 @@ _tirith_accept_line() {
   local -h +x approval_path="" warn_ack_path="" receipt_token=""
   local -h +x check_stdout="" rc=1 output=""
   if [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 ]]; then
-    local outfile="" receipt_cwd="$PWD"
+    # The directory itself, not its name: $PWD names nothing, or another
+    # directory, once this one was renamed, deleted or replaced (#303).
+    local outfile="" receipt_cwd="."
     if ! errfile="$(_tirith_v3_new_capture_file)" \
        || ! outfile="$(_tirith_v3_new_capture_file)"; then
       [[ -n "$errfile" ]] && _tirith_v3_remove_capture_files "$errfile" >/dev/null 2>&1

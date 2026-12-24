@@ -503,7 +503,9 @@ function _tirith_check_command
         set -l receipt_prefix "TIRITH_EXECUTION_RECEIPT="
         set -l receipt_line ""
         set -l receipt_token ""
-        set -l receipt_cwd "$PWD"
+        # The directory itself, not its name: $PWD names nothing, or another
+        # directory, once this one was renamed, deleted or replaced (#303).
+        set -l receipt_cwd .
         set -l stdout_bytes (command "$_TIRITH_WC_BIN" -c < "$outfile" 2>/dev/null | string trim)
         set -l stdout_lines (command "$_TIRITH_WC_BIN" -l < "$outfile" 2>/dev/null | string trim)
         set -l first_line_status 1

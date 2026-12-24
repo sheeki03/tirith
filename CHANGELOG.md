@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- zsh, fish and Bash's enter mode refused every command, even `cd`, once the current directory was deleted, also when it was created again (#303). In zsh and fish, renaming it did the same. Tirith now goes on deciding there. It keeps the policy of the project that the directory was in.
 - ThreatDB publication verification allows six minutes of bounded backoff for authenticated older discovery pointers, covering GitHub's five-minute raw-file cache lifetime. Invalid signatures, malformed documents and inconsistent pointers still fail without propagation retries.
 - Offline mode (`--offline`, `TIRITH_OFFLINE=1`) makes no audit upload and posts no webhook. The audit entry is still written and stays in the upload queue, and a later online run sends it. 0.5.0 made both requests in offline mode.
 - GNU `parallel` is analyzed as the command runner it is. `curl … | parallel` runs the downloaded lines as commands and is `curl_pipe_shell`; `cat jobs.txt | parallel` is `pipe_to_interpreter`. The command template, which parallel hands to a shell, is analyzed as shell source, with `:::` items substituted into it (`parallel 'curl … | sh' ::: 1`, `parallel rm -rf ::: ~`). 0.5.0 allowed all of these. An option the grammar does not know, a template word that is not a literal, an item that lands in a command name or in code, and `--pipe` into an interpreter block as incomplete analysis. A local commands file (`parallel -a jobs.txt`) is treated like `sh jobs.txt`.

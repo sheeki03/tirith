@@ -1028,6 +1028,99 @@ fn bash_enter_mode_delivers_and_blocks() {
     );
 }
 
+/// #303: a build or another window can rename, delete or replace the directory
+/// a shell is in. Tirith must go on deciding there, also by the policy of the
+/// project around it, and must not refuse the `cd` that leaves it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_usable_after_its_directory_changes(env: &IsolatedEnv, mut shell: PtySession) {
+    std::fs::create_dir(env.workdir.join(".tirith")).unwrap();
+    std::fs::write(
+        env.workdir.join(".tirith/policy.yaml"),
+        "blocklist: [refused.example]\n",
+    )
+    .unwrap();
+    for change in ["renamed", "deleted", "swapped", "recreated"] {
+        let at = |name: &str| env.workdir.join(format!("{change}-{name}"));
+        let here = at("here");
+        std::fs::create_dir(&here).unwrap();
+        shell.send_line(&format!(
+            "cd '{}' && printf entered >> '{}'",
+            here.display(),
+            at("entered").display()
+        ));
+        wait_for_marker(&at("entered"), "entered", MARKER_MAX);
+        if matches!(change, "renamed" | "swapped") {
+            std::fs::rename(&here, at("elsewhere")).unwrap();
+        } else {
+            std::fs::remove_dir(&here).unwrap();
+        }
+        if matches!(change, "swapped" | "recreated") {
+            std::fs::create_dir(&here).unwrap();
+        }
+        for (name, text) in [("allowed", "plain"), ("warned", "https://bit.ly/x")] {
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            shell.clear_buffer();
+            shell.send_line(&format!("echo {text} >> '{}'", at(name).display()));
+            let written = wait_for_marker(&at(name), text, MARKER_MAX);
+            assert_eq!(written, format!("{text}\n"), "{change}: {name}");
+        }
+        for (name, command) in [
+            ("blocked", "printf true | sh"),
+            ("project", "echo https://refused.example/x"),
+        ] {
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            shell.clear_buffer();
+            shell.send_line(&format!("{command} && touch '{}'", at(name).display()));
+            shell.expect("BLOCKED");
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            assert!(!at(name).exists(), "{change}: {name}: a block still holds");
+        }
+    }
+    shell.close();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn zsh_stays_usable_after_its_directory_changes() {
+    let mut env = IsolatedEnv::new();
+    let Some(shell) = zsh_session(&mut env) else {
+        eprintln!("skipping: zsh not installed");
+        return;
+    };
+    assert_usable_after_its_directory_changes(&env, shell);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn fish_stays_usable_after_its_directory_changes() {
+    let mut env = IsolatedEnv::new();
+    let Some(shell) = fish_session(&mut env) else {
+        eprintln!("skipping: fish not installed");
+        return;
+    };
+    assert_usable_after_its_directory_changes(&env, shell);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn bash_enter_stays_usable_after_its_directory_changes() {
+    let Some(bash) = modern_bash() else {
+        eprintln!("skipping: no modern bash (>= 5) found");
+        return;
+    };
+    let mut env = IsolatedEnv::new();
+    env.set("TIRITH_BASH_MODE", "enter");
+    let mut shell = PtySession::spawn(&env, &bash, &["--norc", "--noprofile", "-i"]);
+    shell.send_line("export PS1='TIRITH_PTY> '");
+    shell.expect("TIRITH_PTY> ");
+    shell.clear_buffer();
+    let hook = embedded_hook("bash-hook.bash");
+    shell.send_line(&format!("source '{}'", hook.display()));
+    shell.expect("TIRITH_PTY> ");
+    shell.wait_idle(QUIET, SETTLE_MAX);
+    assert_usable_after_its_directory_changes(&env, shell);
+}
+
 /// Switching Readline from emacs to vi after hook installation must not expose
 /// an unguarded Enter key in either vi insertion or command mode.
 #[test]

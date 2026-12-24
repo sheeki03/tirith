@@ -241,9 +241,7 @@ pub fn run(
         is_terminal::is_terminal(std::io::stderr())
     };
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = shell_directory();
 
     // Check TIRITH=0 bypass early so it works regardless of daemon/local path.
     let bypass_requested = std::env::var("TIRITH")
@@ -2603,10 +2601,7 @@ fn retire_receipt_best_effort(token: &str, channel: ShellReceiptChannel) {
     let _ = execution_state::acknowledge_shell_execution_receipt(token, channel);
 }
 
-pub fn discard_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 {
-    if let Err(code) = enter_receipt_cwd(cwd) {
-        return code;
-    }
+pub fn discard_receipt(channel: ShellReceiptChannel) -> i32 {
     let bytes = match read_receipt_stdin() {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2642,10 +2637,7 @@ pub fn acknowledge_receipt_compat() -> i32 {
     0
 }
 
-pub fn reconcile_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 {
-    if let Err(code) = enter_receipt_cwd(cwd) {
-        return code;
-    }
+pub fn reconcile_receipt(channel: ShellReceiptChannel) -> i32 {
     let bytes = match read_receipt_stdin() {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2692,6 +2684,19 @@ fn prepare_receipt_consumption(
     )
 }
 
+/// The path of the shell's directory. A deleted one has none, but the name that
+/// the shell knows still leads to the project around it, and so to its policy.
+fn shell_directory() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .or_else(|| {
+            std::env::var_os("PWD")
+                .map(std::path::PathBuf::from)
+                .filter(|name| name.is_absolute())
+        })
+        .map(|path| path.display().to_string())
+}
+
 /// The automatic fixed-command route forces cache-only threat enrichment while
 /// retaining the same full policy/receipt preparation as ordinary consumption.
 pub(super) fn prepare_receipt_consumption_with_network(
@@ -2699,16 +2704,14 @@ pub(super) fn prepare_receipt_consumption_with_network(
     context: &ShellReceiptContext,
     network: RuntimeThreatNetwork,
 ) -> Result<PreparedExecution, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| format!("resolve shell receipt working directory: {error}"))?;
-    let cwd_string = cwd.display().to_string();
+    let cwd = shell_directory();
     let analysis = AnalysisContext {
         input: command.to_string(),
         shell: context.shell(),
         scan_context: ScanContext::Exec,
         raw_bytes: None,
         interactive: context.interactive(),
-        cwd: Some(cwd_string.clone()),
+        cwd,
         file_path: None,
         repo_root: None,
         is_config_override: false,
