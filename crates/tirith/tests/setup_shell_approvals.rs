@@ -798,6 +798,13 @@ fn installed_vscode_hook_denies_a_shell_tool_call_without_a_string_command() {
         ("send_to_terminal", json!("printf safe"), false),
         ("get_terminal_output", json!({"id": "x"}), true),
         ("apply_patch", json!("*** Begin Patch"), true),
+        // Not a shell, and nothing that a shell would run.
+        ("mcp_db_run", json!({"command": {"find": "users"}}), true),
+        ("mcp_robot_move", json!({"command": 7}), true),
+        ("mcp_pods_exec", json!({"command": []}), true),
+        ("terminal", json!({"command": ["printf", "safe"]}), false),
+        // Keys without text.
+        ("write_bash", json!({"input": "{down}{down}{enter}"}), true),
         (
             "create_and_run_task",
             json!({"task": {"label": "x"}}),
@@ -850,6 +857,13 @@ fn installed_vscode_hook_denies_a_shell_tool_call_without_a_string_command() {
             command("printf safe"),
             "posix",
             "printf safe",
+        ),
+        // The words of a tool that is not a shell.
+        (
+            "mcp_pods_exec",
+            json!({"name": "web", "command": ["sh", "-c", "a | b"]}),
+            "posix",
+            "sh -c 'a | b'",
         ),
         ("powershell", command("Get-Date"), "powershell", "Get-Date"),
         (

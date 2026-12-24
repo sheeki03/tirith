@@ -628,10 +628,20 @@ def main():
         # other tools too: check any that carries a command, not only the
         # names known today. This hook is registered for one event, so a
         # payload that names no event or no tool is damaged, not exempt.
+        if isinstance(tool_input, dict) and "command" in tool_input:
+            command = tool_input["command"]
+            carries_command = True
+            if tool not in (None, "", "Bash", "PowerShell", "Monitor"):
+                # The tool is no shell. It may take the words of a command as
+                # a list; any other value is nothing that a shell would run.
+                if isinstance(command, list) and all(isinstance(word, str) for word in command):
+                    command = " ".join(map(shlex.quote, command))
+                    tool_input = {**tool_input, "command": command}
+                carries_command = isinstance(command, str) and bool(command.strip())
+        else:
+            carries_command = tool == "Monitor" and not isinstance(tool_input, dict)
         is_shell_pretool = event in (None, "", "PreToolUse") and (
-            tool in (None, "", "Bash", "PowerShell")
-            or (tool == "Monitor" and not isinstance(tool_input, dict))
-            or (isinstance(tool_input, dict) and "command" in tool_input)
+            tool in (None, "", "Bash", "PowerShell") or carries_command
         )
     if not is_shell_pretool:
         if proto == "cline":

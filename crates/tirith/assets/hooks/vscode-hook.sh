@@ -84,9 +84,10 @@ INPUT=$(cat) || true  # guard: cat failure → empty string → deny path below
 # task, whose arguments are put together here as VS Code does it), or as text
 # for a running shell in some field of a write_bash or write_powershell call.
 PARSED=$("$TIRITH_PYTHON" -I -S -c "
-import sys, json
+import sys, json, re, shlex
 STRONG, WEAK = chr(39), chr(34)
 WRITERS = ('write_bash', 'write_powershell')
+KEYS = re.compile(r'{(?:enter|up|down|left|right|backspace)}')
 def word(value):
     if len(value) > 1 and value[0] in (STRONG, WEAK) and value[0] == value[-1]:
         return value
@@ -114,11 +115,19 @@ try:
     event = d.get('hook_event_name', d.get('hookEventName', '')) or ''
     tool = d.get('tool_name', d.get('toolName', '')) or ''
     ti = d.get('tool_input', d.get('toolInput', {}))
+    known = tool in WRITERS + ('', 'send_to_terminal') or re.search(sys.argv[1], str(tool))
     found = []
     if isinstance(ti, dict):
-        found.append(ti.get('command'))
+        command = ti.get('command')
+        if not known and not isinstance(command, str):
+            # The tool is no shell. It may take the words of a command as a
+            # list; any other value is nothing that a shell would run.
+            words = isinstance(command, list) and all(isinstance(part, str) for part in command)
+            command = ' '.join(map(shlex.quote, command)) if words else None
+        found.append(command)
         if tool in WRITERS:
-            fields = [value for value in ti.values() if isinstance(value, str)]
+            # Keys alone type no text.
+            fields = [value for value in ti.values() if isinstance(value, str) and KEYS.sub('', value).strip()]
             found.append('\n'.join(fields).replace('{enter}', '\n'))
         if isinstance(ti.get('task'), dict):
             found.append(task_line(ti['task']))
@@ -138,7 +147,7 @@ except Exception:
     print('')
     print('')
     print('')
-" <<< "$INPUT" 2>/dev/null)
+" "$SHELL_TOOL_PATTERN" <<< "$INPUT" 2>/dev/null)
 PARSE_RC=$?
 
 if [ "$PARSE_RC" -ne 0 ] || [ -z "$PARSED" ]; then

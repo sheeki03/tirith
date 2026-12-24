@@ -461,6 +461,20 @@ fn the_claude_adapter_checks_every_tool_that_carries_a_command() {
         let output = claude.send(&state, checker, &payload, false, None, None);
         claude.assert_denied(&output, denied);
     }
+    // A tool that is not a shell can take the words of a command as a list.
+    for (tool, command, denied) in [
+        ("FutureTool", json!(["sh", "-c", CRITICAL_COMMAND]), true),
+        ("FutureTool", json!(["printf", "safe"]), false),
+        ("FutureTool", json!({"find": "users"}), false),
+        ("Bash", json!(["printf", "safe"]), true),
+        ("Monitor", json!(["printf", "safe"]), true),
+    ] {
+        let mut payload = claude.payload("");
+        payload["tool_name"] = json!(tool);
+        payload["tool_input"] = json!({"command": command});
+        let output = claude.send(&state, checker, &payload, false, None, None);
+        claude.assert_denied(&output, denied);
+    }
     // Input of the wrong shape is damaged, not exempt.
     for tool in ["Bash", "PowerShell", "Monitor"] {
         for input in [json!(CLEAN_COMMAND), json!([CLEAN_COMMAND])] {
