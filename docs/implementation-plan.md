@@ -1391,6 +1391,7 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 | #261 | Build portability shipped. Keep Android device/runtime and release asset qualification distinct from cross-compilation. |
 | #266 | Fix shipped; request KDE kio-fuse confirmation. Keep genuine policy errors fail-closed. |
 | #272 | Plugin and [catalog update](https://github.com/NousResearch/hermes-agent/pull/148337) shipped. The [isolated installed-host checks](#installed-host-observations) exclude the legacy gate. Keep the upstream loader fixture incompatibility and duplicate-enforcement risk separate from plugin behavior. |
+| #303 | Reproduced on signed 0.5.0 and corrected. zsh, fish and Bash enter mode refused every command, `cd` included, once the current directory was deleted. A rename did the same in zsh and fish. A receipt now names a deleted directory by device and inode, and the hooks pass the directory itself instead of `$PWD`. [Shell tests](../crates/tirith/tests/shell_conformance.rs) rename, delete, swap and recreate it, then require an allowed, a warned and a refused command. No project policy can be found there, so Tirith names that gap. Local runs, not hosted: Linux ARM64 10,897 passed, two failed for want of a kernel option; macOS 10,807 passed, seven failed because the session replaces `rm`, and those seven pass on Linux. |
 | #280 | Defer Packslip metadata until artifact naming, verification and rollback contracts are stable. |
 
 **Adapter acceptance matrix for #288 and INV-03/04.** Cross the [stable check contract](compatibility.md) with each supported host's [decision protocol](../mcp/clients/mcp-only-agents.md). Exercise schemas 3 and 4, actual refusal and a harmless allowed control. Capture host/version, response category and side-effect count, not command text.
@@ -1410,11 +1411,12 @@ Start from current upstream and independently stated requirements. Do not merge,
 | Proposal references | Owner action, not a merge instruction |
 |---|---|
 | #251, #252, #254, #256, #258 | Compare historical drafts with shipped behavior; retain distinct residual cases only. |
-| #262, #276, #279 | Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. |
+| #262, #276, #279 | Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
 | #282 | Follow #281 authority requirements, not registration replacement. |
 | #298, #299, #300, #301 | Use the Windows lifecycle and output requirements in section 7. Defer cosmetic redesign. |
 | #302 | Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
 | #253, #259 | Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
+| #304 | Replaces #259. All 12 pins match their upstream release tags. Ten are adopted here, in every workflow. CodeQL was already current, and `action-gh-release` is no longer used. Its three failed jobs come from `main`: Clippy, Cargo Deny and the Windows runner, all corrected here. Dependabot does not see `cosign-release`: it moves from 2.6.1 to 2.6.6, which verifies the signed 0.5.0 release and refuses a changed copy. |
 
 Keep reporting channels open. Before restricting public PR creation to collaborators, confirm owner intent and test desired bot behavior. A nonpublishing qualification run grants no authority to change branches, proposals or permissions. SEC-04 applies even to a watcher test: never refresh #253 or reuse its branch. Any future authorized publication must use a fresh owner-controlled destination and stop on an existing proposal or branch collision.
 
