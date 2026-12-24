@@ -1367,6 +1367,32 @@ fn assert_usable_after_its_directory_changes(env: &IsolatedEnv, mut shell: PtySe
             assert!(!at(name).exists(), "{change}: {name}: a block still holds");
         }
     }
+    // The shell is still in the deleted directory behind the link. The project
+    // can demand an answer there.
+    std::fs::write(
+        env.workdir.join(".tirith/policy.yaml"),
+        "strict_warn: true\n",
+    )
+    .unwrap();
+    let answered = env.workdir.join("answered");
+    for answer in ["n", "y"] {
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        shell.clear_buffer();
+        shell.send_line(&format!(
+            "echo https://bit.ly/x >> '{}'",
+            answered.display()
+        ));
+        shell.expect("[y/N]");
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        assert!(!answered.exists(), "{answer}: runs before the answer");
+        shell.send_line(answer);
+        if answer == "n" {
+            shell.wait_idle(QUIET, SETTLE_MAX);
+            assert!(!answered.exists(), "runs after a refusal");
+        }
+    }
+    let written = wait_for_marker(&answered, "https://bit.ly/x", MARKER_MAX);
+    assert_eq!(written, "https://bit.ly/x\n");
     shell.close();
 }
 
