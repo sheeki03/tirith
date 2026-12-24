@@ -19234,13 +19234,11 @@ fn npm_named_url_selector(raw: &str) -> Option<&str> {
         .then_some(selector)
 }
 
-/// What npm's own grammar says about each argument of `npm` and `npx`. Empty
-/// for every other command.
+/// What the grammar of a JavaScript package manager says about each of its
+/// arguments. Empty for every other command.
 fn npm_words(command: &str, args: &[String], shell: ShellType) -> Vec<NpmWord> {
     use crate::npm_command::{npm_word_roles, NpmLauncher};
-    let Some(launcher @ (NpmLauncher::Npm | NpmLauncher::Npx)) =
-        NpmLauncher::from_basename(command)
-    else {
+    let Some(launcher) = NpmLauncher::from_basename(command) else {
         return Vec::new();
     };
     let args: Vec<String> = args
@@ -21444,6 +21442,16 @@ mod tests {
             "npx --min-release-age 7 typescript@5.6.2",
             "npx --fetch-timeout 60000 typescript@5.6.2 --init",
             "npx --name a typescript@5.6.2",
+            "npm version 1.2.3",
+            "npm version 1.2.3 -m 'add feature'",
+            "npm --prefix ./web version v1.2.3-rc.1+build.5",
+            "npm --prefix ./web update typescript@5.6.2",
+            "pnpm version 1.2.3",
+            "pnpm --filter web add typescript@5.6.2",
+            "pnpm --filter web remove lodash.merge",
+            "yarn version --new-version 1.2.3",
+            "yarn --cwd web upgrade typescript@5.6.2",
+            "bunx typescript@5.6.2 --init",
         ] {
             let urls = extract_urls(input, ShellType::Posix);
             assert!(urls.is_empty(), "{input}: {urls:?}");
@@ -21465,6 +21473,13 @@ mod tests {
             ),
             ("npx some-tool files.example/a", "files.example"),
             ("npx some-tool 4.1.11", "4.1.0.11"),
+            ("npm version 1.2.3 --registry 10.0.1", "10.0.0.1"),
+            ("npm version 192.0.2.10", "192.0.2.10"),
+            (
+                "pnpm --filter web add --registry 192.0.2.10 left-pad",
+                "192.0.2.10",
+            ),
+            ("npm run version 4.1.11", "4.1.0.11"),
         ] {
             let urls = extract_urls(input, ShellType::Posix);
             assert!(

@@ -259,17 +259,18 @@ pub fn parse_resolved(launcher: NpmLauncher, args: &[String]) -> NpmInvocation {
     parse_with_package_words(launcher, args).0
 }
 
-/// What `npm` or `npx` does with one word of its command line.
+/// What a package manager does with one word of its command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NpmWord {
     /// It can name a package.
     Package,
-    /// The value of an option that connects to no host (`--fetch-timeout 60000`).
+    /// A value that connects to no host: of an option (`--fetch-timeout 60000`),
+    /// or the new version of the project itself (`npm version 1.2.3`).
     Setting,
     Other,
 }
 
-/// The role of every argument of `npm` or `npx`, for a caller that looks for
+/// The role of every argument of a package manager, for a caller that looks for
 /// network destinations among them.
 pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmWord> {
     let (invocation, package_words) = parse_with_package_words(launcher, args);
@@ -277,14 +278,48 @@ pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmW
     for index in package_words {
         roles[index] = NpmWord::Package;
     }
+    let subcommand = invocation.subcommand.as_deref().unwrap_or_default();
+    let subcommand_at = args.iter().position(|word| word == subcommand);
     // The words behind the command belong to it.
     let child_args = invocation.child.map_or(0, |child| child.args.len());
     for index in 1..args.len() - child_args {
-        if is_setting(launcher, &args[index - 1], &args[index]) {
+        let (before, word) = (&args[index - 1], &args[index]);
+        if is_setting(launcher, before, word) {
             roles[index] = NpmWord::Setting;
+        }
+        if names_host(before) || subcommand_at.is_none_or(|at| index <= at) {
+            continue;
+        }
+        match subcommand {
+            "version" | "verison" if is_version_number(word) => roles[index] = NpmWord::Setting,
+            "update" | "up" | "upgrade" | "uninstall" | "remove" | "rm"
+                if !word.starts_with('-') && roles[index] == NpmWord::Other =>
+            {
+                roles[index] = NpmWord::Package;
+            }
+            _ => {}
         }
     }
     roles
+}
+
+/// Whether the value of this option is an address.
+fn names_host(option: &str) -> bool {
+    matches!(
+        split_option(option).0,
+        "registry" | "reg" | "proxy" | "https-proxy"
+    ) && option.starts_with('-')
+}
+
+/// `1.2.3`, also with a leading `v`, a pre-release or build data. An address
+/// has four numbers.
+fn is_version_number(word: &str) -> bool {
+    let word = word.strip_prefix('v').unwrap_or(word);
+    let numbers = word.split(['-', '+']).next().unwrap_or_default();
+    numbers.split('.').count() == 3
+        && numbers
+            .split('.')
+            .all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether every npm version takes `word` as the value of `option`, and the
@@ -292,9 +327,10 @@ pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmW
 fn is_setting(launcher: NpmLauncher, option: &str, word: &str) -> bool {
     let (name, attached) = split_option(option);
     option.starts_with('-')
+        && launcher.manager() == NpmManager::Npm
         && attached.is_none()
         && !word.starts_with("//")
-        && !matches!(name, "registry" | "reg" | "proxy" | "https-proxy")
+        && !names_host(option)
         && (npm_option_reading(launcher, name) == OptionReading::Value
             || (NPM_NEWER_VALUE_OPTIONS.contains(&name) && is_plain_setting(word)))
 }
