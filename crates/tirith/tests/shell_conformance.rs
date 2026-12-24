@@ -1396,19 +1396,17 @@ fn fish_allowed_command_executes_exactly_once() {
         }
     };
 
-    // No terminal output from `printf >> marker`; poll the marker file.
-    sess.send_line(&format!("printf 'RAN\\n' >> '{}'", marker.display()));
-    let body = wait_for_marker(&marker, "RAN", MARKER_MAX);
+    // On Fish 3 a literal `bind enter` intercepts the middle of "centered".
+    // Require the whole argument and the only effect, including through exit.
+    sess.send_line("printf 'RAN:%s\\n' centered >> fish_once.txt");
+    let body = wait_for_marker(&marker, "\n", MARKER_MAX);
     // Read the receipt store before close(): `exit` arms its own receipt,
     // and that locked operation may already clean up the retired one.
     assert_consumed_receipts_are_retired(&env, "fish");
     sess.close();
 
-    assert_eq!(
-        count_occurrences(&body, "RAN"),
-        1,
-        "fish: allowed command must execute exactly once, marker held: {body:?}"
-    );
+    assert_eq!(body, "RAN:centered\n");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), body);
 }
 
 #[test]
