@@ -994,11 +994,72 @@ pub(crate) fn powershell_ampersand_is_call(prefix: &str) -> bool {
     trimmed.eq_ignore_ascii_case("return") || trimmed.eq_ignore_ascii_case("throw")
 }
 
-/// Whether a `.` followed by `next` is PowerShell's dot-source operator. It is
-/// one only before whitespace, an ASCII quote, `$`, `(` or `{`; everywhere else
-/// the `.` belongs to the word (`.\\x.ps1`, `./x`, `..`, `.5`, `.Name`).
-pub(crate) fn powershell_dot_is_source(next: Option<char>) -> bool {
-    next.is_some_and(|next| next.is_whitespace() || matches!(next, '\'' | '"' | '$' | '(' | '{'))
+/// Byte offset of the value of a PowerShell assignment: behind the `=`, or
+/// behind the last one of `$a = $b = value`. Zero when `statement` assigns
+/// nothing, as in `tool --opt=value`.
+pub(crate) fn powershell_assigned_value_start(statement: &str) -> usize {
+    let mut value_start = 0;
+    let mut quote = None;
+    let mut chars = statement.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '`' && quote != Some(PowerShellQuoteKind::Single) {
+            chars.next();
+            continue;
+        }
+        match (quote, powershell_quote_kind(ch)) {
+            (Some(open), Some(kind)) if open == kind => quote = None,
+            (None, Some(kind)) => quote = Some(kind),
+            (None, None) if ch == '=' => {
+                // Only a variable, a member of one or a type cast can be assigned.
+                if !statement[value_start..]
+                    .trim_start()
+                    .starts_with(['$', '['])
+                {
+                    break;
+                }
+                value_start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    value_start
+}
+
+/// Whether the `&` or `.` at byte `at` of `statement` is PowerShell's call or
+/// dot-source operator. A `.` is one only where a command can start (not in
+/// `--opt=.$x` or `a,.$x`), and only before whitespace, an ASCII quote, `$`, `(`
+/// or `{`; everywhere else it belongs to the word (`.\\x.ps1`, `./x`, `..`, `.5`,
+/// `.Name`). `value_start` is [`powershell_assigned_value_start`].
+pub(crate) fn powershell_is_invocation_operator(
+    statement: &str,
+    value_start: usize,
+    at: usize,
+) -> bool {
+    let (prefix, rest) = statement.split_at(at);
+    let mut rest = rest.chars();
+    match rest.next() {
+        Some('&') => powershell_ampersand_is_call(prefix),
+        Some('.') => {
+            rest.next().is_some_and(|next| {
+                next.is_whitespace() || matches!(next, '\'' | '"' | '$' | '(' | '{')
+            }) && (prefix
+                .get(value_start..)
+                .is_some_and(|before| before.trim_end().is_empty())
+                || (!prefix.trim_end().ends_with(['=', ',', '['])
+                    && powershell_ampersand_is_call(prefix)))
+        }
+        _ => false,
+    }
+}
+
+/// `statement` without a leading call or dot-source operator.
+pub(crate) fn powershell_without_invocation_operator(statement: &str) -> &str {
+    let statement = statement.trim();
+    if powershell_is_invocation_operator(statement, 0, 0) {
+        statement[1..].trim_start()
+    } else {
+        statement
+    }
 }
 
 fn powershell_block_comment_end(indexed: &[(usize, char)], start: usize) -> Option<usize> {
@@ -1214,6 +1275,7 @@ fn split_powershell_words_bounded(
         ..WordBudget::default()
     };
     let mut quote: Option<PowerShellQuoteKind> = None;
+    let value_start = powershell_assigned_value_start(input);
     let mut index = 0usize;
 
     while index < chars.len() {
@@ -1380,6 +1442,19 @@ fn split_powershell_words_bounded(
             index += 1;
             continue;
         }
+        // An invocation operator is its own word, with or without a space
+        // around it: `$a=&Get-Date` is `$a= & Get-Date`.
+        let operator = matches!(ch, '&' | '.')
+            && powershell_is_invocation_operator(input, value_start, byte_offsets[index]);
+        if operator {
+            flush_bounded_word(
+                &mut words,
+                &mut current,
+                &mut overflowed,
+                max_words,
+                &mut budget,
+            );
+        }
         push_bounded_word_char(
             &mut current,
             &mut overflowed,
@@ -1388,12 +1463,7 @@ fn split_powershell_words_bounded(
             &mut budget,
         );
         index += 1;
-        // An invocation operator is its own word, with or without a space
-        // behind it: `&Get-Date` is `& Get-Date`.
-        if words.is_empty()
-            && (current == "&"
-                || (current == "." && powershell_dot_is_source(chars.get(index).copied())))
-        {
+        if operator {
             flush_bounded_word(
                 &mut words,
                 &mut current,
@@ -2978,6 +3048,69 @@ mod tests {
         for shell in [ShellType::Posix, ShellType::Fish] {
             let segs = tokenize(".'script' On", shell);
             assert_eq!(segs[0].command.as_deref(), Some(".'script'"), "{shell:?}");
+        }
+    }
+
+    #[test]
+    fn ps_tokenizer_separates_an_invocation_operator_behind_an_assignment() {
+        // Checked against the PowerShell 7 parser.
+        for (input, words) in [
+            (
+                "$a = &Set-Thing On",
+                vec!["$a", "=", "&", "Set-Thing", "On"],
+            ),
+            ("$a=&Set-Thing On", vec!["$a=", "&", "Set-Thing", "On"]),
+            ("$a=& Set-Thing On", vec!["$a=", "&", "Set-Thing", "On"]),
+            (
+                "$a = .'Set-Thing' On",
+                vec!["$a", "=", ".", "'Set-Thing'", "On"],
+            ),
+            (
+                "$a = $b += .$tool",
+                vec!["$a", "=", "$b", "+=", ".", "$tool"],
+            ),
+            ("return &Set-Thing", vec!["return", "&", "Set-Thing"]),
+            // The dot is part of the argument.
+            ("git log --format=.$x", vec!["git", "log", "--format=.$x"]),
+            (
+                "$a = git log --format=.$x",
+                vec!["$a", "=", "git", "log", "--format=.$x"],
+            ),
+            ("tool .git,.$x", vec!["tool", ".git,.$x"]),
+            ("tool [.$x]", vec!["tool", "[.$x]"]),
+        ] {
+            let segs = tokenize(input, ShellType::PowerShell);
+            assert_eq!(segs.len(), 1, "{input:?} -> {segs:?}");
+            let found: Vec<&str> = segs[0]
+                .command
+                .iter()
+                .chain(&segs[0].args)
+                .map(String::as_str)
+                .collect();
+            assert_eq!(found, words, "{input:?}");
+            assert_byte_ranges_match_raw(input, &segs);
+        }
+    }
+
+    #[test]
+    fn powershell_assigned_value_start_ignores_command_arguments() {
+        for (statement, value) in [
+            ("$a = 1", " 1"),
+            ("$a=$b += .$x", " .$x"),
+            ("[int] $a = .$x", " .$x"),
+            ("$h['a=b'] = .$x", " .$x"),
+            ("$h[\"a`\"=b\"] = .$x", " .$x"),
+            ("$a = tool --opt=.$x", " tool --opt=.$x"),
+        ] {
+            let start = powershell_assigned_value_start(statement);
+            assert_eq!(&statement[start..], value, "{statement:?}");
+        }
+        for statement in ["", "tool --opt=.$x", "tool a=$b=.$x", "$a.b", "'$a' = 1"] {
+            assert_eq!(
+                powershell_assigned_value_start(statement),
+                0,
+                "{statement:?}"
+            );
         }
     }
 

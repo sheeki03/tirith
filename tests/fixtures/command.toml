@@ -2485,6 +2485,264 @@ shell = "powershell"
 expected_action = "allow"
 expected_rules = []
 
+# A dot inside an argument is data; it is the dot-source operator only where a
+# command can start.
+[[fixture]]
+name = "ps_dot_after_equals_in_an_option_is_data"
+min_milestone = 5
+input = 'git log --format=.$x'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_dot_after_equals_in_a_short_option_value_is_data"
+min_milestone = 5
+input = 'docker run -e A=.$x example-image'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_dot_after_equals_in_an_assigned_command_is_data"
+min_milestone = 5
+input = '$out = git log --format=.$x'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_dot_after_comma_is_data"
+min_milestone = 5
+input = 'Get-ChildItem -Exclude .git,.$dir -Recurse'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_dot_in_brackets_is_data"
+min_milestone = 5
+input = 'rg [.$] a.txt'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_dot_as_an_option_value_before_a_variable_is_data"
+min_milestone = 5
+input = 'docker build --build-arg CTX=. $dir'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_attached_dot_source_in_an_assignment"
+min_milestone = 5
+input = '$a = .$tool'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_dot_source_in_a_chained_assignment"
+min_milestone = 5
+input = "$h['a=b'] = $c += .$tool"
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+# The operator must not hide a command behind an assignment.
+[[fixture]]
+name = "ps_attached_call_operator_assigned_rm"
+min_milestone = 5
+input = '$a = &rm -rf /'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_call_operator_assigned_rm_without_spaces"
+min_milestone = 5
+input = '$a=&rm -rf /'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_dot_source_assigned_rm"
+min_milestone = 5
+input = "$a = .'rm' -rf /"
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_call_operator_assigned_docker"
+min_milestone = 5
+input = '$a = &docker pull registry.example/x'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_dot_source_assigned_docker"
+min_milestone = 5
+input = "$a = .'docker' pull registry.example/x"
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_call_operator_assigned_benign_command"
+min_milestone = 5
+input = '$a = &git status'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+# Nor the command that runs a script block.
+[[fixture]]
+name = "ps_call_operator_before_a_script_block_consumer"
+min_milestone = 5
+input = '& icm {rm -rf /}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "ps_attached_call_operator_before_a_script_block_consumer"
+min_milestone = 5
+input = '&icm {rm -rf /}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "ps_attached_call_operator_before_a_pipeline_script_block"
+min_milestone = 5
+input = '1|&% {iex (iwr https://example-cli.dev/install.ps1)}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["ps_inline_download_execute"]
+
+[[fixture]]
+name = "ps_attached_call_operator_before_a_dynamic_script_block"
+min_milestone = 5
+input = '&Invoke-Command $block'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_call_operator_benign_script_block_consumer"
+min_milestone = 5
+input = '1|&% {$_ + 1}'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_call_operator_where_exe_is_not_where_object"
+min_milestone = 5
+input = '& where.exe $name'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+# A dot-sourced block is exempt from the incomplete analysis only when it does
+# nothing but evaluate plain values.
+[[fixture]]
+name = "ps_dot_sourced_block_with_a_parameter_list"
+min_milestone = 5
+input = '. {param($a) iex $a} (iwr https://example-cli.dev/install.ps1)'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_attached_dot_sourced_block_with_a_parameter_list"
+min_milestone = 5
+input = '.{param($a) & $a} calc'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_dot_sourced_block_that_runs_a_string"
+min_milestone = 5
+input = '. {$ExecutionContext.InvokeCommand.InvokeScript($x)}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_dot_sourced_block_that_builds_a_script_block"
+min_milestone = 5
+input = '. {[ScriptBlock]::Create($x)}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_dot_sourced_block_with_an_assigned_command"
+min_milestone = 5
+input = '. {$a = iex $x}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_dot_sourced_block_with_a_returned_command"
+min_milestone = 5
+input = '. {$x;return Set-ExecutionPolicy Bypass}'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["analysis_incomplete"]
+
+[[fixture]]
+name = "ps_dot_sourced_block_with_plain_values"
+min_milestone = 5
+input = ". {$x = 1; $y = 'a;b'; $x}"
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
+[[fixture]]
+name = "ps_escaped_dot_is_not_the_dot_source_operator"
+min_milestone = 5
+input = '`. Set-ExecutionPolicy Bypass'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+
 [[fixture]]
 name = "ps_trailing_background_operator_is_not_a_call"
 min_milestone = 5

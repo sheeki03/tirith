@@ -16661,7 +16661,7 @@ fn powershell_static_scriptblock_end(
 }
 
 fn powershell_scriptblock_argument_executes(prefix: &str) -> bool {
-    let words = tokenize::split_words(prefix.trim());
+    let words = tokenize::split_words(tokenize::powershell_without_invocation_operator(prefix));
     let Some(command) = words.first() else {
         return false;
     };
@@ -16711,25 +16711,30 @@ fn powershell_scriptblock_argument_executes(prefix: &str) -> bool {
 }
 
 fn powershell_dynamic_scriptblock_argument(raw: &str) -> bool {
-    let words = tokenize::split_words(raw.trim());
+    let words = tokenize::split_words(tokenize::powershell_without_invocation_operator(raw));
     let Some(command) = words.first() else {
         return false;
     };
+    // `where.exe` is a program, not the alias of `Where-Object`.
+    let program = crate::rules::command::normalize_shell_token(command, ShellType::PowerShell)
+        .to_ascii_lowercase()
+        .ends_with(".exe");
     let command = crate::rules::command::normalize_cmd_base(command, ShellType::PowerShell);
-    let positional_consumer = matches!(
-        command.as_str(),
-        "%" | "?"
-            | "where"
-            | "foreach-object"
-            | "where-object"
-            | "invoke-command"
-            | "icm"
-            | "start-job"
-            | "sajb"
-            | "start-threadjob"
-            | "measure-command"
-            | "new-module"
-    );
+    let positional_consumer = !program
+        && matches!(
+            command.as_str(),
+            "%" | "?"
+                | "where"
+                | "foreach-object"
+                | "where-object"
+                | "invoke-command"
+                | "icm"
+                | "start-job"
+                | "sajb"
+                | "start-threadjob"
+                | "measure-command"
+                | "new-module"
+        );
     let dynamic = |word: &str| {
         let word = crate::rules::command::normalize_shell_token(word, ShellType::PowerShell);
         word.starts_with('$') || word.starts_with('@') || word.starts_with('[')
@@ -17253,6 +17258,7 @@ fn scan_powershell_fragment_at_hashtable_depth(
     let bytes = raw.as_bytes();
     let mut quote = None::<(PowerShellFunctionQuote, bool)>;
     let mut token_class = PowerShellLexTokenClass::Start;
+    let value_start = tokenize::powershell_assigned_value_start(raw);
     let mut i = 0usize;
 
     if powershell_dynamic_scriptblock_argument(raw) {
@@ -17435,13 +17441,9 @@ fn scan_powershell_fragment_at_hashtable_depth(
             }
         }
 
-        let is_call = byte == b'&' && tokenize::powershell_ampersand_is_call(&raw[..i]);
-        let is_dot_source = byte == b'.'
-            && tokenize::powershell_dot_is_source(
-                raw.get(i + 1..).and_then(|suffix| suffix.chars().next()),
-            )
-            && tokenize::powershell_ampersand_is_call(&raw[..i]);
-        if is_call || is_dot_source {
+        if matches!(byte, b'&' | b'.')
+            && tokenize::powershell_is_invocation_operator(raw, value_start, i)
+        {
             let operand = skip_powershell_whitespace(raw, i + 1);
             match bytes.get(operand).copied() {
                 Some(b'{') => {
@@ -18591,6 +18593,31 @@ fn powershell_body_crosses_dispatch_state(
     false
 }
 
+/// Whether `statement` dot-sources a script block that only evaluates or assigns
+/// variables and literals, such as `. {$x = 1; $x}`. Without a call, a pipeline
+/// or a nested block it runs no command, so there is nothing left to analyze.
+fn powershell_dot_sources_plain_values(statement: &str) -> bool {
+    let block = tokenize::powershell_without_invocation_operator(statement);
+    if !block.starts_with('{') {
+        return false;
+    }
+    let Some(body) = find_shell_delimiter_close(block, 0, ShellType::PowerShell)
+        .and_then(|close| block.get(1..close))
+    else {
+        return false;
+    };
+    !body.contains(['(', '{', '|', '&'])
+        && tokenize::tokenize(body, ShellType::PowerShell)
+            .iter()
+            .all(|part| {
+                part.raw[tokenize::powershell_assigned_value_start(&part.raw)..]
+                    .trim_start()
+                    .starts_with(|ch: char| {
+                        ch == '$' || ch.is_ascii_digit() || powershell_function_quote(ch).is_some()
+                    })
+            })
+}
+
 fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionScan {
     let mut scan = ExecutableSubstitutionScan::default();
     let mut functions: Vec<PowerShellFunctionDefinition> = Vec::new();
@@ -18720,8 +18747,7 @@ fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionS
             }
             push_literal_powershell_expression(&direct_args, &mut scan);
         }
-        // A script block operand is not a file: the scan recovered its body.
-        if direct == "." && !direct_args.first().is_some_and(|arg| arg.starts_with('{')) {
+        if direct == "." && !powershell_dot_sources_plain_values(&segment.raw) {
             match direct_args
                 .first()
                 .and_then(|arg| static_wrapper_word(arg, ShellType::PowerShell))

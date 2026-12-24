@@ -684,11 +684,12 @@ fn parse_fs_op(
 }
 
 fn segment_has_destructive_marker(seg: &tokenize::Segment, shell: ShellType) -> bool {
-    tokenize::split_words(&crate::rules::command::normalize_shell_token(
+    let words = tokenize::split_words(&crate::rules::command::normalize_shell_token(
         &seg.raw, shell,
-    ))
-    .iter()
-    .any(|word| {
+    ));
+    // `split_words` reads POSIX words; PowerShell reads `&rm` as `& rm`.
+    let powershell_args = seg.args.iter().filter(|_| shell == ShellType::PowerShell);
+    words.iter().chain(powershell_args).any(|word| {
         matches!(
             crate::rules::command::normalize_cmd_base(word, shell).as_str(),
             "rm" | "mv" | "chmod" | "find" | "rsync"

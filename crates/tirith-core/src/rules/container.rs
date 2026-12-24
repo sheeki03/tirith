@@ -58,7 +58,13 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
                 continue;
             }
             Err(_) => {
-                if seg.raw.split_whitespace().any(|word| {
+                // PowerShell reads `&docker` as `& docker`.
+                let powershell_args = seg.args.iter().filter(|_| shell == ShellType::PowerShell);
+                let mut words = seg
+                    .raw
+                    .split_whitespace()
+                    .chain(powershell_args.map(String::as_str));
+                if words.any(|word| {
                     matches!(command_basename(word, shell).as_str(), "docker" | "podman")
                 }) {
                     findings.push(make_finding(
