@@ -37,10 +37,11 @@ every change in detail.
   - `terraform apply -auto-approve` behind `sudo` or `env` warns;
   - `sudo tar -C /` and unpacking into `/etc`, `/usr` or your home directory
     itself warns;
-  - a `curl` or `wget` command whose options come from a variable that Tirith
-    cannot read blocks as incomplete analysis;
-  - in PowerShell, a script block or file started with `&` or `.` is judged by
-    its content, or blocks if the content cannot be read.
+  - a `curl` or `wget` command that names a secret file such as `.env` blocks as
+    incomplete analysis if its options come from a variable that Tirith cannot
+    read;
+  - in PowerShell, a quoted script file or a script block directly behind `.`,
+    without a space, is judged as it is with the space, and usually blocks.
 
 ## Security fixes
 
@@ -74,7 +75,8 @@ every change in detail.
 - Enter answers a warning prompt in Bash's enter mode.
 - The `Safer:` advice starts on its own line
   ([#295](https://github.com/sheeki03/tirith/issues/295)).
-- Some false alarms are gone: a pinned npm version behind options is not
+- Some false alarms are gone: a plain number or a version (`npx jest
+  --maxWorkers 2`, `cargo test -j 4`, `pip install --timeout 60 PKG`) is not
   reported as an IP address, and in PowerShell `docker build --build-arg CTX=.
   $dir` and `where.exe $name` pass.
 
@@ -94,10 +96,12 @@ Tirith reads a command before it runs. It cannot follow everything:
 The [known gaps of 0.5.0](https://github.com/sheeki03/tirith/blob/v0.5.1/docs/release-notes-0.5.0.md#known-gaps)
 that are not named above still apply.
 
-Twelve recent RustSec advisories name libraries in this release, and their fixes
-need a newer Rust version than the 0.5 line supports. None is in code that
-Tirith uses; the CHANGELOG gives the reason for each. The next minor release
-updates these libraries.
+Eighteen recent RustSec advisories name libraries in this release and have no
+fix that the Rust version of the 0.5 line can build. One of them can be reached:
+a malicious DNS answer can make one of Tirith's own lookups reserve about 18 MB
+until the lookup ends (RUSTSEC-2026-0491). The others report no fault or concern
+code that Tirith does not use; the CHANGELOG names all of them. The next minor
+release updates these libraries.
 
 ## Upgrade
 
