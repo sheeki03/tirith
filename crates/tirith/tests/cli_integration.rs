@@ -3238,6 +3238,47 @@ fn paste_clean_text_allows() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// The hook checks a paste in the shell's directory, also a deleted one.
+#[cfg(unix)]
+#[test]
+fn paste_keeps_the_project_of_a_deleted_directory() {
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(project.join(".tirith")).unwrap();
+    fs::write(
+        project.join(".tirith/policy.yaml"),
+        "blocklist: [refused.example]\n",
+    )
+    .unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(project.join("build"), &link).unwrap();
+    let input = root.path().join("input");
+    for entry in [project.join("build"), link] {
+        for (text, code) in [("https://refused.example/x", 1), ("plain words", 0)] {
+            fs::create_dir(project.join("build")).unwrap();
+            fs::write(&input, text).unwrap();
+            let gone = std::ffi::CString::new(project.join("build").as_os_str().as_bytes());
+            let gone = gone.unwrap();
+            let mut paste = tirith();
+            paste
+                .args(["paste", "--shell", "posix"])
+                .current_dir(&entry)
+                .env("PWD", &entry)
+                .stdin(fs::File::open(&input).unwrap());
+            unsafe {
+                paste.pre_exec(move || match libc::rmdir(gone.as_ptr()) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                });
+            }
+            let out = paste.output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{entry:?} {text}: {out:?}");
+        }
+    }
+}
+
 #[test]
 fn paste_ansi_escape_blocks() {
     use std::io::Write;

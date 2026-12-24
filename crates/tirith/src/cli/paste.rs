@@ -118,9 +118,7 @@ pub fn run(
         scan_context: ScanContext::Paste,
         raw_bytes: Some(raw_bytes),
         interactive,
-        cwd: std::env::current_dir()
-            .ok()
-            .map(|p| p.display().to_string()),
+        cwd: super::check::shell_directory(),
         file_path: None,
         repo_root: None,
         is_config_override: false,
@@ -250,7 +248,7 @@ pub fn run(
 }
 
 fn emit_early_paste_error(message: &str, exit_code: i32) -> i32 {
-    let policy = tirith_core::policy::Policy::discover(None);
+    let policy = tirith_core::policy::Policy::discover(super::check::shell_directory().as_deref());
     tirith_core::policy::freeze_captured_policy_dlp_patterns(&policy.dlp_custom_patterns);
     let compiled =
         tirith_core::redact::CompiledCustomPatterns::new_silent(&policy.dlp_custom_patterns);
