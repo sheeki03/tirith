@@ -2705,7 +2705,7 @@ fn prepare_receipt_consumption(
 
 /// The path of the shell's directory. A deleted one has none, but the name that
 /// the shell knows still leads to the project around it, and so to its policy.
-fn shell_directory() -> Option<String> {
+pub(super) fn shell_directory() -> Option<String> {
     std::env::current_dir()
         .ok()
         .or_else(execution_state::directory_named_by_shell)

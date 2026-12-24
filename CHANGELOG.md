@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- zsh, fish and Bash's enter mode refused every command, even `cd`, once the current directory was deleted, also when it was created again (#303). In zsh and fish, renaming it did the same. Tirith now goes on deciding there. It keeps the policy of the project that the directory was in.
-- Fish 3 no longer treats typing the letters `enter` as pressing the Enter key. Words such as `centered` now reach the shell intact. Carriage return and line feed still trigger checks in both Fish 3 and Fish 4.
+- zsh, fish and Bash's enter mode refused every command, even `cd`, once the current directory was deleted, also when it was created again (#303). In zsh and fish, renaming it did the same. Tirith now goes on deciding there. It keeps the policy of the project that the directory was in, for commands and for pasted text.
+- Fish 3 no longer treats typing the letters `enter` as pressing the Enter key. Words such as `centered` now reach the shell intact. Carriage return and line feed still trigger checks in both Fish 3 and Fish 4. In Fish 4, Ctrl-Enter and Ctrl-M now trigger them too. In a terminal that reports these keys, they ran the line without a check.
 - Enter answers a warning prompt in Bash's enter mode. Bash had switched off the translation of that key, so the prompt showed `^M` and waited; only Ctrl-J answered.
 - ThreatDB publication verification allows six minutes of bounded backoff for authenticated older discovery pointers, covering GitHub's five-minute raw-file cache lifetime. Invalid signatures, malformed documents and inconsistent pointers still fail without propagation retries.
 - Offline mode (`--offline`, `TIRITH_OFFLINE=1`) makes no audit upload and posts no webhook. The audit entry is still written and stays in the upload queue, and a later online run sends it. 0.5.0 made both requests in offline mode.
