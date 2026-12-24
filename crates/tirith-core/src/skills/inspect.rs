@@ -320,28 +320,49 @@ impl Sign {
     }
 }
 
+/// Whether a file is in a folder that a package manager fills.
+pub(super) fn in_dependencies(relative: &str) -> bool {
+    relative
+        .rsplit_once('/')
+        .is_some_and(|(folder, _)| folder.split('/').any(is_dependency_folder))
+}
+
+fn is_dependency_folder(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules" | ".venv" | "venv" | "site-packages" | "__pycache__"
+    )
+}
+
 /// The files below a folder, and why the list may not be complete.
 pub(super) struct Walk {
     pub files: Vec<(String, PathBuf)>,
     pub missed: Option<String>,
+    /// Whether everything outside the [dependencies](in_dependencies) is listed.
+    pub own_complete: bool,
 }
 
-/// List the files below `folder`. Links are followed, as an installer or an
-/// interpreter would. A loop ends at the entry limit.
+/// List the files below `folder`, dependencies last. Links are followed, as an
+/// installer or an interpreter would. A loop ends at the entry limit.
 pub(super) fn walk(folder: &Path, deadline: Instant) -> Walk {
     let mut files = Vec::new();
     let mut missed = None;
+    let mut own_complete = true;
     let mut pending = vec![(String::new(), folder.to_path_buf())];
+    let mut dependencies = Vec::new();
     let mut entries = 0usize;
-    'folders: while let Some((prefix, folder)) = pending.pop() {
+    'folders: while let Some((prefix, folder)) = pending.pop().or_else(|| dependencies.pop()) {
+        let own = !in_dependencies(&prefix);
         let Ok(listing) = std::fs::read_dir(&folder) else {
             missed.get_or_insert(format!("{prefix} could not be opened"));
+            own_complete &= !own;
             continue;
         };
         for entry in listing.flatten() {
             entries += 1;
             if entries > MAX_FOLDER_ENTRIES || Instant::now() >= deadline {
-                missed = Some("the folder is too large".to_string());
+                missed.get_or_insert("the folder is too large".to_string());
+                own_complete &= !own;
                 break 'folders;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -357,7 +378,12 @@ pub(super) fn walk(folder: &Path, deadline: Instant) -> Walk {
                     .canonicalize()
                     .is_ok_and(|here| here.starts_with(&real));
                 if name != ".git" && !above {
-                    pending.push((format!("{relative}/"), path));
+                    let next = (format!("{relative}/"), path);
+                    if in_dependencies(&next.0) {
+                        dependencies.push(next);
+                    } else {
+                        pending.push(next);
+                    }
                 }
             } else if kind.is_file() {
                 files.push((relative, path));
@@ -365,7 +391,11 @@ pub(super) fn walk(folder: &Path, deadline: Instant) -> Walk {
         }
     }
     files.sort();
-    Walk { files, missed }
+    Walk {
+        files,
+        missed,
+        own_complete,
+    }
 }
 
 /// Inspect a folder on this computer that a command is about to install from.

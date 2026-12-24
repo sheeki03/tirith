@@ -396,11 +396,26 @@ pub(crate) fn is_script(name: &str) -> bool {
         .is_some_and(|(_, extension)| EXTENSIONS.iter().any(|e| extension.eq_ignore_ascii_case(e)))
 }
 
-/// JavaScript or TypeScript, judged by name.
-pub(super) fn is_javascript(name: &str) -> bool {
-    const EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
-    name.rsplit_once('.')
-        .is_some_and(|(_, extension)| EXTENSIONS.iter().any(|e| extension.eq_ignore_ascii_case(e)))
+/// A program for the processor, which no interpreter reads. `MZ` is not listed:
+/// a shell script can start with it.
+pub(super) fn is_native_program(content: &[u8]) -> bool {
+    [b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"]
+        .iter()
+        .any(|start| content.starts_with(*start))
+}
+
+/// Whether a script names a file of a dependency folder, as in
+/// `node node_modules/tool/cli.js`. Python's own files there are ordinary.
+pub(super) fn names_dependency(text: &[u8]) -> bool {
+    static NAMES: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?-u)\b(?:node_modules|venv|site-packages|__pycache__)[/\\](?:((?:bin|Scripts)[/\\](?:activate|python|pip))|[\w.@-])",
+        )
+        .expect("static pattern")
+    });
+    NAMES
+        .captures_iter(text)
+        .any(|found| found.get(1).is_none())
 }
 
 /// Whether JavaScript loads something it does not name, as in `import(name)`.
@@ -431,6 +446,28 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dependency_is_named_by_its_file() {
+        for text in [
+            "node node_modules/tool/cli.js",
+            "fork('./node_modules/tool/cli.js')",
+            "bash ./node_modules/.bin/tool",
+            "python3 .venv/lib/helper.py",
+            r"python venv\Lib\helper.py",
+        ] {
+            assert!(names_dependency(text.as_bytes()), "{text}");
+        }
+        for text in [
+            "rm -rf node_modules/",
+            "ls node_modules",
+            ".venv/bin/python run.py",
+            ". venv/bin/activate",
+            r".venv\Scripts\pip install -r requirements.txt",
+        ] {
+            assert!(!names_dependency(text.as_bytes()), "{text}");
+        }
+    }
 
     /// The start of every source map: `{"version":3,`.
     const MAP: &str =

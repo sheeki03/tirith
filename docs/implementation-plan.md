@@ -1724,7 +1724,7 @@ Local results on the corrected code. They qualify nothing.
 - A private repository, a source behind a proxy and a Git host other than GitHub cannot be read. Tirith asks.
 - GitHub answers about 60 file-list questions an hour without a sign-in. After that, Tirith relies on the notes about missing parts in the repository's top folder. A note in a subfolder can then go unseen.
 - A website's catalog is read up to 256 files and 64 MB. A larger one asks.
-- Before a run, Tirith reads for at most one second and at most 1,500 files. It asks when a script chooses what to load while it runs and the folder was not read in full.
+- Before a run, Tirith reads for at most one second and at most 1,500 files. The skill's own scripts come first and installed packages last. It asks when it could not read all of the own scripts, or when a script may load code from an unread part.
 - Outside a folder named `skills`, only the script and what it loads are read before a run.
 - A command whose file name comes from a variable that the command does not set is not followed.
 - Copying or cloning a folder into place is not an install command. SKILL-02 and SKILL-04 still apply.

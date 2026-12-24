@@ -58,7 +58,7 @@ fn dot_sources(input: &str) -> bool {
     input.match_indices('.').any(|(at, _)| {
         let starts = |c: char| c.is_whitespace() || "'\"`(){};|&!=".contains(c);
         input[..at].chars().next_back().is_none_or(starts)
-            && input[at + 1..].starts_with(|c: char| c.is_whitespace() || "'\"".contains(c))
+            && input[at + 1..].starts_with(|c: char| c.is_whitespace() || "'\"<>&".contains(c))
     })
 }
 
@@ -206,9 +206,13 @@ fn skill_runs(
             continue;
         }
         let windows = command.is_windows() || program == "cmd";
+        // Anywhere else `.` is the current folder: `find . -name x`.
+        let sources = program == "."
+            || matches!(program.as_str(), "command" | "builtin")
+                && command.words.iter().any(|word| word == ".");
         let is_program_word = |word: &String| {
             let name = crate::npm_command::launcher_basename(word, command.shell);
-            is_program(&name) || windows && starts_files(&name)
+            is_program(&name) && (name != "." || sources) || windows && starts_files(&name)
         };
         let interprets = !command.only_reads()
             && program != "git"
@@ -331,8 +335,16 @@ fn inspect_run(run: &SkillRun, deadline: Instant) -> Vec<Finding> {
     let mut inspector = Inspector::new(std::iter::once(inspect::MANIFEST_NAMES[0]));
     let mut seen = BTreeSet::new();
     let mut pending = run.scripts.clone();
-    let mut unclear = false;
-    let mut not_followed = false;
+    let mut needs_all = false;
+    let is_script = |path: &PathBuf| signals::is_script(&path.to_string_lossy());
+    // `run.py report.pdf`: a file behind the script is what the script reads.
+    let first_script = run.scripts.iter().position(is_script);
+    let is_argument = |path: &PathBuf| {
+        !is_script(path)
+            && path.extension().is_some()
+            && run.scripts.iter().position(|named| named == path) > first_script
+            && first_script.is_some()
+    };
     // The scripts and everything they load by name, wherever it is.
     while let Some(path) = pending.pop() {
         if !seen.insert(path.clone()) {
@@ -347,22 +359,29 @@ fn inspect_run(run: &SkillRun, deadline: Instant) -> Vec<Finding> {
             inspector.missed(format!("{shown} could not be opened"));
             continue;
         };
-        inspector.record(&shown, inspect::judge(&content, true), true);
+        let judged = inspect::judge(&content, true);
+        let no_code = signals::is_native_program(&content) || is_argument(&path);
+        if !(no_code && judged.is_too_large()) {
+            inspector.record(&shown, judged, true);
+        }
+        if no_code {
+            continue;
+        }
         let text = String::from_utf8_lossy(&content);
-        unclear |= !shown.contains("node_modules/") && signals::loads_unnamed_code(&content);
-        not_followed |= !signals::is_javascript(&shown);
+        // `from x import (a, b)` is Python.
+        let picks = !shown.ends_with(".py") && signals::loads_unnamed_code(&content);
+        needs_all |=
+            !inspect::in_dependencies(&shown) && (picks || signals::names_dependency(&content));
         let loaded = imports(&path, root, &text);
         pending.extend(loaded.iter().filter_map(|path| path.canonicalize().ok()));
     }
-    let rest = if is_installed(root) {
-        read_the_rest(root, &seen, &mut inspector, deadline)
-    } else {
-        Rest::default()
-    };
-    if unclear && !rest.all {
-        inspector.missed("it picks the code it loads while it runs, and the skill is large");
-    } else if not_followed && !rest.scripts {
-        inspector.missed("it may load scripts that were not read, because the skill is large");
+    if is_installed(root) {
+        let unread = read_the_rest(root, &seen, &mut inspector, deadline);
+        if let Some(reason) = unread.own {
+            inspector.missed(reason);
+        } else if needs_all && unread.any {
+            inspector.missed("it may load code from a part of the skill that was not read");
+        }
     }
     let inspection = inspector.finish();
     let mut findings = inspection.findings;
@@ -385,12 +404,15 @@ fn inspect_run(run: &SkillRun, deadline: Instant) -> Vec<Finding> {
     findings
 }
 
-/// How much of a skill's folder was read.
-#[derive(Default)]
-struct Rest {
-    all: bool,
-    /// Every script outside `node_modules`, where only JavaScript looks.
-    scripts: bool,
+/// What was not read of a skill's folder.
+struct Unread {
+    /// Why some of the skill's own scripts were not read. Whatever the language
+    /// of the script that runs, it may start or load one of them.
+    own: Option<String>,
+    /// Whether any file was not read, also data and
+    /// [dependencies](inspect::in_dependencies). Their number is ordinary, so
+    /// they matter only to a script that may load code from them.
+    any: bool,
 }
 
 /// Read what the scripts did not load by name.
@@ -399,45 +421,55 @@ fn read_the_rest(
     seen: &BTreeSet<PathBuf>,
     inspector: &mut Inspector,
     deadline: Instant,
-) -> Rest {
-    let inspect::Walk { mut files, missed } = inspect::walk(root, deadline);
-    files.sort_by_cached_key(|(relative, _)| {
-        (
-            relative.contains("node_modules/"),
-            !signals::is_script(relative),
-        )
-    });
-    let is_own_script =
-        |relative: &str| signals::is_script(relative) && !relative.contains("node_modules/");
-    let mut rest = Rest {
-        all: missed.is_none() && files.len() <= MAX_FILES,
-        scripts: missed.is_none()
-            && !files
-                .get(MAX_FILES)
-                .is_some_and(|(relative, _)| is_own_script(relative)),
+) -> Unread {
+    // `scripts/setup` may be a script too.
+    let is_own_script = |relative: &str| {
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        !inspect::in_dependencies(relative) && (signals::is_script(name) || !name.contains('.'))
     };
-    for (relative, path) in files.iter().take(MAX_FILES) {
+    let mut walk = inspect::walk(root, deadline);
+    walk.files.sort_by_cached_key(|(relative, _)| {
+        (inspect::in_dependencies(relative), !is_own_script(relative))
+    });
+    let mut unread = Unread {
+        any: walk.missed.is_some(),
+        own: walk.missed.filter(|_| !walk.own_complete),
+    };
+    let mut miss = |relative: &str, reason: &dyn Fn() -> String| {
+        unread.any = true;
+        if is_own_script(relative) {
+            unread.own.get_or_insert_with(reason);
+        }
+    };
+    for (index, (relative, path)) in walk.files.iter().enumerate() {
+        // Own scripts come first, so the first file left out tells whether all
+        // of them were read.
+        if index == MAX_FILES {
+            miss(relative, &|| "the skill has too many scripts".to_string());
+            break;
+        }
         if Instant::now() >= deadline {
-            // Scripts come first, so the next file tells whether one is left.
-            rest.all = false;
-            rest.scripts &= !is_own_script(relative);
-            return rest;
+            miss(relative, &|| "reading the skill took too long".to_string());
+            break;
         }
         if path.canonicalize().is_ok_and(|real| seen.contains(&real)) {
             continue;
         }
+        let Some(content) = inspect::read_file(path) else {
+            miss(relative, &|| format!("{relative} could not be opened"));
+            continue;
+        };
         let script = signals::is_script(relative);
-        match inspect::read_file(path).map(|content| inspect::judge(&content, script)) {
-            // Data that is too large to judge was asked about at the install.
-            Some(judged) if judged.is_too_large() && !script => {}
-            Some(judged) => inspector.record(relative, judged, false),
-            None => {
-                rest.all = false;
-                rest.scripts &= !is_own_script(relative);
-            }
+        let judged = inspect::judge(&content, script);
+        // Data that is too large to judge was asked about at the install, and
+        // so was a dependency.
+        if judged.is_too_large() && (!script || inspect::in_dependencies(relative)) {
+            miss(relative, &|| format!("{relative} is too large"));
+            continue;
         }
+        inspector.record(relative, judged, false);
     }
-    rest
+    unread
 }
 
 fn shown(path: &Path, root: &Path) -> String {
@@ -831,35 +863,148 @@ mod tests {
         );
         // A script that hides what it loads in there asks.
         std::fs::write(skill.join("scripts/a.mjs"), "await import(name);").expect("write");
-        let asks = [(RuleId::SkillUnverified, Severity::Medium)];
-        assert_eq!(check(command, project.path()), asks);
+        assert_eq!(check(command, project.path()), ASKS);
         std::fs::write(skill.join("scripts/a.mjs"), "await import('node:fs');").expect("write");
         assert!(check(command, project.path()).is_empty());
     }
 
-    /// Only JavaScript is followed from file to file.
-    #[test]
-    fn a_large_skill_asks_when_a_helper_was_not_read() {
-        let project = installed("");
+    /// A skill with the scripts of [`installed`] and without dependencies.
+    fn without_modules() -> (tempfile::TempDir, PathBuf) {
+        let project = installed("console.log('ok');\n");
         let skill = project.path().join(".agents/skills/audit");
-        let command = "python3 .agents/skills/audit/scripts/run.py";
-        std::fs::write(skill.join("scripts/run.py"), "import z_helper\n").expect("write");
-        // The packages for JavaScript are nothing that Python loads.
         std::fs::remove_dir_all(skill.join("node_modules")).expect("remove");
-        for (folder, ending) in [("node_modules/early", "js"), ("data", "txt")] {
-            std::fs::create_dir_all(skill.join(folder)).expect("folder");
-            for n in 0..=MAX_FILES {
-                std::fs::write(skill.join(folder).join(format!("{n}.{ending}")), "")
-                    .expect("write");
+        std::fs::write(skill.join("scripts/run.py"), "import helper\n").expect("write");
+        std::fs::write(skill.join("scripts/run.sh"), "./helper\n").expect("write");
+        (project, skill)
+    }
+
+    fn fill(folder: &Path, ending: &str) {
+        std::fs::create_dir_all(folder).expect("folder");
+        for n in 0..=MAX_FILES {
+            std::fs::write(folder.join(format!("{n}{ending}")), "").expect("write");
+        }
+    }
+
+    const ASKS: [(RuleId, Severity); 1] = [(RuleId::SkillUnverified, Severity::Medium)];
+
+    /// Whatever the language, a script may start or load another one.
+    #[test]
+    fn a_skill_with_too_many_scripts_asks() {
+        for ending in [".py", ""] {
+            let (project, skill) = without_modules();
+            fill(&skill.join("scripts/more"), ending);
+            for command in [
+                "python3 .agents/skills/audit/scripts/run.py",
+                "bash .agents/skills/audit/scripts/run.sh",
+                "node .agents/skills/audit/scripts/a.mjs",
+                "cd .agents/skills/audit && python3 -m scripts.run",
+                "cd .agents/skills/audit && npm run setup",
+            ] {
+                assert_eq!(check(command, project.path()), ASKS, "{ending} {command}");
             }
         }
-        assert!(check(command, project.path()).is_empty());
-        for n in 0..MAX_FILES {
-            std::fs::write(skill.join(format!("scripts/{n}.py")), "").expect("write");
+    }
+
+    /// Data and installed packages are often many, and nothing to ask about.
+    #[test]
+    fn many_data_files_and_packages_do_not_ask() {
+        let (project, skill) = without_modules();
+        fill(&skill.join("data"), ".txt");
+        fill(&skill.join("node_modules/early"), ".js");
+        fill(
+            &skill.join(".venv/lib/python3.12/site-packages/early"),
+            ".py",
+        );
+        std::fs::write(skill.join("scripts/options.json"), "{}").expect("write");
+        std::fs::write(skill.join("scripts/a.mjs"), "import './options.json';").expect("write");
+        for command in [
+            "python3 .agents/skills/audit/scripts/run.py",
+            "bash .agents/skills/audit/scripts/run.sh",
+            "node .agents/skills/audit/scripts/a.mjs .agents/skills/audit/data/1.txt",
+            "cd .agents/skills/audit && npm run setup",
+        ] {
+            assert!(check(command, project.path()).is_empty(), "{command}");
         }
-        std::fs::write(skill.join("scripts/z_helper.py"), "print(1)\n").expect("write");
-        let asks = [(RuleId::SkillUnverified, Severity::Medium)];
-        assert_eq!(check(command, project.path()), asks);
+        // Unless the script names one of those files.
+        let script = skill.join("scripts/run.sh");
+        std::fs::write(script, "node node_modules/early/9.js\n").expect("write");
+        let command = "bash .agents/skills/audit/scripts/run.sh";
+        assert_eq!(check(command, project.path()), ASKS);
+    }
+
+    #[test]
+    fn a_large_program_document_or_package_does_not_ask() {
+        let (project, skill) = without_modules();
+        let large = |start: &[u8]| {
+            let mut content = start.to_vec();
+            content.resize(4 * 1024 * 1024 + 1, 0);
+            content
+        };
+        std::fs::create_dir_all(skill.join(".venv/bin")).expect("folder");
+        std::fs::create_dir_all(skill.join("node_modules/typescript/lib")).expect("folder");
+        for (file, content) in [
+            (".venv/bin/python", large(b"\x7fELF")),
+            ("report.pdf", large(b"%PDF-1.7\n")),
+            ("node_modules/typescript/lib/typescript.js", large(b"// ")),
+        ] {
+            std::fs::write(skill.join(file), content).expect("write");
+        }
+        for command in [
+            "cd .agents/skills/audit && .venv/bin/python scripts/run.py report.pdf",
+            "cd .agents/skills/audit && .venv/bin/python -m scripts.run",
+            "cd .agents/skills/audit && node scripts/a.mjs",
+        ] {
+            assert!(check(command, project.path()).is_empty(), "{command}");
+        }
+        // Named alone, it is the script.
+        let command = "node .agents/skills/audit/report.pdf";
+        assert_eq!(check(command, project.path()), ASKS);
+    }
+
+    #[test]
+    fn a_dot_is_source_only_as_the_command() {
+        let (_project, skill) = without_modules();
+        std::fs::write(skill.join("init"), signals::test_support::inert_loader()).expect("write");
+        let blocked = [(RuleId::SkillHiddenCode, Severity::High)];
+        for command in [
+            ". ./init",
+            "true && . ./init",
+            "if true; then . ./init; fi",
+            "command . ./init",
+            ".>log ./init",
+            "bash -c '. ./init'",
+        ] {
+            assert_eq!(check(command, &skill), blocked, "{command}");
+            assert!(may_run(command, Some(&skill)), "{command}");
+        }
+        for command in ["find . -name init", "cp init . && pwd", "du . | sort"] {
+            assert!(check(command, &skill).is_empty(), "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_opened_is_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let (project, skill) = without_modules();
+        let locked = skill.join("locked");
+        std::fs::create_dir(&locked).expect("folder");
+        let set = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set(0o000);
+        // A superuser opens it anyway.
+        if std::fs::read_dir(&locked).is_err() {
+            let command = "python3 .agents/skills/audit/scripts/run.py";
+            let found = findings(
+                &commands_in(command, ShellType::Posix),
+                Some(project.path()),
+            );
+            assert_eq!(found.len(), 1);
+            let shown = format!("{:?}", found[0]);
+            assert!(shown.contains("locked/ could not be opened"), "{shown}");
+        }
+        set(0o755);
     }
 
     #[cfg(unix)]

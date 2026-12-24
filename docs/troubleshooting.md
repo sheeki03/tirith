@@ -604,10 +604,13 @@ a five-second limit, and never runs what it receives. Its limits:
   and the check before a script runs still apply.
 - Before a run, Tirith reads the script and the local files that it loads. It
   reads the rest of the skill only when the skill is inside a folder named
-  `skills`, for at most one second and 1,500 files. It follows loaded files by
-  name only in JavaScript, so it asks before a Python or shell script runs in a
-  skill that has more scripts than that. A command that builds the script's name
-  while it runs is not followed.
+  `skills`, for at most one second, 1,500 files and 20,000 folder entries, the
+  skill's own scripts first and installed packages (`node_modules`, `.venv`)
+  last. It asks when it could not read all of the skill's own scripts, for
+  example in a folder without read permission. It asks about unread packages or
+  data only when the script names a file in a package folder, or is JavaScript
+  that picks the code it loads while it runs. A command that builds the script's
+  name while it runs is not followed.
 - Every skill that a site or repository offers is read, also when you install
   one of them, so a question can concern a skill you did not name.
 
