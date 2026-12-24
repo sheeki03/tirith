@@ -1672,7 +1672,9 @@ mod flush_tests {
             replace_file_0600(&path, body.as_bytes(), flush).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
             flush.parent(&path).unwrap();
-            flush.file(&std::fs::File::open(&path).unwrap()).unwrap();
+            // Windows flushes only a file that is open for writing.
+            let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            flush.file(&writable).unwrap();
             #[cfg(unix)]
             assert!(flush.parent(&directory.path().join("gone/state")).is_err());
         }
