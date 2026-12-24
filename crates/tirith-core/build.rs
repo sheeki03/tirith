@@ -330,6 +330,26 @@ macro_rules! npm_word {
     };
 }
 
+/// A word that can name a start-up file: a part of it starts with a dot, or it
+/// is a home path with a part that only the shell can spell out
+/// (`~/$'\x2ebashrc'`), or it starts at a variable that stands for such a path.
+macro_rules! start_up_path {
+    () => {
+        concat!(
+            r"(?:(?:[^ \t\r\n;|&<>]*[/'\x22\\{,}])?\.[^ \t\r\n/.]",
+            r"|['\x22]?(?:~|\$\{?(?i:(?:env:)?(?:HOME|USERPROFILE|ZDOTDIR))\b|/(?:home|Users|root|var/root)/)[^ \t\r\n;|&<>]*[$\\\[?*`]",
+            r"|['\x22]?\$\{?(?i:(?:env:)?(?:XDG_CONFIG_HOME|PROFILE))\b)"
+        )
+    };
+}
+
+/// A write to a file, anywhere behind the text before it.
+macro_rules! file_write {
+    () => {
+        r"(?s:.*)(?:>|\b(?:tee|sponge)\s|\bof=)"
+    };
+}
+
 /// The space between two words of one command. A newline ends the command,
 /// unless a shell's escape character continues the line.
 macro_rules! npm_gap {
@@ -496,19 +516,33 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         // The path is read by the shell-aware rule; these only have to match every
         // spelling it accepts: any operator (`>|`, `>&`), quotes, `${HOME}`, the
         // absolute home, a name relative to a directory changed to (`cd ~`), and
-        // the commands that write the file they are given.
+        // the commands that write the file they are given. Such a file has a part
+        // that starts with a dot, so `> ./dev.log` and `| tee dev.log` do not
+        // open the gate.
         tier1_exec_fragments: &[
             r">\s*~/\.",
             r">\s*\$HOME/\.",
-            r">[>|&!?]*[\s\\]*['\x22]?(?:~|\.|/(?:home|Users|root|var/root)/)",
-            r">[>|&!?]*[\s\\]*['\x22]?\$\{?(?i:(?:env:)?(?:HOME|USERPROFILE|ZDOTDIR|XDG_CONFIG_HOME|PROFILE))\b",
+            concat!(r">[>|&!?]*[\s\\]*", start_up_path!()),
+            concat!(
+                r"\b(?:tee|sponge)\s(?:[^\r\n;|&]*[ \t])?",
+                start_up_path!()
+            ),
             // The path set in a variable first: `RC=$HOME/.bashrc; echo x >> "$RC"`.
-            r"=['\x22]?(?:~|\$\{?(?:HOME|ZDOTDIR|XDG_CONFIG_HOME)\b|/(?:home|Users|root|var/root)/)(?s:.*)>",
-            r"\bfor\s+\w+\s+in\s[^;\n]*(?:~|\$\{?HOME\b|/(?:home|Users|root|var/root)/)(?s:.*)>",
+            concat!(
+                r"(?:^|[\s;&|({'\x22])[A-Za-z_][A-Za-z0-9_]*=",
+                start_up_path!(),
+                file_write!()
+            ),
+            concat!(
+                r"\bfor\s+\w+\s+in\s(?:[^\r\n;]*[ \t])?",
+                start_up_path!(),
+                file_write!()
+            ),
             // A name relative to a start-up directory: `cd ~/.ssh; echo x >> config`.
-            r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*\.(?:config|ssh)\b(?s:.*)>",
-            r"\btee\s",
-            r"\bsponge\s",
+            concat!(
+                r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*\.(?:config|ssh)\b",
+                file_write!()
+            ),
             r"\bdd\s(?s:.*)\bof=",
         ],
         tier1_paste_only_fragments: &[],

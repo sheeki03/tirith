@@ -6655,6 +6655,62 @@ expected_rules = []
 forbidden_rules = ["dotfile_overwrite"]
 
 [[fixture]]
+name = "everyday_script_port_tee"
+min_milestone = 1
+input = "npm run dev -- --port 3000 2>&1 | tee dev.log"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "everyday_script_version_tee"
+min_milestone = 1
+input = "npm run release -- 1.2.3 | tee out.log"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "everyday_list_to_local_file"
+min_milestone = 1
+input = "npm ls lodash.merge > ./deps.txt"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "everyday_yarn_workers"
+min_milestone = 1
+input = "yarn jest --maxWorkers 2 2>&1 | tee test.log"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "everyday_powershell_local_log"
+min_milestone = 1
+input = "npm run build > .\\build.log"
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "everyday_powershell_go_local_log"
+min_milestone = 1
+input = "go build ./... > .\\build.log"
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
 name = "dotfile_write_project_dotfile_allowed"
 min_milestone = 1
 input = "echo x > .env.example"

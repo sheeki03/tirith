@@ -267,6 +267,8 @@ pub(crate) enum NpmWord {
     /// A value that connects to no host: of an option (`--fetch-timeout 60000`),
     /// or the new version of the project itself (`npm version 1.2.3`).
     Setting,
+    /// The value of an option that names a host, such as `--proxy`.
+    Address,
     Other,
 }
 
@@ -288,8 +290,7 @@ pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmW
             roles[index] = NpmWord::Setting;
         }
         if names_host(before) {
-            // Also when the word could be a package: a caller has to see it.
-            roles[index] = NpmWord::Other;
+            roles[index] = NpmWord::Address;
             continue;
         }
         if subcommand_at.is_none_or(|at| index <= at) {

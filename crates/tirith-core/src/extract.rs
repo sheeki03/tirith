@@ -2134,6 +2134,9 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                         let _ = parse_scp_remote_spec(&clean, shell);
                         continue;
                     }
+                    if takes_packages(&cmd.name) && is_plain_number(&clean) {
+                        continue;
+                    }
                     if !URL_REGEX.is_match(&clean) {
                         let Some(parsed) = parse_schemeless_destination(&clean) else {
                             continue;
@@ -19031,6 +19034,15 @@ fn is_source_command(cmd: &str) -> bool {
     )
 }
 
+/// Commands that fetch packages by name. A bare number in their arguments is an
+/// option's value or belongs to a script, never an address.
+fn takes_packages(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "pip" | "pip3" | "npm" | "npx" | "yarn" | "pnpm" | "go" | "cargo"
+    )
+}
+
 fn registry_package_name(raw: &str) -> bool {
     let (name, selector) = if let Some(scoped) = raw.strip_prefix('@') {
         let Some(slash) = scoped.find('/') else {
@@ -19277,8 +19289,10 @@ fn is_registry_package_operand(
     {
         return true;
     }
-    if npm_word == NpmWord::Package {
-        return true;
+    match npm_word {
+        NpmWord::Package => return true,
+        NpmWord::Address => return false,
+        _ => {}
     }
 
     let normalized: Vec<String> = args
@@ -19813,9 +19827,9 @@ fn parse_schemeless_destination_inner(s: &str, apply_noise_heuristic: bool) -> O
     // proven network positions keeps the client's interpretation unchanged.
     if apply_noise_heuristic
         && (matches!(raw, "." | "..")
-            || raw.starts_with("./")
-            || raw.starts_with("../")
-            || raw.starts_with("~/"))
+            || ["./", "../", "~/", ".\\", "..\\", "~\\"]
+                .iter()
+                .any(|start| raw.starts_with(start)))
     {
         return None;
     }
@@ -19855,6 +19869,17 @@ fn parse_schemeless_destination_inner(s: &str, apply_noise_heuristic: bool) -> O
         .unwrap_or(raw.len());
     let path = raw[tail_start..].to_string();
     Some(UrlLike::SchemelessHostPath { host, path })
+}
+
+/// Whether a word is a number or a version rather than an address: `--port 3000`,
+/// `--retry 0.5`, `release 1.2.3`. The URL standard reads each of them as an IPv4
+/// address. A whole address written as one number has at least eight digits.
+fn is_plain_number(word: &str) -> bool {
+    let mut parts = 0;
+    word.split('.').all(|part| {
+        parts += 1;
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }) && (parts == 2 || parts == 3 || (parts == 1 && word.len() < 8))
 }
 
 fn looks_like_schemeless_host(s: &str) -> bool {
@@ -21369,7 +21394,15 @@ mod tests {
 
     #[test]
     fn schemeless_local_paths_are_only_filtered_in_generic_argv() {
-        for input in ["./...", "../...", "./pkg/...", "~/.local/lib/python3.11"] {
+        for input in [
+            "./...",
+            "../...",
+            "./pkg/...",
+            "~/.local/lib/python3.11",
+            r".\build.log",
+            r"..\logs\build.log",
+            r"~\build.log",
+        ] {
             assert!(parse_schemeless_destination(input).is_none(), "{input}");
         }
         // When the client's grammar proves this is a URL operand, retain its
@@ -21383,6 +21416,10 @@ mod tests {
             "evil.example/payload",
             "//evil.example/payload",
             "evil.zip/payload",
+            "192.0.2.10",
+            "3221225994",
+            "0xC000020A",
+            "[2001:db8::1]",
         ] {
             assert!(parse_schemeless_destination(input).is_some(), "{input}");
         }
@@ -21452,6 +21489,14 @@ mod tests {
             "yarn version --new-version 1.2.3",
             "yarn --cwd web upgrade typescript@5.6.2",
             "bunx typescript@5.6.2 --init",
+            // Numbers and versions for a script or a tool.
+            "npm run dev -- --port 3000",
+            "npm run release -- 1.2.3",
+            "yarn jest --maxWorkers 2",
+            "npx some-tool 4.1.11 --retry 0.5",
+            "pip install --timeout 60 requests",
+            "go test -count 1 ./...",
+            "cargo test -j 4",
         ] {
             let urls = extract_urls(input, ShellType::Posix);
             assert!(urls.is_empty(), "{input}: {urls:?}");
@@ -21472,20 +21517,82 @@ mod tests {
                 "artifacts.example",
             ),
             ("npx some-tool files.example/a", "files.example"),
-            ("npx some-tool 4.1.11", "4.1.0.11"),
-            ("npm version 1.2.3 --registry 10.0.1", "10.0.0.1"),
+            // For a download program the same numbers are addresses.
+            ("xh 10.1", "10.0.0.1"),
+            ("wget 1.2.3", "1.2.0.3"),
+            ("npx some-tool 192.0.2.10", "192.0.2.10"),
+            ("npx some-tool 3221225994", "192.0.2.10"),
+            ("npx some-tool 0xC000020A", "192.0.2.10"),
+            ("npx some-tool 192.0.2.10:3000", "192.0.2.10"),
+            ("npm version 1.2.3 --registry 192.0.2.10", "192.0.2.10"),
+            ("npm install --proxy 192.0.2.10 left-pad", "192.0.2.10"),
+            (
+                "npm install --https-proxy proxy.example.com left-pad",
+                "proxy.example.com",
+            ),
+            (
+                "npm install -registry registry.example.com left-pad",
+                "registry.example.com",
+            ),
+            (
+                "yarn add --proxy proxy.example.com left-pad",
+                "proxy.example.com",
+            ),
+            (
+                "npm uninstall --reg registry.example.com left-pad",
+                "registry.example.com",
+            ),
             ("npm version 192.0.2.10", "192.0.2.10"),
             (
                 "pnpm --filter web add --registry 192.0.2.10 left-pad",
                 "192.0.2.10",
             ),
-            ("npm run version 4.1.11", "4.1.0.11"),
         ] {
             let urls = extract_urls(input, ShellType::Posix);
             assert!(
                 urls.iter().any(|url| url.parsed.host() == Some(host)),
                 "{input}: {urls:?}"
             );
+        }
+    }
+
+    /// The gate opens for a write to a start-up file in every spelling the rule
+    /// reads, and not for a log file in the project or in the home directory.
+    #[test]
+    fn tier1_tells_start_up_files_from_other_written_files() {
+        for input in [
+            "echo x >| ~/.bashrc",
+            "echo x >> \"${HOME}\"/.bashrc",
+            r"echo x >> ~/$'\x2ebashrc'",
+            "echo x >> ~/{.bashrc,.zshrc}",
+            "echo x >> /home/alice/.bashrc",
+            "echo x >> \"$XDG_CONFIG_HOME/fish/config.fish\"",
+            "echo x | tee -a out.log ~/.zshrc",
+            "echo x | sponge \"$HOME/.zshrc\"",
+            "RC=$HOME/.bashrc; echo x | tee -a \"$RC\"",
+            "N=.bashrc; echo x >> ~/$N",
+            "cd ~; echo x >> ./.bashrc",
+            "cd ~/.ssh && echo x | tee -a config",
+            "for f in .bashrc .zshrc; do echo x >> ~/$f; done",
+            r"echo x >> $HOME\.bashrc",
+            "echo x | tee $PROFILE",
+            r"echo x >> $env:USERPROFILE\.ssh\config",
+        ] {
+            assert!(tier1_scan(input, ScanContext::Exec), "{input}");
+        }
+        for input in [
+            "npm run dev -- --port 3000 2>&1 | tee dev.log",
+            "npm start > ./dev.log",
+            "npm start > ../logs/dev.log",
+            "npm start > ~/dev.log",
+            "npm start > \"$HOME/dev.log\"",
+            "npm start | tee /home/alice/logs/dev.log",
+            "LOG=~/dev.log; npm start > \"$LOG\"",
+            "go list -m example.com/tool | tee modules.txt",
+            "pip show zope.interface > ./out.txt",
+            "for f in a.log b.log; do npm start > $f; done",
+        ] {
+            assert!(!tier1_scan(input, ScanContext::Exec), "{input}");
         }
     }
 
