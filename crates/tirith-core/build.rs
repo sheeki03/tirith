@@ -318,7 +318,7 @@ struct PatternEntry {
 /// shell, so a quoted part may or may not have backslash escapes.
 macro_rules! npm_quoted {
     () => {
-        r"'[^']*'|'(?:\\(?s:.)|[^'\\])*'|\x22[^\x22]*\x22|\x22(?:\\(?s:.)|[^\x22\\])*\x22|\$\([^()]*\)|`[^`]*`|\\(?s:.)|[<>][&|]|&>"
+        r"'[^']*'|'(?:\\(?s:.)|[^'\\])*'|\x22[^\x22]*\x22|\x22(?:\\(?s:.)|[^\x22\\])*\x22|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\\(?s:.)|[<>][&|]|&>"
     };
 }
 
@@ -642,7 +642,7 @@ const PATTERN_TABLE: &[PatternEntry] = &[
             // pattern stays inside the command: `npm version 1.2.3 && git add .`
             // is no install. Words are npm's own names, historical misspellings
             // and accepted short forms; `install` also covers `install-test`
-            // and the like.
+            // and the like. A name with quotes inside (`e"xe"c`) counts too.
             concat!(
                 r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?)['\x22]?",
                 npm_gap!(),
@@ -662,7 +662,7 @@ const PATTERN_TABLE: &[PatternEntry] = &[
                 npm_gap!(),
                 r"){0,3}(?:-",
                 npm_word!(),
-                r"*=)?['\x22\\$]*(?i:exec|exe|x|install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add|ad|ci|clean-install|ic|it|cit|sit)\b",
+                r"*=)?['\x22\\$]*(?:(?i:exec|exe|x|install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add|ad|ci|clean-install|ic|it|cit|sit)\b|[A-Za-z]+['\x22\\]+[A-Za-z])",
             ),
             r"(?i:\bpnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\byarn(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",

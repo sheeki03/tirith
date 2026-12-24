@@ -21492,6 +21492,9 @@ mod tests {
             "npm --heading $'a\\';b' --cache ./b --tag c exec tool",
             "npm '--heading' 'a;b' --cache ./b --tag c exec tool",
             "npm --prefix $(cd ./a && pwd) --cache ./b --tag c exec tool",
+            "npm --prefix $(cd $(pwd) && pwd) --cache ./b --tag c exec tool",
+            "npm --heading 'a;b' --cache ./b --tag c e\"xe\"c tool",
+            "npm --heading 'a;b' --cache ./b --tag c 'isn'tall left-pad",
             "npm 2>/dev/null --prefix ./a --cache ./b --tag c exec tool",
             "npm --prefix ./a 2>&1 --cache ./b --tag c exec tool",
         ] {
@@ -21514,6 +21517,7 @@ mod tests {
             "npm ls --depth 0 && git add .",
             "npm test -- --seed 0 | wc -l; git add .",
             "npm --prefix ./web --loglevel error run build && git add dist",
+            "npm --prefix \"$DIR\"/web --loglevel error run 'build' && git add dist",
             "npm run dev -- --host 0.0.0.0 && echo exec",
             "npm run release -- --version 5.6.2 --notes add",
         ] {
