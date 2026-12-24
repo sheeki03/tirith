@@ -67,9 +67,9 @@ fn maven_intent_from_opt_token(token: Option<&str>) -> VersionIntent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtractedPackages {
     pub packages: Vec<PackageRef>,
-    /// True when a per-invocation cap
-    /// ([`crate::npm_command::MAX_PACKAGES_PER_INVOCATION`]) cut the list. The
-    /// retained packages are a deterministic ordered prefix.
+    /// True when a per-invocation cap cut the list (see
+    /// [`crate::npm_command::NpmInvocation::truncated`]). The retained packages
+    /// are a deterministic ordered prefix.
     pub truncated: bool,
 }
 
@@ -255,11 +255,11 @@ fn truncated_package_list_finding() -> Finding {
         severity: Severity::High,
         title: "Package list exceeded the analysis budget".to_string(),
         description: format!(
-            "The command names more than {} distinct packages in a single invocation. Tirith \
-             assessed the first {} and cannot vouch for the rest, so the command is reported as \
-             incompletely analyzed instead of clean. Split the install into smaller commands to \
-             have every package assessed.",
-            crate::npm_command::MAX_PACKAGES_PER_INVOCATION,
+            "The command names more than {} distinct packages in a single invocation, or its \
+             options can be read in more ways than Tirith follows. Tirith assessed the packages \
+             it found first and cannot vouch for the rest, so the command is reported as \
+             incompletely analyzed instead of clean. Split it into smaller commands with fewer \
+             options to have every package assessed.",
             crate::npm_command::MAX_PACKAGES_PER_INVOCATION
         ),
         evidence: vec![Evidence::CommandPattern {
@@ -1708,6 +1708,24 @@ mod tests {
                 .any(|finding| finding.rule_id == RuleId::AnalysisIncomplete
                     && finding.severity == Severity::High),
             "a truncated package list must never read as a complete assessment"
+        );
+
+        // Options with too many readings cut the list as well, and the text
+        // must fit this cause too.
+        let unread = check(
+            &format!("npm {}install left-pad", "--name exec ".repeat(9)),
+            ShellType::Posix,
+            &[],
+            Some(&db),
+        );
+        assert!(
+            unread
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::AnalysisIncomplete
+                    && finding
+                        .description
+                        .contains("more ways than Tirith follows")),
+            "{unread:?}"
         );
     }
 

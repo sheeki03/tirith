@@ -2175,7 +2175,7 @@ impl LeaderTarget {
                 // script and must not surface unrelated install lifecycle hooks.
                 Some(
                     "install" | "i" | "in" | "ins" | "inst" | "insta" | "instal" | "isnt" | "isnta"
-                    | "isntal" | "isntall" | "add" | "ci" | "clean-install" | "ic"
+                    | "isntal" | "isntall" | "add" | "ad" | "ci" | "clean-install" | "ic"
                     | "install-clean" | "isntall-clean",
                 ) => Some(LeaderTarget {
                     git_events: &[],
@@ -2184,8 +2184,8 @@ impl LeaderTarget {
                     invalidate_cache: false,
                 }),
                 Some(
-                    "install-test" | "it" | "install-ci-test" | "cit" | "clean-install-test"
-                    | "sit",
+                    "install-test" | "install-t" | "install-te" | "install-tes" | "it"
+                    | "install-ci-test" | "cit" | "clean-install-test" | "sit",
                 ) => Some(LeaderTarget {
                     git_events: &[],
                     package_scripts: INSTALL_TEST_LIFECYCLE_SCRIPTS,
@@ -4933,6 +4933,8 @@ mod tests {
             ("npm", Some("i")),
             ("npm", Some("add")),
             ("npm", Some("isntall")),
+            ("npm", Some("ad")),
+            ("npm", Some("install-t")),
             ("npm", Some("clean-install")),
             ("npm", Some("rebuild")),
             ("npm", Some("rb")),

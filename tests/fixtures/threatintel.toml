@@ -588,6 +588,115 @@ expected_action = "allow"
 expected_rules = []
 forbidden_rules = ["threat_malicious_package", "threat_package_typosquat"]
 
+[[fixture]]
+name = "npm_exec_behind_a_quoted_separator"
+min_milestone = 1
+input = "npm --heading 'a;b & c' --cache ./cache --loglevel error exec evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_install_misspelling_behind_options"
+min_milestone = 1
+input = "npm --prefix ./app --cache ./cache isntall evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_install_test_behind_options"
+min_milestone = 1
+input = "npm --prefix ./app --loglevel error it evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_switch_value_is_an_install_misspelling"
+min_milestone = 1
+input = "npm --yes=isntall evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_short_form"
+min_milestone = 1
+input = "npm exe evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_install_test_short_form"
+min_milestone = 1
+input = "npm install-t evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_short_group_that_ends_with_a_value"
+min_milestone = 1
+input = "npx -cC . evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_negated_color_value"
+min_milestone = 1
+input = "npm exec --no-color always evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_dropped_switch_before_package_option"
+min_milestone = 1
+input = "npx --shrinkwrap react --package evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+# A version number is not an address, whatever follows in the next command.
+[[fixture]]
+name = "npm_version_before_git_add"
+min_milestone = 1
+input = "npm version 1.2.3 && git add package.json"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "npm_depth_before_git_add"
+min_milestone = 1
+input = "npm ls --depth 0 && git add ."
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "npm_install_pinned_version_behind_options"
+min_milestone = 1
+input = "npm --prefix ./web --loglevel error install safe-package@5.6.2"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "npm_install_two_pinned_versions_behind_options"
+min_milestone = 1
+input = "npm --prefix ./web --cache ./.cache install --save-dev safe-package@5.6.2 react@18.2.0"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
 # `pnpm exec` runs a binary already installed in the project; it fetches
 # nothing, so its first positional is not a package name.
 [[fixture]]

@@ -313,6 +313,31 @@ struct PatternEntry {
     notes: &'static str,
 }
 
+/// The parts of a shell word in which a separator does not end the command:
+/// quotes, substitutions, escapes and redirections. The gate does not know the
+/// shell, so a quoted part may or may not have backslash escapes.
+macro_rules! npm_quoted {
+    () => {
+        r"'[^']*'|'(?:\\(?s:.)|[^'\\])*'|\x22[^\x22]*\x22|\x22(?:\\(?s:.)|[^\x22\\])*\x22|\$\([^()]*\)|`[^`]*`|\\(?s:.)|[<>][&|]|&>"
+    };
+}
+
+/// One piece of a shell word. Shells split words at ASCII blanks only, and
+/// Unicode classes here made every check start noticeably slower.
+macro_rules! npm_word {
+    () => {
+        concat!(r"(?:", npm_quoted!(), r"|[^ \t\r\n;|&'\x22\\])")
+    };
+}
+
+/// The space between two words of one command. A newline ends the command,
+/// unless a shell's escape character continues the line.
+macro_rules! npm_gap {
+    () => {
+        r"(?:[ \t\r]|[\\`^]\r?\n)+"
+    };
+}
+
 const PATTERN_TABLE: &[PatternEntry] = &[
     PatternEntry {
         id: "standard_url",
@@ -607,18 +632,38 @@ const PATTERN_TABLE: &[PatternEntry] = &[
             // (`yarn global add`, `yarn workspace <name> add`, `yarn
             // --network-timeout 100000 add`), and a fragment that demands
             // adjacency gates those forms out of exec context entirely.
-            r"(?i:\b(?:npm|npx|yarn|pnpm|bun)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:install|i|add|ci|clean-install)\b)",
-            // npm's historical install misspellings and the install-test
-            // family. They install exactly as `install` does, so without them
-            // one extra keystroke buys an unanalyzed install.
-            r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|ic|install-clean|isntall-clean|install-test|it|install-ci-test|cit|clean-install-test|sit)\b)",
+            r"(?i:\b(?:npx|yarn|pnpm|bun)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:install|i|add|ci|clean-install)\b)",
             r"(?i:\bnpx(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s)",
             // The fetch-and-run half of the npm family (`crate::npm_command`).
             // Every form the shared grammar recognizes needs a fragment here or
             // it is gated out of exec context and never reaches tier 3.
-            // npm takes any number of options with values before the
-            // subcommand, and `--yes=exec` leaves `exec` as one.
-            r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s(?s:.*)\b(?:exec|x|install|i|add)\b)",
+            // npm takes any number of options, each with at most one more word,
+            // before the subcommand, and `--yes=exec` leaves `exec` as one. The
+            // pattern stays inside the command: `npm version 1.2.3 && git add .`
+            // is no install. Words are npm's own names, historical misspellings
+            // and accepted short forms; `install` also covers `install-test`
+            // and the like.
+            concat!(
+                r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?)['\x22]?",
+                npm_gap!(),
+                // An option can be quoted or come from a variable, so every word
+                // counts that does not begin with a letter. So does `2>file`.
+                r"(?:(?:",
+                npm_quoted!(),
+                r"|[0-9]+[<>][&|]?|[^A-Za-z0-9_ \t\r\n;|&'\x22\\])",
+                npm_word!(),
+                r"*",
+                npm_gap!(),
+                r"(?:",
+                npm_word!(),
+                r"+",
+                npm_gap!(),
+                r")?)*(?:[^ \t\r\n;|&]+",
+                npm_gap!(),
+                r"){0,3}(?:-",
+                npm_word!(),
+                r"*=)?['\x22\\$]*(?i:exec|exe|x|install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add|ad|ci|clean-install|ic|it|cit|sit)\b",
+            ),
             r"(?i:\bpnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\byarn(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\bbun(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}x\b)",

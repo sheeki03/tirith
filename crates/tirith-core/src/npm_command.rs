@@ -256,6 +256,52 @@ pub fn parse_input(input: &str, shell: ShellType) -> Vec<NpmInvocation> {
 /// normalized. This is the seam repository-hook scanning uses, because it has
 /// already run its own wrapper resolution and must not run a second one.
 pub fn parse_resolved(launcher: NpmLauncher, args: &[String]) -> NpmInvocation {
+    parse_with_package_words(launcher, args).0
+}
+
+/// What `npm` or `npx` does with one word of its command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NpmWord {
+    /// It can name a package.
+    Package,
+    /// The value of an option that connects to no host (`--fetch-timeout 60000`).
+    Setting,
+    Other,
+}
+
+/// The role of every argument of `npm` or `npx`, for a caller that looks for
+/// network destinations among them.
+pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmWord> {
+    let (invocation, package_words) = parse_with_package_words(launcher, args);
+    let mut roles = vec![NpmWord::Other; args.len()];
+    for index in package_words {
+        roles[index] = NpmWord::Package;
+    }
+    // The words behind the command belong to it.
+    let child_args = invocation.child.map_or(0, |child| child.args.len());
+    for index in 1..args.len() - child_args {
+        if is_setting(launcher, &args[index - 1], &args[index]) {
+            roles[index] = NpmWord::Setting;
+        }
+    }
+    roles
+}
+
+/// Whether every npm version takes `word` as the value of `option`, and the
+/// value names no host. `//host/share` is a network path on Windows.
+fn is_setting(launcher: NpmLauncher, option: &str, word: &str) -> bool {
+    let (name, attached) = split_option(option);
+    option.starts_with('-')
+        && attached.is_none()
+        && !word.starts_with("//")
+        && !matches!(name, "registry" | "reg" | "proxy" | "https-proxy")
+        && (npm_option_reading(launcher, name) == OptionReading::Value
+            || (NPM_NEWER_VALUE_OPTIONS.contains(&name) && is_plain_setting(word)))
+}
+
+/// The invocation, and the index of every argument that was read as a package.
+fn parse_with_package_words(launcher: NpmLauncher, args: &[String]) -> (NpmInvocation, Vec<usize>) {
+    let mut package_words = Vec::new();
     let mut invocation = NpmInvocation {
         launcher,
         operation: NpmOperation::Other,
@@ -267,8 +313,15 @@ pub fn parse_resolved(launcher: NpmLauncher, args: &[String]) -> NpmInvocation {
 
     if let Some(operation) = launcher.implicit_operation() {
         invocation.operation = operation;
-        parse_body(launcher, args, 0, operation, &mut invocation);
-        return invocation;
+        parse_body(
+            launcher,
+            args,
+            0,
+            operation,
+            &mut invocation,
+            &mut package_words,
+        );
+        return (invocation, package_words);
     }
 
     let (subcommands, truncated) = resolve_subcommands(launcher, args);
@@ -280,10 +333,17 @@ pub fn parse_resolved(launcher: NpmLauncher, args: &[String]) -> NpmInvocation {
         invocation.operation = *operation;
     }
     for (index, _, operation) in subcommands {
-        parse_body(launcher, args, index + 1, operation, &mut invocation);
+        parse_body(
+            launcher,
+            args,
+            index + 1,
+            operation,
+            &mut invocation,
+            &mut package_words,
+        );
     }
 
-    invocation
+    (invocation, package_words)
 }
 
 fn parse_body(
@@ -292,10 +352,13 @@ fn parse_body(
     start: usize,
     operation: NpmOperation,
     invocation: &mut NpmInvocation,
+    package_words: &mut Vec<usize>,
 ) {
     match operation {
-        NpmOperation::Install => parse_install_body(launcher, args, start, invocation),
-        NpmOperation::Exec => parse_exec_body(launcher, args, start, invocation),
+        NpmOperation::Install => {
+            parse_install_body(launcher, args, start, invocation, package_words)
+        }
+        NpmOperation::Exec => parse_exec_body(launcher, args, start, invocation, package_words),
         NpmOperation::LocalExec | NpmOperation::RunScript => {
             if invocation.child.is_none() {
                 if let Some(index) = first_positional_index(launcher, args, start) {
@@ -388,15 +451,16 @@ fn operation_for(launcher: NpmLauncher, subcommand: &str) -> NpmOperation {
         // The list is the one `crate::repo_hooks` already treats as an install
         // for lifecycle-script purposes; the two tables must not disagree about
         // what an install is. The `*-test` family installs first and then runs
-        // `npm test`, so it belongs here too.
+        // `npm test`, so it belongs here too. npm also accepts a short form of
+        // a subcommand when it is unique (`npm exe`, and `npm ad` since npm 12).
         (
             NpmLauncher::Npm,
             "install" | "i" | "in" | "ins" | "inst" | "insta" | "instal" | "isnt" | "isnta"
-            | "isntal" | "isntall" | "add" | "ci" | "clean-install" | "ic" | "install-clean"
-            | "isntall-clean" | "install-test" | "it" | "install-ci-test" | "cit"
-            | "clean-install-test" | "sit",
+            | "isntal" | "isntall" | "add" | "ad" | "ci" | "clean-install" | "ic" | "install-clean"
+            | "isntall-clean" | "install-test" | "install-t" | "install-te" | "install-tes" | "it"
+            | "install-ci-test" | "cit" | "clean-install-test" | "sit",
         ) => NpmOperation::Install,
-        (NpmLauncher::Npm, "exec" | "x") => NpmOperation::Exec,
+        (NpmLauncher::Npm, "exec" | "exe" | "x") => NpmOperation::Exec,
         (NpmLauncher::Npm, "run" | "run-script") => NpmOperation::RunScript,
 
         (NpmLauncher::Pnpm, "add" | "install" | "i") => NpmOperation::Install,
@@ -437,6 +501,7 @@ fn parse_install_body(
     args: &[String],
     start: usize,
     invocation: &mut NpmInvocation,
+    package_words: &mut Vec<usize>,
 ) {
     let mut index = start;
     while index < args.len() {
@@ -459,6 +524,7 @@ fn parse_install_body(
             continue;
         }
         if let Some(package) = parse_npm_package_spec(arg) {
+            package_words.push(index);
             push_package(invocation, package);
         }
         index += 1;
@@ -483,6 +549,7 @@ fn parse_exec_body(
     args: &[String],
     start: usize,
     invocation: &mut NpmInvocation,
+    package_words: &mut Vec<usize>,
 ) {
     let npm_exec = launcher == NpmLauncher::Npm;
     let npx = launcher == NpmLauncher::Npx;
@@ -603,8 +670,9 @@ fn parse_exec_body(
     }
     named_packages.append(&mut command_packages);
     named_packages.sort_by_key(|(index, _)| *index);
-    for (_, spec) in named_packages {
+    for (index, spec) in named_packages {
         if let Some(package) = parse_runner_package_spec(spec) {
+            package_words.push(index);
             push_package(invocation, package);
         }
     }
@@ -886,7 +954,6 @@ const NPM_SWITCHES: &[&str] = &[
     "save-optional",
     "save-peer",
     "save-prod",
-    "shrinkwrap",
     "sign-git-commit",
     "sign-git-tag",
     "strict-peer-deps",
@@ -902,9 +969,9 @@ const NPM_SWITCHES: &[&str] = &[
     "yes",
 ];
 
-/// Switches that npm 10 does not know. An unknown option is a switch too, but
-/// `npx` steps over the word behind it.
-const NPM_NEWER_SWITCHES: &[&str] = &[
+/// Switches that not every npm version knows. An unknown option is a switch too,
+/// but `npx` steps over the word behind it.
+const NPM_VERSION_DEPENDENT_SWITCHES: &[&str] = &[
     "allow-scripts-pending",
     "allow-scripts-pin",
     "allow-unused-patches",
@@ -917,6 +984,7 @@ const NPM_NEWER_SWITCHES: &[&str] = &[
     "init-private",
     "keep-edit-dir",
     "packages-all",
+    "shrinkwrap",
     "strict-allow-scripts",
     "strict-npmrc",
 ];
@@ -965,7 +1033,7 @@ fn is_npm_option_name(name: &str) -> bool {
             NPM_MULTI_TYPE_VALUE_OPTIONS,
             NPM_NEWER_VALUE_OPTIONS,
             NPM_SWITCHES,
-            NPM_NEWER_SWITCHES,
+            NPM_VERSION_DEPENDENT_SWITCHES,
             NPM_SWITCH_SHORTHANDS,
         ]
         .iter()
@@ -1000,7 +1068,7 @@ fn npm_option_reading(launcher: NpmLauncher, name: &str) -> OptionReading {
     if NPM_SWITCHES.contains(&name) || NPM_SWITCH_SHORTHANDS.contains(&name) {
         return OptionReading::Switch;
     }
-    if NPM_NEWER_SWITCHES.contains(&name) {
+    if NPM_VERSION_DEPENDENT_SWITCHES.contains(&name) {
         return OptionReading::SwitchNpxStepsOver;
     }
     if NPM_NEWER_VALUE_OPTIONS.contains(&name) {
@@ -1069,7 +1137,11 @@ fn negated_name(name: &str) -> Option<&str> {
 
 fn begins_switch(prefix: &str) -> bool {
     begins_one_of(
-        &[NPM_SWITCHES, NPM_NEWER_SWITCHES, NPM_SWITCH_SHORTHANDS],
+        &[
+            NPM_SWITCHES,
+            NPM_VERSION_DEPENDENT_SWITCHES,
+            NPM_SWITCH_SHORTHANDS,
+        ],
         prefix,
     )
 }
@@ -1107,13 +1179,16 @@ fn option_reading(launcher: NpmLauncher, arg: &str, next: Option<&str>) -> Optio
     }
 
     let (name, _) = split_option(arg);
+    let is_color = negated_name(name).unwrap_or(name) == "color";
     let mut reading = npm_option_reading(launcher, name);
     let Some(next) = next else {
         return reading;
     };
-    // `-C/dir` and the like: the value is attached, or there is none.
+    // `-C/dir` and the like: the value is attached, or there is none. A group
+    // such as `-cC` really has both readings.
     if reading == OptionReading::Either
         && !arg.starts_with("--")
+        && !is_short_group(name)
         && name.starts_with(['C', 'L', 'c', 'm', 'p', 'w'])
         && !begins_value_option(name)
     {
@@ -1123,7 +1198,7 @@ fn option_reading(launcher: NpmLauncher, arg: &str, next: Option<&str>) -> Optio
         // A switch takes a Boolean word as its value. npx ends its options
         // before that word, so there it is the command.
         OptionReading::Switch | OptionReading::SwitchNpxStepsOver
-            if matches!(next, "true" | "false") || (next == "always" && name == "color") =>
+            if matches!(next, "true" | "false") || (next == "always" && is_color) =>
         {
             if launcher == NpmLauncher::Npx {
                 OptionReading::Either
@@ -1211,8 +1286,7 @@ fn attached_command_word(launcher: NpmLauncher, arg: &str) -> Option<(&str, bool
         return None;
     }
     match npm_option_reading(launcher, name) {
-        // npm 12 dropped `--shrinkwrap`.
-        OptionReading::Switch => Some((value, name != "shrinkwrap")),
+        OptionReading::Switch => Some((value, true)),
         OptionReading::SwitchNpxStepsOver => Some((value, false)),
         OptionReading::Either
             if negated_name(name).is_some() || is_short_group(name) || begins_switch(name) =>
@@ -1427,6 +1501,7 @@ mod tests {
             "npx some-tool",
             "npm exec some-tool",
             "npm x some-tool",
+            "npm exe some-tool",
             "pnpm dlx some-tool",
             "pnpx some-tool",
             "yarn dlx some-tool",
@@ -1613,8 +1688,21 @@ mod tests {
             ("npx -yq left-pad x", vec!["left-pad"]),
             ("npx -yw web left-pad x", vec!["left-pad"]),
             ("npx --prefer-on left-pad x", vec!["left-pad"]),
+            // The last letter of a group takes its value from the letter
+            // before it, or from the next word.
+            ("npx -cC . left-pad x", vec!["left-pad"]),
+            ("npx -mC a left-pad x", vec!["a", "left-pad"]),
+            ("npm x -cw a left-pad", vec!["a", "left-pad"]),
+            ("npx -C/tmp create-app my-app", vec!["create-app"]),
             // The same option can differ between npx and npm.
             ("npx --browser left-pad x", vec!["left-pad"]),
+            ("npm exec --no-color always left-pad x", vec!["left-pad"]),
+            ("npx --no-color always left-pad", vec!["always", "left-pad"]),
+            // npm 12 dropped this switch, so its npx steps over `a`.
+            (
+                "npx --shrinkwrap a --package left-pad",
+                vec!["a", "left-pad"],
+            ),
             ("npm exec --browser firefox left-pad x", vec!["left-pad"]),
             ("npx -n ignored left-pad x", vec!["left-pad"]),
             ("npm exec -n left-pad x", vec!["left-pad"]),
@@ -1636,7 +1724,6 @@ mod tests {
             ),
             ("npx --strict-npmrc create-app my-app", vec!["create-app"]),
             ("npx --yes=true create-app my-app", vec!["create-app"]),
-            ("npx -C/tmp create-app my-app", vec!["create-app"]),
             (
                 "npx --browser=firefox create-app my-app",
                 vec!["create-app"],
@@ -1800,6 +1887,10 @@ mod tests {
             "isntal",
             "isntall",
             "add",
+            "ad",
+            "install-t",
+            "install-te",
+            "install-tes",
             "install-test",
             "it",
         ] {

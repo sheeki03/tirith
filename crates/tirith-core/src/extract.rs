@@ -1,6 +1,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+use crate::npm_command::NpmWord;
 use crate::parse::{self, UrlLike};
 use crate::tokenize::{self, Segment, ShellType};
 
@@ -2099,12 +2100,17 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                 } else {
                     None
                 };
+                let npm_words = npm_words(&cmd.name, &cmd.args, shell);
                 for (arg_idx, arg) in cmd.args.iter().enumerate() {
+                    let npm_word = npm_words.get(arg_idx).copied().unwrap_or(NpmWord::Other);
+                    if npm_word == NpmWord::Setting {
+                        continue;
+                    }
                     // Skip args that are output-file flag values
                     if is_non_destination_flag_value(&cmd.name, &cmd.args, arg_idx, shell) {
                         continue;
                     }
-                    if is_registry_package_operand(&cmd.name, &cmd.args, arg_idx, shell) {
+                    if is_registry_package_operand(&cmd.name, &cmd.args, arg_idx, shell, npm_word) {
                         continue;
                     }
                     if let Some(skip_from) = go_install_skip_from {
@@ -19230,6 +19236,22 @@ fn npm_named_url_selector(raw: &str) -> Option<&str> {
         .then_some(selector)
 }
 
+/// What npm's own grammar says about each argument of `npm` and `npx`. Empty
+/// for every other command.
+fn npm_words(command: &str, args: &[String], shell: ShellType) -> Vec<NpmWord> {
+    use crate::npm_command::{npm_word_roles, NpmLauncher};
+    let Some(launcher @ (NpmLauncher::Npm | NpmLauncher::Npx)) =
+        NpmLauncher::from_basename(command)
+    else {
+        return Vec::new();
+    };
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| crate::rules::command::normalize_shell_token(arg, shell))
+        .collect();
+    npm_word_roles(launcher, &args)
+}
+
 /// Package-manager registry specs such as `eslint.config@^1` contain dots but
 /// are not schemeless network destinations. This classifier is deliberately
 /// positional and grammar-bounded: URL/tarball operands that contain a host
@@ -19239,6 +19261,7 @@ fn is_registry_package_operand(
     args: &[String],
     index: usize,
     shell: ShellType,
+    npm_word: NpmWord,
 ) -> bool {
     let Some(raw) = args
         .get(index)
@@ -19258,6 +19281,9 @@ fn is_registry_package_operand(
     {
         return true;
     }
+    if npm_word == NpmWord::Package {
+        return true;
+    }
 
     let normalized: Vec<String> = args
         .iter()
@@ -19269,19 +19295,15 @@ fn is_registry_package_operand(
                 return false;
             };
             if matches!(subcommand.as_str(), "exec" | "x") {
-                return first_package_runner_operand(args, 1, shell) == Some(index)
-                    || (index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p"));
+                return index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p");
             }
             index > 0
                 && matches!(
                     subcommand.as_str(),
-                    "install" | "i" | "add" | "update" | "up" | "uninstall" | "remove" | "rm"
+                    "update" | "up" | "uninstall" | "remove" | "rm"
                 )
         }
-        "npx" => {
-            first_package_runner_operand(args, 0, shell) == Some(index)
-                || (index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p"))
-        }
+        "npx" => index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p"),
         "pnpm" => {
             let Some(subcommand) = normalized.first() else {
                 return false;
@@ -21409,6 +21431,101 @@ mod tests {
         }
     }
 
+    /// npm's own grammar says which words are packages and settings, also
+    /// behind options in front of the subcommand.
+    #[test]
+    fn npm_packages_and_settings_behind_options_are_not_destinations() {
+        for input in [
+            "npm --prefix ./web --loglevel error install typescript@5.6.2",
+            "npm --prefix ./web --cache ./.cache install --save-dev typescript@5.6.2 eslint@9.1.0",
+            "npm --prefix ./web --cache /tmp/c exec -- eslint@9.1.0 src",
+            "npm --workspace web --loglevel error --prefix . i lodash@4.17.21",
+            "npm --fetch-timeout 60000 --prefix ./web --loglevel error install",
+            "npm --loglevel error exec tool --package typescript@5.6.2",
+            "npm ls --depth 0",
+            "npx --min-release-age 7 typescript@5.6.2",
+            "npx --fetch-timeout 60000 typescript@5.6.2 --init",
+            "npx --name a typescript@5.6.2",
+        ] {
+            let urls = extract_urls(input, ShellType::Posix);
+            assert!(urls.is_empty(), "{input}: {urls:?}");
+        }
+        for (input, host) in [
+            (
+                "npm --loglevel error --registry 192.0.2.10 install left-pad",
+                "192.0.2.10",
+            ),
+            ("npx --registry 192.0.2.10 left-pad", "192.0.2.10"),
+            ("npx --https-proxy 192.0.2.10 left-pad", "192.0.2.10"),
+            (
+                "npm --prefix ./web --loglevel error install artifacts.example/package.tgz",
+                "artifacts.example",
+            ),
+            (
+                "npx --future artifacts.example/a.tgz tool",
+                "artifacts.example",
+            ),
+            ("npx some-tool files.example/a", "files.example"),
+            ("npx some-tool 4.1.11", "4.1.0.11"),
+        ] {
+            let urls = extract_urls(input, ShellType::Posix);
+            assert!(
+                urls.iter().any(|url| url.parsed.host() == Some(host)),
+                "{input}: {urls:?}"
+            );
+        }
+    }
+
+    /// The npm subcommand is found behind any number of options, but only in
+    /// the words of the same command.
+    #[test]
+    fn tier1_reads_npm_options_up_to_the_end_of_the_command() {
+        for input in [
+            "npm --prefix ./a --cache ./b --tag c exec tool",
+            "npm --prefix ./a --cache ./b isntall left-pad",
+            "npm --prefix ./a --loglevel error it left-pad",
+            "npm --prefix ./a --loglevel error exe tool",
+            "npm --yes=exec tool",
+            "npm --yes=isntall left-pad",
+            "npm \\\n --prefix ./a \\\n --cache ./b \\\n exec tool",
+            "npm --heading 'a;b & c' --cache ./b --tag c exec tool",
+            "npm --heading 'a;b' --cache ./b --tag c 'exec' tool",
+            "npm --heading \"a\\\"; b\" --cache ./b --tag c exec tool",
+            "npm --heading $'a\\';b' --cache ./b --tag c exec tool",
+            "npm '--heading' 'a;b' --cache ./b --tag c exec tool",
+            "npm --prefix $(cd ./a && pwd) --cache ./b --tag c exec tool",
+            "npm 2>/dev/null --prefix ./a --cache ./b --tag c exec tool",
+            "npm --prefix ./a 2>&1 --cache ./b --tag c exec tool",
+        ] {
+            assert!(
+                tier1_scan_for_shell(input, ScanContext::Exec, ShellType::Posix),
+                "{input}"
+            );
+        }
+        assert!(tier1_scan_for_shell(
+            "npm `\n --prefix ./a `\n --cache ./b `\n exec tool",
+            ScanContext::Exec,
+            ShellType::PowerShell
+        ));
+        for input in [
+            "npm version 1.2.3 && git add package.json",
+            "npm version 1.2.3; echo 'now install it'",
+            "npm version 1.2.3\nnpm publish --access public\ngit add -A\ngit push",
+            "npm version 1.2.3\ngit add -A",
+            "npm --silent version 1.2.3\ngit add -A",
+            "npm ls --depth 0 && git add .",
+            "npm test -- --seed 0 | wc -l; git add .",
+            "npm --prefix ./web --loglevel error run build && git add dist",
+            "npm run dev -- --host 0.0.0.0 && echo exec",
+            "npm run release -- --version 5.6.2 --notes add",
+        ] {
+            assert!(
+                !tier1_scan_for_shell(input, ScanContext::Exec, ShellType::Posix),
+                "{input}"
+            );
+        }
+    }
+
     #[test]
     fn literal_posix_npm_metadata_selectors_are_registry_specs_not_destinations() {
         for query in ["view", "info", "show", "v"] {
@@ -21471,7 +21588,7 @@ mod tests {
         ] {
             let args = vec!["view".into(), selector.into(), "version".into()];
             assert!(
-                !is_registry_package_operand("npm", &args, 1, ShellType::Posix),
+                !is_registry_package_operand("npm", &args, 1, ShellType::Posix, NpmWord::Other),
                 "{selector}"
             );
         }
