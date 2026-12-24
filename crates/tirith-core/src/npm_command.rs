@@ -287,12 +287,18 @@ pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmW
         if is_setting(launcher, before, word) {
             roles[index] = NpmWord::Setting;
         }
-        if names_host(before) || subcommand_at.is_none_or(|at| index <= at) {
+        if names_host(before) {
+            // Also when the word could be a package: a caller has to see it.
+            roles[index] = NpmWord::Other;
+            continue;
+        }
+        if subcommand_at.is_none_or(|at| index <= at) {
             continue;
         }
         match subcommand {
             "version" | "verison" if is_version_number(word) => roles[index] = NpmWord::Setting,
-            "update" | "up" | "upgrade" | "uninstall" | "remove" | "rm"
+            "update" | "up" | "upgrade" | "uninstall" | "remove" | "rm" | "ls" | "list" | "why"
+            | "explain" | "outdated"
                 if !word.starts_with('-') && roles[index] == NpmWord::Other =>
             {
                 roles[index] = NpmWord::Package;
@@ -303,12 +309,13 @@ pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmW
     roles
 }
 
-/// Whether the value of this option is an address.
+/// Whether the word behind this option is an address.
 fn names_host(option: &str) -> bool {
-    matches!(
-        split_option(option).0,
-        "registry" | "reg" | "proxy" | "https-proxy"
-    ) && option.starts_with('-')
+    option.starts_with('-')
+        && matches!(
+            split_option(option),
+            ("registry" | "reg" | "proxy" | "https-proxy", None)
+        )
 }
 
 /// `1.2.3`, also with a leading `v`, a pre-release or build data. An address
@@ -544,7 +551,7 @@ fn parse_install_body(
         let mut arg = args[index].as_str();
         if arg.starts_with('-') {
             if NPM_ARG_FLAGS.contains(&arg)
-                || (arg == "-w" && launcher.manager() == NpmManager::Npm)
+                || (launcher.manager() == NpmManager::Npm && (arg == "-w" || names_host(arg)))
             {
                 index += 1;
             }
@@ -1846,6 +1853,16 @@ mod tests {
         );
         assert_eq!(names("npm install @scope/pkg@^1"), vec!["@scope/pkg"]);
         assert_eq!(names("npm install @scope/pkg@next"), vec!["@scope/pkg"]);
+
+        // An address behind an option is no package.
+        assert_eq!(
+            names("npm install --proxy proxy.example --reg registry.example lodash"),
+            vec!["lodash"]
+        );
+        assert_eq!(
+            names("npm install --registry=https://registry.example lodash"),
+            vec!["lodash"]
+        );
 
         let alias = one("npm install safe@npm:lodash@4.17.21");
         assert_eq!(alias.explicit_packages[0].name, "lodash");
