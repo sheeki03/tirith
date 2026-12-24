@@ -6499,3 +6499,666 @@ context = "exec"
 expected_action = "allow"
 expected_rules = []
 forbidden_rules = ["data_exfiltration", "analysis_incomplete"]
+
+# ── Words are compared as the program receives them ────────────────────────
+# The shell joins quoted and escaped pieces into one word, so the sudo,
+# container, blast-radius, IaC, archive and install rules read the joined word.
+# Behind `sudo`, a further wrapper runs its command with the same privileges.
+# Every group ends with harmless look-alikes.
+
+[[fixture]]
+name = "joined_word_sudo_split_shell_name"
+min_milestone = 1
+input = 'sudo s"h"'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_split_leader"
+min_milestone = 1
+input = 's"u"do sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_escaped_shell_name"
+min_milestone = 1
+input = 'sudo \sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_split_shell_option"
+min_milestone = 1
+input = 'sudo --lo"gin"'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_split_tee"
+min_milestone = 1
+input = 'sudo t"e"e /etc/hosts'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_tee_system_file"]
+
+[[fixture]]
+name = "joined_word_sudo_tee_split_target"
+min_milestone = 1
+input = 'sudo tee /"etc"/hosts'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_tee_system_file"]
+
+[[fixture]]
+name = "joined_word_sudo_split_chmod"
+min_milestone = 1
+input = 'sudo ch"m"od -R 777 /'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_recursive_perms_broad_path"]
+
+[[fixture]]
+name = "joined_word_sudo_split_downloader"
+min_milestone = 1
+input = 'sudo c"u"rl -o /usr/local/bin/x https://example-cli.dev/x'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_download_install"]
+
+[[fixture]]
+name = "joined_word_sudo_split_shell_name_fish"
+min_milestone = 1
+input = 'sudo s"h"'
+context = "exec"
+shell = "fish"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_sudo_shell"
+min_milestone = 1
+input = 'sudo sudo sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_sudo_shell_option"
+min_milestone = 1
+input = 'sudo sudo -s'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_command_shell"
+min_milestone = 1
+input = 'sudo command sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_time_shell"
+min_milestone = 1
+input = 'sudo time sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_env_shell"
+min_milestone = 1
+input = 'sudo env A=1 sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_env_split_string_shell"
+min_milestone = 1
+input = "sudo env -S 'sh -i'"
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_nohup_shell"
+min_milestone = 1
+input = 'sudo nohup sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_nice_shell"
+min_milestone = 1
+input = 'sudo nice -n 5 sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_env_tee_system_file"
+min_milestone = 1
+input = 'sudo env tee /etc/hosts'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_tee_system_file"]
+
+[[fixture]]
+name = "joined_word_stdbuf_sudo_shell"
+min_milestone = 1
+input = 'stdbuf -oL sudo sh'
+context = "exec"
+expected_action = "block"
+expected_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_env_alone_allowed"
+min_milestone = 1
+input = 'sudo env'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_env_package_update_allowed"
+min_milestone = 1
+input = 'sudo env A=1 apt-get update'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_command_lookup_allowed"
+min_milestone = 1
+input = 'sudo command -v sh'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_sudo_list_allowed"
+min_milestone = 1
+input = 'sudo sudo -l'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_nice_make_allowed"
+min_milestone = 1
+input = 'sudo nice -n 5 make install'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_timeout_systemctl_allowed"
+min_milestone = 1
+input = 'sudo timeout 60 systemctl status sshd'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_sudo_tee_quoted_file_allowed"
+min_milestone = 1
+input = 'sudo tee "/tmp/my file"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_tee_system_file"]
+
+[[fixture]]
+name = "joined_word_sudo_text_in_echo_allowed"
+min_milestone = 1
+input = "echo 'run sudo sudo sh to break it'"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["sudo_shell_spawn"]
+
+[[fixture]]
+name = "joined_word_docker_split_subcommand"
+min_milestone = 1
+input = 'docker r"u"n --privileged img'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_split_privileged"
+min_milestone = 1
+input = 'docker run --pri"vileged" img'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_split_leader"
+min_milestone = 1
+input = 'd"o"cker run --privileged img'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_split_socket_mount"
+min_milestone = 1
+input = 'docker run -v /var/run/"docker.sock":/s img'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_sensitive_bind_mount"]
+
+[[fixture]]
+name = "joined_word_docker_quoted_home_mount"
+min_milestone = 1
+input = 'docker run -v "$HOME"/.ssh:/x img'
+context = "exec"
+expected_action = "block"
+expected_rules = ["docker_run_sensitive_bind_mount"]
+
+[[fixture]]
+name = "joined_word_docker_backtick_privileged_powershell"
+min_milestone = 1
+input = 'docker run --pri`vileged img'
+context = "exec"
+shell = "powershell"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_caret_subcommand_cmd"
+min_milestone = 1
+input = 'docker r^un --privileged img'
+context = "exec"
+shell = "cmd"
+expected_action = "block"
+expected_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_quoted_workdir_mount_allowed"
+min_milestone = 1
+input = 'docker run -v "$PWD":/x img'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["docker_run_sensitive_bind_mount", "docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_quoted_data_mount_allowed"
+min_milestone = 1
+input = 'docker run -v "/home/me/my data":/x img'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["docker_run_sensitive_bind_mount", "docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_container_named_privileged_allowed"
+min_milestone = 1
+input = 'docker run --name "privileged" img'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_docker_windows_mount_powershell_allowed"
+min_milestone = 1
+input = 'docker run -v "C:\Program Files\x:/src" img'
+context = "exec"
+shell = "powershell"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["docker_run_sensitive_bind_mount", "docker_run_privileged"]
+
+[[fixture]]
+name = "joined_word_blast_rm_split_home"
+min_milestone = 1
+input = 'rm -rf /"home"'
+context = "exec"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_escaped_home"
+min_milestone = 1
+input = 'rm -rf /ho\me'
+context = "exec"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_quoted_home_glob"
+min_milestone = 1
+input = 'rm -rf "/home"/*'
+context = "exec"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_split_home_fish"
+min_milestone = 1
+input = "rm -rf /'home'"
+context = "exec"
+shell = "fish"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_find_split_delete"
+min_milestone = 1
+input = 'find / -de"lete"'
+context = "exec"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rsync_split_delete"
+min_milestone = 1
+input = 'rsync --de"lete" src/ /etc/'
+context = "exec"
+expected_action = "block"
+expected_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_literal_tilde_allowed"
+min_milestone = 1
+input = 'rm -rf \~'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_literal_dollar_home_allowed"
+min_milestone = 1
+input = 'rm -rf \$HOME'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_quoted_build_allowed"
+min_milestone = 1
+input = 'rm -rf ./"build"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_quoted_user_dir_allowed"
+min_milestone = 1
+input = 'rm -rf /home/me/"My Files"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_rm_quoted_variable_allowed"
+min_milestone = 1
+input = 'rm -rf "$BUILD"/out'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["blast_writes_system_path"]
+
+[[fixture]]
+name = "joined_word_blast_find_quoted_name_allowed"
+min_milestone = 1
+input = 'find . -name "-delete-me"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["blast_find_delete"]
+
+[[fixture]]
+name = "joined_word_terraform_split_apply"
+min_milestone = 1
+input = 'terraform a"pp"ly -auto-approve'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "joined_word_terraform_split_auto_approve"
+min_milestone = 1
+input = 'terraform apply -auto-"approve"'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "joined_word_terraform_backtick_auto_approve_powershell"
+min_milestone = 1
+input = 'terraform apply -auto`-approve'
+context = "exec"
+shell = "powershell"
+expected_action = "warn"
+expected_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "joined_word_sudo_terraform_auto_approve"
+min_milestone = 1
+input = 'sudo terraform apply -auto-approve'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "joined_word_terraform_quoted_plan_allowed"
+min_milestone = 1
+input = 'terraform apply "tf plan"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "joined_word_sudo_terraform_plan_allowed"
+min_milestone = 1
+input = 'sudo terraform plan'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["iac_apply_auto_approve"]
+
+[[fixture]]
+name = "joined_word_tar_quoted_root"
+min_milestone = 1
+input = 'tar -xf x.tar -C "/"'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_split_name"
+min_milestone = 1
+input = 't"a"r -xf x.tar -C /'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_long_directory"
+min_milestone = 1
+input = 'tar -xf x.tar --directory=/'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_long_directory_word"
+min_milestone = 1
+input = 'tar -xf x.tar --directory /'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_attached_directory"
+min_milestone = 1
+input = 'tar -xf x.tar -C/'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_old_style_directory"
+min_milestone = 1
+input = 'tar xfC x.tar /'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_quoted_system_directory"
+min_milestone = 1
+input = 'tar -xf x.tar -C "/etc/cron.d"'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_quoted_home"
+min_milestone = 1
+input = 'tar -xf x.tar -C "$HOME"/'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_sudo_tar_root"
+min_milestone = 1
+input = 'sudo tar -xf x.tar -C /'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_unzip_quoted_root"
+min_milestone = 1
+input = 'unzip -d "/" x.zip'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_unzip_clustered_root"
+min_milestone = 1
+input = 'unzip -od / x.zip'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_create_from_quoted_root_allowed"
+min_milestone = 1
+input = 'tar -czf /backup/x.tgz -C "/" etc'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_quoted_variable_directory_allowed"
+min_milestone = 1
+input = 'tar -xf x.tar -C "$DEST"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_quoted_directory_in_home_allowed"
+min_milestone = 1
+input = 'tar -xzf x.tgz -C "$HOME/.local"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_tar_long_relative_directory_allowed"
+min_milestone = 1
+input = 'tar -xf x.tar --directory=out'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_sudo_tar_opt_allowed"
+min_milestone = 1
+input = 'sudo tar -C /opt -xzf x.tgz'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_sudo_tar_usr_local_allowed"
+min_milestone = 1
+input = 'sudo tar -C /usr/local -xzf x.tgz'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_unzip_quoted_opt_allowed"
+min_milestone = 1
+input = 'unzip x.zip -d "/opt/app"'
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["archive_extract"]
+
+[[fixture]]
+name = "joined_word_curl_split_insecure"
+min_milestone = 1
+input = 'curl --in"secure" https://example-cli.dev/x'
+context = "exec"
+expected_action = "block"
+expected_rules = ["insecure_tls_flags"]
+
+[[fixture]]
+name = "joined_word_wget_split_metadata_address"
+min_milestone = 1
+input = 'wget http://169.254.169."254"/x'
+context = "exec"
+expected_action = "block"
+expected_rules = ["metadata_endpoint"]
+
+[[fixture]]
+name = "joined_word_brew_split_install_url"
+min_milestone = 1
+input = 'brew in"stall" https://example-cli.dev/f.rb'
+context = "exec"
+expected_action = "block"
+expected_rules = ["brew_untrusted_tap"]
+
+[[fixture]]
+name = "joined_word_kubectl_split_apply_remote"
+min_milestone = 1
+input = 'kubectl app"ly" -f https://example-cli.dev/m.yaml'
+context = "exec"
+expected_action = "warn"
+expected_rules = ["kubectl_apply_remote"]

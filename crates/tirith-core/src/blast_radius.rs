@@ -672,7 +672,15 @@ fn parse_fs_op(
         return Ok(None);
     };
     let leader = crate::rules::command::normalize_cmd_base(leader, shell);
-    Ok(parse_op_for_leader(&leader, &effective.args))
+    // Redirections are the shell's, not rsync operands: in
+    // `rsync --delete src/ dst/ >log` the destination is `dst/`.
+    let args = if leader == "rsync" {
+        crate::escalation::args_without_redirections(&effective.args)
+    } else {
+        effective.args
+    };
+    let args = crate::rules::command::shell_word_values(&args, shell);
+    Ok(parse_op_for_leader(&leader, &args))
 }
 
 fn segment_has_destructive_marker(seg: &tokenize::Segment, shell: ShellType) -> bool {
@@ -710,7 +718,7 @@ fn parse_simple(op: FsOp, args: &[String]) -> ParsedFsOp {
 
     let mut idx = 0;
     while idx < args.len() {
-        let a = strip_outer_quotes(&args[idx]);
+        let a = args[idx].as_str();
         if after_double_dash {
             targets.push(a.to_string());
             idx += 1;
@@ -739,7 +747,7 @@ fn parse_simple(op: FsOp, args: &[String]) -> ParsedFsOp {
             }
             if op == FsOp::Mv && matches!(a, "-t" | "--target-directory") {
                 if let Some(directory) = args.get(idx + 1) {
-                    targets.push(strip_outer_quotes(directory).to_string());
+                    targets.push(directory.clone());
                 }
                 idx += 2;
                 continue;
@@ -787,28 +795,27 @@ fn parse_simple(op: FsOp, args: &[String]) -> ParsedFsOp {
 /// Parse `find`: destructive only with `-delete`. Targets are the leading path
 /// operands (before the first `-` predicate); default to `.` when none given.
 fn parse_find(args: &[String]) -> Option<ParsedFsOp> {
-    let stripped: Vec<&str> = args.iter().map(|a| strip_outer_quotes(a)).collect();
-    if !stripped.contains(&"-delete") {
+    if !args.iter().any(|arg| arg == "-delete") {
         return None;
     }
 
     let mut targets = Vec::new();
     let mut idx = 0;
     // GNU/POSIX find traversal options precede the path operands.
-    while idx < stripped.len() {
-        match stripped[idx] {
+    while idx < args.len() {
+        match args[idx].as_str() {
             "-H" | "-L" | "-P" => idx += 1,
             "-D" => idx += 2,
             option if option.starts_with("-O") => idx += 1,
             _ => break,
         }
     }
-    while idx < stripped.len() {
-        let arg = stripped[idx];
-        if arg.starts_with('-') || matches!(arg, "!" | "(" | ")") {
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg.starts_with('-') || matches!(arg.as_str(), "!" | "(" | ")") {
             break;
         }
-        targets.push(arg.to_string());
+        targets.push(arg.clone());
         idx += 1;
     }
     if targets.is_empty() {
@@ -825,25 +832,20 @@ fn parse_find(args: &[String]) -> Option<ParsedFsOp> {
 /// Parse `rsync`: destructive only with a `--delete*` flag. The destination
 /// (the side that loses files) is the last non-flag operand.
 fn parse_rsync(args: &[String]) -> Option<ParsedFsOp> {
-    let stripped: Vec<&str> = args.iter().map(|a| strip_outer_quotes(a)).collect();
-    let has_delete = stripped
+    let has_delete = args
         .iter()
-        .any(|a| *a == "--delete" || a.starts_with("--delete-") || *a == "--del");
+        .any(|a| a == "--delete" || a.starts_with("--delete-") || a == "--del");
     if !has_delete {
         return None;
     }
 
-    // Redirections are the shell's, not rsync operands: in
-    // `rsync --delete src/ dst/ >log` the destination is `dst/`.
-    let argv = crate::escalation::args_without_redirections(args);
-    let operands: Vec<String> = argv
-        .iter()
-        .map(|a| strip_outer_quotes(a))
-        .filter(|a| !a.starts_with('-'))
-        .map(str::to_string)
-        .collect();
     // Destination = last operand; the side `--delete` prunes.
-    let targets = operands.last().cloned().into_iter().collect();
+    let targets = args
+        .iter()
+        .rfind(|a| !a.starts_with('-'))
+        .cloned()
+        .into_iter()
+        .collect();
 
     Some(ParsedFsOp {
         op: FsOp::RsyncDelete,
@@ -1123,18 +1125,6 @@ fn is_system_path_for_preview(path: &str, cwd: &Path, home: Option<&str>) -> boo
 
 fn target_is_glob(target: &str) -> bool {
     target.contains('*') || target.contains('?') || target.contains('[')
-}
-
-/// Strip one layer of matching single/double quotes.
-fn strip_outer_quotes(s: &str) -> &str {
-    let b = s.as_bytes();
-    if b.len() >= 2
-        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
 }
 
 // --- Filesystem walk (simulate-only) ---

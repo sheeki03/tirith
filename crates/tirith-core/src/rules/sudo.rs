@@ -22,6 +22,7 @@
 //! file is only read for `tirith sudo session status` and never affects outcomes.
 
 use crate::policy::Policy;
+use crate::rules::command::{shell_word_value, shell_word_values, unwrap_one_interpreter_layer};
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 use std::collections::BTreeMap;
@@ -86,9 +87,10 @@ struct SudoParsed {
     /// `sudo -s` / `--shell` or `sudo -i` / `--login`, including bundled
     /// short flags. These modes spawn a privileged shell even with no command.
     shell_mode: Option<&'static str>,
-    /// Inner command base name; empty when sudo had no positional command.
+    /// Base name of the command sudo runs in the end, behind any further
+    /// wrapper (`sudo env A=1 sh` runs `sh`); empty when there is none.
     inner_cmd: String,
-    /// Inner command's args (raw, quotes preserved).
+    /// That command's args as it receives them (quotes removed).
     inner_args: Vec<String>,
     /// Command-scoped environment assignments from wrappers before `sudo`.
     /// Values are used transiently for value-aware RPC classification and are
@@ -190,8 +192,8 @@ fn parse_sudo_invocation_with_status(
     (Some(parsed), wrapper_budget_exhausted)
 }
 
-/// Resolve `env`/`command`/`time`/`exec`/`nohup` chains until the effective
-/// command is `sudo`. Depth is bounded independently of attacker argv length.
+/// Resolve wrapper chains (`env`, `command`, `time`, `stdbuf`, ...) until the
+/// effective command is `sudo`. Depth is bounded independently of attacker argv length.
 fn resolve_wrapped_sudo(
     command: &str,
     args: &[String],
@@ -208,7 +210,7 @@ fn resolve_wrapped_sudo(
         return None;
     }
     if leader == "sudo" {
-        return Some(parse_sudo_args(args, shell));
+        return parse_sudo_args(args, shell, depth, wrapper_budget_exhausted);
     }
     if leader == "env" {
         let (next, next_args, wrapper_env) =
@@ -224,8 +226,12 @@ fn resolve_wrapped_sudo(
         return Some(parsed);
     }
     let (next, next_args) = match leader.as_str() {
-        "command" | "exec" | "nohup" => unwrap_command_wrapper(&leader, args)?,
-        "time" => unwrap_time(args)?,
+        "command" | "exec" | "nohup" => unwrap_command_wrapper(&leader, args, shell)?,
+        "time" => unwrap_time(args, shell)?,
+        "doas" | "stdbuf" => {
+            let inner = unwrap_one_interpreter_layer(&command_segment(command, args), shell)?;
+            (inner.command?, inner.args)
+        }
         _ => return None,
     };
     resolve_wrapped_sudo(
@@ -451,10 +457,29 @@ fn unwrap_env_split_string(
     unwrap_env(&words, shell, split_depth - 1, wrapper_budget_exhausted)
 }
 
-fn unwrap_command_wrapper(wrapper: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+/// `command` with its argv as a segment of its own, for the shared resolvers.
+fn command_segment(command: &str, args: &[String]) -> tokenize::Segment {
+    tokenize::Segment {
+        raw: std::iter::once(command)
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        command: Some(command.to_string()),
+        args: args.to_vec(),
+        preceding_separator: None,
+        byte_range: 0..0,
+    }
+}
+
+fn unwrap_command_wrapper(
+    wrapper: &str,
+    args: &[String],
+    shell: ShellType,
+) -> Option<(String, Vec<String>)> {
     let mut idx = 0;
     while idx < args.len() {
-        let arg = strip_outer_quotes(&args[idx]);
+        let arg = shell_word_value(&args[idx], shell);
+        let arg = arg.as_ref();
         if arg == "--" {
             idx += 1;
             break;
@@ -477,10 +502,11 @@ fn unwrap_command_wrapper(wrapper: &str, args: &[String]) -> Option<(String, Vec
     command_from(args, idx)
 }
 
-fn unwrap_time(args: &[String]) -> Option<(String, Vec<String>)> {
+fn unwrap_time(args: &[String], shell: ShellType) -> Option<(String, Vec<String>)> {
     let mut idx = 0;
     while idx < args.len() {
-        let arg = strip_outer_quotes(&args[idx]);
+        let arg = shell_word_value(&args[idx], shell);
+        let arg = arg.as_ref();
         if arg == "--" {
             idx += 1;
             break;
@@ -530,8 +556,14 @@ fn command_from(args: &[String], idx: usize) -> Option<(String, Vec<String>)> {
     Some((command, args[idx + 1..].to_vec()))
 }
 
-/// Parse the args beyond the `sudo` leader into the inner command + post-flag args.
-fn parse_sudo_args(args: &[String], shell: ShellType) -> SudoParsed {
+/// Parse the args beyond the `sudo` leader into the inner command + post-flag
+/// args. `None` when the wrappers behind sudo nest deeper than `depth`.
+fn parse_sudo_args(
+    args: &[String],
+    shell: ShellType,
+    depth: usize,
+    wrapper_budget_exhausted: &mut bool,
+) -> Option<SudoParsed> {
     let value_short = ['a', 'u', 'g', 'C', 'D', 'R', 'T', 'U', 'p', 'r', 't'];
     let value_long = [
         "--user",
@@ -558,7 +590,8 @@ fn parse_sudo_args(args: &[String], shell: ShellType) -> SudoParsed {
 
     while idx < args.len() {
         let raw = &args[idx];
-        let a = strip_outer_quotes(raw);
+        let a = shell_word_value(raw, shell);
+        let a = a.as_ref();
         if a == "--" {
             idx += 1;
             while let Some(raw_assignment) = args.get(idx) {
@@ -662,31 +695,42 @@ fn parse_sudo_args(args: &[String], shell: ShellType) -> SudoParsed {
         break;
     }
 
-    let inner_start = inner_start.unwrap_or(args.len());
-    if inner_start >= args.len() {
-        return SudoParsed {
-            preserve_env_all,
-            preserve_env_vars,
-            shell_mode,
-            inner_cmd: String::new(),
-            inner_args: Vec::new(),
-            wrapper_env,
-            clear_ambient: false,
-        };
-    }
-
-    let inner_cmd = command_basename(&args[inner_start], shell);
-    let inner_args: Vec<String> = args[inner_start + 1..].to_vec();
-
-    SudoParsed {
+    let mut parsed = SudoParsed {
         preserve_env_all,
         preserve_env_vars,
         shell_mode,
-        inner_cmd,
-        inner_args,
+        inner_cmd: String::new(),
+        inner_args: Vec::new(),
         wrapper_env,
         clear_ambient: false,
+    };
+    let Some((command, command_args)) = inner_start.and_then(|start| command_from(args, start))
+    else {
+        return Some(parsed);
+    };
+
+    // A further wrapper runs its own command with sudo's privileges. This sudo
+    // is one layer of the budget itself.
+    let mut inner = command_segment(&command, &command_args);
+    for remaining in (0..depth).rev() {
+        parsed.inner_cmd = command_basename(inner.command.as_deref()?, shell);
+        if parsed.inner_cmd == "sudo" {
+            // The first sudo already chose the environment, so only what the
+            // second one runs matters.
+            let nested = parse_sudo_args(&inner.args, shell, remaining, wrapper_budget_exhausted)?;
+            parsed.shell_mode = parsed.shell_mode.or(nested.shell_mode);
+            parsed.inner_cmd = nested.inner_cmd;
+            parsed.inner_args = nested.inner_args;
+            return Some(parsed);
+        }
+        let Some(next) = unwrap_one_interpreter_layer(&inner, shell) else {
+            parsed.inner_args = shell_word_values(&inner.args, shell);
+            return Some(parsed);
+        };
+        inner = next;
     }
+    *wrapper_budget_exhausted = true;
+    None
 }
 
 /// Apply the five rule checks against a parsed sudo invocation.
@@ -906,18 +950,15 @@ fn is_download_tool(name: &str) -> bool {
 }
 
 fn has_recursive_flag(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        let a = strip_outer_quotes(a);
-        a == "-R" || a == "-r" || a == "--recursive"
-    })
+    args.iter()
+        .any(|a| a == "-R" || a == "-r" || a == "--recursive")
 }
 
 /// Pull the first positional that looks like a path (not a flag/numeric mode).
 /// Handles the `-R 777 /home` shape.
 fn first_broad_path_arg(args: &[String], _shell: ShellType) -> Option<String> {
     let mut after_double_dash = false;
-    for arg in args.iter() {
-        let a = strip_outer_quotes(arg);
+    for a in args {
         if after_double_dash {
             if is_broad_path(a) {
                 return Some(a.to_string());
@@ -995,8 +1036,7 @@ fn is_chmod_mode_or_owner(a: &str) -> bool {
 fn tee_targets(args: &[String]) -> Vec<String> {
     let mut targets = Vec::new();
     let mut after_double_dash = false;
-    for arg in args.iter() {
-        let a = strip_outer_quotes(arg);
+    for a in args {
         if !after_double_dash && a == "--" {
             after_double_dash = true;
             continue;
@@ -1015,8 +1055,7 @@ fn tee_targets(args: &[String]) -> Vec<String> {
 fn download_output_paths(tool: &str, args: &[String]) -> Vec<String> {
     let mut outputs = Vec::new();
     let mut iter = args.iter().enumerate();
-    while let Some((_i, arg)) = iter.next() {
-        let a = strip_outer_quotes(arg);
+    while let Some((_i, a)) = iter.next() {
         match tool {
             // Both downloaders accept the option clustered with other short
             // flags (`curl -fsSLo PATH`, `wget -qO PATH`), which is the spelling
@@ -1044,7 +1083,7 @@ fn download_output_paths(tool: &str, args: &[String]) -> Vec<String> {
             "fetch" => {
                 if a == "-o" || a == "--output" {
                     if let Some((_, next)) = iter.next() {
-                        outputs.push(strip_outer_quotes(next).to_string());
+                        outputs.push(next.clone());
                     }
                     continue;
                 }
@@ -1116,6 +1155,33 @@ fn is_protected_system_path(p: &str) -> bool {
         .any(|root| path_is_or_under(&p, root))
 }
 
+/// The root, the home directory itself, or a directory that the operating
+/// system owns. The places where software is usually unpacked (`/opt`,
+/// `/usr/local`, `/usr/lib/jvm`, `/var/www`) are not.
+pub(super) fn is_system_or_home_directory(path: &str) -> bool {
+    const WHOLE_TREE: &[&str] = &[
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/var/spool/cron",
+    ];
+    match normalize_lexical_path(path) {
+        Ok(Some(path)) => {
+            matches!(
+                path.as_str(),
+                "/" | "~" | "/home" | "/root" | "/usr" | "/usr/lib" | "/var"
+            ) || WHOLE_TREE.iter().any(|root| path_is_or_under(&path, root))
+        }
+        Ok(None) => false,
+        Err(()) => true,
+    }
+}
+
 fn path_is_or_under(path: &str, root: &str) -> bool {
     path == root
         || path
@@ -1138,7 +1204,7 @@ fn is_home_path(path: &str) -> bool {
 /// symlinks. Root/home escape attempts are rejected instead of normalized into
 /// a potentially benign spelling.
 fn normalize_lexical_path(path: &str) -> Result<Option<String>, ()> {
-    let path = strip_outer_quotes(path).trim();
+    let path = path.trim();
     if path.contains('\0') {
         return Err(());
     }
@@ -1251,20 +1317,9 @@ fn make_finding(
     }
 }
 
-fn strip_outer_quotes(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
-}
-
 fn command_basename(cmd: &str, shell: ShellType) -> String {
-    let unq = strip_outer_quotes(cmd);
+    let unq = shell_word_value(cmd, shell);
+    let unq = unq.as_ref();
     let basename = match shell {
         ShellType::PowerShell | ShellType::Cmd => unq.rsplit(['/', '\\']).next().unwrap_or(unq),
         _ => unq.rsplit('/').next().unwrap_or(unq),
@@ -1643,6 +1698,36 @@ mod tests {
             check(&benign, ShellType::Posix, &policy).is_empty(),
             "a non-sudo exhausted wrapper chain must not be mislabeled"
         );
+    }
+
+    #[test]
+    fn wrappers_behind_sudo_are_peeled_within_the_same_budget() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = Policy::default();
+        for wrapper in ["command ", "sudo ", "env A=1 ", "nice -n 5 "] {
+            for depth in [1usize, 3, 31, 32, 64] {
+                let command = format!("sudo {}sh", wrapper.repeat(depth));
+                let findings = check(&command, ShellType::Posix, &policy);
+                let expected = if depth < 32 {
+                    RuleId::SudoShellSpawn
+                } else {
+                    RuleId::AnalysisIncomplete
+                };
+                assert!(
+                    findings.iter().any(|finding| finding.rule_id == expected),
+                    "{depth} x {wrapper:?}: {findings:?}"
+                );
+            }
+        }
+        for command in [
+            "sudo env",
+            "sudo command -v sh",
+            "sudo sudo -l",
+            "sudo nice make",
+        ] {
+            let findings = check(command, ShellType::Posix, &policy);
+            assert!(findings.is_empty(), "{command}: {findings:?}");
+        }
     }
 
     #[test]

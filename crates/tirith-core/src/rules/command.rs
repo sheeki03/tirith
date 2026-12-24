@@ -1,5 +1,6 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extract::ScanContext;
@@ -684,6 +685,68 @@ pub(crate) fn normalize_shell_token(input: &str, shell: ShellType) -> String {
     out
 }
 
+/// The word a program receives for one argv word of the source: quotes and
+/// escapes removed and the pieces joined, so `/"ho"me` compares as `/home`.
+/// Globs, a leading `~` and a leading `$HOME` stay as they are written; the
+/// path rules know them.
+///
+/// When the source does not give the value (another live expansion, an open
+/// quote), or when a quoted `$` or `~` would look live without its quotes, the
+/// word only loses one outer pair of quotes.
+pub(crate) fn shell_word_value(raw: &str, shell: ShellType) -> Cow<'_, str> {
+    // cmd has no single quotes, but the rules see through a pair around a word.
+    let raw = match shell {
+        ShellType::Cmd => raw
+            .strip_prefix('\'')
+            .and_then(|word| word.strip_suffix('\''))
+            .unwrap_or(raw),
+        _ => raw,
+    };
+    if raw
+        .bytes()
+        .all(|byte| byte.is_ascii() && !br#"'"\^`$"#.contains(&byte))
+    {
+        return Cow::Borrowed(raw);
+    }
+    let joined = |word: &str| {
+        word_text_is_known(word, shell, false)
+            .then(|| normalize_shell_token(word, shell))
+            .filter(|value| !value.contains(['$', '`']))
+    };
+    let value = match split_leading_home(raw) {
+        Some((home, rest)) => joined(&rest).map(|rest| format!("{home}{rest}")),
+        None => joined(raw).filter(|value| raw.starts_with('~') || !value.starts_with('~')),
+    };
+    value.map_or_else(|| Cow::Borrowed(strip_outer_quotes(raw)), Cow::Owned)
+}
+
+/// [`shell_word_value`] of every word of an argv.
+pub(crate) fn shell_word_values(args: &[String], shell: ShellType) -> Vec<String> {
+    args.iter()
+        .map(|arg| shell_word_value(arg, shell).into_owned())
+        .collect()
+}
+
+/// A word that starts with the home directory (`$HOME/x`, `"${HOME}"/x`): the
+/// reference, and the rest of the word with its quoting.
+fn split_leading_home(raw: &str) -> Option<(&'static str, String)> {
+    let (quote, word) = raw.strip_prefix('"').map_or(("", raw), |word| ("\"", word));
+    let (home, rest) = ["$HOME", "${HOME}"]
+        .into_iter()
+        .find_map(|home| Some((home, word.strip_prefix(home)?)))?;
+    let longer_name = home == "$HOME"
+        && rest.starts_with(|next: char| next == '_' || next.is_ascii_alphanumeric());
+    (!longer_name).then(|| (home, format!("{quote}{rest}")))
+}
+
+/// `word` without one pair of quotes around the whole of it.
+pub(crate) fn strip_outer_quotes(word: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| word.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(word)
+}
+
 /// Normalize one PowerShell parameter token using the source shell's
 /// quote/escape semantics, including the three Unicode dash scalars that
 /// PowerShell accepts in place of its leading ASCII hyphen.
@@ -740,6 +803,13 @@ pub(crate) fn command_name_is_statically_bound(raw: &str, shell: ShellType) -> b
 /// that reparse argv (such as `env -S`) or resolve a working directory need
 /// this stricter proof: a known executable basename is not enough there.
 pub(crate) fn command_word_is_statically_bound(raw: &str, shell: ShellType) -> bool {
+    word_text_is_known(raw, shell, true) && !normalize_shell_token(raw, shell).trim().is_empty()
+}
+
+/// Whether the source gives the text of `raw`: every quote is closed and no
+/// variable or command is expanded. With `patterns_expand`, a live glob, brace
+/// list or home/`=` prefix counts as an expansion too.
+fn word_text_is_known(raw: &str, shell: ShellType, patterns_expand: bool) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         Normal,
@@ -859,23 +929,29 @@ pub(crate) fn command_word_is_statically_bound(raw: &str, shell: ShellType) -> b
                     };
                     continue;
                 }
-                let dynamic = match shell {
+                let expansion = match shell {
+                    ShellType::Posix => matches!(ch, '$' | '`'),
+                    ShellType::Fish => matches!(ch, '$' | '('),
+                    ShellType::PowerShell => ch == '$',
+                    ShellType::Cmd => matches!(ch, '%' | '!'),
+                };
+                let pattern = match shell {
                     ShellType::Posix => {
-                        matches!(ch, '$' | '`' | '*' | '?' | '[' | '{')
+                        matches!(ch, '*' | '?' | '[' | '{')
                             || (index == 0 && matches!(ch, '~' | '='))
                     }
-                    ShellType::Fish => matches!(ch, '$' | '(' | '*' | '?' | '[' | '{' | '~'),
-                    ShellType::PowerShell => matches!(ch, '$' | '@' | '*' | '?' | '['),
-                    ShellType::Cmd => matches!(ch, '%' | '!' | '*' | '?'),
+                    ShellType::Fish => matches!(ch, '*' | '?' | '[' | '{' | '~'),
+                    ShellType::PowerShell => matches!(ch, '@' | '*' | '?' | '['),
+                    ShellType::Cmd => matches!(ch, '*' | '?'),
                 };
-                if dynamic {
+                if expansion || (patterns_expand && pattern) {
                     return false;
                 }
                 index += 1;
             }
         }
     }
-    quote == Quote::Normal && !normalize_shell_token(raw, shell).trim().is_empty()
+    quote == Quote::Normal
 }
 
 /// Basename of an already-normalized (unquoted) string.
@@ -1375,8 +1451,11 @@ fn check_depth(
         };
         let cmd_base = normalize_cmd_base(&resolved_name, shell);
         if is_source_command(&cmd_base) {
-            let mut tls_findings =
-                crate::rules::transport::check_insecure_flags(&cmd_base, &args, true);
+            let mut tls_findings = crate::rules::transport::check_insecure_flags(
+                &cmd_base,
+                &shell_word_values(&args, shell),
+                true,
+            );
             if !tls_findings.is_empty()
                 && insecure_tls_reaches_only_loopback(
                     segment,
@@ -1396,7 +1475,7 @@ fn check_depth(
     }
 
     check_dotfile_overwrite(&segments, shell, cwd, &mut findings);
-    check_archive_extract(&segments, &mut findings);
+    check_archive_extract(&segments, shell, &mut findings);
     check_proc_mem_access(&segments, shell, &mut findings);
     check_docker_remote_privesc(&segments, shell, &mut findings);
     check_credential_file_sweep(&segments, shell, scan_context, &mut findings);
@@ -2138,7 +2217,7 @@ fn unwrap_process_wrapper_segment(
 
 /// One wrapper layer as the pipe-sink interpreter resolution reads it: an
 /// execution wrapper, else a pipe-transparent process wrapper.
-fn unwrap_one_interpreter_layer(
+pub(super) fn unwrap_one_interpreter_layer(
     seg: &tokenize::Segment,
     shell: ShellType,
 ) -> Option<tokenize::Segment> {
@@ -2585,6 +2664,18 @@ pub(crate) fn resolve_effective_segment(
     shell: ShellType,
 ) -> Result<tokenize::Segment, EffectiveCommandError> {
     resolve_effective_command(seg, shell).map(|effective| effective.segment)
+}
+
+/// The command that `seg` runs behind `sudo`, `env` or another execution
+/// wrapper; `None` without a wrapper, or when that command is not certain.
+pub(crate) fn command_behind_wrapper(
+    seg: &tokenize::Segment,
+    shell: ShellType,
+) -> Option<tokenize::Segment> {
+    let base = normalize_cmd_base(seg.command.as_deref()?, shell);
+    is_execution_wrapper(&base, shell)
+        .then(|| resolve_effective_segment(seg, shell).ok())
+        .flatten()
 }
 
 pub(crate) fn resolve_effective_command(
@@ -5272,44 +5363,118 @@ fn check_dotfile_overwrite(
     }
 }
 
-fn check_archive_extract(segments: &[tokenize::Segment], findings: &mut Vec<Finding>) {
+/// The directories an archive command extracts to, from its own option
+/// grammar. Nothing for a command that lists or creates an archive.
+fn archive_extract_directories<'a>(command: &str, args: &'a [String]) -> Vec<&'a str> {
+    let (value_options, directory_option) = match command {
+        "tar" => ("bCfFgHIKLNTVX", 'C'),
+        "unzip" => ("dP", 'd'),
+        _ => return Vec::new(),
+    };
+    let mut extracts = command == "unzip";
+    let mut directories = Vec::new();
+    let mut words = args.iter().map(String::as_str).peekable();
+    // tar's old form has no dash, and each letter takes its value from the
+    // words behind the bundle: `tar xfC a.tar /`.
+    if let Some(bundle) = words.next_if(|word| command == "tar" && !word.starts_with('-')) {
+        extracts |= bundle.contains('x');
+        for letter in bundle.chars().filter(|&c| value_options.contains(c)) {
+            let value = words.next();
+            directories.extend(value.filter(|_| letter == directory_option));
+        }
+    }
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            // GNU tar takes a long option by any prefix that names only it.
+            let names = |option: &str| name.len() >= 3 && option.starts_with(name);
+            extracts |= names("extract") || names("get");
+            if command == "tar" && names("directory") {
+                directories.extend(value.or_else(|| words.next()));
+            }
+            continue;
+        }
+        let Some(letters) = word.strip_prefix('-') else {
+            continue;
+        };
+        for (index, letter) in letters.char_indices() {
+            extracts |= letter == 'x';
+            if value_options.contains(letter) {
+                let attached = &letters[index + letter.len_utf8()..];
+                let value = Some(attached)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| words.next());
+                directories.extend(value.filter(|_| letter == directory_option));
+                break;
+            }
+        }
+    }
+    if extracts {
+        directories
+    } else {
+        Vec::new()
+    }
+}
+
+fn check_archive_extract(
+    segments: &[tokenize::Segment],
+    shell: ShellType,
+    findings: &mut Vec<Finding>,
+) {
+    // Any unquoted absolute or home path behind the short option.
+    const TARGET_TEXT: &[&str] = &[
+        "-C /",
+        "-C ~/",
+        "-C $HOME/",
+        "-d /",
+        "-d ~/",
+        "-d $HOME/",
+        "> ~/.",
+        ">> ~/.",
+    ];
     for segment in segments {
-        if let Some(ref cmd) = segment.command {
-            let cmd_base = cmd.rsplit('/').next().unwrap_or(cmd).to_lowercase();
-            if cmd_base == "tar" || cmd_base == "unzip" || cmd_base == "7z" {
-                let raw = &segment.raw;
-                let sensitive_targets = [
-                    "-C /",
-                    "-C ~/",
-                    "-C $HOME/",
-                    "-d /",
-                    "-d ~/",
-                    "-d $HOME/",
-                    "> ~/.",
-                    ">> ~/.",
-                ];
-                for target in &sensitive_targets {
-                    if raw.contains(target) {
-                        findings.push(Finding {
-                            rule_id: RuleId::ArchiveExtract,
-                            severity: Severity::Medium,
-                            title: "Archive extraction to sensitive path".to_string(),
-                            description: format!(
-                                "Archive command '{cmd_base}' extracts to a potentially sensitive location"
-                            ),
-                            evidence: vec![Evidence::CommandPattern {
-                                pattern: "archive extract".to_string(),
-                                matched: redact::redact_shell_assignments(raw),
-                            }],
-                            human_view: None,
-                            agent_view: None,
+        let behind_wrapper = command_behind_wrapper(segment, shell);
+        let effective = behind_wrapper.as_ref().unwrap_or(segment);
+        let Some(cmd) = effective.command.as_deref() else {
+            continue;
+        };
+        let cmd_base = normalize_cmd_base(cmd, shell);
+        if !matches!(cmd_base.as_str(), "tar" | "unzip" | "7z") {
+            continue;
+        }
+        let raw = &segment.raw;
+        // Every other spelling is read as the command reads it. Scripts quote
+        // ordinary targets (`-C "$HOME/.local"`) and administrators install
+        // with `sudo tar -C /opt`, so there only the directories of the system
+        // and the home directory itself count.
+        let sensitive = (behind_wrapper.is_none()
+            && TARGET_TEXT.iter().any(|target| raw.contains(target)))
+            || archive_extract_directories(&cmd_base, &shell_word_values(&effective.args, shell))
+                .into_iter()
+                .any(super::sudo::is_system_or_home_directory);
+        if sensitive {
+            findings.push(Finding {
+                rule_id: RuleId::ArchiveExtract,
+                severity: Severity::Medium,
+                title: "Archive extraction to sensitive path".to_string(),
+                description: format!(
+                    "Archive command '{cmd_base}' extracts to a potentially sensitive location"
+                ),
+                evidence: vec![Evidence::CommandPattern {
+                    pattern: "archive extract".to_string(),
+                    matched: redact::redact_shell_assignments(raw),
+                }],
+                human_view: None,
+                agent_view: None,
                 mitre_id: None,
                 custom_rule_id: None,
-                        });
-                        return;
-                    }
-                }
-            }
+            });
+            return;
         }
     }
 }
@@ -6090,8 +6255,8 @@ fn check_network_destination(
             continue;
         }
 
-        for arg in &args {
-            let trimmed = arg.trim().trim_matches(|c: char| c == '\'' || c == '"');
+        for arg in shell_word_values(&args, shell) {
+            let trimmed = arg.trim();
             if trimmed.starts_with('-') {
                 // `--url=http://evil.com` style — URL is wedged into the flag value.
                 if let Some((_flag, value)) = trimmed.split_once('=') {
@@ -16213,6 +16378,88 @@ fn check_data_exfiltration_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_word_value_joins_the_pieces_of_a_word() {
+        for (shell, raw, value) in [
+            (ShellType::Posix, "plain", "plain"),
+            (ShellType::Posix, r#"/"ho"me"#, "/home"),
+            (ShellType::Posix, r"/ho\me", "/home"),
+            (ShellType::Posix, r#"--pri"vileged""#, "--privileged"),
+            (ShellType::Posix, r"$'sh'", "sh"),
+            (ShellType::Posix, r#""a b"/'c d'"#, "a b/c d"),
+            (ShellType::Posix, r#""/home"/*"#, "/home/*"),
+            (ShellType::Posix, r#"~/".bashrc""#, "~/.bashrc"),
+            (ShellType::Posix, r#""$HOME"/.ssh"#, "$HOME/.ssh"),
+            (ShellType::Posix, r#""${HOME}/.s"sh"#, "${HOME}/.ssh"),
+            (ShellType::Fish, r"/ho\me", "/home"),
+            (ShellType::Fish, "/'home'", "/home"),
+            (ShellType::PowerShell, "--pri`vileged", "--privileged"),
+            (ShellType::PowerShell, "--pri'vileged'", "--privileged"),
+            (ShellType::PowerShell, r"C:\Users\me", r"C:\Users\me"),
+            (ShellType::PowerShell, r#""C:\a b""#, r"C:\a b"),
+            (ShellType::Cmd, "r^un", "run"),
+            (ShellType::Cmd, r#"r"u"n"#, "run"),
+            (ShellType::Cmd, "'--privileged'", "--privileged"),
+            (ShellType::Cmd, r"C:\Users\me", r"C:\Users\me"),
+        ] {
+            assert_eq!(shell_word_value(raw, shell), value, "{shell:?}: {raw}");
+        }
+    }
+
+    #[test]
+    fn shell_word_value_keeps_a_word_it_cannot_resolve() {
+        for (shell, raw, value) in [
+            // Another live expansion.
+            (ShellType::Posix, r#""$BUILD"/out"#, r#""$BUILD"/out"#),
+            (ShellType::Posix, r#""$BUILD/out""#, "$BUILD/out"),
+            (ShellType::Posix, r#""$(pwd)"/etc"#, r#""$(pwd)"/etc"#),
+            (ShellType::Posix, r#"$HOMEDIR/"x""#, r#"$HOMEDIR/"x""#),
+            (ShellType::Posix, r#""$HOME"/$X"#, r#""$HOME"/$X"#),
+            (ShellType::Fish, r#"(mktemp -d)/"x""#, r#"(mktemp -d)/"x""#),
+            (ShellType::PowerShell, r#""${PWD}:/src""#, "${PWD}:/src"),
+            (ShellType::Cmd, r#""%CD%":/src"#, r#""%CD%":/src"#),
+            // An open quote.
+            (ShellType::Posix, r#""docker"#, r#""docker"#),
+            // A quoted `$` or `~` is text: joined, it would look live.
+            (ShellType::Posix, r"\~", r"\~"),
+            (ShellType::Posix, r"\$HOME", r"\$HOME"),
+            (ShellType::Posix, r#"'$HO'"ME""#, r#"'$HO'"ME""#),
+        ] {
+            assert_eq!(shell_word_value(raw, shell), value, "{shell:?}: {raw}");
+        }
+    }
+
+    #[test]
+    fn archive_directories_follow_the_option_grammar() {
+        let directories = |command: &str, words: &str| {
+            let args: Vec<String> = words.split(' ').map(str::to_string).collect();
+            archive_extract_directories(command, &args)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for (command, words, expected) in [
+            ("tar", "-xf a.tar -C /", vec!["/"]),
+            ("tar", "-xf a.tar -C/", vec!["/"]),
+            ("tar", "-C / -xf a.tar", vec!["/"]),
+            ("tar", "xfC a.tar /", vec!["/"]),
+            ("tar", "--extract --file a.tar --directory=/", vec!["/"]),
+            ("tar", "--get --file a.tar --dir /", vec!["/"]),
+            // `-f` takes the rest of its bundle: the archive is named `C`.
+            ("tar", "-xvfC a.tar /", vec![]),
+            // Creating and listing read from the directory.
+            ("tar", "-czf a.tgz -C / etc", vec![]),
+            ("tar", "-tf a.tar -C /", vec![]),
+            ("tar", "--dereference -xf a.tar", vec![]),
+            ("unzip", "a.zip -d /", vec!["/"]),
+            ("unzip", "a.zip -d/", vec!["/"]),
+            ("unzip", "-od / a.zip", vec!["/"]),
+            ("unzip", "-P d a.zip", vec![]),
+        ] {
+            assert_eq!(directories(command, words), expected, "{command} {words}");
+        }
+    }
 
     #[test]
     fn known_home_command_names_do_not_prove_argv_values() {

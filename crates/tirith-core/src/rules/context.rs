@@ -15,7 +15,8 @@
 use crate::context_detect::{self, Provider, ProviderContext};
 use crate::policy::Policy;
 use crate::rules::command::{
-    resolve_effective_command, EffectiveEnvironment, EffectiveEnvironmentValue,
+    resolve_effective_command, shell_word_value, shell_word_values, EffectiveEnvironment,
+    EffectiveEnvironmentValue,
 };
 use crate::rules::shared::is_critical_label;
 use crate::tokenize::{self, ShellType};
@@ -278,10 +279,9 @@ fn classify_remote_segment(leader: &str, args: &[String]) -> VerbCategory {
 
     let positional = args
         .iter()
-        .map(|arg| strip_outer_quotes(arg))
         .filter(|arg| !arg.starts_with('-') && !tokenize::is_env_assignment(arg))
         .collect::<Vec<_>>();
-    let first = positional.first().copied().unwrap_or("");
+    let first = positional.first().map_or("", |arg| arg.as_str());
     match leader.to_lowercase().as_str() {
         "rm" => VerbCategory::Destructive,
         "dd" | "mkfs" | "shred" | "wipefs" | "fdisk" | "parted" | "blkdiscard" => {
@@ -345,13 +345,9 @@ fn parse_provider_args(
     let required = required_positionals(provider);
     let mut idx = 0;
     while idx < args.len() {
-        let arg = strip_outer_quotes(&args[idx]);
+        let arg = args[idx].as_str();
         if arg == "--" {
-            parsed.positional.extend(
-                args[idx + 1..]
-                    .iter()
-                    .map(|value| strip_outer_quotes(value).to_string()),
-            );
+            parsed.positional.extend_from_slice(&args[idx + 1..]);
             break;
         }
         if arg.starts_with("--") {
@@ -365,10 +361,8 @@ fn parse_provider_args(
                         value
                     } else {
                         idx += 1;
-                        strip_outer_quotes(
-                            args.get(idx)
-                                .ok_or("provider option is missing its value")?,
-                        )
+                        args.get(idx)
+                            .ok_or("provider option is missing its value")?
                     };
                     if value.is_empty() {
                         return Err("provider selector has an empty value");
@@ -397,10 +391,9 @@ fn parse_provider_args(
             if let Some(takes_value) = exact {
                 if takes_value {
                     idx += 1;
-                    let value = strip_outer_quotes(
-                        args.get(idx)
-                            .ok_or("provider short option is missing its value")?,
-                    );
+                    let value = args
+                        .get(idx)
+                        .ok_or("provider short option is missing its value")?;
                     record_provider_selector(provider, leader, arg, value, &mut parsed);
                 }
                 idx += 1;
@@ -1199,7 +1192,7 @@ fn resolve_context_segment_checked(
             .ok_or("supported command wrapper could not be resolved")?;
         let resolved_args = effective.segment.args;
         if leader != "aws-vault" {
-            let mut resolved_args = resolved_args;
+            let mut resolved_args = shell_word_values(&resolved_args, shell);
             if leader == "aws"
                 && !args_have_aws_profile(&resolved_args)
                 && aws_vault_profile.is_some()
@@ -1209,7 +1202,7 @@ fn resolve_context_segment_checked(
             }
             return Ok((leader, resolved_args, environment));
         }
-        let (profile, next_command, next_args) = unwrap_aws_vault(&resolved_args)?;
+        let (profile, next_command, next_args) = unwrap_aws_vault(&resolved_args, shell)?;
         aws_vault_profile = Some(profile);
         current = tokenize::Segment {
             raw: std::iter::once(next_command.as_str())
@@ -1226,16 +1219,19 @@ fn resolve_context_segment_checked(
 }
 
 fn args_have_aws_profile(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        let arg = strip_outer_quotes(arg);
-        arg == "--profile" || arg.starts_with("--profile=")
-    })
+    args.iter()
+        .any(|arg| arg == "--profile" || arg.starts_with("--profile="))
 }
 
-fn unwrap_aws_vault(args: &[String]) -> Result<(String, String, Vec<String>), &'static str> {
+fn unwrap_aws_vault(
+    args: &[String],
+    shell: ShellType,
+) -> Result<(String, String, Vec<String>), &'static str> {
+    // The child command keeps its source spelling: it is resolved again.
+    let words = shell_word_values(args, shell);
     let mut idx = 0;
-    while idx < args.len() && strip_outer_quotes(&args[idx]).starts_with('-') {
-        let option = strip_outer_quotes(&args[idx]);
+    while idx < args.len() && words[idx].starts_with('-') {
+        let option = words[idx].as_str();
         if matches!(option, "--backend" | "--prompt") {
             args.get(idx + 1)
                 .ok_or("aws-vault global option is missing its value")?;
@@ -1246,13 +1242,13 @@ fn unwrap_aws_vault(args: &[String]) -> Result<(String, String, Vec<String>), &'
             return Err("unknown aws-vault global option has ambiguous value grammar");
         }
     }
-    if strip_outer_quotes(args.get(idx).ok_or("aws-vault subcommand is missing")?) != "exec" {
+    if words.get(idx).ok_or("aws-vault subcommand is missing")? != "exec" {
         return Err("aws-vault invocation is not an analyzable exec command");
     }
     idx += 1;
 
-    while idx < args.len() && strip_outer_quotes(&args[idx]).starts_with('-') {
-        let option = strip_outer_quotes(&args[idx]);
+    while idx < args.len() && words[idx].starts_with('-') {
+        let option = words[idx].as_str();
         if matches!(
             option,
             "--assume-role-ttl"
@@ -1273,15 +1269,12 @@ fn unwrap_aws_vault(args: &[String]) -> Result<(String, String, Vec<String>), &'
             return Err("unknown aws-vault exec option has ambiguous value grammar");
         }
     }
-    let profile = strip_outer_quotes(args.get(idx).ok_or("aws-vault profile is missing")?);
+    let profile = words.get(idx).ok_or("aws-vault profile is missing")?;
     if profile.is_empty() {
         return Err("aws-vault profile is empty");
     }
     idx += 1;
-    if args
-        .get(idx)
-        .is_some_and(|arg| strip_outer_quotes(arg) == "--")
-    {
+    if words.get(idx).is_some_and(|word| word == "--") {
         idx += 1;
     }
     let command = args
@@ -1291,20 +1284,9 @@ fn unwrap_aws_vault(args: &[String]) -> Result<(String, String, Vec<String>), &'
     Ok((profile.to_string(), command, args[idx + 1..].to_vec()))
 }
 
-fn strip_outer_quotes(value: &str) -> &str {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
-            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    }
-}
-
 fn command_basename(cmd: &str, shell: ShellType) -> String {
-    let unq = cmd.trim_matches(|c: char| c == '"' || c == '\'');
+    let unq = shell_word_value(cmd, shell);
+    let unq = unq.trim_matches(['"', '\'']);
     let basename = match shell {
         ShellType::PowerShell | ShellType::Cmd => unq.rsplit(['/', '\\']).next().unwrap_or(unq),
         _ => unq.rsplit('/').next().unwrap_or(unq),
@@ -1507,6 +1489,35 @@ mod tests {
         .expect("resolve aws-vault");
         assert_eq!(leader, "aws");
         assert_eq!(args, vec!["--profile", "prod", "s3", "rm", "s3://x"]);
+    }
+
+    #[test]
+    fn resolve_joins_the_pieces_of_a_word() {
+        let resolve = |command: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            resolve_leader_and_args_checked(command, &args, ShellType::Posix).expect("resolve")
+        };
+        assert_eq!(
+            resolve(r#"kube"ctl""#, &[r#"del"ete""#, "ns", r#""$NS""#]),
+            (
+                "kubectl".to_string(),
+                vec!["delete".to_string(), "ns".to_string(), "$NS".to_string()]
+            )
+        );
+        let (leader, args) = resolve(
+            "aws-vault",
+            &[
+                r#"ex"ec""#,
+                r#"pr"od""#,
+                "--",
+                r"a\ws",
+                "s3",
+                r#"r"m""#,
+                "s3://x",
+            ],
+        );
+        assert_eq!(leader, "aws");
+        assert_eq!(args, ["--profile", "prod", "s3", "rm", "s3://x"]);
     }
 
     #[test]

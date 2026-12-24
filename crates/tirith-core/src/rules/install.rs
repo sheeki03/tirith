@@ -6,6 +6,7 @@
 //! detection — no network or registry lookups on the hot path.
 
 use crate::redact;
+use crate::rules::command::{shell_word_value, shell_word_values};
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 
@@ -53,8 +54,8 @@ fn cmd_base(raw: &str, shell: ShellType) -> String {
 }
 
 /// Resolve a segment's effective command + args, stepping past leading
-/// `sudo` / `doas` / `env` / `command` / `time` / `tirith` wrappers (and their
-/// flags, plus `env`'s leading `VAR=val` assignments) — install commands are
+/// `sudo` / `doas` / `env` / `command` / `exec` / `nohup` / `time` / `tirith`
+/// wrappers (and their flags, plus `env`'s leading `VAR=val` assignments) — install commands are
 /// commonly run under these, so reading `segment.command` directly would miss
 /// `sudo apt-get ...`, `env dnf ...`, `command dnf ...`, or `time dnf ...`.
 /// Wrappers are peeled iteratively, so `sudo env dnf ...` also resolves. The
@@ -73,15 +74,16 @@ fn resolve_command(seg: &tokenize::Segment, shell: ShellType) -> Option<(String,
         // `tirith-run`) and any other subcommand stays `tirith` — neither peels
         // to an inner command. Mirrors `extract::resolve_tirith_command`.
         if base == "tirith" {
-            return Some(resolve_tirith(args));
+            return Some(resolve_tirith(args, shell));
         }
-        let inner_idx = match base.as_str() {
-            "sudo" | "doas" => wrapper_inner_index_sudo(args),
-            "env" => wrapper_inner_index_env(args),
-            "command" => wrapper_inner_index_command(args),
-            "time" => wrapper_inner_index_time(args),
+        let inner_index = match base.as_str() {
+            "sudo" | "doas" => wrapper_inner_index_sudo,
+            "env" => wrapper_inner_index_env,
+            "command" | "exec" | "nohup" => wrapper_inner_index_command,
+            "time" => wrapper_inner_index_time,
             _ => return Some((base, args)),
         };
+        let inner_idx = inner_index(&shell_word_values(args, shell));
         let idx = inner_idx?;
         let inner = args.get(idx)?;
         base = cmd_base(inner, shell);
@@ -99,7 +101,7 @@ fn wrapper_inner_index_sudo(args: &[String]) -> Option<usize> {
     ];
     let mut idx = 0;
     while idx < args.len() {
-        let a = strip_quotes(&args[idx]);
+        let a = args[idx].as_str();
         if a == "--" {
             idx += 1;
             break;
@@ -135,7 +137,7 @@ fn wrapper_inner_index_sudo(args: &[String]) -> Option<usize> {
 fn wrapper_inner_index_env(args: &[String]) -> Option<usize> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = strip_quotes(&args[idx]);
+        let a = args[idx].as_str();
         if a == "--" {
             idx += 1;
             break;
@@ -164,7 +166,7 @@ fn wrapper_inner_index_env(args: &[String]) -> Option<usize> {
     }
     // After `--`: skip any remaining assignments, then the command word.
     while idx < args.len() {
-        if tokenize::is_env_assignment(strip_quotes(&args[idx])) {
+        if tokenize::is_env_assignment(&args[idx]) {
             idx += 1;
             continue;
         }
@@ -173,13 +175,13 @@ fn wrapper_inner_index_env(args: &[String]) -> Option<usize> {
     None
 }
 
-/// Index of the wrapped command word after a `command` builtin leader. `command`
-/// only takes flags (`-p`, `-v`, `-V`); after them (or a `--`) comes the command
-/// (mirrors `extract::resolve_command_wrapper`).
+/// Index of the wrapped command word after a `command`, `exec` or `nohup`
+/// leader. `command` only takes flags (`-p`, `-v`, `-V`); after them (or a
+/// `--`) comes the command (mirrors `extract::resolve_command_wrapper`).
 fn wrapper_inner_index_command(args: &[String]) -> Option<usize> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = strip_quotes(&args[idx]);
+        let a = args[idx].as_str();
         if a == "--" {
             idx += 1;
             break;
@@ -199,7 +201,7 @@ fn wrapper_inner_index_command(args: &[String]) -> Option<usize> {
 fn wrapper_inner_index_time(args: &[String]) -> Option<usize> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = strip_quotes(&args[idx]);
+        let a = args[idx].as_str();
         if a == "--" {
             idx += 1;
             break;
@@ -221,8 +223,10 @@ fn wrapper_inner_index_time(args: &[String]) -> Option<usize> {
 /// `extract::resolve_tirith_command`: `tirith run …` is the download-and-execute
 /// sink (resolved name `tirith-run`, args after `run`); any other subcommand
 /// (or bare `tirith`) stays `tirith` with its args unchanged.
-fn resolve_tirith(args: &[String]) -> (String, &[String]) {
-    let subcommand = args.first().map(|a| strip_quotes(a).to_ascii_lowercase());
+fn resolve_tirith(args: &[String], shell: ShellType) -> (String, &[String]) {
+    let subcommand = args
+        .first()
+        .map(|a| shell_word_value(a, shell).to_ascii_lowercase());
     match subcommand.as_deref() {
         Some("run") => ("tirith-run".to_string(), &args[1..]),
         _ => ("tirith".to_string(), args),
@@ -760,7 +764,7 @@ fn push_repo_add(
     for upstream in &segments[start_idx..tee_idx] {
         if let Some((base, args)) = resolve_command(upstream, shell) {
             if is_fetch_command(&base) {
-                for url in extract_remote_urls(args) {
+                for url in extract_remote_urls(&shell_word_values(args, shell)) {
                     evidence.push(Evidence::Url { raw: url });
                 }
             }
@@ -1282,7 +1286,8 @@ fn check_kubectl_apply_remote(
         }
         // Only mutating subcommands that take a manifest file; a value-taking
         // global flag must not make its value look like the subcommand.
-        let subcmd = subcommand_after_global_flags(args, KUBECTL_VALUE_FLAGS);
+        let subcmd =
+            subcommand_after_global_flags(&shell_word_values(args, shell), KUBECTL_VALUE_FLAGS);
         if !matches!(
             subcmd.as_deref(),
             Some("apply") | Some("create") | Some("replace")
@@ -1412,14 +1417,14 @@ fn check_helm_untrusted_repo(
         if base != "helm" {
             continue;
         }
+        let args = shell_word_values(args, shell);
         // Subcommand, skipping leading flags and value-taking helm globals.
-        let subcmd = subcommand_after_global_flags(args, HELM_VALUE_FLAGS);
+        let subcmd = subcommand_after_global_flags(&args, HELM_VALUE_FLAGS);
 
         // Any remote URL among the helm args (chart URL, `--repo <url>`, repo add
         // target); `oci://` counts. `helm install foo ./local-chart` stays clean.
         let mut remote_url = None;
-        for arg in args {
-            let v = strip_quotes(arg);
+        for v in args.iter().map(String::as_str) {
             // `--repo=https://...` / `--repo=oci://...`
             let candidate = if let Some((flag, val)) = v.split_once('=') {
                 if flag == "--repo" || flag == "--repository" {
@@ -1443,7 +1448,7 @@ fn check_helm_untrusted_repo(
         }
         // `--repo <url>` (separate token).
         if remote_url.is_none() {
-            for url in collect_flag_values(args, &["--repo", "--repository"]) {
+            for url in collect_flag_values(&args, &["--repo", "--repository"]) {
                 if is_helm_remote_url(&url) {
                     remote_url = Some(url);
                     break;
@@ -1519,7 +1524,8 @@ fn check_terraform_remote_module(
             continue;
         }
 
-        for source in collect_flag_values(args, &["-from-module", "--from-module"]) {
+        let args = shell_word_values(args, shell);
+        for source in collect_flag_values(&args, &["-from-module", "--from-module"]) {
             // Local relative/absolute paths are fine.
             if !is_untrusted_module_source(&source) {
                 continue;
@@ -1597,14 +1603,14 @@ fn check_brew_untrusted_tap(
         if base != "brew" {
             continue;
         }
+        let args = shell_word_values(args, shell);
         // brew has no value-taking globals, but route through the shared selector
         // for leading-flag-skip consistency with kubectl/helm.
-        let subcmd = subcommand_after_global_flags(args, &[]);
+        let subcmd = subcommand_after_global_flags(&args, &[]);
 
         match subcmd.as_deref() {
             Some("install") | Some("reinstall") | Some("upgrade") => {
-                for arg in args {
-                    let v = strip_quotes(arg);
+                for v in &args {
                     if is_remote_url(v) {
                         findings.push(Finding {
                             rule_id: RuleId::BrewUntrustedTap,
@@ -1632,8 +1638,7 @@ fn check_brew_untrusted_tap(
                 }
             }
             Some("tap") => {
-                for arg in args {
-                    let v = strip_quotes(arg);
+                for v in &args {
                     // Only a real *remote* tap source fires: a URL or SCP-style
                     // SSH remote. A local path that merely ends in `.git` (a local
                     // bare repo) yields no host and must NOT fire (CR8).
@@ -1746,12 +1751,10 @@ const HELM_VALUE_FLAGS: &[&str] = &[
 fn subcommand_after_global_flags(args: &[String], value_flags: &[&str]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
-        let a = strip_quotes(&args[i]);
+        let a = args[i].as_str();
         if a == "--" {
             // Everything after `--` is positional; the next token is the subcommand.
-            return args
-                .get(i + 1)
-                .map(|t| strip_quotes(t).to_ascii_lowercase());
+            return args.get(i + 1).map(|t| t.to_ascii_lowercase());
         }
         // An option flag (a lone `-` is not a flag).
         if a.starts_with('-') && a.len() > 1 {
@@ -1783,14 +1786,14 @@ fn collect_flag_values(args: &[String], flags: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let a = strip_quotes(&args[i]);
+        let a = args[i].as_str();
         if let Some((flag, val)) = a.split_once('=') {
             if flags.contains(&flag) {
                 out.push(val.to_string());
             }
         } else if flags.contains(&a) {
             if let Some(next) = args.get(i + 1) {
-                out.push(strip_quotes(next).to_string());
+                out.push(next.clone());
                 i += 2;
                 continue;
             }
@@ -1804,10 +1807,9 @@ fn collect_flag_values(args: &[String], flags: &[&str]) -> Vec<String> {
 /// `--flag=URL`).
 fn extract_remote_urls(args: &[String]) -> Vec<String> {
     let mut urls = Vec::new();
-    for arg in args {
-        let v = strip_quotes(arg);
+    for v in args {
         if is_remote_url(v) {
-            urls.push(v.to_string());
+            urls.push(v.clone());
         } else if let Some((_, val)) = v.split_once('=') {
             if is_remote_url(val) {
                 urls.push(val.to_string());

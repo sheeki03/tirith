@@ -26,7 +26,10 @@ use std::path::{Path, PathBuf};
 use crate::context_detect::{self, Provider};
 use crate::iac_plan;
 use crate::policy::Policy;
-use crate::rules::command::normalize_shell_token;
+use crate::rules::command::{
+    command_behind_wrapper, normalize_shell_token, shell_word_value, shell_word_values,
+    strip_outer_quotes,
+};
 use crate::rules::shared::is_critical_label;
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
@@ -121,7 +124,10 @@ where
     for (k, (input, shell)) in inputs().enumerate() {
         let segments = tokenize::tokenize(input, shell);
         // Every rule here needs an IaC command in this input.
-        if !segments.iter().any(|seg| iac_tool(seg, shell).is_some()) {
+        if !segments
+            .iter()
+            .any(|seg| iac_tool(seg, shell).is_some() || wrapped_iac_command(seg, shell).is_some())
+        {
             continue;
         }
         let dirs = if k == 0 {
@@ -192,7 +198,12 @@ fn check_segments(
             work_dir: &work_dir,
             recorded_by_previous: recorded_by_previous.as_deref(),
         };
-        findings.extend(check_segment(input, shell, policy, seg, &plan_env));
+        findings.extend(match wrapped_iac_command(seg, shell) {
+            // A wrapper can change the directory and the user, so where its
+            // plan file is stays open and only the other rules apply.
+            Some(command) => check_segment(input, shell, policy, &command, None),
+            None => check_segment(input, shell, policy, seg, Some(&plan_env)),
+        });
         dirs.leave(segments, i, shell, scopes[i]);
     }
     findings
@@ -1806,22 +1817,26 @@ fn iac_tool(seg: &tokenize::Segment, shell: ShellType) -> Option<IacTool> {
     }
 }
 
+/// The IaC command that a segment runs behind `sudo`, `env` or another
+/// execution wrapper.
+fn wrapped_iac_command(seg: &tokenize::Segment, shell: ShellType) -> Option<tokenize::Segment> {
+    command_behind_wrapper(seg, shell).filter(|command| iac_tool(command, shell).is_some())
+}
+
+/// The rules for one IaC command. Without `plan_env` the plan-file gate does
+/// not run.
 fn check_segment(
     input: &str,
     shell: ShellType,
     policy: &Policy,
     seg: &tokenize::Segment,
-    plan_env: &PlanEnv<'_>,
+    plan_env: Option<&PlanEnv<'_>>,
 ) -> Vec<Finding> {
     let Some(tool) = iac_tool(seg, shell) else {
         return Vec::new();
     };
 
-    let args: Vec<String> = seg
-        .args
-        .iter()
-        .map(|a| strip_outer_quotes(a).to_string())
-        .collect();
+    let args = shell_word_values(&seg.args, shell);
 
     // Shape: <tool> <apply|up|destroy> [flags] [plan_file?]
     let (verb, post_verb) = match locate_verb(tool, &args) {
@@ -1906,7 +1921,8 @@ fn check_segment(
     }
 
     // Plan-before-apply gate (opt-in).
-    if is_apply && policy.iac_require_plan_before_apply {
+    let plan_env = plan_env.filter(|_| is_apply && policy.iac_require_plan_before_apply);
+    if let Some(plan_env) = plan_env {
         // cmd never trusts the chain (`tirith_lookup_may_be_rebound`), so
         // there each step is its own command.
         let then = if shell == ShellType::Cmd {
@@ -2207,20 +2223,14 @@ fn make_finding(
     }
 }
 
-fn strip_outer_quotes(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
+fn command_basename(cmd: &str, shell: ShellType) -> Cow<'_, str> {
+    match shell_word_value(cmd, shell) {
+        Cow::Borrowed(word) => word_basename(word, shell),
+        Cow::Owned(word) => Cow::Owned(word_basename(&word, shell).into_owned()),
     }
 }
 
-fn command_basename(cmd: &str, shell: ShellType) -> Cow<'_, str> {
-    let unq = strip_outer_quotes(cmd);
+fn word_basename(unq: &str, shell: ShellType) -> Cow<'_, str> {
     let basename = match shell {
         ShellType::PowerShell | ShellType::Cmd => unq.rsplit(['/', '\\']).next().unwrap_or(unq),
         _ => unq.rsplit('/').next().unwrap_or(unq),
