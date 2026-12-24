@@ -72,6 +72,8 @@ every change in detail.
   deleted, created again or renamed
   ([#303](https://github.com/sheeki03/tirith/issues/303)).
 - In Fish 3, typing the letters `enter` no longer counts as the Enter key.
+- In Fish 4, a line sent with Ctrl-Enter or Ctrl-M is checked. Terminals that
+  report these keys sent it without a check.
 - Enter answers a warning prompt in Bash's enter mode.
 - The `Safer:` advice starts on its own line
   ([#295](https://github.com/sheeki03/tirith/issues/295)).
