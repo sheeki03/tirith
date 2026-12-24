@@ -865,7 +865,7 @@ released in 0.4.0:
 | Pi CLI | `tirith setup pi-cli` | Blocking `tool_call` extension | Project default or user |
 | Prime Agent | `tirith setup prime-agent` | Blocking bash/IPython guard plus MCP | User only |
 | Roo Code | `tirith setup roo-code` | MCP only | Project only |
-| VS Code | `tirith setup vscode` | Workspace hook plus MCP gateway; optional zsh guard | Project only |
+| VS Code | `tirith setup vscode` | Workspace `PreToolUse` hook, not yet [confirmed in a live editor](mcp/clients/vscode.md#check-that-vs-code-loads-the-hook), plus MCP gateway; optional zsh guard | Project only |
 | Windsurf | `tirith setup windsurf` | `pre_run_command` hook plus MCP gateway; optional zsh guard | User only |
 
 An MCP-only row exposes Tirith's tools but does not force the host to call them.

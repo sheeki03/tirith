@@ -48,28 +48,22 @@ cannot auto-merge and will print the hook entry for you to add manually.
 
 ### Check that VS Code loads the hook
 
-Setup writes the hook entry to `.vscode/settings.json`. The
-[VS Code hook documentation](https://code.visualstudio.com/docs/copilot/customization/hooks)
-lists other places, such as `.github/hooks/*.json`, and does not list that file
-(checked 2026-12-22). A fork can differ. **Until you have seen the hook refuse a
-command in your editor, assume that it is not loaded.**
+Setup registers the hook in `.github/hooks/tirith-vscode.json`, one of the places
+that [VS Code reads hooks from](https://code.visualstudio.com/docs/copilot/customization/hooks).
+Releases up to 0.5.0 registered it only in `.vscode/settings.json`, which is not
+one of them. If you used one of those releases, run `tirith setup vscode --force`.
 
-To test it, ask the agent, not the integrated terminal, to run the command under
-[Verification](#verification). If it is not refused, copy the same hook entry
-into `.github/hooks/tirith.json`:
+**Until you have seen the hook refuse a command in your editor, assume that it is
+not loaded.** Ask the agent, not the integrated terminal, to run the command
+under [Verification](#verification). This registration is tested without an
+editor; it has not been qualified on a live VS Code host, and a fork can differ.
 
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      { "type": "command", "command": "<the command from .vscode/settings.json>" }
-    ]
-  }
-}
-```
+Copilot CLI reads the same folder. If you also use `tirith setup copilot-cli`,
+its commands are checked twice.
 
-Then test again. This second registration has not been qualified on a live
-VS Code host.
+The hook script contains paths from your machine and refuses commands when it
+cannot find Tirith. Do not commit `.vscode/hooks/` or the registration unless
+everyone who uses the repository runs setup.
 
 The hook is a POSIX shell script. It works on Linux, on macOS and in a remote or
 WSL window. It does not run natively on Windows, so there the agent's commands

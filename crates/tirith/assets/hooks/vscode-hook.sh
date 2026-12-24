@@ -8,6 +8,8 @@
 # warning in systemMessage (user) and additionalContext (model).
 # TIRITH_HOOK_WARN_ACTION=ask asks the user to confirm, deny blocks, and any
 # other value blocks.
+# A decision is written twice: VS Code's Local runtime reads it inside
+# hookSpecificOutput, and the Copilot runtime documents it at the top level.
 set -uo pipefail  # No -e: we handle errors explicitly per command
 # __TIRITH_BIN__ is replaced at setup time by resolve_tirith_bin() —
 # either "tirith" (portable) or "/abs/path/to/tirith" (fallback)
@@ -55,8 +57,8 @@ deny() {
   "$TIRITH_PYTHON" -I -S -c "
 import sys, json
 reason = sys.argv[1]
-print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}}))
-" "$1" 2>/dev/null || echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Security check failed"}}'
+print(json.dumps({'permissionDecision': 'deny', 'permissionDecisionReason': reason, 'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}}))
+" "$1" 2>/dev/null || echo '{"permissionDecision":"deny","permissionDecisionReason":"Security check failed","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Security check failed"}}'
   exit 0
 }
 
@@ -68,7 +70,7 @@ if [ ! -x "$TIRITH_PYTHON" ]; then
   _tirith_hook_event python3_missing
   if [ "${TIRITH_FAIL_OPEN:-}" = "1" ]; then exit 0; fi
   # Cannot use deny() without the pinned interpreter — emit static JSON.
-  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"configured Python interpreter is unavailable — re-run tirith setup or set TIRITH_FAIL_OPEN=1"}}'
+  echo '{"permissionDecision":"deny","permissionDecisionReason":"configured Python interpreter is unavailable — re-run tirith setup or set TIRITH_FAIL_OPEN=1","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"configured Python interpreter is unavailable — re-run tirith setup or set TIRITH_FAIL_OPEN=1"}}'
   exit 0
 fi
 
@@ -292,10 +294,10 @@ print(json.dumps({'systemMessage': msg, 'hookSpecificOutput': {'hookEventName': 
     ASK_JSON=$("$TIRITH_PYTHON" -I -S -c "
 import sys, json
 msg = sys.argv[1]
-print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'ask', 'permissionDecisionReason': msg, 'additionalContext': msg}}))
+print(json.dumps({'permissionDecision': 'ask', 'permissionDecisionReason': msg, 'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'ask', 'permissionDecisionReason': msg, 'additionalContext': msg}}))
 " "$REASON" 2>/dev/null) || true
     if [ -z "$ASK_JSON" ]; then
-      echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Tirith warning: the security check reported a warning","additionalContext":"Tirith warning: the security check reported a warning"}}'
+      echo '{"permissionDecision":"ask","permissionDecisionReason":"Tirith warning: the security check reported a warning","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Tirith warning: the security check reported a warning","additionalContext":"Tirith warning: the security check reported a warning"}}'
     else
       echo "$ASK_JSON"
     fi
