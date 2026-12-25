@@ -2014,7 +2014,14 @@ fn fish_ctrl_v_inserts_the_checked_text() {
         ),
         // Inside a quoted word, the text stays part of that word.
         ("echo '", "it's a\\b", "s a", "' >> ran", "it's a\\b\n"),
-        ("", "printf true | sh; echo no >> ran", "BLOCKED", "", ""),
+        // Blocked text left in front of the next command would stop it too.
+        (
+            "",
+            "printf true | sh; echo no >> ran",
+            "BLOCKED",
+            "echo clean >> ran",
+            "clean\n",
+        ),
     ] {
         shell.wait_idle(QUIET, SETTLE_MAX);
         shell.clear_buffer();
@@ -2038,8 +2045,7 @@ fn fish_ctrl_v_inserts_the_checked_text() {
             shell.output()
         );
     }
-    // The blocked text is not left in the command line. Redirected, the
-    // function prints the text, like fish's own.
+    // Redirected, the function prints the text, like fish's own.
     std::fs::write(&clipboard, "printed").unwrap();
     shell.wait_idle(QUIET, SETTLE_MAX);
     shell.send_line("fish_clipboard_paste >> ran; echo ' end' >> ran");
