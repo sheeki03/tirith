@@ -109,9 +109,10 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
             }
         };
         // `docker container run` is the long name of `docker run`.
+        let compose = subcommand == "compose";
         let (subcommand, after_sub) = match after_sub.split_first() {
             Some((name, rest)) if subcommand == "container" => (name.to_lowercase(), rest),
-            _ if subcommand == "compose" => match compose_run(after_sub) {
+            _ if compose => match compose_run(after_sub) {
                 Some(rest) => ("run".to_string(), rest),
                 None => (subcommand, after_sub),
             },
@@ -119,7 +120,7 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
         };
         match subcommand.as_str() {
             "run" | "create" => {
-                check_run_or_create(after_sub, input, seg, &mut findings);
+                check_run_or_create(after_sub, compose, input, seg, &mut findings);
             }
             "exec" => {
                 check_exec(after_sub, input, seg, policy, &mut findings);
@@ -133,11 +134,14 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
 
 fn check_run_or_create(
     after_sub: &[String],
+    compose: bool,
     input: &str,
     seg: &tokenize::Segment,
     findings: &mut Vec<Finding>,
 ) {
-    if has_privileged_flag(after_sub) {
+    // `compose run` has no such option: there it belongs to the program in the
+    // container.
+    if !compose && has_privileged_flag(after_sub) {
         findings.push(make_finding(
             RuleId::DockerRunPrivileged,
             Severity::High,
@@ -354,7 +358,7 @@ fn has_privileged_flag(args: &[String]) -> bool {
 fn short_volume(word: &str) -> Option<Option<&str>> {
     let letters = word
         .strip_prefix('-')?
-        .trim_start_matches(['d', 'i', 't', 'P', 'q']);
+        .trim_start_matches(['d', 'i', 't', 'P', 'q', 'T']);
     letters.strip_prefix('v').map(|rest| match rest {
         "" => None,
         _ => Some(rest.strip_prefix('=').unwrap_or(rest)),
@@ -394,6 +398,15 @@ fn compose_run(args: &[String]) -> Option<&[String]> {
             | "--profile"
             | "--env-file"
             | "--project-directory"
+            | "--workdir"
+            | "-H"
+            | "--host"
+            | "-c"
+            | "--context"
+            | "--log-level"
+            | "--tlscacert"
+            | "--tlscert"
+            | "--tlskey"
             | "--ansi"
             | "--progress"
             | "--parallel" => index += 1,
@@ -406,8 +419,12 @@ fn compose_run(args: &[String]) -> Option<&[String]> {
 
 /// The source of a `SOURCE:TARGET[:OPTIONS]` mount if it is sensitive. A value
 /// without a colon mounts nothing of the host: it is a folder of the container,
-/// or belongs to the program in it (`grep -v /etc/hosts`).
+/// or belongs to the program in it (`grep -v /etc/hosts`). A variable may bring
+/// the colon.
 fn sensitive_volume(spec: &str) -> Option<String> {
+    if !spec.contains(':') && spec.contains(['$', '`', '(']) {
+        return matches_sensitive(spec).then(|| spec.to_string());
+    }
     // The colon of a Windows drive is part of the source.
     let drive = usize::from(spec.get(..3).is_some_and(is_drive_root)) * 2;
     let colon = drive + spec.get(drive..)?.find(':')?;
@@ -441,7 +458,10 @@ fn sensitive_bind_mount(args: &[String]) -> Option<String> {
         let found = if let Some(attached) = volume {
             match attached {
                 Some(spec) => sensitive_volume(spec),
-                None => iter.next().and_then(|spec| sensitive_volume(spec)),
+                // An option behind it is not its value: `--label -v -v /etc:/x`.
+                None => iter
+                    .next_if(|word| !word.starts_with('-'))
+                    .and_then(|spec| sensitive_volume(spec)),
             }
         } else if a == "--mount" {
             iter.next().and_then(|spec| sensitive_mount(spec))
