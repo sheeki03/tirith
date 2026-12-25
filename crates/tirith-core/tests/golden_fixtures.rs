@@ -2865,8 +2865,9 @@ fn iac_rule_detects_plan_modification_after_record() {
         engine::analyze(&ctx)
     };
 
+    // Quoted: a POSIX shell drops the backslashes of an unquoted Windows path.
     // (b) Unchanged file → no mismatch.
-    let v_unchanged = analyze(&format!("terraform apply {}", plan_path.display()));
+    let v_unchanged = analyze(&format!("terraform apply '{}'", plan_path.display()));
     let unchanged_mismatch = v_unchanged
         .findings
         .iter()
@@ -2885,7 +2886,7 @@ fn iac_rule_detects_plan_modification_after_record() {
     fs::write(&plan_path, b"MODIFIED PLAN CONTENT").unwrap();
 
     // (d) Modified file → mismatch.
-    let v_modified = analyze(&format!("terraform apply {}", plan_path.display()));
+    let v_modified = analyze(&format!("terraform apply '{}'", plan_path.display()));
 
     let modified_mismatch = v_modified
         .findings

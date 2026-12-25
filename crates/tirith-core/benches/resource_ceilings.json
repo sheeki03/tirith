@@ -1,11 +1,11 @@
 {
   "measurement": "Rust global-allocator requests per workload from crates/tirith-core/benches/resource_counts.rs (allocation_requests = allocation + zeroed allocation + reallocation calls; requested_bytes includes the full new size of each reallocation). first_sample gates the first sample (one-time initialization); steady gates the largest later sample.",
-  "derivation": "Measured 2026-10-02 at 10 samples on macOS 27 aarch64 and Linux (rust:1.98-bookworm, Docker) aarch64 with rustc 1.98; took the larger value of the two, added 25% (at least 16 requests or 1024 bytes), and rounded up to two significant digits. Counts were identical on every later sample. CI runs on ubuntu-latest x86_64. Raise a ceiling only for intended growth, about 25% above the new measurement, and say why in the commit.",
+  "derivation": "Measured 2026-10-02 at 10 samples on macOS 27 aarch64 and Linux (rust:1.98-bookworm, Docker) aarch64 with rustc 1.98; took the larger value of the two, added 25% (at least 16 requests or 1024 bytes), and rounded up to two significant digits. Counts were identical on every later sample. CI runs on ubuntu-latest x86_64. The first sample of tier1_clean was measured again on 2026-12-25 on ubuntu-latest x86_64. Raise a ceiling only for intended growth, about 25% above the new measurement, and say why in the commit.",
   "measured_maximum": {
     "tier1_clean": {
       "first_sample": {
-        "allocation_requests": 56142,
-        "requested_bytes": 8084875
+        "allocation_requests": 73590,
+        "requested_bytes": 10748453
       },
       "steady": {
         "allocation_requests": 0,
@@ -66,8 +66,8 @@
   "workloads": {
     "tier1_clean": {
       "first_sample": {
-        "allocation_requests": 71000,
-        "requested_bytes": 11000000
+        "allocation_requests": 92000,
+        "requested_bytes": 14000000
       },
       "steady": {
         "allocation_requests": 16,

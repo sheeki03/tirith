@@ -1725,7 +1725,7 @@ mod tests {
             .expect("write kubeconfig");
         let policy = policy_with_label("kube:prod-from-file", "critical");
         let command = format!(
-            "kubectl --kubeconfig {} delete namespace payments",
+            "kubectl --kubeconfig '{}' delete namespace payments",
             path.display()
         );
         let findings = check(&command, ShellType::Posix, &policy);
