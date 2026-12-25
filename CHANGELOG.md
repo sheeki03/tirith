@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fish: Ctrl-V puts the pasted text into the command line again. Tirith checked the text but then only printed it, so it looked pasted while Enter ran an empty line, and after a warning it disappeared. A paste by the terminal itself (often Ctrl-Shift-V) was not affected.
 - `tirith doctor` reports the Kiro and Copilot CLI adapters as stale when the file that registers them, or the script itself, is missing or no longer names it. It looked only at the script. `tirith doctor --fix` writes both again.
 - Ctrl-C or a closing terminal at the moment when Tirith consumed an execution receipt could leave that receipt unfinished for good. 256 of them stopped every further command. These signals now wait for the few writes to finish.
 - The Kiro adapter checks the shell tool under every documented name. Kiro CLI 3 calls it `execute_pwsh` on Windows, and older versions there `execute_cmd`; it checked only `execute_bash`. Setup now also writes a hook file that Kiro CLI 3 applies to every agent, not only to `tirith-security`. On Windows, setup writes a command that both `cmd.exe` and PowerShell can run, because Kiro does not say which one it uses, and refuses paths with spaces, for which there is none. Run `tirith setup kiro --scope <user|project> --force` to get all of this.
