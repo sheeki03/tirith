@@ -103,6 +103,11 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
                 continue;
             }
         };
+        // `docker container run` is the long name of `docker run`.
+        let (subcommand, after_sub) = match after_sub.split_first() {
+            Some((name, rest)) if subcommand == "container" => (name.to_lowercase(), rest),
+            _ => (subcommand, after_sub),
+        };
         match subcommand.as_str() {
             "run" | "create" => {
                 check_run_or_create(after_sub, input, seg, &mut findings);
@@ -328,8 +333,53 @@ fn short_global_option_is_attached(runtime: &str, option: &str) -> bool {
 }
 
 fn has_privileged_flag(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a == "--privileged" || a == "--privileged=true")
+    args.iter().any(|arg| {
+        arg.strip_prefix("--privileged").is_some_and(|value| {
+            matches!(value, "" | "=1" | "=t" | "=T" | "=true" | "=True" | "=TRUE")
+        })
+    })
+}
+
+/// The value of `-v` in a word of short options: attached (`-v/etc:/x`), or in
+/// the next word (`Some("")`), also behind letters without a value (`-itv`).
+fn short_volume(word: &str) -> Option<&str> {
+    let letters = word
+        .strip_prefix('-')?
+        .trim_start_matches(['d', 'i', 't', 'P', 'q']);
+    letters
+        .strip_prefix('v')
+        .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+}
+
+/// Whether this mount hands the whole file system of the host to the container
+/// and lets it write there.
+fn mounts_writable_root(source: &str, options: &[&str]) -> bool {
+    normalize_bind_source(source).is_ok_and(|path| path == "/")
+        && !options.iter().any(|option| {
+            matches!(
+                option.trim(),
+                "ro" | "readonly" | "readonly=true" | "ro=true" | "readonly=1"
+            )
+        })
+}
+
+/// The source of a `SOURCE:TARGET[:OPTIONS]` mount if it is sensitive.
+fn sensitive_volume(spec: &str) -> Option<String> {
+    let source = first_field(spec, ':')?;
+    let options: Vec<&str> = spec
+        .splitn(3, ':')
+        .nth(2)
+        .map(|options| options.split(',').collect())
+        .unwrap_or_default();
+    (matches_sensitive(&source) || (spec.contains(':') && mounts_writable_root(&source, &options)))
+        .then_some(source)
+}
+
+/// The source of a `type=bind,source=…,target=…` mount if it is sensitive.
+fn sensitive_mount(spec: &str) -> Option<String> {
+    let source = extract_mount_source(spec)?;
+    let options: Vec<&str> = spec.split(',').collect();
+    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
 }
 
 /// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
@@ -337,48 +387,24 @@ fn has_privileged_flag(args: &[String]) -> bool {
 fn sensitive_bind_mount(args: &[String]) -> Option<String> {
     let mut iter = args.iter().peekable();
     while let Some(a) = iter.next() {
-        if a == "-v" || a == "--volume" {
-            if let Some(v) = iter.next() {
-                if let Some(src) = first_field(v, ':') {
-                    if matches_sensitive(&src) {
-                        return Some(src);
-                    }
-                }
+        let volume = if a == "--volume" {
+            Some("")
+        } else {
+            a.strip_prefix("--volume=").or_else(|| short_volume(a))
+        };
+        let found = if let Some(attached) = volume {
+            if attached.is_empty() {
+                iter.next().and_then(|spec| sensitive_volume(spec))
+            } else {
+                sensitive_volume(attached)
             }
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("--volume=") {
-            if let Some(src) = first_field(rest, ':') {
-                if matches_sensitive(&src) {
-                    return Some(src);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("-v=") {
-            if let Some(src) = first_field(rest, ':') {
-                if matches_sensitive(&src) {
-                    return Some(src);
-                }
-            }
-            continue;
-        }
-        if a == "--mount" {
-            if let Some(v) = iter.next() {
-                if let Some(src) = extract_mount_source(v) {
-                    if matches_sensitive(&src) {
-                        return Some(src);
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("--mount=") {
-            if let Some(src) = extract_mount_source(rest) {
-                if matches_sensitive(&src) {
-                    return Some(src);
-                }
-            }
+        } else if a == "--mount" {
+            iter.next().and_then(|spec| sensitive_mount(spec))
+        } else {
+            a.strip_prefix("--mount=").and_then(sensitive_mount)
+        };
+        if found.is_some() {
+            return found;
         }
     }
     None
@@ -831,6 +857,57 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| matches!(f.rule_id, RuleId::DockerRunSensitiveBindMount)));
+    }
+
+    #[test]
+    fn every_spelling_of_a_run_and_its_mounts_is_read() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = Policy::default();
+        let rules = |command: &str| {
+            check(command, ShellType::Posix, &policy)
+                .into_iter()
+                .map(|finding| finding.rule_id)
+                .collect::<Vec<_>>()
+        };
+        for command in [
+            "docker run -v /:/host alpine",
+            "docker run -v/:/host alpine",
+            "docker run -itv /etc:/x alpine",
+            "docker run -v=/etc:/x alpine",
+            "docker run -v/etc:/x alpine",
+            "docker run --volume=/:/host:rw alpine",
+            "docker run --mount type=bind,source=/,target=/host alpine",
+            "docker container run -v /:/host alpine",
+            "docker container create --mount=type=bind,src=/etc,dst=/x alpine",
+        ] {
+            assert!(
+                rules(command).contains(&RuleId::DockerRunSensitiveBindMount),
+                "{command}"
+            );
+        }
+        for command in [
+            "docker container run --privileged alpine",
+            "docker run --privileged=1 alpine",
+        ] {
+            assert!(
+                rules(command).contains(&RuleId::DockerRunPrivileged),
+                "{command}"
+            );
+        }
+        for command in [
+            "docker run -v /:/host:ro alpine",
+            "docker run -v /:/rootfs:ro,rslave prom/node-exporter",
+            "docker run --mount type=bind,source=/,target=/host,readonly alpine",
+            "docker run -v data:/data alpine",
+            "docker run -v /data alpine",
+            "docker run -v \"$PWD\":/w -w /w alpine",
+            "docker run --privileged=false alpine",
+            "docker container ls",
+            "docker container",
+            "docker container inspect run",
+        ] {
+            assert_eq!(rules(command), [], "{command}");
+        }
     }
 
     #[test]
