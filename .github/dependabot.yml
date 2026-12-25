@@ -2,12 +2,16 @@
 # is pinned to a full commit SHA (supply-chain hardening against tag retargeting);
 # Dependabot bumps the SHA and the trailing `# vN` comment when a new release is
 # published, grouped into a single weekly PR to limit noise.
+# A version must be a week old first: most malicious releases are found within
+# days. Security updates do not wait.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns:
@@ -28,6 +32,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
     versioning-strategy: "lockfile-only"
     groups:
@@ -49,6 +55,8 @@ updates:
     directory: "/fuzz"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
     versioning-strategy: "lockfile-only"
     groups:
@@ -66,6 +74,8 @@ updates:
     directory: "/tools/qualification/rust"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
     versioning-strategy: "lockfile-only"
     groups:
