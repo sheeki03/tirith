@@ -1,0 +1,4 @@
+# Keep the lock file on versions that build with the `rust-version` of this tool.
+# Its minimum, Rust 1.83, does not know `resolver = "3"`.
+[resolver]
+incompatible-rust-versions = "fallback"
