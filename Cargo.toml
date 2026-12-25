@@ -7,7 +7,8 @@ members = [
     "tools/license-server",
     "tools/policy-server",
 ]
-resolver = "2"
+# Version 3 prefers dependency versions that build with `rust-version` below.
+resolver = "3"
 
 [workspace.package]
 version = "0.5.1"
