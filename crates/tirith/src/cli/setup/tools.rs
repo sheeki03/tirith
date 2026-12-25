@@ -6485,14 +6485,14 @@ mod tests {
             setup_cline(&opts).unwrap();
 
             let wrapper = cline_hooks_dir(home).join("PreToolUse");
-            let mut child = Command::new(&wrapper)
-                // The adapter is fail-closed by default; an ambient opt-out in
-                // the developer's shell must not decide this test.
-                .env_remove("TIRITH_FAIL_OPEN")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("the installed wrapper must be executable");
+            let mut child = spawn_freshly_written(
+                Command::new(&wrapper)
+                    // The adapter is fail-closed by default; an ambient opt-out
+                    // in the developer's shell must not decide this test.
+                    .env_remove("TIRITH_FAIL_OPEN")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+            );
             child
                 .stdin
                 .take()
@@ -6517,6 +6517,22 @@ mod tests {
                 .unwrap()
                 .contains("blocked"));
         });
+    }
+
+    /// Start a file this test just wrote. Linux refuses that while another
+    /// test's new process still holds a copy of the descriptor the file was
+    /// written with (`ETXTBSY`), so try again for a moment.
+    #[cfg(unix)]
+    fn spawn_freshly_written(command: &mut std::process::Command) -> std::process::Child {
+        for _ in 0..100 {
+            match command.spawn() {
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                started => return started.expect("the generated hook must be executable"),
+            }
+        }
+        panic!("the generated hook stayed busy");
     }
 
     /// Run a generated hook (a wrapper file or a host command) the way its
@@ -6544,7 +6560,7 @@ mod tests {
         if fail_open {
             command.env("TIRITH_FAIL_OPEN", "1");
         }
-        let mut child = command.spawn().unwrap();
+        let mut child = spawn_freshly_written(&mut command);
         // A hook that fails closed (its pinned interpreter is gone) can exit
         // before it reads its input, so the write may meet a closed pipe.
         if let Err(error) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
