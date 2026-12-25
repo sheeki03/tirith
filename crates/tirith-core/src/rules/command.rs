@@ -1532,7 +1532,7 @@ fn check_depth(
         check_vet_not_configured(&segments, cwd, &mut findings);
     }
 
-    check_env_var_in_command(&segments, &mut findings);
+    check_env_var_in_command(&segments, shell, &mut findings);
     check_network_destination(&segments, shell, &mut findings);
     check_base64_decode_execute(&segments, shell, &mut findings);
     if analyze_flow {
@@ -5987,7 +5987,11 @@ fn check_vet_not_configured(
     });
 }
 
-fn check_env_var_in_command(segments: &[tokenize::Segment], findings: &mut Vec<Finding>) {
+fn check_env_var_in_command(
+    segments: &[tokenize::Segment],
+    shell: ShellType,
+    findings: &mut Vec<Finding>,
+) {
     for segment in segments {
         let Some(ref cmd) = segment.command else {
             continue;
@@ -5995,20 +5999,28 @@ fn check_env_var_in_command(segments: &[tokenize::Segment], findings: &mut Vec<F
         let cmd_base = cmd.rsplit('/').next().unwrap_or(cmd).to_lowercase();
 
         match cmd_base.as_str() {
-            "export" => {
+            "export" | "env" => {
                 for arg in &segment.args {
-                    if let Some((var_name, value)) = arg.split_once('=') {
-                        emit_env_finding(var_name.trim(), value, findings);
-                    }
-                }
-            }
-            "env" => {
-                for arg in &segment.args {
-                    let trimmed = arg.trim();
-                    if trimmed.starts_with('-') {
+                    // Recognize literal clears without guessing expansion results.
+                    // Check before trimming: whitespace and ':' are not empty values.
+                    if shell == ShellType::Posix
+                        && matches!(
+                            arg.as_str(),
+                            "LD_LIBRARY_PATH=" | "LD_LIBRARY_PATH=''" | "LD_LIBRARY_PATH=\"\""
+                        )
+                    {
                         continue;
                     }
-                    if let Some((var_name, value)) = trimmed.split_once('=') {
+                    let assignment = if cmd_base == "env" {
+                        let trimmed = arg.trim();
+                        if trimmed.starts_with('-') {
+                            continue;
+                        }
+                        trimmed
+                    } else {
+                        arg.as_str()
+                    };
+                    if let Some((var_name, value)) = assignment.split_once('=') {
                         emit_env_finding(var_name.trim(), value, findings);
                     }
                 }
@@ -20685,6 +20697,68 @@ mod tests {
             !findings.iter().any(|f| f.rule_id == RuleId::XhPipeShell),
             "xh without pipe should not trigger"
         );
+    }
+
+    #[test]
+    fn empty_ld_library_path_does_not_inject_a_directory() {
+        for input in [
+            "export LD_LIBRARY_PATH=",
+            "export LD_LIBRARY_PATH=''",
+            "export LD_LIBRARY_PATH=\"\"",
+            "env LD_LIBRARY_PATH= true",
+            "env LD_LIBRARY_PATH='' true",
+            "env LD_LIBRARY_PATH=\"\" true",
+        ] {
+            let findings = check_default(input, ShellType::Posix);
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| f.rule_id == RuleId::CodeInjectionEnv),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_ld_library_path_does_not_hide_other_injection_risks() {
+        for input in [
+            "env LD_LIBRARY_PATH=/opt/lib true",
+            "export LD_LIBRARY_PATH=:",
+            "env LD_LIBRARY_PATH=' ' true",
+            "env LD_LIBRARY_PATH=\u{a0} true",
+            "export LD_LIBRARY_PATH=\"$DIR\"",
+            "env LD_LIBRARY_PATH=$(printf x) true",
+            "export LD_LIBRARY_PATH=''/opt/lib",
+            "export LD_LIBRARY_PATH= LD_LIBRARY_PATH=/opt/lib",
+            "env LD_LIBRARY_PATH=/opt/lib LD_LIBRARY_PATH= true",
+            "export LD_LIBRARY_PATH=; export LD_PRELOAD=/opt/lib.so",
+            "export DYLD_LIBRARY_PATH=",
+            "env LD_PRELOAD= true",
+        ] {
+            let findings = check_default(input, ShellType::Posix);
+            assert_eq!(
+                findings
+                    .iter()
+                    .filter(|f| f.rule_id == RuleId::CodeInjectionEnv)
+                    .count(),
+                1,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_ld_library_path_preserves_independent_pipe_findings() {
+        let findings = check_default(
+            "export LD_LIBRARY_PATH=; echo '{}' | python3",
+            ShellType::Posix,
+        );
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == RuleId::CodeInjectionEnv));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == RuleId::PipeToInterpreter));
     }
 
     #[test]
