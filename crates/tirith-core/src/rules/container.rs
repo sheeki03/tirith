@@ -82,11 +82,16 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
         let Some(cmd) = effective.command.as_deref() else {
             continue;
         };
-        let leader = command_basename(cmd, shell);
+        let mut leader = command_basename(cmd, shell);
+        let mut args = shell_word_values(&effective.args, shell);
+        // `docker-compose run` is the old name of `docker compose run`.
+        if let Some(runtime) = leader.strip_suffix("-compose").map(str::to_string) {
+            leader = runtime;
+            args.insert(0, "compose".to_string());
+        }
         if leader != "docker" && leader != "podman" {
             continue;
         }
-        let args = shell_word_values(&effective.args, shell);
         let (subcommand, after_sub) = match locate_subcommand(&args, &leader) {
             Ok(Some(location)) => location,
             Ok(None) => continue,
@@ -106,6 +111,10 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
         // `docker container run` is the long name of `docker run`.
         let (subcommand, after_sub) = match after_sub.split_first() {
             Some((name, rest)) if subcommand == "container" => (name.to_lowercase(), rest),
+            _ if subcommand == "compose" => match compose_run(after_sub) {
+                Some(rest) => ("run".to_string(), rest),
+                None => (subcommand, after_sub),
+            },
             _ => (subcommand, after_sub),
         };
         match subcommand.as_str() {
@@ -340,39 +349,74 @@ fn has_privileged_flag(args: &[String]) -> bool {
     })
 }
 
-/// The value of `-v` in a word of short options: attached (`-v/etc:/x`), or in
-/// the next word (`Some("")`), also behind letters without a value (`-itv`).
-fn short_volume(word: &str) -> Option<&str> {
+/// The value of `-v` in a word of short options, also behind letters without a
+/// value: attached (`-v/etc:/x`, `-v=/etc:/x`), or in the next word (`-itv`).
+fn short_volume(word: &str) -> Option<Option<&str>> {
     let letters = word
         .strip_prefix('-')?
         .trim_start_matches(['d', 'i', 't', 'P', 'q']);
-    letters
-        .strip_prefix('v')
-        .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+    letters.strip_prefix('v').map(|rest| match rest {
+        "" => None,
+        _ => Some(rest.strip_prefix('=').unwrap_or(rest)),
+    })
 }
 
 /// Whether this mount hands the whole file system of the host to the container
 /// and lets it write there.
 fn mounts_writable_root(source: &str, options: &[&str]) -> bool {
-    normalize_bind_source(source).is_ok_and(|path| path == "/")
-        && !options.iter().any(|option| {
-            matches!(
-                option.trim(),
-                "ro" | "readonly" | "readonly=true" | "ro=true" | "readonly=1"
-            )
-        })
+    // `"/$PWD/.."` (Git Bash) is a folder; the variable decides which one.
+    let root = !source.contains(['$', '`'])
+        && (is_drive_root(source) || normalize_bind_source(source).is_ok_and(|path| path == "/"));
+    root && !options.iter().any(|option| {
+        matches!(
+            option.trim(),
+            "ro" | "readonly" | "readonly=true" | "ro=true" | "readonly=1" | "ro=1"
+        )
+    })
 }
 
-/// The source of a `SOURCE:TARGET[:OPTIONS]` mount if it is sensitive.
+/// `C:\` or `C:/`: the whole drive.
+fn is_drive_root(source: &str) -> bool {
+    matches!(source.as_bytes(), [drive, b':', b'\\' | b'/'] if drive.is_ascii_alphabetic())
+}
+
+/// The words behind `run` in `compose [options] run …`.
+fn compose_run(args: &[String]) -> Option<&[String]> {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        index += 1;
+        match word.as_str() {
+            "run" => return args.get(index..),
+            "-f"
+            | "--file"
+            | "-p"
+            | "--project-name"
+            | "--profile"
+            | "--env-file"
+            | "--project-directory"
+            | "--ansi"
+            | "--progress"
+            | "--parallel" => index += 1,
+            option if option.starts_with('-') => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The source of a `SOURCE:TARGET[:OPTIONS]` mount if it is sensitive. A value
+/// without a colon mounts nothing of the host: it is a folder of the container,
+/// or belongs to the program in it (`grep -v /etc/hosts`).
 fn sensitive_volume(spec: &str) -> Option<String> {
-    let source = first_field(spec, ':')?;
-    let options: Vec<&str> = spec
-        .splitn(3, ':')
-        .nth(2)
-        .map(|options| options.split(',').collect())
+    // The colon of a Windows drive is part of the source.
+    let drive = usize::from(spec.get(..3).is_some_and(is_drive_root)) * 2;
+    let colon = drive + spec.get(drive..)?.find(':')?;
+    let source = spec[..colon].to_string();
+    let options: Vec<&str> = spec[colon + 1..]
+        .split_once(':')
+        .map(|(_, options)| options.split(',').collect())
         .unwrap_or_default();
-    (matches_sensitive(&source) || (spec.contains(':') && mounts_writable_root(&source, &options)))
-        .then_some(source)
+    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
 }
 
 /// The source of a `type=bind,source=…,target=…` mount if it is sensitive.
@@ -388,15 +432,16 @@ fn sensitive_bind_mount(args: &[String]) -> Option<String> {
     let mut iter = args.iter().peekable();
     while let Some(a) = iter.next() {
         let volume = if a == "--volume" {
-            Some("")
+            Some(None)
         } else {
-            a.strip_prefix("--volume=").or_else(|| short_volume(a))
+            a.strip_prefix("--volume=")
+                .map(Some)
+                .or_else(|| short_volume(a))
         };
         let found = if let Some(attached) = volume {
-            if attached.is_empty() {
-                iter.next().and_then(|spec| sensitive_volume(spec))
-            } else {
-                sensitive_volume(attached)
+            match attached {
+                Some(spec) => sensitive_volume(spec),
+                None => iter.next().and_then(|spec| sensitive_volume(spec)),
             }
         } else if a == "--mount" {
             iter.next().and_then(|spec| sensitive_mount(spec))
@@ -408,13 +453,6 @@ fn sensitive_bind_mount(args: &[String]) -> Option<String> {
         }
     }
     None
-}
-
-fn first_field(s: &str, sep: char) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    Some(s.split(sep).next().unwrap_or(s).to_string())
 }
 
 fn extract_mount_source(spec: &str) -> Option<String> {
@@ -879,6 +917,12 @@ mod tests {
             "docker run --mount type=bind,source=/,target=/host alpine",
             "docker container run -v /:/host alpine",
             "docker container create --mount=type=bind,src=/etc,dst=/x alpine",
+            "docker run --volume= -v /etc:/x alpine",
+            "docker compose run -v /:/h svc",
+            "docker compose -f a.yml run --rm -v /etc:/h svc",
+            "docker-compose run -v /:/h svc",
+            "docker run -v 'C:\\':/host alpine",
+            "docker run -v C:/:/host alpine",
         ] {
             assert!(
                 rules(command).contains(&RuleId::DockerRunSensitiveBindMount),
@@ -900,6 +944,13 @@ mod tests {
             "docker run --mount type=bind,source=/,target=/host,readonly alpine",
             "docker run -v data:/data alpine",
             "docker run -v /data alpine",
+            "docker run --rm nginx cp -iv /etc/nginx/nginx.conf /out/",
+            "docker run alpine grep -v /etc/passwd",
+            "docker run -v \"/$PWD/..:/src\" alpine",
+            "docker run --mount type=bind,src=/,dst=/host,ro=1 alpine",
+            "docker compose up -d",
+            "docker compose exec run sh",
+            "docker run -v C:/work:/w alpine",
             "docker run -v \"$PWD\":/w -w /w alpine",
             "docker run --privileged=false alpine",
             "docker container ls",
