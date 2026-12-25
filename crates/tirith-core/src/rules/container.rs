@@ -82,11 +82,16 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
         let Some(cmd) = effective.command.as_deref() else {
             continue;
         };
-        let leader = command_basename(cmd, shell);
+        let mut leader = command_basename(cmd, shell);
+        let mut args = shell_word_values(&effective.args, shell);
+        // `docker-compose run` is the old name of `docker compose run`.
+        if let Some(runtime) = leader.strip_suffix("-compose").map(str::to_string) {
+            leader = runtime;
+            args.insert(0, "compose".to_string());
+        }
         if leader != "docker" && leader != "podman" {
             continue;
         }
-        let args = shell_word_values(&effective.args, shell);
         let (subcommand, after_sub) = match locate_subcommand(&args, &leader) {
             Ok(Some(location)) => location,
             Ok(None) => continue,
@@ -103,9 +108,19 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
                 continue;
             }
         };
+        // `docker container run` is the long name of `docker run`.
+        let compose = subcommand == "compose";
+        let (subcommand, after_sub) = match after_sub.split_first() {
+            Some((name, rest)) if subcommand == "container" => (name.to_lowercase(), rest),
+            _ if compose => match compose_run(after_sub) {
+                Some(rest) => ("run".to_string(), rest),
+                None => (subcommand, after_sub),
+            },
+            _ => (subcommand, after_sub),
+        };
         match subcommand.as_str() {
             "run" | "create" => {
-                check_run_or_create(after_sub, input, seg, &mut findings);
+                check_run_or_create(after_sub, compose, input, seg, &mut findings);
             }
             "exec" => {
                 check_exec(after_sub, input, seg, policy, &mut findings);
@@ -119,11 +134,14 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
 
 fn check_run_or_create(
     after_sub: &[String],
+    compose: bool,
     input: &str,
     seg: &tokenize::Segment,
     findings: &mut Vec<Finding>,
 ) {
-    if has_privileged_flag(after_sub) {
+    // `compose run` has no such option: there it belongs to the program in the
+    // container.
+    if !compose && has_privileged_flag(after_sub) {
         findings.push(make_finding(
             RuleId::DockerRunPrivileged,
             Severity::High,
@@ -328,67 +346,141 @@ fn short_global_option_is_attached(runtime: &str, option: &str) -> bool {
 }
 
 fn has_privileged_flag(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a == "--privileged" || a == "--privileged=true")
+    args.iter().any(|arg| {
+        arg.strip_prefix("--privileged").is_some_and(|value| {
+            matches!(value, "" | "=1" | "=t" | "=T" | "=true" | "=True" | "=TRUE")
+        })
+    })
 }
 
-/// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
-/// source path; returns the matched source.
-fn sensitive_bind_mount(args: &[String]) -> Option<String> {
-    let mut iter = args.iter().peekable();
-    while let Some(a) = iter.next() {
-        if a == "-v" || a == "--volume" {
-            if let Some(v) = iter.next() {
-                if let Some(src) = first_field(v, ':') {
-                    if matches_sensitive(&src) {
-                        return Some(src);
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("--volume=") {
-            if let Some(src) = first_field(rest, ':') {
-                if matches_sensitive(&src) {
-                    return Some(src);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("-v=") {
-            if let Some(src) = first_field(rest, ':') {
-                if matches_sensitive(&src) {
-                    return Some(src);
-                }
-            }
-            continue;
-        }
-        if a == "--mount" {
-            if let Some(v) = iter.next() {
-                if let Some(src) = extract_mount_source(v) {
-                    if matches_sensitive(&src) {
-                        return Some(src);
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("--mount=") {
-            if let Some(src) = extract_mount_source(rest) {
-                if matches_sensitive(&src) {
-                    return Some(src);
-                }
-            }
+/// The value of `-v` in a word of short options, also behind letters without a
+/// value: attached (`-v/etc:/x`, `-v=/etc:/x`), or in the next word (`-itv`).
+fn short_volume(word: &str) -> Option<Option<&str>> {
+    let letters = word
+        .strip_prefix('-')?
+        .trim_start_matches(['d', 'i', 't', 'P', 'q', 'T']);
+    letters.strip_prefix('v').map(|rest| match rest {
+        "" => None,
+        _ => Some(rest.strip_prefix('=').unwrap_or(rest)),
+    })
+}
+
+/// Whether this mount hands the whole file system of the host to the container
+/// and lets it write there.
+fn mounts_writable_root(source: &str, options: &[&str]) -> bool {
+    // `"/$PWD/.."` (Git Bash) is a folder; the variable decides which one.
+    let root = !source.contains(['$', '`'])
+        && (is_drive_root(source) || normalize_bind_source(source).is_ok_and(|path| path == "/"));
+    root && !options.iter().any(|option| {
+        matches!(
+            option.trim(),
+            "ro" | "readonly" | "readonly=true" | "ro=true" | "readonly=1" | "ro=1"
+        )
+    })
+}
+
+/// `C:\` or `C:/`: the whole drive.
+fn is_drive_root(source: &str) -> bool {
+    matches!(source.as_bytes(), [drive, b':', b'\\' | b'/'] if drive.is_ascii_alphabetic())
+}
+
+/// The words behind `run` in `compose [options] run …`.
+fn compose_run(args: &[String]) -> Option<&[String]> {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        index += 1;
+        match word.as_str() {
+            "run" => return args.get(index..),
+            "-f"
+            | "--file"
+            | "-p"
+            | "--project-name"
+            | "--profile"
+            | "--env-file"
+            | "--project-directory"
+            | "--workdir"
+            | "-H"
+            | "--host"
+            | "-c"
+            | "--context"
+            | "--log-level"
+            | "--tlscacert"
+            | "--tlscert"
+            | "--tlskey"
+            | "--ansi"
+            | "--progress"
+            | "--parallel" => index += 1,
+            option if option.starts_with('-') => {}
+            _ => return None,
         }
     }
     None
 }
 
-fn first_field(s: &str, sep: char) -> Option<String> {
-    if s.is_empty() {
-        return None;
+/// The source of a `SOURCE:TARGET[:OPTIONS]` mount if it is sensitive. A value
+/// without a colon mounts nothing of the host: it is a folder of the container,
+/// or belongs to the program in it (`grep -v /etc/hosts`). A variable may bring
+/// the colon.
+fn sensitive_volume(spec: &str) -> Option<String> {
+    if !spec.contains(':') && spec.contains(['$', '`', '(']) {
+        return matches_sensitive(spec).then(|| spec.to_string());
     }
-    Some(s.split(sep).next().unwrap_or(s).to_string())
+    // The colon of a Windows drive is part of the source.
+    let drive = usize::from(spec.get(..3).is_some_and(is_drive_root)) * 2;
+    let colon = drive + spec.get(drive..)?.find(':')?;
+    let source = spec[..colon].to_string();
+    let options: Vec<&str> = spec[colon + 1..]
+        .split_once(':')
+        .map(|(_, options)| options.split(',').collect())
+        .unwrap_or_default();
+    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
+}
+
+/// The source of a `type=bind,source=…,target=…` mount if it is sensitive.
+fn sensitive_mount(spec: &str) -> Option<String> {
+    let source = extract_mount_source(spec)?;
+    let options: Vec<&str> = spec.split(',').collect();
+    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
+}
+
+/// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
+/// source path; returns the matched source.
+fn sensitive_bind_mount(args: &[String]) -> Option<String> {
+    // Two words in a row that are no options: the second is the image or
+    // belongs to the program in the container, and so does all behind it.
+    let mut in_program = false;
+    let mut after_word = true;
+    let mut iter = args.iter().peekable();
+    while let Some(a) = iter.next() {
+        let is_word = !a.starts_with('-') && !a.contains(['$', '`', '(']);
+        in_program |= is_word && after_word;
+        after_word = is_word || matches!(a.as_str(), "-v" | "--volume" | "--mount");
+        let volume = if a == "--volume" {
+            Some(None)
+        } else {
+            a.strip_prefix("--volume=")
+                .map(Some)
+                // `grep -iv PATTERN` in the container is no mount.
+                .or_else(|| short_volume(a).filter(|_| !in_program || a.starts_with("-v")))
+        };
+        let found = if let Some(attached) = volume {
+            match attached {
+                Some(spec) => sensitive_volume(spec),
+                // An option behind it is not its value: `--label -v -v /etc:/x`.
+                None => iter
+                    .next_if(|word| !word.starts_with('-'))
+                    .and_then(|spec| sensitive_volume(spec)),
+            }
+        } else if a == "--mount" {
+            iter.next().and_then(|spec| sensitive_mount(spec))
+        } else {
+            a.strip_prefix("--mount=").and_then(sensitive_mount)
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 fn extract_mount_source(spec: &str) -> Option<String> {
@@ -831,6 +923,70 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| matches!(f.rule_id, RuleId::DockerRunSensitiveBindMount)));
+    }
+
+    #[test]
+    fn every_spelling_of_a_run_and_its_mounts_is_read() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = Policy::default();
+        let rules = |command: &str| {
+            check(command, ShellType::Posix, &policy)
+                .into_iter()
+                .map(|finding| finding.rule_id)
+                .collect::<Vec<_>>()
+        };
+        for command in [
+            "docker run -v /:/host alpine",
+            "docker run -v/:/host alpine",
+            "docker run -itv /etc:/x alpine",
+            "docker run -v=/etc:/x alpine",
+            "docker run -v/etc:/x alpine",
+            "docker run --volume=/:/host:rw alpine",
+            "docker run --mount type=bind,source=/,target=/host alpine",
+            "docker container run -v /:/host alpine",
+            "docker container create --mount=type=bind,src=/etc,dst=/x alpine",
+            "docker run --volume= -v /etc:/x alpine",
+            "docker compose run -v /:/h svc",
+            "docker compose -f a.yml run --rm -v /etc:/h svc",
+            "docker-compose run -v /:/h svc",
+            "docker run -v 'C:\\':/host alpine",
+            "docker run -v C:/:/host alpine",
+        ] {
+            assert!(
+                rules(command).contains(&RuleId::DockerRunSensitiveBindMount),
+                "{command}"
+            );
+        }
+        for command in [
+            "docker container run --privileged alpine",
+            "docker run --privileged=1 alpine",
+        ] {
+            assert!(
+                rules(command).contains(&RuleId::DockerRunPrivileged),
+                "{command}"
+            );
+        }
+        for command in [
+            "docker run -v /:/host:ro alpine",
+            "docker run -v /:/rootfs:ro,rslave prom/node-exporter",
+            "docker run --mount type=bind,source=/,target=/host,readonly alpine",
+            "docker run -v data:/data alpine",
+            "docker run -v /data alpine",
+            "docker run --rm nginx cp -iv /etc/nginx/nginx.conf /out/",
+            "docker run alpine grep -v /etc/passwd",
+            "docker run -v \"/$PWD/..:/src\" alpine",
+            "docker run --mount type=bind,src=/,dst=/host,ro=1 alpine",
+            "docker compose up -d",
+            "docker compose exec run sh",
+            "docker run -v C:/work:/w alpine",
+            "docker run -v \"$PWD\":/w -w /w alpine",
+            "docker run --privileged=false alpine",
+            "docker container ls",
+            "docker container",
+            "docker container inspect run",
+        ] {
+            assert_eq!(rules(command), [], "{command}");
+        }
     }
 
     #[test]

@@ -679,6 +679,18 @@ fn parse_fs_op(
     } else {
         effective.args
     };
+    // `rm -rf /{home,}` names two directories.
+    let args = if matches!(
+        shell,
+        tokenize::ShellType::Posix | tokenize::ShellType::Fish
+    ) && args.iter().any(|arg| arg.contains('{'))
+    {
+        args.iter()
+            .flat_map(|arg| crate::rules::expand_braces(arg))
+            .collect()
+    } else {
+        args
+    };
     let args = crate::rules::command::shell_word_values(&args, shell);
     Ok(parse_op_for_leader(&leader, &args))
 }
@@ -1838,6 +1850,30 @@ mod tests {
             "expected BlastWritesSystemPath, got {:?}",
             f.iter().map(|f| f.rule_id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn cheap_check_reads_every_path_of_a_brace_list() {
+        let system = |input: &str| {
+            cheap_check(input, ShellType::Posix, &empty_env())
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath)
+        };
+        for input in [
+            "rm -rf /{home,}",
+            "rm -rf /{tmp/x,etc}",
+            "sudo rm -rf {/etc,/opt}/",
+        ] {
+            assert!(system(input), "{input}");
+        }
+        for input in [
+            "rm -rf ./{dist,build}",
+            "rm -rf /tmp/{a,b}",
+            "rm -rf '/{home,}'",
+            "rm -rf \"/{home,}\"",
+        ] {
+            assert!(!system(input), "{input}");
+        }
     }
 
     #[test]

