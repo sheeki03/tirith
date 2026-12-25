@@ -155,10 +155,16 @@ mod tests {
         let list = built_in();
         assert_eq!(
             (list.hosts.len(), list.repositories.len(), list.files.len()),
-            (40, 349, 4)
+            (50, 350, 7)
         );
         // A shared hosting domain would block every unrelated site on it.
-        for shared in ["surge.sh", "trycloudflare.com", "github.com", "github.io"] {
+        for shared in [
+            "surge.sh",
+            "trycloudflare.com",
+            "lhr.life",
+            "github.com",
+            "github.io",
+        ] {
             assert!(!host(shared), "{shared} is shared hosting");
         }
     }

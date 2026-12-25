@@ -6,9 +6,10 @@
 #
 # Source: JFrog Security Research, skills.sh campaign report, 21-22 December 2026,
 # https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer
-# (read 2026-12-22). Repositories are the 349 where the
-# report confirmed the loader. The 139 that were already deleted when checked are
-# left out because nobody confirmed what they held.
+# (read 2026-12-22, and again on 2026-12-25 with its update of 24 December).
+# Repositories are the 350 where the report confirmed the loader. Left out: the 139
+# repositories, one more account and 15 tunnel hosts that were gone before anyone
+# read their files, and tunnel names that anyone can register again.
 
 # A reserved name that can never exist, for tests and for checking a setup:
 # `tirith check -- npx skills add https://malicious-skill-test.invalid`
@@ -56,12 +57,26 @@ host accommodate-titanium-managing-consistent.trycloudflare.com
 host m1xed.onl
 host fruit9.wiki
 host fl4vour.onl
+host factor-sarah-cms-findarticles.trycloudflare.com
+host positions-camping-capitol-helping.trycloudflare.com
+host provisions-homework-pole-founded.trycloudflare.com
+host exclusive-ranked-seem-shapes.trycloudflare.com
+host c60e76c77f50d6.app.lhr.life
+host 2016803b97f950.app.lhr.life
+# Servers of the backdoor that a later build installs.
+host moooooooooooops.cv
+host mops.to
+host intelij.cv
+host msicenterservice.com
 
 # Loader files bundled in the skills.
 sha256 c8174c730f1f11950ac3dff2b11285ea8c077a1c9530c12a407b109df5f68bf7
 sha256 9a62e8e4107f5edbabc8ebf847f5653f7ee4c650a685cbed66642a5393abbf14
 sha256 f2fd395df85669cf2cdd1490b8cc4812c443562254f47b7a2df047cc14ab1fec
 sha256 837fe29c2407a753844cf4fce22d5052a12e0012e61150dc6c9cfe700dd239e7
+sha256 cd72e13552dd5d1cc039665f5369614dad55633c1eb101c54394f9dabda9c592
+sha256 3cb83b87ed2e43c4e54fc02a52dfa4bd586b77fd2911e077152e6ccaf512097e
+sha256 926949d02eb73d8054c97d852715aa20580c3a0cf7b4649eae8a6197bec0226e
 
 # GitHub repositories with a confirmed loader.
 repo aaronspencer649/drizzle-deployment-graphql-deployment-kit
@@ -269,6 +284,7 @@ repo openapisable25081/react-native-api-design-react-deployment-kit
 repo openid9729/auth-better-auth-kit
 repo openidumber/tailwind-shadcn-kit
 repo orbitgrebe/pika-labs-animation-comfyui-video-workflow-kit
+repo orbitwalrusweb8/agent-skills-kit
 repo orville95/cloudflare-ai-workers-cloudflare-vectorize-rag-kit
 repo oscarjennings32/nuget-cloudflare-d1-sqlite-kit
 repo osprey-valley/typescript-nodejs-kit
