@@ -413,6 +413,12 @@ pub struct DaemonResponse {
 #[cfg(unix)]
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Ends the name of a check request. A daemon of another version refuses the
+/// unknown name before it analyzes or records anything. The local check would
+/// otherwise count the same command a second time. Older clients send none.
+#[cfg(unix)]
+const FOR_THIS_VERSION: &str = concat!("@", env!("CARGO_PKG_VERSION"));
+
 /// A daemon outlives an update and goes on deciding with the rules it was
 /// built with, so only a daemon of this very version may answer.
 #[cfg(unix)]
@@ -460,7 +466,10 @@ pub fn try_daemon_check(
 
     let offline = offline || super::offline_env_active();
     let req = DaemonRequest {
-        command: if offline { OFFLINE_CHECK } else { "check" }.into(),
+        command: format!(
+            "{}{FOR_THIS_VERSION}",
+            if offline { OFFLINE_CHECK } else { "check" }
+        ),
         input: input.to_string(),
         context: "exec".to_string(),
         cwd: cwd.map(|s| s.to_string()),
@@ -536,7 +545,8 @@ fn handle_request(mut req: DaemonRequest) -> DaemonResponse {
         version: None,
     };
 
-    match req.command.as_str() {
+    let command = req.command.as_str();
+    match command.strip_suffix(FOR_THIS_VERSION).unwrap_or(command) {
         "ping" => return empty_resp(None, 0),
         "check" => {}
         OFFLINE_CHECK => req.offline = true,
@@ -1554,6 +1564,7 @@ mod tests {
             ("check", Some(true)),
             ("check_offline", Some(false)),
             ("check_offline", None),
+            (concat!("check_offline@", env!("CARGO_PKG_VERSION")), None),
         ] {
             let mut wire = serde_json::json!({
                 "command": command,
@@ -1864,6 +1875,22 @@ mod tests {
             manifest_allowed_match: None,
             interactive_comments_read: false,
             version: None,
+        }
+    }
+
+    /// Refused before the analysis, which would record the command.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_for_another_version_is_refused_unread() {
+        for command in ["check@0.0.1", "check_offline@0.0.1", "check@"] {
+            let wire = serde_json::json!({ "command": command, "input": "echo ready" });
+            let response = super::handle_request(serde_json::from_value(wire).unwrap());
+            assert_eq!(
+                response.error,
+                Some(format!("unknown command: {command}")),
+                "{command}"
+            );
+            assert_eq!(response.tier_reached, 0);
         }
     }
 

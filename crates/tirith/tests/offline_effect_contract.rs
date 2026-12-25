@@ -909,9 +909,12 @@ fn checks_fall_back_locally_on_a_daemon_from_another_version() {
     let listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
 
-    // The legacy dispatch accepts `check` even with offline=true, but rejects
-    // unknown commands before policy discovery. Its raw Allow conflicts with
-    // the client's local rule, so we can distinguish delegation from fallback.
+    // A daemon reads only a check for its own version and refuses any other
+    // name before policy discovery, so it neither decides nor records anything.
+    // This one has no offline check. Its raw Allow conflicts with the client's
+    // local rule, so we can distinguish delegation from fallback.
+    let current = Some(env!("CARGO_PKG_VERSION"));
+    let named = |verb: &str| format!("{verb}@{}", env!("CARGO_PKG_VERSION"));
     let serve = |version: Option<&str>| {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut peer = loop {
@@ -931,7 +934,7 @@ fn checks_fall_back_locally_on_a_daemon_from_another_version() {
         BufReader::new(&peer).read_line(&mut line).unwrap();
         let request: Value = serde_json::from_str(&line).unwrap();
         let verb = request["command"].as_str().unwrap();
-        let mut response = if verb == "check" {
+        let mut response = if version == current && verb == named("check") {
             json!({
                 "action": "allow", "findings": [], "exit_code": 0,
                 "raw_action": "Allow", "raw_findings": [], "policy_path_used": "legacy-daemon",
@@ -949,7 +952,6 @@ fn checks_fall_back_locally_on_a_daemon_from_another_version() {
         request
     };
 
-    let current = Some(env!("CARGO_PKG_VERSION"));
     for (flag, env, closed, version) in [
         (false, "0", false, current), // Only this one may answer.
         (false, "0", false, None),    // 0.5.1 and older name no version.
@@ -978,13 +980,13 @@ fn checks_fall_back_locally_on_a_daemon_from_another_version() {
             let result = fixture.observe(&mut cmd);
             (peer.join().unwrap(), result)
         });
-        // No second attempt under the legacy `check` verb.
+        // No second attempt under another name.
         assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         let offline = flag || env == "1";
         assert_eq!(request["offline"], offline);
         assert_eq!(
             request["command"],
-            if offline { "check_offline" } else { "check" }
+            named(if offline { "check_offline" } else { "check" })
         );
         if !offline && version == current {
             assert_eq!(code, 0);
