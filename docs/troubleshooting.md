@@ -512,6 +512,8 @@ right verdict.
 
 The fish hook intercepts pastes through `fish_clipboard_paste` (covering Ctrl+V and Ctrl+Y emacs/custom bindings), which is what the vast majority of fish users hit. It does **not** currently wrap fish's terminal-level bracketed-paste path (`__fish_paste`). If you rely on terminal-initiated bracketed paste and want it scanned too, use a shell with enter-mode support (bash 5+/zsh) for those sessions, or track the request in [issue #4](https://github.com/sheeki03/tirith/issues/4).
 
+Up to Tirith 0.5.1, a paste with Ctrl+V is checked but not put into the command line, so Enter runs an empty line. Use the terminal's own paste there (often Ctrl+Shift+V). Fish 3.5 inserts a Ctrl+V paste without this check. In both cases Tirith still checks the command when you press Enter.
+
 ## Latency
 
 If Enter feels slow (#285), `timings_ms` in `tirith check --json -- 'printf ok'`

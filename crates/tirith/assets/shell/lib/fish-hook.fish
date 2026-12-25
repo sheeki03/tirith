@@ -488,6 +488,26 @@ if functions -q fish_user_key_bindings; and not functions -q _tirith_original_fi
     functions -c fish_user_key_bindings _tirith_original_fish_user_key_bindings
 end
 
+# Put checked text into the command line, as fish does with a paste.
+function _tirith_insert_paste
+    if functions -q __fish_paste
+        __fish_paste "$argv[1]"
+        return
+    end
+    # Fish 3 has this only inside fish_clipboard_paste, which would read the
+    # clipboard again. In an open single quote the text stays one literal word.
+    set -l lines (string split \r -- $argv[1] | string split \n)
+    set -l quotes (__fish_tokenizer_state -- (commandline -ct | string collect))
+    if contains -- "$quotes" single single-escaped
+        set lines (string replace -a -- \\ \\\\ $lines | string replace -a -- "'" "\\'")
+    end
+    # A leading space would keep the command out of the history.
+    if not string length -q -- (commandline -c)
+        set lines[1] (string trim -l -- $lines[1])
+    end
+    commandline -i -- $lines
+end
+
 # Wrap fish_clipboard_paste to intercept clipboard paste operations
 if functions -q fish_clipboard_paste; and not functions -q _tirith_original_fish_clipboard_paste
     functions -c fish_clipboard_paste _tirith_original_fish_clipboard_paste
@@ -518,14 +538,14 @@ if functions -q fish_clipboard_paste; and not functions -q _tirith_original_fish
         end
 
         if test $rc -eq 0
-            # Allow: fall through to echo
+            # Allow: fall through to insert
         else if test $rc -eq 2
             if test -n "$output"
                 _tirith_output ""
                 _tirith_output "$output"
                 commandline -f repaint
             end
-            # Warn: fall through to echo
+            # Warn: fall through to insert
         else
             # Block or unexpected: discard
             set -l escaped_content (_tirith_escape_preview "$content")
@@ -541,7 +561,12 @@ if functions -q fish_clipboard_paste; and not functions -q _tirith_original_fish
             return
         end
 
-        builtin printf '%s' "$content"
+        # Like fish's own function: print only when redirected.
+        if isatty stdout
+            _tirith_insert_paste "$content"
+        else
+            builtin printf '%s' "$content"
+        end
     end
 end
 
