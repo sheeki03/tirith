@@ -1,4 +1,5 @@
 pub mod health;
+pub mod repair;
 pub mod retention;
 mod verify;
 #[cfg(windows)]
@@ -675,6 +676,9 @@ fn append_to_audit_log_unobserved(
         }
     }
 
+    #[cfg(unix)]
+    repair::create_log_for_folder_owner(&path);
+
     #[cfg(windows)]
     let file = windows::open_log(&path);
     #[cfg(not(windows))]
@@ -807,6 +811,17 @@ fn append_to_audit_log_unobserved(
             return AuditWrite::Failed(reason);
         }
     };
+    // A crash or a full disk can cut the last append before its newline. This
+    // record then starts a new line, so that the cut one cannot swallow it.
+    let cut_tail = match ends_mid_line(&mut file) {
+        Ok(cut) => cut,
+        Err(e) => {
+            let reason = format!("cannot read audit tail: {e}");
+            audit_diagnostic(format!("tirith: audit: {reason}"));
+            let _ = fs2::FileExt::unlock(&file);
+            return AuditWrite::Failed(reason);
+        }
+    };
     let prev_hash = prev_line.as_deref().and_then(line_hash);
     let head_before = match read_head(&path) {
         Ok(head) => head,
@@ -828,7 +843,7 @@ fn append_to_audit_log_unobserved(
                 return AuditWrite::Failed(reason);
             }
             match count_lines_from(&mut file) {
-                Ok(count) => count,
+                Ok(count) => count + u64::from(cut_tail),
                 Err(reason) => {
                     audit_diagnostic(format!("tirith: audit: {reason}"));
                     let _ = fs2::FileExt::unlock(&file);
@@ -918,8 +933,10 @@ fn append_to_audit_log_unobserved(
     // head.signing_enabled) and flag the intact, legitimately-unsigned prior
     // entries as signature downgrades, corrupting an otherwise valid log. The
     // operator must rotate the log first so signing starts from a fresh genesis.
-    // (`prev_count` is the prior on-disk line count read under the lock above.)
-    if !was_signed && signed_now && prev_count > 0 {
+    // (`prev_count` is the prior on-disk line count read under the lock above;
+    // an unreadable cut line is no entry.)
+    let cut_entries = u64::from(cut_tail && entry.prev_hash.is_none());
+    if !was_signed && signed_now && prev_count > cut_entries {
         let reason =
             "cannot enable signing on a non-empty unsigned log; rotate the log first".to_string();
         audit_diagnostic(format!("tirith: audit: {reason}"));
@@ -952,7 +969,7 @@ fn append_to_audit_log_unobserved(
         Ok(metadata)
             if metadata
                 .len()
-                .checked_add(line.len() as u64 + 1)
+                .checked_add(line.len() as u64 + 1 + u64::from(cut_tail))
                 .is_none_or(|new_len| new_len > MAX_AUDIT_LOG_BYTES) =>
         {
             let reason = format!(
@@ -973,7 +990,8 @@ fn append_to_audit_log_unobserved(
     }
 
     let mut writer = std::io::BufWriter::new(&file);
-    let written = writeln!(writer, "{line}")
+    let line_break = if cut_tail { "\n" } else { "" };
+    let written = writeln!(writer, "{line_break}{line}")
         .map_err(|e| format!("write failed: {e}"))
         .and_then(|()| flush_audit_line(&mut writer).map_err(|e| format!("flush failed: {e}")));
     // Drop would silently retry buffered bytes, potentially AFTER we unlock
@@ -1143,6 +1161,18 @@ fn read_last_line_from(file: &mut fs::File) -> Result<Option<String>, String> {
         ));
     }
     Ok(Some(String::from_utf8_lossy(line).into_owned()))
+}
+
+/// Whether a non-empty log ends without a newline.
+fn ends_mid_line(file: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 /// Count `b'\n'` occurrences in `path` by streaming fixed-size chunks rather than
@@ -1345,6 +1375,8 @@ fn write_head(
     // times before giving up. Windows uses protected private CREATE_NEW files
     // with the same bounded collision handling.
     let (tmp, mut f) = open_head_tmp(&hp)?;
+    #[cfg(unix)]
+    repair::give_to_owner_of(&f, log_path);
 
     // Write + flush the temp file so its bytes are stored before the rename.
     let staged = f.write_all(s.as_bytes()).and_then(|()| flush.file(&f));
@@ -3161,7 +3193,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn append_chain(log_path: &std::path::Path, actions: &[&str]) {
+    pub(super) fn append_chain(log_path: &std::path::Path, actions: &[&str]) {
         for a in actions {
             let _ = append_to_audit_log(&chain_test_entry(a), Some(log_path.to_path_buf()));
         }
@@ -3225,6 +3257,98 @@ mod tests {
         assert_eq!(report.chained_lines, 2);
         assert_eq!(report.legacy_prefix, 0);
         assert!(report.head_status.starts_with("head receipt OK"));
+    }
+
+    /// Cut the last `bytes` bytes off the log, as a crash or a full disk does.
+    #[cfg(unix)]
+    fn cut_tail(log: &std::path::Path, bytes: u64) {
+        let file = OpenOptions::new().write(true).open(log).unwrap();
+        file.set_len(file.metadata().unwrap().len() - bytes)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_after_a_cut_line_keeps_every_new_record_and_reports_the_cut_one() {
+        let mut global_state = GlobalStateGuard::new().expect("isolate process-global test state");
+        global_state.set_env("TIRITH_LOG", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.jsonl");
+        append_chain(&log, &["Allow", "Block", "Warn"]);
+        cut_tail(&log, 40);
+        let cut = std::fs::read_to_string(&log).unwrap();
+        append_chain(&log, &["Allow", "Block", "Warn"]);
+
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(content.starts_with(&format!("{cut}\n")), "cut bytes stay");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert!(
+            line_hash(lines[2]).is_none(),
+            "the cut line stays unreadable"
+        );
+        for pair in lines[3..].windows(2) {
+            let next: serde_json::Value = serde_json::from_str(pair[1]).unwrap();
+            assert_eq!(
+                next["prev_hash"].as_str(),
+                line_hash(pair[0]).as_deref(),
+                "{content}"
+            );
+        }
+
+        let report = verify_audit_log(&log, None);
+        assert!(!report.ok, "a cut record must be reported");
+        assert_eq!(report.total_lines, 6);
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        assert!(report.problems[0].contains("line 3: invalid JSON"));
+        assert!(report.problems[1].contains("line 4: missing prev_hash"));
+        assert!(
+            report.head_status.starts_with("head receipt OK (count 6)"),
+            "{}",
+            report.head_status
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_after_a_line_that_lost_only_its_newline_keeps_the_chain_whole() {
+        let mut global_state = GlobalStateGuard::new().expect("isolate process-global test state");
+        global_state.set_env("TIRITH_LOG", "1");
+        let dir = tempfile::tempdir().unwrap();
+        for stale_head in [false, true] {
+            let log = dir.path().join(format!("audit-{stale_head}.jsonl"));
+            append_chain(&log, &["Allow", "Block"]);
+            let head = std::fs::read(head_path(&log)).unwrap();
+            append_chain(&log, &["Warn"]);
+            if stale_head {
+                std::fs::write(head_path(&log), head).unwrap();
+            }
+            cut_tail(&log, 1);
+            append_chain(&log, &["Allow"]);
+
+            let report = verify_audit_log(&log, None);
+            assert!(report.ok, "{stale_head}: {:?}", report.problems);
+            assert_eq!(report.total_lines, 4);
+            assert_eq!(report.head_status, "head receipt OK (count 4)");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cut_first_line_does_not_stop_a_signed_log() {
+        let mut global_state = GlobalStateGuard::new().expect("isolate process-global test state");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::create_dir_all(cfg.join("tirith")).unwrap();
+        write_signing_key(&cfg.join("tirith").join("audit-signing.key"), &[29u8; 32]);
+        global_state.set_env("TIRITH_LOG", "1");
+        global_state.set_env("XDG_CONFIG_HOME", &cfg);
+
+        let log = dir.path().join("audit.jsonl");
+        std::fs::write(&log, "{\"timestamp\":\"2026-06-").unwrap();
+        let first = append_to_audit_log(&chain_test_entry("Allow"), Some(log.clone()));
+        assert!(matches!(first, AuditWrite::Written(_)));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
     }
 
     #[cfg(unix)]

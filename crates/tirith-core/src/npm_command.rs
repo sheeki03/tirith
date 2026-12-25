@@ -47,6 +47,11 @@ pub const MAX_PACKAGES_PER_INVOCATION: usize = 256;
 /// them without walking an unbounded command line.
 const MAX_SUBCOMMAND_PREFIX_WORDS: usize = 3;
 
+/// How many readings of the subcommand are followed. Each needs an option that
+/// npm versions read differently, so a real command has one or two. More than
+/// this sets [`NpmInvocation::truncated`].
+const MAX_SUBCOMMAND_READINGS: usize = 8;
+
 /// The package manager behind a launcher word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NpmManager {
@@ -166,7 +171,8 @@ pub struct NpmInvocation {
     /// bounded by [`MAX_PACKAGES_PER_INVOCATION`].
     pub explicit_packages: Vec<PackageRef>,
     pub child: Option<NpmChild>,
-    /// True when the package list was cut at the cap. The list is still a
+    /// True when the package list was cut at the cap, or the options allow more
+    /// readings of the subcommand than are followed. The list is still a
     /// deterministic prefix; the flag exists so a consumer can say the
     /// assessment is partial instead of pretending it is complete.
     pub truncated: bool,
@@ -250,6 +256,96 @@ pub fn parse_input(input: &str, shell: ShellType) -> Vec<NpmInvocation> {
 /// normalized. This is the seam repository-hook scanning uses, because it has
 /// already run its own wrapper resolution and must not run a second one.
 pub fn parse_resolved(launcher: NpmLauncher, args: &[String]) -> NpmInvocation {
+    parse_with_package_words(launcher, args).0
+}
+
+/// What a package manager does with one word of its command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NpmWord {
+    /// It can name a package.
+    Package,
+    /// A value that connects to no host: of an option (`--fetch-timeout 60000`),
+    /// or the new version of the project itself (`npm version 1.2.3`).
+    Setting,
+    /// The value of an option that names a host, such as `--proxy`.
+    Address,
+    Other,
+}
+
+/// The role of every argument of a package manager, for a caller that looks for
+/// network destinations among them.
+pub(crate) fn npm_word_roles(launcher: NpmLauncher, args: &[String]) -> Vec<NpmWord> {
+    let (invocation, package_words) = parse_with_package_words(launcher, args);
+    let mut roles = vec![NpmWord::Other; args.len()];
+    for index in package_words {
+        roles[index] = NpmWord::Package;
+    }
+    let subcommand = invocation.subcommand.as_deref().unwrap_or_default();
+    let subcommand_at = args.iter().position(|word| word == subcommand);
+    // The words behind the command belong to it.
+    let child_args = invocation.child.map_or(0, |child| child.args.len());
+    for index in 1..args.len() - child_args {
+        let (before, word) = (&args[index - 1], &args[index]);
+        if is_setting(launcher, before, word) {
+            roles[index] = NpmWord::Setting;
+        }
+        if names_host(before) {
+            roles[index] = NpmWord::Address;
+            continue;
+        }
+        if subcommand_at.is_none_or(|at| index <= at) {
+            continue;
+        }
+        match subcommand {
+            "version" | "verison" if is_version_number(word) => roles[index] = NpmWord::Setting,
+            "update" | "up" | "upgrade" | "uninstall" | "remove" | "rm" | "ls" | "list" | "why"
+            | "explain" | "outdated"
+                if !word.starts_with('-') && roles[index] == NpmWord::Other =>
+            {
+                roles[index] = NpmWord::Package;
+            }
+            _ => {}
+        }
+    }
+    roles
+}
+
+/// Whether the word behind this option is an address.
+fn names_host(option: &str) -> bool {
+    option.starts_with('-')
+        && matches!(
+            split_option(option),
+            ("registry" | "reg" | "proxy" | "https-proxy", None)
+        )
+}
+
+/// `1.2.3`, also with a leading `v`, a pre-release or build data. An address
+/// has four numbers.
+fn is_version_number(word: &str) -> bool {
+    let word = word.strip_prefix('v').unwrap_or(word);
+    let numbers = word.split(['-', '+']).next().unwrap_or_default();
+    numbers.split('.').count() == 3
+        && numbers
+            .split('.')
+            .all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether every npm version takes `word` as the value of `option`, and the
+/// value names no host. `//host/share` is a network path on Windows.
+fn is_setting(launcher: NpmLauncher, option: &str, word: &str) -> bool {
+    let (name, attached) = split_option(option);
+    option.starts_with('-')
+        && launcher.manager() == NpmManager::Npm
+        && attached.is_none()
+        && !word.starts_with("//")
+        && !names_host(option)
+        && (npm_option_reading(launcher, name) == OptionReading::Value
+            || (NPM_NEWER_VALUE_OPTIONS.contains(&name) && is_plain_setting(word)))
+}
+
+/// The invocation, and the index of every argument that was read as a package.
+fn parse_with_package_words(launcher: NpmLauncher, args: &[String]) -> (NpmInvocation, Vec<usize>) {
+    let mut package_words = Vec::new();
     let mut invocation = NpmInvocation {
         launcher,
         operation: NpmOperation::Other,
@@ -259,66 +355,132 @@ pub fn parse_resolved(launcher: NpmLauncher, args: &[String]) -> NpmInvocation {
         truncated: false,
     };
 
-    let body_start = match launcher.implicit_operation() {
-        Some(operation) => {
-            invocation.operation = operation;
-            0
-        }
-        None => {
-            let Some((index, subcommand, operation)) = resolve_subcommand(launcher, args) else {
-                return invocation;
-            };
-            invocation.operation = operation;
-            invocation.subcommand = Some(subcommand);
-            index + 1
-        }
-    };
+    if let Some(operation) = launcher.implicit_operation() {
+        invocation.operation = operation;
+        parse_body(
+            launcher,
+            args,
+            0,
+            operation,
+            &mut invocation,
+            &mut package_words,
+        );
+        return (invocation, package_words);
+    }
 
-    match invocation.operation {
-        NpmOperation::Install => parse_install_body(args, body_start, &mut invocation),
-        NpmOperation::Exec => parse_exec_body(launcher, args, body_start, &mut invocation),
+    let (subcommands, truncated) = resolve_subcommands(launcher, args);
+    invocation.truncated = truncated;
+    // The first reading names the invocation. The packages of all readings are
+    // kept, because only the installed npm version can tell them apart.
+    if let Some((_, word, operation)) = subcommands.first() {
+        invocation.subcommand = Some(word.clone());
+        invocation.operation = *operation;
+    }
+    for (index, _, operation) in subcommands {
+        parse_body(
+            launcher,
+            args,
+            index + 1,
+            operation,
+            &mut invocation,
+            &mut package_words,
+        );
+    }
+
+    (invocation, package_words)
+}
+
+fn parse_body(
+    launcher: NpmLauncher,
+    args: &[String],
+    start: usize,
+    operation: NpmOperation,
+    invocation: &mut NpmInvocation,
+    package_words: &mut Vec<usize>,
+) {
+    match operation {
+        NpmOperation::Install => {
+            parse_install_body(launcher, args, start, invocation, package_words)
+        }
+        NpmOperation::Exec => parse_exec_body(launcher, args, start, invocation, package_words),
         NpmOperation::LocalExec | NpmOperation::RunScript => {
-            if let Some(index) = first_positional_index(launcher, args, body_start) {
-                invocation.child = Some(NpmChild {
-                    command: args[index].clone(),
-                    args: args[index + 1..].to_vec(),
-                });
+            if invocation.child.is_none() {
+                if let Some(index) = first_positional_index(launcher, args, start) {
+                    invocation.child = Some(NpmChild {
+                        command: args[index].clone(),
+                        args: args[index + 1..].to_vec(),
+                    });
+                }
             }
         }
         NpmOperation::Other => {}
     }
-
-    invocation
 }
 
 /// Locate the token that selects the operation, plus the operation it selects.
 ///
 /// Returns the first positional whose word maps to a modelled operation, so a
-/// prefix word or an unmodelled value-taking global option cannot hide an
-/// install behind it. Falls back to the first positional when nothing within
+/// prefix word cannot hide an install behind it. An npm option that may or may
+/// not take the next word gives two readings, and then there is one entry per
+/// reading that differs. Falls back to the first positional when nothing within
 /// [`MAX_SUBCOMMAND_PREFIX_WORDS`] resolves, so an unmodelled invocation still
-/// reports the subcommand it was written with.
-fn resolve_subcommand(
+/// reports the subcommand it was written with. The flag says that there were
+/// more than [`MAX_SUBCOMMAND_READINGS`].
+fn resolve_subcommands(
     launcher: NpmLauncher,
     args: &[String],
-) -> Option<(usize, String, NpmOperation)> {
-    let mut cursor = 0;
+) -> (Vec<(usize, String, NpmOperation)>, bool) {
+    let mut found = Vec::new();
     let mut first: Option<(usize, String)> = None;
-    for _ in 0..=MAX_SUBCOMMAND_PREFIX_WORDS {
-        let Some(index) = first_positional_index(launcher, args, cursor) else {
-            break;
+    // The fewest prefix words with which a reading gets to each argument.
+    let mut reached: Vec<Option<usize>> = vec![None; args.len() + 2];
+    let reach = |reached: &mut Vec<Option<usize>>, index: usize, prefix_words: usize| {
+        let best = reached[index].map_or(prefix_words, |old| old.min(prefix_words));
+        reached[index] = Some(best);
+    };
+    reach(&mut reached, 0, 0);
+    for index in 0..args.len() {
+        let Some(prefix_words) = reached[index] else {
+            continue;
         };
-        let word = args[index].to_ascii_lowercase();
+        let arg = args[index].as_str();
+        let word = if ends_options(launcher, arg) {
+            None
+        } else if arg.starts_with('-') {
+            attached_command_word(launcher, arg).map(|(word, _)| word)
+        } else {
+            Some(arg)
+        };
+        let Some(word) = word else {
+            let (next, after_next) = option_steps(launcher, args, index);
+            if next {
+                reach(&mut reached, index + 1, prefix_words);
+            }
+            if after_next {
+                reach(&mut reached, index + 2, prefix_words);
+            }
+            continue;
+        };
+        let word = word.to_ascii_lowercase();
         let operation = operation_for(launcher, &word);
         if operation != NpmOperation::Other {
-            return Some((index, word, operation));
+            if found.len() == MAX_SUBCOMMAND_READINGS {
+                return (found, true);
+            }
+            found.push((index, word, operation));
+            continue;
         }
         if first.is_none() {
             first = Some((index, word));
         }
-        cursor = index + 1;
+        if prefix_words < MAX_SUBCOMMAND_PREFIX_WORDS {
+            reach(&mut reached, index + 1, prefix_words + 1);
+        }
     }
-    first.map(|(index, word)| (index, word, NpmOperation::Other))
+    if found.is_empty() {
+        found.extend(first.map(|(index, word)| (index, word, NpmOperation::Other)));
+    }
+    (found, false)
 }
 
 /// Map a launcher plus its subcommand token to an operation. Subcommand
@@ -333,15 +495,16 @@ fn operation_for(launcher: NpmLauncher, subcommand: &str) -> NpmOperation {
         // The list is the one `crate::repo_hooks` already treats as an install
         // for lifecycle-script purposes; the two tables must not disagree about
         // what an install is. The `*-test` family installs first and then runs
-        // `npm test`, so it belongs here too.
+        // `npm test`, so it belongs here too. npm also accepts a short form of
+        // a subcommand when it is unique (`npm exe`, and `npm ad` since npm 12).
         (
             NpmLauncher::Npm,
             "install" | "i" | "in" | "ins" | "inst" | "insta" | "instal" | "isnt" | "isnta"
-            | "isntal" | "isntall" | "add" | "ci" | "clean-install" | "ic" | "install-clean"
-            | "isntall-clean" | "install-test" | "it" | "install-ci-test" | "cit"
-            | "clean-install-test" | "sit",
+            | "isntal" | "isntall" | "add" | "ad" | "ci" | "clean-install" | "ic" | "install-clean"
+            | "isntall-clean" | "install-test" | "install-t" | "install-te" | "install-tes" | "it"
+            | "install-ci-test" | "cit" | "clean-install-test" | "sit",
         ) => NpmOperation::Install,
-        (NpmLauncher::Npm, "exec" | "x") => NpmOperation::Exec,
+        (NpmLauncher::Npm, "exec" | "exe" | "x") => NpmOperation::Exec,
         (NpmLauncher::Npm, "run" | "run-script") => NpmOperation::RunScript,
 
         (NpmLauncher::Pnpm, "add" | "install" | "i") => NpmOperation::Install,
@@ -366,27 +529,38 @@ fn operation_for(launcher: NpmLauncher, subcommand: &str) -> NpmOperation {
     }
 }
 
-/// Flags for npm/yarn/pnpm installs that consume the next argument.
+/// Flags for npm/yarn/pnpm installs that consume the next argument. Only npm's
+/// `-w` does so too: pnpm's `-w` and yarn's `-W` are switches.
 const NPM_ARG_FLAGS: &[&str] = &[
     "--registry",
     "--tag",
     "--scope",
     "--otp",
     "--workspace",
-    "-w",
     "--prefix",
 ];
 
-fn parse_install_body(args: &[String], start: usize, invocation: &mut NpmInvocation) {
+fn parse_install_body(
+    launcher: NpmLauncher,
+    args: &[String],
+    start: usize,
+    invocation: &mut NpmInvocation,
+    package_words: &mut Vec<usize>,
+) {
     let mut index = start;
     while index < args.len() {
-        let arg = args[index].as_str();
+        let mut arg = args[index].as_str();
         if arg.starts_with('-') {
-            if NPM_ARG_FLAGS.contains(&arg.to_lowercase().as_str()) {
+            if NPM_ARG_FLAGS.contains(&arg)
+                || (launcher.manager() == NpmManager::Npm && (arg == "-w" || names_host(arg)))
+            {
                 index += 1;
             }
-            index += 1;
-            continue;
+            let Some((word, _)) = attached_command_word(launcher, arg) else {
+                index += 1;
+                continue;
+            };
+            arg = word;
         }
         // Registry identity only exists for a registry spec. A URL, a relative
         // path or an absolute path selects bytes that never pass through a
@@ -396,6 +570,7 @@ fn parse_install_body(args: &[String], start: usize, invocation: &mut NpmInvocat
             continue;
         }
         if let Some(package) = parse_npm_package_spec(arg) {
+            package_words.push(index);
             push_package(invocation, package);
         }
         index += 1;
@@ -408,80 +583,148 @@ fn parse_install_body(args: &[String], start: usize, invocation: &mut NpmInvocat
 /// only until the first positional or an explicit `--`; from there every token
 /// is the child's. `npx --package foo bar --package baz` therefore names one
 /// package (`foo`), runs `bar`, and hands the second `--package baz` to `bar`.
+/// `npm exec` is different: npm reads its options everywhere before `--`, so
+/// `npm --package foo exec bar` and `npm exec bar --package foo` both fetch
+/// `foo`.
+///
+/// An option can have two readings (see [`OptionReading`]). All of them are
+/// followed in one pass over the arguments, and every package that one of them
+/// fetches is reported.
 fn parse_exec_body(
     launcher: NpmLauncher,
     args: &[String],
     start: usize,
     invocation: &mut NpmInvocation,
+    package_words: &mut Vec<usize>,
 ) {
-    let mut has_explicit_package = false;
-    let mut options_enabled = true;
-    let mut entrypoint = None;
-    let mut index = start;
+    let npm_exec = launcher == NpmLauncher::Npm;
+    let npx = launcher == NpmLauncher::Npx;
+    let mut reads_past_command = npm_exec;
+    // Readings that get to each argument, by [package named][command passed].
+    let mut reached = vec![[[false; 2]; 2]; args.len() + 2];
+    reached[if npm_exec { 0 } else { start }][0][0] = true;
+    let mut named_packages: Vec<(usize, &str)> = Vec::new();
+    // Words that are the command and, without `--package`, also the package.
+    let mut command_packages: Vec<(usize, &str)> = Vec::new();
+    let mut child: Option<(usize, &str)> = None;
+    let mut ends_unnamed = false;
+    let mut found_command = |at: usize, word, named: usize| {
+        if child.is_none_or(|(first, _)| at < first) {
+            child = Some((at, word));
+        }
+        if named == 0 {
+            command_packages.push((at, word));
+        }
+    };
 
-    while index < args.len() {
+    for index in 0..args.len() {
         let arg = args[index].as_str();
+        let next = args.get(index + 1).map(String::as_str);
+        for (named, passed) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            if !reached[index][named][passed] {
+                continue;
+            }
+            let before_subcommand = index < start;
+            let ends_options = ends_options(launcher, arg);
+            if before_subcommand && (ends_options || !arg.starts_with('-')) {
+                // Behind `npm -- exec` npm reads no options, so `--package`
+                // cannot replace the command.
+                ends_unnamed |= ends_options && named == 0;
+                reached[index + 1][named][passed] = true;
+                continue;
+            }
 
-        if options_enabled && arg == "--" {
-            options_enabled = false;
-            index += 1;
-            continue;
-        }
+            if ends_options || !arg.starts_with('-') {
+                let at = index + usize::from(ends_options);
+                if let (Some(word), 0) = (args.get(at), passed) {
+                    found_command(at, word.as_str(), named);
+                }
+                if reads_past_command && !ends_options {
+                    reached[index + 1][named][1] = true;
+                } else {
+                    ends_unnamed |= named == 0;
+                }
+                continue;
+            }
 
-        if options_enabled {
             if let Some(spec) = attached_package_spec(launcher, arg) {
-                if let Some(package) = parse_runner_package_spec(spec) {
-                    push_package(invocation, package);
-                    has_explicit_package = true;
+                let is_named = names_package(spec);
+                if is_named {
+                    named_packages.push((index, spec));
                 }
-                index += 1;
-                continue;
-            }
-
-            if is_split_package_option(launcher, arg) {
-                if let Some(spec) = args.get(index + 1).map(String::as_str) {
-                    if let Some(package) = parse_runner_package_spec(spec) {
-                        push_package(invocation, package);
-                        has_explicit_package = true;
-                    }
+                reached[index + 1][named | usize::from(is_named)][passed] = true;
+                // Only older npx versions read `-pNAME` as a package. Today the
+                // command word behind it is the package.
+                if !is_glued_package(launcher, arg) {
+                    continue;
                 }
-                index += 2;
-                continue;
             }
-
-            if split_option_takes_value(launcher, arg)
-                || split_option_takes_conditional_value(
-                    arg,
-                    args.get(index + 1).map(String::as_str),
+            // npx puts `--` in front of the command. npm takes it as the value
+            // of `--browser` and reads the options behind the command as well.
+            reads_past_command |= npx && split_option(arg) == ("browser", None);
+            let reading = option_reading(launcher, arg, next);
+            if reading == OptionReading::Package {
+                if let Some(spec) = next.filter(|spec| names_package(spec)) {
+                    named_packages.push((index + 1, spec));
+                    reached[index + 2][1][passed] = true;
+                    continue;
+                }
+            }
+            if let (Some((word, certain)), false, 0) = (
+                attached_command_word(launcher, arg),
+                before_subcommand,
+                passed,
+            ) {
+                found_command(index, word, named);
+                reached[index + 1][named][1] = true;
+                if certain {
+                    continue;
+                }
+            }
+            let (to_next, to_after_next) = option_steps(launcher, args, index);
+            if to_next {
+                reached[index + 1][named][passed] = true;
+            }
+            if to_after_next {
+                reached[index + 2][named][passed] = true;
+                // npx writes `--reg=NAME` as two words. A value that begins
+                // with a dash is only the first of them.
+                if let (true, Some(word), 0) = (npx, next.and_then(npx_shorthand_value), passed) {
+                    found_command(index + 1, word, named);
+                    reached[index + 2][named][1] = true;
+                }
+            }
+            if npx
+                && matches!(
+                    reading,
+                    OptionReading::Either | OptionReading::SwitchNpxStepsOver
                 )
+                && !arg.contains('=')
+                && next.is_some_and(|word| !word.starts_with('-'))
             {
-                // `--call`, workspace, shell, directory and legacy runner
-                // options carry command/config values, never package identity.
-                index += 2;
-                continue;
-            }
-
-            if has_attached_non_package_value(arg) || arg.starts_with('-') {
-                index += 1;
-                continue;
+                reached[index + 2][named][1] = true;
             }
         }
-
-        entrypoint = Some(index);
-        break;
     }
+    ends_unnamed |= reached[args.len()..]
+        .iter()
+        .any(|readings| readings[0][0] || readings[0][1]);
 
-    if let Some(index) = entrypoint {
-        // Without an explicit `--package`, the entrypoint word IS the package
-        // spec; with one, it is only the binary to run inside the packages
-        // already named.
-        if !has_explicit_package {
-            if let Some(package) = parse_runner_package_spec(args[index].as_str()) {
-                push_package(invocation, package);
-            }
+    // `npm exec tsc --package typescript` fetches only `typescript`.
+    if npm_exec && !ends_unnamed {
+        command_packages.clear();
+    }
+    named_packages.append(&mut command_packages);
+    named_packages.sort_by_key(|(index, _)| *index);
+    for (index, spec) in named_packages {
+        if let Some(package) = parse_runner_package_spec(spec) {
+            package_words.push(index);
+            push_package(invocation, package);
         }
+    }
+    if let (None, Some((index, command))) = (&invocation.child, child) {
         invocation.child = Some(NpmChild {
-            command: args[index].clone(),
+            command: command.to_string(),
             args: args[index + 1..].to_vec(),
         });
     }
@@ -493,46 +736,55 @@ fn first_positional_index(launcher: NpmLauncher, args: &[String], from: usize) -
     let mut index = from;
     while index < args.len() {
         let arg = args[index].as_str();
-        if arg == "--" {
+        if ends_options(launcher, arg) {
             return (index + 1 < args.len()).then_some(index + 1);
         }
         if !arg.starts_with('-') {
             return Some(index);
         }
-        if split_option_takes_value(launcher, arg)
-            || split_option_takes_conditional_value(arg, args.get(index + 1).map(String::as_str))
-            || is_split_package_option(launcher, arg)
-        {
-            index += 2;
-            continue;
-        }
-        index += 1;
+        let (to_next, _) = option_steps(launcher, args, index);
+        index += if to_next { 1 } else { 2 };
     }
     None
+}
+
+/// `--`. npm reads a longer run of dashes in the same way.
+fn ends_options(launcher: NpmLauncher, arg: &str) -> bool {
+    arg == "--"
+        || (launcher.manager() == NpmManager::Npm
+            && arg.len() > 2
+            && arg.bytes().all(|byte| byte == b'-'))
 }
 
 /// Explicit package forms accepted with the value attached. `-p` is npx's
 /// package shorthand; under `npm exec` the same short option means
 /// `--parseable`, so it is deliberately not read as a package there.
 fn attached_package_spec(launcher: NpmLauncher, arg: &str) -> Option<&str> {
-    if launcher_accepts_package_option(launcher) {
-        if let Some(spec) = arg.strip_prefix("--package=") {
-            return Some(spec);
-        }
+    if is_glued_package(launcher, arg) {
+        return arg.strip_prefix("-p");
     }
-    if launcher != NpmLauncher::Npx {
-        return None;
+    if launcher.manager() != NpmManager::Npm {
+        return arg
+            .strip_prefix("--package=")
+            .filter(|_| launcher_accepts_package_option(launcher));
     }
-    let spec = arg.strip_prefix("-p")?;
-    if spec.is_empty() {
-        return None;
-    }
-    Some(spec.strip_prefix('=').unwrap_or(spec))
+    let (name, value) = split_option(arg);
+    value.filter(|_| npm_option_reading(launcher, name) == OptionReading::Package)
 }
 
-fn is_split_package_option(launcher: NpmLauncher, arg: &str) -> bool {
-    (launcher_accepts_package_option(launcher) && arg == "--package")
-        || (launcher == NpmLauncher::Npx && arg == "-p")
+/// `-pNAME`, which npx read as a package up to npm 6. npm takes one dash for
+/// two, so `-parseable` and `-prefer-online` are ordinary options.
+fn is_glued_package(launcher: NpmLauncher, arg: &str) -> bool {
+    launcher == NpmLauncher::Npx
+        && !arg.starts_with("--")
+        && arg
+            .strip_prefix("-p")
+            .is_some_and(|spec| !spec.is_empty() && !spec.starts_with('='))
+        && !is_npm_option_name(split_option(arg).0)
+}
+
+fn names_package(spec: &str) -> bool {
+    !spec.is_empty() && !spec.starts_with('-')
 }
 
 /// Launchers whose fetch-and-run mode accepts `--package`. `bunx` and `bun x`
@@ -548,102 +800,556 @@ fn launcher_accepts_package_option(launcher: NpmLauncher) -> bool {
     )
 }
 
-/// npm allows any config key before a runner positional. Keep the value-taking
-/// keys in one explicit table so their following values cannot be mistaken for
-/// the package/entrypoint. Boolean-only keys are intentionally absent: their
-/// next token remains the inferred package. Array-valued keys consume one token
-/// per occurrence, matching npm's argv parser.
-const NPM_VALUE_LONG_OPTIONS: &[&str] = &[
-    "--_auth",
-    "--access",
-    "--also",
-    "--audit-level",
-    "--auth-type",
-    "--before",
-    "--browser",
-    "--ca",
-    "--cache",
-    "--cache-max",
-    "--cache-min",
-    "--cafile",
-    "--call",
-    "--cert",
-    "--cidr",
-    "--cpu",
-    "--depth",
-    "--diff",
-    "--diff-dst-prefix",
-    "--diff-src-prefix",
-    "--diff-unified",
-    "--editor",
-    "--expect-result-count",
-    "--fetch-retries",
-    "--fetch-retry-factor",
-    "--fetch-retry-maxtimeout",
-    "--fetch-retry-mintimeout",
-    "--fetch-timeout",
-    "--git",
-    "--globalconfig",
-    "--heading",
-    "--https-proxy",
-    "--include",
-    "--init-author-email",
-    "--init-author-name",
-    "--init-author-url",
-    "--init-license",
-    "--init-module",
-    "--init-version",
-    "--init.author.email",
-    "--init.author.name",
-    "--init.author.url",
-    "--init.license",
-    "--init.module",
-    "--init.version",
-    "--install-strategy",
-    "--key",
-    "--libc",
-    "--local-address",
-    "--location",
-    "--lockfile-version",
-    "--loglevel",
-    "--logs-dir",
-    "--logs-max",
-    "--maxsockets",
-    "--message",
-    "--node-arg",
-    "--node-options",
-    "--noproxy",
-    "--npm",
-    "--omit",
-    "--only",
-    "--os",
-    "--otp",
-    "--pack-destination",
-    "--prefix",
-    "--preid",
-    "--provenance-file",
-    "--proxy",
-    "--registry",
-    "--replace-registry-host",
-    "--save-prefix",
-    "--sbom-format",
-    "--sbom-type",
-    "--scope",
-    "--script-shell",
-    "--searchexclude",
-    "--searchlimit",
-    "--searchopts",
-    "--searchstaleness",
-    "--shell",
-    "--tag",
-    "--tag-version-prefix",
-    "--umask",
-    "--user-agent",
-    "--userconfig",
-    "--viewer",
-    "--which",
-    "--workspace",
+/// What an option does to the word behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionReading {
+    /// The value, attached or in the next word, names a package.
+    Package,
+    /// The next word is the value.
+    Value,
+    /// The next word keeps its own meaning.
+    Switch,
+    /// The same, but `npx` steps over the next word when it looks for the end
+    /// of its own options. `npx --no-color A --package=B C` runs `A` from `B`.
+    SwitchNpxStepsOver,
+    /// npm does not know the option, or not every npm version reads it in the
+    /// same way: both readings are possible.
+    Either,
+}
+
+// npm accepts every config key as an option of every command. The tables below
+// are npm's own definitions (`@npmcli/config/lib/definitions`), compared across
+// npm 10.8 to 12.2 and grouped by what `nopt` does with the next word. Names
+// are written without dashes because npm takes `-name` for `--name`.
+
+/// Options with a value.
+const NPM_VALUE_OPTIONS: &[&str] = &[
+    "cache",
+    "cache-max",
+    "cache-min",
+    "cafile",
+    "call",
+    "diff-dst-prefix",
+    "diff-src-prefix",
+    "diff-unified",
+    "editor",
+    "fetch-retries",
+    "fetch-retry-factor",
+    "fetch-retry-maxtimeout",
+    "fetch-retry-mintimeout",
+    "fetch-timeout",
+    "git",
+    "globalconfig",
+    "heading",
+    "init-author-email",
+    "init-author-name",
+    "init-license",
+    "init-module",
+    "init-version",
+    "init.author.email",
+    "init.author.name",
+    "init.license",
+    "init.module",
+    "init.version",
+    "logs-max",
+    "maxsockets",
+    "message",
+    "pack-destination",
+    "prefix",
+    "preid",
+    "provenance-file",
+    "registry",
+    "save-prefix",
+    "scope",
+    "searchexclude",
+    "searchlimit",
+    "searchopts",
+    "searchstaleness",
+    "shell",
+    "tag",
+    "tag-version-prefix",
+    "umask",
+    "user-agent",
+    "userconfig",
+    "viewer",
 ];
+
+/// Options with a value and more than one accepted type. `--no-NAME` can still
+/// take the next word.
+const NPM_MULTI_TYPE_VALUE_OPTIONS: &[&str] = &[
+    "_auth",
+    "access",
+    "also",
+    "audit-level",
+    "auth-type",
+    "before",
+    "browser",
+    "ca",
+    "cert",
+    "cidr",
+    "cpu",
+    "depth",
+    "diff",
+    "expect-result-count",
+    "https-proxy",
+    "include",
+    "init-author-url",
+    "init.author.url",
+    "install-strategy",
+    "key",
+    "libc",
+    "local-address",
+    "location",
+    "lockfile-version",
+    "loglevel",
+    "logs-dir",
+    "node-options",
+    "noproxy",
+    "omit",
+    "only",
+    "os",
+    "otp",
+    "proxy",
+    "replace-registry-host",
+    "sbom-format",
+    "sbom-type",
+    "script-shell",
+    "which",
+    "workspace",
+];
+
+/// Options with a value that npm 10 does not know. It reads them as a switch
+/// and the next word as the command.
+const NPM_NEWER_VALUE_OPTIONS: &[&str] = &[
+    "allow-directory",
+    "allow-file",
+    "allow-git",
+    "allow-remote",
+    "allow-scripts",
+    "edit-dir",
+    "expires",
+    "extension-file",
+    "global-ignore-file",
+    "init-type",
+    "min-release-age",
+    "min-release-age-exclude",
+    "name",
+    "node-gyp",
+    "orgs",
+    "orgs-permission",
+    "packages",
+    "packages-and-scopes-permission",
+    "password",
+    "patches-dir",
+    "scopes",
+    "to",
+    "token-description",
+];
+
+const NPM_SWITCHES: &[&str] = &[
+    "all",
+    "allow-same-version",
+    "audit",
+    "bin-links",
+    "color",
+    "commit-hooks",
+    "description",
+    "dev",
+    "diff-ignore-all-space",
+    "diff-name-only",
+    "diff-no-prefix",
+    "diff-text",
+    "dry-run",
+    "engine-strict",
+    "expect-results",
+    "force",
+    "foreground-scripts",
+    "format-package-lock",
+    "fund",
+    "git-tag-version",
+    "global",
+    "global-style",
+    "if-present",
+    "ignore-scripts",
+    "include-staged",
+    "include-workspace-root",
+    "install-links",
+    "json",
+    "legacy-bundling",
+    "legacy-peer-deps",
+    "link",
+    "long",
+    "offline",
+    "omit-lockfile-registry-resolved",
+    "optional",
+    "package-lock",
+    "package-lock-only",
+    "parseable",
+    "prefer-dedupe",
+    "prefer-offline",
+    "prefer-online",
+    "production",
+    "progress",
+    "provenance",
+    "read-only",
+    "rebuild-bundle",
+    "save",
+    "save-bundle",
+    "save-dev",
+    "save-exact",
+    "save-optional",
+    "save-peer",
+    "save-prod",
+    "sign-git-commit",
+    "sign-git-tag",
+    "strict-peer-deps",
+    "strict-ssl",
+    "timing",
+    "unicode",
+    "update-notifier",
+    "usage",
+    "version",
+    "versions",
+    "workspaces",
+    "workspaces-update",
+    "yes",
+];
+
+/// Switches that not every npm version knows. An unknown option is a switch too,
+/// but `npx` steps over the word behind it.
+const NPM_VERSION_DEPENDENT_SWITCHES: &[&str] = &[
+    "allow-scripts-pending",
+    "allow-scripts-pin",
+    "allow-unused-patches",
+    "bypass-2fa",
+    "dangerously-allow-all-scripts",
+    "ignore-existing",
+    "ignore-extension",
+    "ignore-patch-failures",
+    "include-attestations",
+    "init-private",
+    "keep-edit-dir",
+    "packages-all",
+    "shrinkwrap",
+    "strict-allow-scripts",
+    "strict-npmrc",
+];
+
+/// Long shorthands that stand for a switch, or for an option with its value.
+const NPM_SWITCH_SHORTHANDS: &[&str] = &[
+    "dd",
+    "ddd",
+    "desc",
+    "help",
+    "iwr",
+    "local",
+    "porcelain",
+    "quiet",
+    "readonly",
+    "silent",
+    "verbose",
+    "ws",
+];
+
+/// The one-letter shorthands. They can be written together (`-yq`).
+const NPM_SHORT_OPTIONS: &str = "?BCDEHLOPSacdfghlmnpqsvwy";
+
+/// Switches that only `npx` handles, and removes before npm reads the rest.
+const NPX_SWITCHES: &[&str] = &[
+    "always-spawn",
+    "ignore-existing",
+    "no-install",
+    "shell-auto-fallback",
+];
+
+/// The name without its dashes, and the value behind `=`.
+fn split_option(arg: &str) -> (&str, Option<&str>) {
+    let body = arg.trim_start_matches('-');
+    match body.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (body, None),
+    }
+}
+
+/// Whether npm has an option or a long shorthand of exactly this name.
+fn is_npm_option_name(name: &str) -> bool {
+    matches!(name, "package" | "enjoy-by" | "reg")
+        || [
+            NPM_VALUE_OPTIONS,
+            NPM_MULTI_TYPE_VALUE_OPTIONS,
+            NPM_NEWER_VALUE_OPTIONS,
+            NPM_SWITCHES,
+            NPM_VERSION_DEPENDENT_SWITCHES,
+            NPM_SWITCH_SHORTHANDS,
+        ]
+        .iter()
+        .any(|names| names.contains(&name))
+}
+
+/// How npm or npx reads an option, by its name without dashes. The order is
+/// that of `nopt`: exact names, shorthands, one-letter shorthands written
+/// together, `no-`, and abbreviations.
+fn npm_option_reading(launcher: NpmLauncher, name: &str) -> OptionReading {
+    if launcher == NpmLauncher::Npx {
+        match name {
+            "p" => return OptionReading::Package,
+            // npx removes these together with their value.
+            "n" | "npm" | "node-arg" => return OptionReading::Value,
+            // npm takes a browser name, but npx ends its options before it.
+            "browser" => return OptionReading::Switch,
+            _ if NPX_SWITCHES.contains(&name) => return OptionReading::Switch,
+            _ => {}
+        }
+    }
+    match name {
+        "" => return OptionReading::Switch,
+        "package" => return OptionReading::Package,
+        "enjoy-by" | "reg" => return OptionReading::Value,
+        "local" | "n" | "no" => return OptionReading::SwitchNpxStepsOver,
+        _ => {}
+    }
+    if NPM_VALUE_OPTIONS.contains(&name) || NPM_MULTI_TYPE_VALUE_OPTIONS.contains(&name) {
+        return OptionReading::Value;
+    }
+    if NPM_SWITCHES.contains(&name) || NPM_SWITCH_SHORTHANDS.contains(&name) {
+        return OptionReading::Switch;
+    }
+    if NPM_VERSION_DEPENDENT_SWITCHES.contains(&name) {
+        return OptionReading::SwitchNpxStepsOver;
+    }
+    if NPM_NEWER_VALUE_OPTIONS.contains(&name) {
+        return OptionReading::Either;
+    }
+    if is_short_group(name) {
+        let takes_value = |short: char| "CLcmw".contains(short);
+        let mut from_last = name.chars().rev().map(takes_value);
+        return match (from_last.next(), from_last.next()) {
+            // In `-wc` the first option takes the second as its value.
+            (Some(true), Some(true)) => OptionReading::Either,
+            (Some(true), _) => OptionReading::Value,
+            (_, None) => OptionReading::Switch,
+            _ => OptionReading::SwitchNpxStepsOver,
+        };
+    }
+    if let Some(negated) = negated_name(name) {
+        // `--no-package NAME` still names a package.
+        if negated == "package" {
+            return OptionReading::Package;
+        }
+        let mut abbreviated = [
+            NPM_VALUE_OPTIONS,
+            NPM_MULTI_TYPE_VALUE_OPTIONS,
+            NPM_SWITCHES,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|option| option.starts_with(negated));
+        let only_match = abbreviated.next().filter(|_| abbreviated.next().is_none());
+        return if NPM_MULTI_TYPE_VALUE_OPTIONS.contains(only_match.unwrap_or(&negated))
+            || NPM_NEWER_VALUE_OPTIONS.contains(&negated)
+        {
+            OptionReading::Either
+        } else {
+            OptionReading::SwitchNpxStepsOver
+        };
+    }
+
+    // An abbreviation of nothing but switches is a switch in every version. Any
+    // other one depends on the names that the npm version knows.
+    if begins_switch(name) && !begins_value_option(name) {
+        OptionReading::SwitchNpxStepsOver
+    } else {
+        OptionReading::Either
+    }
+}
+
+/// Whether the name is one or more one-letter shorthands.
+fn is_short_group(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|short| NPM_SHORT_OPTIONS.contains(short))
+}
+
+/// The name behind `no-`, which npm accepts any number of times.
+fn negated_name(name: &str) -> Option<&str> {
+    let has_prefix = |name: &str| {
+        name.get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("no-"))
+    };
+    let mut negated = name;
+    while has_prefix(negated) {
+        negated = &negated[3..];
+    }
+    has_prefix(name).then_some(negated)
+}
+
+fn begins_switch(prefix: &str) -> bool {
+    begins_one_of(
+        &[
+            NPM_SWITCHES,
+            NPM_VERSION_DEPENDENT_SWITCHES,
+            NPM_SWITCH_SHORTHANDS,
+        ],
+        prefix,
+    )
+}
+
+fn begins_one_of(tables: &[&[&str]], prefix: &str) -> bool {
+    tables
+        .iter()
+        .any(|names| names.iter().any(|name| name.starts_with(prefix)))
+}
+
+fn begins_value_option(prefix: &str) -> bool {
+    begins_one_of(
+        &[
+            NPM_VALUE_OPTIONS,
+            NPM_MULTI_TYPE_VALUE_OPTIONS,
+            NPM_NEWER_VALUE_OPTIONS,
+            &["package", "enjoy-by"],
+        ],
+        prefix,
+    )
+}
+
+/// How the launcher reads the option `arg`, given the word behind it.
+fn option_reading(launcher: NpmLauncher, arg: &str, next: Option<&str>) -> OptionReading {
+    if launcher.manager() != NpmManager::Npm {
+        return if launcher_accepts_package_option(launcher) && arg == "--package" {
+            OptionReading::Package
+        } else if split_option_takes_value(launcher, arg)
+            || split_option_takes_conditional_value(arg, next)
+        {
+            OptionReading::Value
+        } else {
+            OptionReading::Switch
+        };
+    }
+
+    let (name, _) = split_option(arg);
+    let is_color = negated_name(name).unwrap_or(name) == "color";
+    let mut reading = npm_option_reading(launcher, name);
+    let Some(next) = next else {
+        return reading;
+    };
+    // `-C/dir` and the like: the value is attached, or there is none. A group
+    // such as `-cC` really has both readings.
+    if reading == OptionReading::Either
+        && !arg.starts_with("--")
+        && !is_short_group(name)
+        && name.starts_with(['C', 'L', 'c', 'm', 'p', 'w'])
+        && !begins_value_option(name)
+    {
+        reading = OptionReading::SwitchNpxStepsOver;
+    }
+    match reading {
+        // A switch takes a Boolean word as its value. npx ends its options
+        // before that word, so there it is the command.
+        OptionReading::Switch | OptionReading::SwitchNpxStepsOver
+            if matches!(next, "true" | "false") || (next == "always" && is_color) =>
+        {
+            if launcher == NpmLauncher::Npx {
+                OptionReading::Either
+            } else {
+                OptionReading::Value
+            }
+        }
+        OptionReading::Switch if name == "browser" && next.starts_with('-') => {
+            OptionReading::Either
+        }
+        // Only some switches accept `null`.
+        OptionReading::Switch | OptionReading::SwitchNpxStepsOver if next == "null" => {
+            OptionReading::Either
+        }
+        // The next word can only be the value: npm 11's own settings
+        // (`--min-release-age 7`, `--allow-git none`), or no package name.
+        OptionReading::Either
+            if !next.starts_with('-')
+                && ((NPM_NEWER_VALUE_OPTIONS.contains(&name) && is_plain_setting(next))
+                    || !could_name_registry_package(next)) =>
+        {
+            OptionReading::Value
+        }
+        _ => reading,
+    }
+}
+
+fn is_plain_setting(word: &str) -> bool {
+    word.bytes().all(|byte| byte.is_ascii_digit())
+        || matches!(
+            word,
+            "all"
+                | "none"
+                | "root"
+                | "read-only"
+                | "read-write"
+                | "read-write-stage-only"
+                | "no-access"
+        )
+}
+
+fn could_name_registry_package(word: &str) -> bool {
+    parse_npm_package_spec(word).is_some_and(|package| {
+        !package.name.starts_with(['.', '/', '~'])
+            && package
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~@/".contains(&byte))
+    })
+}
+
+/// Where the launcher goes on reading after the option at `index`: at the next
+/// word, at the word after that, or at both when the option has two readings.
+fn option_steps(launcher: NpmLauncher, args: &[String], index: usize) -> (bool, bool) {
+    let arg = args[index].as_str();
+    let next = args.get(index + 1).map(String::as_str);
+    if arg.contains('=') || next.is_none() {
+        return (true, false);
+    }
+    match option_reading(launcher, arg, next) {
+        OptionReading::Switch | OptionReading::SwitchNpxStepsOver => (true, false),
+        OptionReading::Either => (true, true),
+        // Whether a value may begin with a dash depends on its type in npm.
+        OptionReading::Package | OptionReading::Value => (
+            launcher.manager() == NpmManager::Npm && next.is_some_and(|word| word.starts_with('-')),
+            true,
+        ),
+    }
+}
+
+/// npm splits `--name=value` into two words. When `--name` is a switch that
+/// does not accept the value, the value stays behind as an ordinary word:
+/// `npx --yes=NAME` runs the package NAME. The flag is false when not every npm
+/// version knows `--name` as a switch.
+fn attached_command_word(launcher: NpmLauncher, arg: &str) -> Option<(&str, bool)> {
+    if launcher.manager() != NpmManager::Npm {
+        return None;
+    }
+    let (name, value) = split_option(arg);
+    let value = value.filter(|value| !matches!(*value, "" | "true" | "false" | "null"))?;
+    if matches!(name, "" | "browser")
+        || (name == "color" && value == "always")
+        || (launcher == NpmLauncher::Npx && NPX_SWITCHES.contains(&name))
+    {
+        return None;
+    }
+    match npm_option_reading(launcher, name) {
+        OptionReading::Switch => Some((value, true)),
+        OptionReading::SwitchNpxStepsOver => Some((value, false)),
+        OptionReading::Either
+            if negated_name(name).is_some() || is_short_group(name) || begins_switch(name) =>
+        {
+            Some((value, false))
+        }
+        _ => None,
+    }
+}
+
+/// The value of a shorthand that npx replaces by the option and the value.
+fn npx_shorthand_value(arg: &str) -> Option<&str> {
+    let (name, value) = split_option(arg);
+    value.filter(|value| {
+        !value.is_empty() && matches!(name, "reg" | "enjoy-by" | "C" | "L" | "c" | "m" | "w")
+    })
+}
 
 /// Value-taking options the non-npm managers add on top of the npm config
 /// vocabulary. Without these, `pnpm dlx --dir /tmp pkg` would read `/tmp` as
@@ -690,10 +1396,15 @@ const BUN_VALUE_LONG_OPTIONS: &[&str] = &[
     "--tsconfig-override",
 ];
 
-const SHORT_VALUE_OPTIONS: &[&str] = &["-c", "-w", "-n", "-C", "-L", "-m"];
+/// Short options with a value, as pnpm, yarn and bun are read here.
+const SHORT_VALUE_OPTIONS: &[&str] = &["-c", "-n", "-C", "-L", "-m"];
 
 fn split_option_takes_value(launcher: NpmLauncher, arg: &str) -> bool {
-    if NPM_VALUE_LONG_OPTIONS.contains(&arg) || SHORT_VALUE_OPTIONS.contains(&arg) {
+    if SHORT_VALUE_OPTIONS.contains(&arg)
+        || arg.strip_prefix("--").is_some_and(|name| {
+            NPM_VALUE_OPTIONS.contains(&name) || NPM_MULTI_TYPE_VALUE_OPTIONS.contains(&name)
+        })
+    {
         return true;
     }
     match launcher.manager() {
@@ -715,16 +1426,6 @@ fn split_option_takes_conditional_value(arg: &str, next: Option<&str>) -> bool {
                 || value.eq_ignore_ascii_case("false")
                 || value.eq_ignore_ascii_case("always")
         })
-}
-
-fn has_attached_non_package_value(arg: &str) -> bool {
-    if arg.starts_with("--") && arg.contains('=') {
-        return true;
-    }
-
-    SHORT_VALUE_OPTIONS
-        .iter()
-        .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len())
 }
 
 fn parse_runner_package_spec(spec: &str) -> Option<PackageRef> {
@@ -846,6 +1547,7 @@ mod tests {
             "npx some-tool",
             "npm exec some-tool",
             "npm x some-tool",
+            "npm exe some-tool",
             "pnpm dlx some-tool",
             "pnpx some-tool",
             "yarn dlx some-tool",
@@ -965,7 +1667,8 @@ mod tests {
             names("npx --package=alpha --package=beta runner"),
             vec!["alpha", "beta"]
         );
-        assert_eq!(names("npx -palpha runner"), vec!["alpha"]);
+        // npm 6 read `alpha` as the package; npx of today runs `runner`.
+        assert_eq!(names("npx -palpha runner arg"), vec!["alpha", "runner"]);
         assert_eq!(
             names("npm exec --package alpha --package beta -- runner"),
             vec!["alpha", "beta"]
@@ -1008,7 +1711,137 @@ mod tests {
             names("npx --color malicious-package"),
             vec!["malicious-package"]
         );
-        assert_eq!(names("npx --color always pkg"), vec!["pkg"]);
+        assert_eq!(names("npm exec --color always pkg"), vec!["pkg"]);
+        // npx ends its options at the first word that is not one, so the
+        // command is `always` here.
+        assert_eq!(names("npx --color always pkg"), vec!["always", "pkg"]);
+    }
+
+    /// Checked against npm's own parser (npx-cli.js, nopt and the option
+    /// definitions) of npm 10.8.2, 10.9.2, 11.19.1, 11.21.3 and 12.2.1.
+    #[test]
+    fn npm_options_are_read_as_npm_reads_them() {
+        for (command, expected) in [
+            // One dash works like two.
+            ("npx -parseable left-pad", vec!["left-pad"]),
+            ("npx -prefer-online left-pad x", vec!["left-pad"]),
+            ("npx -package left-pad x", vec!["left-pad"]),
+            ("npx -package=left-pad x", vec!["left-pad"]),
+            // Shorthands and abbreviations.
+            ("npx --reg https://r.example left-pad x", vec!["left-pad"]),
+            ("npx --regis https://r.example left-pad x", vec!["left-pad"]),
+            ("npx --enjoy-by 2026-01-01 left-pad x", vec!["left-pad"]),
+            ("npx -yq left-pad x", vec!["left-pad"]),
+            ("npx -yw web left-pad x", vec!["left-pad"]),
+            ("npx --prefer-on left-pad x", vec!["left-pad"]),
+            // The last letter of a group takes its value from the letter
+            // before it, or from the next word.
+            ("npx -cC . left-pad x", vec!["left-pad"]),
+            ("npx -mC a left-pad x", vec!["a", "left-pad"]),
+            ("npm x -cw a left-pad", vec!["a", "left-pad"]),
+            ("npx -C/tmp create-app my-app", vec!["create-app"]),
+            // The same option can differ between npx and npm.
+            ("npx --browser left-pad x", vec!["left-pad"]),
+            ("npm exec --no-color always left-pad x", vec!["left-pad"]),
+            ("npx --no-color always left-pad", vec!["always", "left-pad"]),
+            // npm 12 dropped this switch, so its npx steps over `a`.
+            (
+                "npx --shrinkwrap a --package left-pad",
+                vec!["a", "left-pad"],
+            ),
+            ("npm exec --browser firefox left-pad x", vec!["left-pad"]),
+            ("npx -n ignored left-pad x", vec!["left-pad"]),
+            ("npm exec -n left-pad x", vec!["left-pad"]),
+            // Newer options with npm's own settings.
+            ("npx --min-release-age 0 left-pad x", vec!["left-pad"]),
+            ("npx --allow-git all left-pad x", vec!["left-pad"]),
+            ("npm exec --min-release-age 7 left-pad x", vec!["left-pad"]),
+            ("npm --allow-git none exec left-pad x", vec!["left-pad"]),
+            // Newer options with a word that npm 10 runs as the package.
+            ("npx --name a left-pad x", vec!["a", "left-pad"]),
+            ("npx --allow-scripts a left-pad x", vec!["a", "left-pad"]),
+            ("npx --packages a left-pad x", vec!["a", "left-pad"]),
+            // Switches never offer the command's arguments as packages.
+            ("npx --no-cache create-app my-app", vec!["create-app"]),
+            ("npx --no create-app my-app", vec!["create-app"]),
+            (
+                "npm exec --no-install create-app my-app",
+                vec!["create-app"],
+            ),
+            ("npx --strict-npmrc create-app my-app", vec!["create-app"]),
+            ("npx --yes=true create-app my-app", vec!["create-app"]),
+            (
+                "npx --browser=firefox create-app my-app",
+                vec!["create-app"],
+            ),
+            // A value that a switch does not accept becomes the command.
+            ("npx --yes=left-pad x", vec!["left-pad"]),
+            ("npx -y=left-pad x", vec!["left-pad"]),
+            ("npm exec --yes=left-pad x", vec!["left-pad"]),
+            ("npm --yes=exec left-pad x", vec!["left-pad"]),
+            ("npm install --save=left-pad", vec!["left-pad"]),
+            // A value option does not hide the option behind it.
+            ("npx --cert --package=left-pad x", vec!["left-pad", "x"]),
+        ] {
+            assert_eq!(names(command), expected, "packages for {command:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_option_is_read_both_ways() {
+        assert_eq!(names("npx --future one two three"), vec!["one", "two"]);
+        assert_eq!(names("npm exec --future one two three"), vec!["one", "two"]);
+        // The word cannot be a registry package.
+        assert_eq!(names("npx --future ./dir two three"), vec!["two"]);
+        assert_eq!(
+            names("npx --future https://r.example two three"),
+            vec!["two"]
+        );
+        // npx steps over the word behind the option, so `--package` is its own.
+        assert!(names("npx --future one --package=evil two").contains(&"evil".to_string()));
+        assert!(names("npx --no-color one --package=evil two").contains(&"evil".to_string()));
+        // Both readings of the subcommand.
+        let both = one("npm --name exec install evil");
+        assert_eq!(both.operation, NpmOperation::Exec);
+        assert_eq!(
+            names("npm --name exec install evil"),
+            vec!["install", "evil"]
+        );
+    }
+
+    #[test]
+    fn npm_exec_reads_its_options_everywhere_before_the_separator() {
+        assert_eq!(
+            names("npm exec tsc --package typescript"),
+            vec!["typescript"]
+        );
+        assert_eq!(
+            names("npm --package=typescript exec tsc"),
+            vec!["typescript"]
+        );
+        assert_eq!(names("npm --package typescript x tsc"), vec!["typescript"]);
+        assert_eq!(names("npm exec -- tsc --package typescript"), vec!["tsc"]);
+        assert_eq!(names("npm exec tsc -- --package typescript"), vec!["tsc"]);
+        assert_eq!(
+            names("npm -- exec tsc --package typescript"),
+            vec!["tsc", "typescript"]
+        );
+        // `--browser` takes the separator of npx.
+        assert_eq!(
+            names("npx --browser tsc --package typescript"),
+            vec!["tsc", "typescript"]
+        );
+        assert_eq!(
+            names("npx --browser -- tsc --package typescript"),
+            vec!["tsc", "typescript"]
+        );
+    }
+
+    #[test]
+    fn too_many_readings_of_the_subcommand_are_reported() {
+        let command = format!("npm {}", "--name exec ".repeat(20));
+        assert!(one(&command).truncated);
+        assert!(!one("npm --name exec install evil").truncated);
     }
 
     #[test]
@@ -1021,6 +1854,16 @@ mod tests {
         );
         assert_eq!(names("npm install @scope/pkg@^1"), vec!["@scope/pkg"]);
         assert_eq!(names("npm install @scope/pkg@next"), vec!["@scope/pkg"]);
+
+        // An address behind an option is no package.
+        assert_eq!(
+            names("npm install --proxy proxy.example --reg registry.example lodash"),
+            vec!["lodash"]
+        );
+        assert_eq!(
+            names("npm install --registry=https://registry.example lodash"),
+            vec!["lodash"]
+        );
 
         let alias = one("npm install safe@npm:lodash@4.17.21");
         assert_eq!(alias.explicit_packages[0].name, "lodash");
@@ -1100,6 +1943,10 @@ mod tests {
             "isntal",
             "isntall",
             "add",
+            "ad",
+            "install-t",
+            "install-te",
+            "install-tes",
             "install-test",
             "it",
         ] {
@@ -1133,6 +1980,24 @@ mod tests {
                 NpmOperation::Install,
                 "operation for {command:?}"
             );
+        }
+    }
+
+    /// `-w` takes a workspace in npm. In pnpm it is the switch for the
+    /// workspace root, and so is `-W` in yarn.
+    #[test]
+    fn the_workspace_root_switch_does_not_hide_the_package() {
+        for command in [
+            "pnpm add -w left-pad",
+            "pnpm add left-pad -w",
+            "pnpm -w add left-pad",
+            "pnpm add -wD left-pad",
+            "yarn add -W left-pad",
+            "yarn -W add left-pad",
+            "npm install -w web left-pad",
+            "npm -w web install left-pad",
+        ] {
+            assert_eq!(names(command), vec!["left-pad"], "packages for {command:?}");
         }
     }
 

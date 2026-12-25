@@ -1622,7 +1622,8 @@ fn check_exec_provenance_hot(
     let Some(leader) = segs.first().and_then(|s| s.command.as_deref()) else {
         return Vec::new();
     };
-    let leader = leader.trim_matches(|c: char| c == '"' || c == '\'');
+    let leader = crate::rules::command::shell_word_value(leader, shell);
+    let leader = leader.trim_matches(['"', '\'']);
     if leader.is_empty() {
         return Vec::new();
     }

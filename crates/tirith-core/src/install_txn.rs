@@ -456,8 +456,9 @@ fn plan_install_inner(
             kind: InstallCoverageGapKind::PackageListTruncated,
             argument: "<package operands beyond the extraction cap>".to_string(),
             reason: format!(
-                "more than {} distinct packages were named in one invocation; the remainder was \
-                 not scored and must not be reported as covered",
+                "more than {} distinct packages were named in one invocation, or its options can \
+                 be read in too many ways; the remainder was not scored and must not be reported \
+                 as covered",
                 crate::npm_command::MAX_PACKAGES_PER_INVOCATION
             ),
         });

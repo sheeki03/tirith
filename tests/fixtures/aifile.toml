@@ -215,6 +215,62 @@ file_path = "doc.svg"
 expected_action = "warn"
 expected_rules = ["svg_external_reference"]
 
+# ── SVG: active content a viewer decodes ────────────────────────────────
+
+[[fixture]]
+name = "svg_encoded_script_uri"
+min_milestone = 3
+input = "<svg><a href=\"&#106;avascript&#58;alert(1)\"><text>x</text></a></svg>"
+context = "file"
+file_path = "image.svg"
+expected_action = "block"
+expected_rules = ["svg_script_embedded"]
+
+[[fixture]]
+name = "svg_script_uri_with_tab"
+min_milestone = 3
+input = "<svg><a href=\"java&#9;script:alert(1)\"><text>x</text></a></svg>"
+context = "file"
+file_path = "image.svg"
+expected_action = "block"
+expected_rules = ["svg_script_embedded"]
+
+[[fixture]]
+name = "svg_handler_without_space"
+min_milestone = 3
+input = "<svg/onload=alert(1)>"
+context = "file"
+file_path = "image.svg"
+expected_action = "block"
+expected_rules = ["svg_script_embedded"]
+
+[[fixture]]
+name = "svg_prefixed_script"
+min_milestone = 3
+input = "<svg:svg><svg:script>alert(1)</svg:script></svg:svg>"
+context = "file"
+file_path = "image.svg"
+expected_action = "block"
+expected_rules = ["svg_script_embedded"]
+
+[[fixture]]
+name = "svg_script_from_entity"
+min_milestone = 3
+input = "<!DOCTYPE svg [<!ENTITY s \"&#60;script>alert(1)&#60;/script>\">]><svg>&s;</svg>"
+context = "file"
+file_path = "image.svg"
+expected_action = "block"
+expected_rules = ["svg_script_embedded"]
+
+[[fixture]]
+name = "svg_displayed_markup_clean"
+min_milestone = 3
+input = "<svg><text>AT&amp;T: use &lt;script&gt; with care</text></svg>"
+context = "file"
+file_path = "image.svg"
+expected_action = "allow"
+expected_rules = []
+
 # ── SVG: benign (static image) ──────────────────────────────────────────
 
 [[fixture]]

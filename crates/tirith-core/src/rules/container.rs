@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 
 use crate::policy::Policy;
+use crate::rules::command::{shell_word_value, shell_word_values, strip_outer_quotes};
 use crate::rules::shared::is_critical_label;
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
@@ -57,7 +58,13 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
                 continue;
             }
             Err(_) => {
-                if seg.raw.split_whitespace().any(|word| {
+                // PowerShell reads `&docker` as `& docker`.
+                let powershell_args = seg.args.iter().filter(|_| shell == ShellType::PowerShell);
+                let mut words = seg
+                    .raw
+                    .split_whitespace()
+                    .chain(powershell_args.map(String::as_str));
+                if words.any(|word| {
                     matches!(command_basename(word, shell).as_str(), "docker" | "podman")
                 }) {
                     findings.push(make_finding(
@@ -79,7 +86,8 @@ pub fn check(input: &str, shell: ShellType, policy: &Policy) -> Vec<Finding> {
         if leader != "docker" && leader != "podman" {
             continue;
         }
-        let (subcommand, after_sub) = match locate_subcommand(&effective.args, &leader) {
+        let args = shell_word_values(&effective.args, shell);
+        let (subcommand, after_sub) = match locate_subcommand(&args, &leader) {
             Ok(Some(location)) => location,
             Ok(None) => continue,
             Err(()) => {
@@ -200,13 +208,13 @@ fn locate_subcommand<'a>(
 ) -> Result<Option<(String, &'a [String])>, ()> {
     let mut idx = 0;
     while idx < args.len() {
-        let a = strip_outer_quotes(&args[idx]);
+        let a = args[idx].as_str();
         if a.is_empty() {
             idx += 1;
             continue;
         }
         if a == "--" {
-            let subcommand = strip_outer_quotes(args.get(idx + 1).ok_or(())?);
+            let subcommand = args.get(idx + 1).ok_or(())?;
             if subcommand.is_empty() {
                 return Err(());
             }
@@ -320,24 +328,17 @@ fn short_global_option_is_attached(runtime: &str, option: &str) -> bool {
 }
 
 fn has_privileged_flag(args: &[String]) -> bool {
-    for raw in args {
-        let a = strip_outer_quotes(raw);
-        if a == "--privileged" || a == "--privileged=true" {
-            return true;
-        }
-    }
-    false
+    args.iter()
+        .any(|a| a == "--privileged" || a == "--privileged=true")
 }
 
 /// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
 /// source path; returns the matched source.
 fn sensitive_bind_mount(args: &[String]) -> Option<String> {
     let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
-        let a = strip_outer_quotes(arg);
+    while let Some(a) = iter.next() {
         if a == "-v" || a == "--volume" {
-            if let Some(next) = iter.next() {
-                let v = strip_outer_quotes(next);
+            if let Some(v) = iter.next() {
                 if let Some(src) = first_field(v, ':') {
                     if matches_sensitive(&src) {
                         return Some(src);
@@ -363,8 +364,7 @@ fn sensitive_bind_mount(args: &[String]) -> Option<String> {
             continue;
         }
         if a == "--mount" {
-            if let Some(next) = iter.next() {
-                let v = strip_outer_quotes(next);
+            if let Some(v) = iter.next() {
                 if let Some(src) = extract_mount_source(v) {
                     if matches_sensitive(&src) {
                         return Some(src);
@@ -443,6 +443,7 @@ fn matches_sensitive(src: &str) -> bool {
 /// home expansions are represented as `~`, repeated separators and `.` are
 /// collapsed, and a `..` that would escape the absolute/home root is rejected.
 fn normalize_bind_source(src: &str) -> Result<String, ()> {
+    // Next to a variable (`"/etc":$TARGET`) the source still has its quotes.
     let src = strip_outer_quotes(src).trim();
     let (root, tail) = if let Some(tail) = src.strip_prefix("${HOME}/") {
         ("~", tail)
@@ -484,16 +485,12 @@ fn normalize_bind_source(src: &str) -> Result<String, ()> {
 
 fn first_positional_arg(args: &[String]) -> Option<String> {
     let mut iter = args.iter().peekable();
-    while let Some(raw) = iter.next() {
-        let a = strip_outer_quotes(raw);
+    while let Some(a) = iter.next() {
         if a.is_empty() {
             continue;
         }
         if a == "--" {
-            if let Some(next) = iter.next() {
-                return Some(strip_outer_quotes(next).to_string());
-            }
-            return None;
+            return iter.next().cloned();
         }
         if a.starts_with('-') {
             if !a.contains('=') && exec_value_bearing_flag(a) {
@@ -558,20 +555,9 @@ fn make_finding(
     }
 }
 
-fn strip_outer_quotes(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
-}
-
 fn command_basename(cmd: &str, shell: ShellType) -> String {
-    let unq = strip_outer_quotes(cmd);
+    let unq = shell_word_value(cmd, shell);
+    let unq = unq.as_ref();
     let basename = match shell {
         ShellType::PowerShell | ShellType::Cmd => unq.rsplit(['/', '\\']).next().unwrap_or(unq),
         _ => unq.rsplit('/').next().unwrap_or(unq),

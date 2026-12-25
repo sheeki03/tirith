@@ -60,14 +60,15 @@ fn check_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Finding> {
 }
 
 /// Resolve the literal command PowerShell will invoke for a segment. A leading
-/// `&` is the call operator, not the command itself; its first argument is the
-/// effective command and the remaining arguments belong to that command.
+/// `&` (call) or `.` (dot-source) is an operator, not the command itself; its
+/// first argument is the effective command and the remaining arguments belong
+/// to that command.
 /// Dynamic expressions remain unmatched because Tirith cannot safely infer
 /// their runtime value.
 fn effective_command(seg: &tokenize::Segment, shell: ShellType) -> Option<(String, &[String])> {
     let command = seg.command.as_ref()?;
     let command_base = normalize_cmd_base(command, shell);
-    if command_base != "&" {
+    if !matches!(command_base.as_str(), "&" | ".") {
         return Some((command_base, &seg.args));
     }
 

@@ -17,6 +17,7 @@
 //! `ssh` on Windows takes the same POSIX-shaped inner string.
 
 use crate::policy::Policy;
+use crate::rules::command::{shell_word_value, shell_word_values, strip_outer_quotes};
 use crate::rules::context::classify_inner_command_for_ssh;
 use crate::rules::shared::{canonicalize_ssh_label_key, is_critical_label};
 use crate::tokenize::{self, ShellType};
@@ -104,7 +105,7 @@ fn check_segment(
         return Vec::new();
     }
 
-    let parsed = match parse_ssh_invocation(effective.args.as_slice()) {
+    let parsed = match parse_ssh_invocation(&shell_word_values(&effective.args, shell)) {
         Some(p) => p,
         None => return Vec::new(),
     };
@@ -256,7 +257,7 @@ fn parse_ssh_invocation(args: &[String]) -> Option<ParsedSsh> {
     let mut remote_command_from_option = false;
     let mut remote_command_unparseable = false;
     while idx < args.len() {
-        let raw = strip_outer_quotes(&args[idx]);
+        let raw = args[idx].as_str();
 
         if raw == "--" {
             idx += 1;
@@ -264,7 +265,7 @@ fn parse_ssh_invocation(args: &[String]) -> Option<ParsedSsh> {
         }
         if raw.starts_with('-') && raw != "-" {
             if raw == "-l" || raw == "-o" {
-                let value = strip_outer_quotes(args.get(idx + 1)?);
+                let value = args.get(idx + 1)?;
                 if raw == "-l" {
                     if value.is_empty() {
                         return None;
@@ -286,7 +287,7 @@ fn parse_ssh_invocation(args: &[String]) -> Option<ParsedSsh> {
             }
             if let Some(value) = raw.strip_prefix("-l").filter(|value| !value.is_empty()) {
                 if option_user.is_none() {
-                    option_user = Some(strip_outer_quotes(value).to_string());
+                    option_user = Some(value.to_string());
                 }
                 idx += 1;
                 continue;
@@ -339,11 +340,7 @@ fn parse_ssh_invocation(args: &[String]) -> Option<ParsedSsh> {
             .map(|user| format!("{user}@{host}"))
             .unwrap_or_else(|| host.clone());
 
-        let inner: Vec<String> = args[idx + 1..]
-            .iter()
-            .map(|a| strip_outer_quotes(a).to_string())
-            .collect();
-
+        let inner = &args[idx + 1..];
         if !inner.is_empty() {
             remote_commands.push(inner.join(" "));
         }
@@ -364,12 +361,8 @@ fn parse_ssh_invocation(args: &[String]) -> Option<ParsedSsh> {
 
     // `--` may have ended options immediately before the destination.
     if idx < args.len() {
-        let mut tail = args[idx..].to_vec();
-        if let Some(first) = tail.first_mut() {
-            *first = strip_outer_quotes(first).to_string();
-        }
         return parse_ssh_invocation_with_options(
-            &tail,
+            &args[idx..],
             option_user,
             remote_commands,
             remote_command_from_option,
@@ -386,7 +379,7 @@ fn parse_ssh_invocation_with_options(
     remote_command_from_option: bool,
     remote_command_unparseable: bool,
 ) -> Option<ParsedSsh> {
-    let destination = strip_outer_quotes(args.first()?);
+    let destination = args.first()?;
     let (destination_user, host) = match destination.rsplit_once('@') {
         Some((user, host)) => (Some(user.to_string()), host.to_string()),
         None => (None, destination.to_string()),
@@ -399,10 +392,7 @@ fn parse_ssh_invocation_with_options(
         .as_deref()
         .map(|user| format!("{user}@{host}"))
         .unwrap_or_else(|| host.clone());
-    let positional = args[1..]
-        .iter()
-        .map(|arg| strip_outer_quotes(arg).to_string())
-        .collect::<Vec<_>>();
+    let positional = &args[1..];
     if !positional.is_empty() {
         remote_commands.push(positional.join(" "));
     }
@@ -456,22 +446,9 @@ fn parse_ssh_config_option(
     }
 }
 
-fn strip_outer_quotes(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        // SAFETY: outer quotes are single-byte ASCII, so the byte boundary is a
-        // char boundary in any valid UTF-8 string.
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
-}
-
 fn command_basename(cmd: &str, shell: ShellType) -> String {
-    let unq = strip_outer_quotes(cmd);
+    let unq = shell_word_value(cmd, shell);
+    let unq = unq.as_ref();
     let basename = match shell {
         ShellType::PowerShell | ShellType::Cmd => unq.rsplit(['/', '\\']).next().unwrap_or(unq),
         _ => unq.rsplit('/').next().unwrap_or(unq),
@@ -538,6 +515,30 @@ mod tests {
                 )),
                 "wrapper hid SSH invocation for {command:?}: {findings:?}"
             );
+        }
+    }
+
+    #[test]
+    fn quotes_inside_a_word_do_not_hide_ssh_its_host_or_the_remote_command() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = policy_with_label("prod-host", "critical");
+        let destructive = |command: &str| {
+            check(command, ShellType::Posix, &policy)
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::SshRemoteDestructiveOnLabeledHost)
+        };
+        for command in [
+            r#"s"s"h prod-host 'systemctl restart payments'"#,
+            r#"ssh prod"-host" 'systemctl restart payments'"#,
+            r"ssh prod-host system\ctl restart payments",
+        ] {
+            assert!(destructive(command), "{command}");
+        }
+        for command in [
+            r#"ssh "other"-host 'systemctl restart payments'"#,
+            r#"ssh prod"-host" up"time""#,
+        ] {
+            assert!(!destructive(command), "{command}");
         }
     }
 

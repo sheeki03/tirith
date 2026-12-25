@@ -154,6 +154,20 @@ A directory that you may no longer enter is different: Tirith cannot see whether
 a policy is in it, so it refuses and names the file it could not read. Give the
 access back from another terminal, or open a new one.
 
+### The current directory was deleted, renamed or replaced
+
+Tirith up to 0.5.0 refuses every command in such a shell, with `resolve shell
+receipt working directory: No such file or directory` or `execution receipt
+remains unresolved`. `cd` and `TIRITH=0` are refused too. Open a new terminal.
+
+Later versions go on checking. A deleted directory has no path, so Tirith finds
+the project's `.tirith/policy.yaml` by the name in `$PWD`. Run `cd` to leave, and
+`cd "$PWD"` if the directory was created again.
+
+A directory that you may no longer enter is different: Tirith cannot see whether
+a policy is in it, so it refuses and names the file it could not read. Give the
+access back from another terminal, or open a new one.
+
 ## Known issue: a full disk locks a zsh or fish shell out of every command
 
 **Who this affects.** zsh and fish. Bash is not affected: on the same failure it

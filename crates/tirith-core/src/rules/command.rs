@@ -1,5 +1,6 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extract::ScanContext;
@@ -680,6 +681,109 @@ pub(crate) fn normalize_shell_token(input: &str, shell: ShellType) -> String {
     out
 }
 
+/// The word a program receives for one argv word of the source: quotes and
+/// escapes removed and the pieces joined, so `/"ho"me` compares as `/home`.
+/// Globs, a leading `~` and a leading `$HOME` stay as they are written; the
+/// path rules know them. bash's `$"text"` is read as `"text"`.
+///
+/// When the source does not give the value (another live expansion, an open
+/// quote), or when a quoted `$` or `~` would look live without its quotes, the
+/// word only loses one outer pair of quotes.
+pub(crate) fn shell_word_value(raw: &str, shell: ShellType) -> Cow<'_, str> {
+    // cmd has no single quotes, but the rules see through a pair around a word.
+    let raw = match shell {
+        ShellType::Cmd => raw
+            .strip_prefix('\'')
+            .and_then(|word| word.strip_suffix('\''))
+            .unwrap_or(raw),
+        _ => raw,
+    };
+    if raw
+        .bytes()
+        .all(|byte| byte.is_ascii() && !br#"'"\^`$"#.contains(&byte))
+    {
+        return Cow::Borrowed(raw);
+    }
+    if shell == ShellType::Posix {
+        if let Some(plain) = without_translation_marks(raw) {
+            return Cow::Owned(shell_word_value(&plain, shell).into_owned());
+        }
+    }
+    let joined = |word: &str| {
+        word_text_is_known(word, shell, false)
+            .then(|| normalize_shell_token(word, shell))
+            .filter(|value| !value.contains(['$', '`']))
+    };
+    let value = match split_leading_home(raw) {
+        Some((home, rest)) => joined(&rest).map(|rest| format!("{home}{rest}")),
+        None => joined(raw).filter(|value| raw.starts_with('~') || !value.starts_with('~')),
+    };
+    value.map_or_else(|| Cow::Borrowed(strip_outer_quotes(raw)), Cow::Owned)
+}
+
+/// `raw` without the `$` of each bash `$"text"`, which marks a text to be
+/// translated; `None` when there is no such mark.
+fn without_translation_marks(raw: &str) -> Option<String> {
+    if !raw.contains("$\"") {
+        return None;
+    }
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    // The quote that ends the open piece, and whether `\` escapes in it.
+    let mut open: Option<(char, bool)> = None;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && open.is_none_or(|(_, escapes)| escapes) {
+            plain.push(ch);
+            plain.extend(chars.next());
+            continue;
+        }
+        match (open, ch, chars.peek()) {
+            (Some((end, _)), _, _) if ch == end => open = None,
+            (Some(_), _, _) => {}
+            (None, '$', Some('"')) => continue,
+            // `$'text'`, and the process id `$$`.
+            (None, '$', Some(&next @ ('\'' | '$'))) => {
+                open = (next == '\'').then_some((next, true));
+                plain.push(ch);
+                plain.extend(chars.next());
+                continue;
+            }
+            (None, '"', _) => open = Some((ch, true)),
+            (None, '\'', _) => open = Some((ch, false)),
+            (None, _, _) => {}
+        }
+        plain.push(ch);
+    }
+    (plain.len() < raw.len()).then_some(plain)
+}
+
+/// [`shell_word_value`] of every word of an argv.
+pub(crate) fn shell_word_values(args: &[String], shell: ShellType) -> Vec<String> {
+    args.iter()
+        .map(|arg| shell_word_value(arg, shell).into_owned())
+        .collect()
+}
+
+/// A word that starts with the home directory (`$HOME/x`, `"${HOME}"/x`): the
+/// reference, and the rest of the word with its quoting.
+fn split_leading_home(raw: &str) -> Option<(&'static str, String)> {
+    let (quote, word) = raw.strip_prefix('"').map_or(("", raw), |word| ("\"", word));
+    let (home, rest) = ["$HOME", "${HOME}"]
+        .into_iter()
+        .find_map(|home| Some((home, word.strip_prefix(home)?)))?;
+    let longer_name = home == "$HOME"
+        && rest.starts_with(|next: char| next == '_' || next.is_ascii_alphanumeric());
+    (!longer_name).then(|| (home, format!("{quote}{rest}")))
+}
+
+/// `word` without one pair of quotes around the whole of it.
+pub(crate) fn strip_outer_quotes(word: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| word.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(word)
+}
+
 /// Normalize one PowerShell parameter token using the source shell's
 /// quote/escape semantics, including the three Unicode dash scalars that
 /// PowerShell accepts in place of its leading ASCII hyphen.
@@ -708,6 +812,13 @@ pub(crate) fn normalize_cmd_base(raw: &str, shell: ShellType) -> String {
         return String::new();
     }
     let normalized = normalize_shell_token(raw.trim(), shell);
+    if shell == ShellType::PowerShell
+        && matches!(normalized.as_str(), "&" | ".")
+        && raw.trim() != normalized
+    {
+        // An escaped or quoted `&` or `.` names a command; it is not an operator.
+        return raw.trim().to_string();
+    }
     let normalized = if shell == ShellType::Cmd {
         normalized.trim_start_matches('@')
     } else {
@@ -736,6 +847,13 @@ pub(crate) fn command_name_is_statically_bound(raw: &str, shell: ShellType) -> b
 /// that reparse argv (such as `env -S`) or resolve a working directory need
 /// this stricter proof: a known executable basename is not enough there.
 pub(crate) fn command_word_is_statically_bound(raw: &str, shell: ShellType) -> bool {
+    word_text_is_known(raw, shell, true) && !normalize_shell_token(raw, shell).trim().is_empty()
+}
+
+/// Whether the source gives the text of `raw`: every quote is closed and no
+/// variable or command is expanded. With `patterns_expand`, a live glob, brace
+/// list or home/`=` prefix counts as an expansion too.
+fn word_text_is_known(raw: &str, shell: ShellType, patterns_expand: bool) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         Normal,
@@ -855,23 +973,29 @@ pub(crate) fn command_word_is_statically_bound(raw: &str, shell: ShellType) -> b
                     };
                     continue;
                 }
-                let dynamic = match shell {
+                let expansion = match shell {
+                    ShellType::Posix => matches!(ch, '$' | '`'),
+                    ShellType::Fish => matches!(ch, '$' | '('),
+                    ShellType::PowerShell => ch == '$',
+                    ShellType::Cmd => matches!(ch, '%' | '!'),
+                };
+                let pattern = match shell {
                     ShellType::Posix => {
-                        matches!(ch, '$' | '`' | '*' | '?' | '[' | '{')
+                        matches!(ch, '*' | '?' | '[' | '{')
                             || (index == 0 && matches!(ch, '~' | '='))
                     }
-                    ShellType::Fish => matches!(ch, '$' | '(' | '*' | '?' | '[' | '{' | '~'),
-                    ShellType::PowerShell => matches!(ch, '$' | '@' | '*' | '?' | '['),
-                    ShellType::Cmd => matches!(ch, '%' | '!' | '*' | '?'),
+                    ShellType::Fish => matches!(ch, '*' | '?' | '[' | '{' | '~'),
+                    ShellType::PowerShell => matches!(ch, '@' | '*' | '?' | '['),
+                    ShellType::Cmd => matches!(ch, '*' | '?'),
                 };
-                if dynamic {
+                if expansion || (patterns_expand && pattern) {
                     return false;
                 }
                 index += 1;
             }
         }
     }
-    quote == Quote::Normal && !normalize_shell_token(raw, shell).trim().is_empty()
+    quote == Quote::Normal
 }
 
 /// Basename of an already-normalized (unquoted) string.
@@ -967,7 +1091,7 @@ fn versioned_interpreter_name(name: &str) -> Option<&'static str> {
     None
 }
 
-fn is_interpreter(cmd: &str) -> bool {
+pub(super) fn is_interpreter(cmd: &str) -> bool {
     INTERPRETERS.contains(&cmd)
 }
 
@@ -1145,20 +1269,154 @@ pub fn check_with_inherited_python_inspect(
     scan_context: ScanContext,
     inherited_python_inspect: bool,
 ) -> Vec<Finding> {
-    check_depth(
-        input,
-        shell,
-        cwd,
-        scan_context,
-        0,
-        true,
-        InheritedShellContext {
-            may_enable: inherited_python_inspect,
-            ..InheritedShellContext::default()
-        },
-    )
+    let check_input = |input: &str, shell: ShellType| {
+        let mut levels = Vec::new();
+        let mut findings = check_depth(
+            input,
+            shell,
+            cwd,
+            scan_context,
+            0,
+            true,
+            InheritedShellContext {
+                may_enable: inherited_python_inspect,
+                ..InheritedShellContext::default()
+            },
+            &mut levels,
+        );
+        super::shell_flow::check(&levels, cwd, &mut findings);
+        let texts: Vec<(String, ShellType)> = levels
+            .into_iter()
+            .map(|level| (level.text, level.shell))
+            .collect();
+        (findings, texts)
+    };
+    let (mut findings, mut texts) = check_input(input, shell);
+
+    // A second reading with the variables this input sets written out:
+    // `F=--data-binary; curl "$F" @.env URL` uploads the file just as the
+    // literal option does. A nested body (`bash -c '…'`, a function) sets its
+    // own variables, so each is read again by itself. This only adds what the
+    // first reading did not find.
+    texts.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    let mut seen = std::collections::HashSet::new();
+    let mut readings = 0usize;
+    let mut next = 0usize;
+    while next < texts.len() && readings < MAX_VARIABLE_READINGS {
+        let (text, text_shell) = texts[next].clone();
+        next += 1;
+        if !seen.insert(text.clone()) {
+            continue;
+        }
+        let Some(view) =
+            super::shell_files::known_variable_view(&text, text_shell, &secret_substitution)
+        else {
+            continue;
+        };
+        readings += 1;
+        let (extra, nested) =
+            crate::extract::with_best_effort_scan_work(|| check_input(&view, text_shell));
+        seen.insert(view);
+        texts.extend(nested);
+        for mut finding in extra {
+            if finding.severity < Severity::High
+                || (crate::extract::is_incompleteness_finding(&finding)
+                    && !is_unresolved_upload_finding(&finding))
+                || findings
+                    .iter()
+                    .any(|known| known.rule_id == finding.rule_id)
+            {
+                continue;
+            }
+            show_input_as_written(&mut finding, input);
+            findings.push(finding);
+        }
+    }
+    findings
 }
 
+/// Most texts read a second time with their variables written out.
+const MAX_VARIABLE_READINGS: usize = 32;
+
+/// The part of a command substitution that reads a secret, when what it prints
+/// is that secret: `cat ~/.ssh/id_rsa | base64`, `<~/.ssh/id_rsa`. A command
+/// that picks one field out of a settings file (`sed -n 's/^KEY=//p' .env`) is
+/// how a script gets the token for its own service, so it does not count.
+fn secret_substitution(body: &str) -> Option<String> {
+    let body = body.trim();
+    if let Some(file) = body.strip_prefix('<').filter(|rest| !rest.starts_with('<')) {
+        return secret_substitution(&format!("cat {}", file.trim_start()));
+    }
+    let segments = tokenize::tokenize(body, ShellType::Posix);
+    let names = segments
+        .iter()
+        .map(|segment| {
+            resolve_effective_segment(segment, ShellType::Posix)
+                .ok()
+                .and_then(|effective| effective.command)
+                .map(|command| normalize_cmd_base(&command, ShellType::Posix))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let (first, rest) = segments.split_first()?;
+    let passes_on = rest.iter().zip(&names[1..]).all(|(segment, name)| {
+        segment.preceding_separator.as_deref() == Some("|")
+            && crate::env_guard::is_data_preserving_transform(name)
+    });
+    let picks_field = names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "sed" | "awk" | "gawk" | "mawk" | "grep" | "egrep" | "fgrep" | "cut" | "jq" | "yq"
+        )
+    });
+    if !passes_on || (picks_field && !body.contains(".ssh")) {
+        return None;
+    }
+    let reader = first.raw.trim();
+    let prints_environment = matches!(reader, "env" | "printenv");
+    (prints_environment
+        || matches!(
+            evaluate_substitution(reader, 0),
+            EvaluatedSubstitution::Sensitive
+        ))
+    .then(|| reader.to_string())
+}
+
+/// A finding from the reading with variables written out quotes that reading.
+/// Show the command as it was typed instead: it is what the user recognizes,
+/// and a value set once in an assignment stays redacted as one.
+fn show_input_as_written(finding: &mut Finding, input: &str) {
+    const SHOWN_CHARACTERS: usize = 400;
+    let typed = redact::redact_shell_assignments(input);
+    let typed = match typed.char_indices().nth(SHOWN_CHARACTERS) {
+        Some((end, _)) => format!("{}…", &typed[..end]),
+        None => typed,
+    };
+    // A URL that is not in the input holds a variable's value, which may be a
+    // secret.
+    finding
+        .evidence
+        .retain(|evidence| !matches!(evidence, Evidence::Url { raw } if !input.contains(raw)));
+    for evidence in &mut finding.evidence {
+        if let Evidence::CommandPattern { matched, .. } = evidence {
+            matched.clone_from(&typed);
+        }
+    }
+    if finding.evidence.is_empty() {
+        finding.evidence.push(Evidence::CommandPattern {
+            pattern: "command with its variables written out".to_string(),
+            matched: typed,
+        });
+    }
+    if !finding.description.ends_with('.') {
+        finding.description.push('.');
+    }
+    finding
+        .description
+        .push_str(" Tirith found this after writing out variables that the same command sets.");
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_depth(
     input: &str,
     shell: ShellType,
@@ -1167,6 +1425,7 @@ fn check_depth(
     depth: usize,
     analyze_flow: bool,
     inherited_inspect: InheritedShellContext,
+    levels: &mut Vec<super::shell_flow::Level>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     // Out of the analysis's shared scan budget: the engine reports that as
@@ -1236,8 +1495,11 @@ fn check_depth(
         };
         let cmd_base = normalize_cmd_base(&resolved_name, shell);
         if is_source_command(&cmd_base) {
-            let mut tls_findings =
-                crate::rules::transport::check_insecure_flags(&cmd_base, &args, true);
+            let mut tls_findings = crate::rules::transport::check_insecure_flags(
+                &cmd_base,
+                &shell_word_values(&args, shell),
+                true,
+            );
             if !tls_findings.is_empty()
                 && insecure_tls_reaches_only_loopback(
                     segment,
@@ -1256,8 +1518,8 @@ fn check_depth(
         }
     }
 
-    check_dotfile_overwrite(&segments, &mut findings);
-    check_archive_extract(&segments, &mut findings);
+    check_dotfile_overwrite(&segments, shell, cwd, &mut findings);
+    check_archive_extract(&segments, shell, &mut findings);
     check_proc_mem_access(&segments, shell, &mut findings);
     check_docker_remote_privesc(&segments, shell, &mut findings);
     check_credential_file_sweep(&segments, shell, scan_context, &mut findings);
@@ -1397,6 +1659,7 @@ fn check_depth(
                 depth + 1,
                 false,
                 nested_inspect,
+                levels,
             );
             if body.best_effort {
                 findings.extend(
@@ -1445,6 +1708,7 @@ fn check_depth(
                             depth + 1,
                             true,
                             dormant_inspect,
+                            levels,
                         );
                         (body_findings, crate::extract::scan_work_exhausted())
                     });
@@ -1466,6 +1730,11 @@ fn check_depth(
         }
     }
 
+    levels.push(super::shell_flow::Level {
+        text: input.to_string(),
+        segments,
+        shell,
+    });
     findings
 }
 
@@ -2058,7 +2327,7 @@ fn unwrap_process_wrapper_segment(
 
 /// One wrapper layer as the pipe-sink interpreter resolution reads it: an
 /// execution wrapper, else a pipe-transparent process wrapper.
-fn unwrap_one_interpreter_layer(
+pub(super) fn unwrap_one_interpreter_layer(
     seg: &tokenize::Segment,
     shell: ShellType,
 ) -> Option<tokenize::Segment> {
@@ -2417,6 +2686,18 @@ pub(crate) fn resolve_effective_segment(
     resolve_effective_command(seg, shell).map(|effective| effective.segment)
 }
 
+/// The command that `seg` runs behind `sudo`, `env` or another execution
+/// wrapper; `None` without a wrapper, or when that command is not certain.
+pub(crate) fn command_behind_wrapper(
+    seg: &tokenize::Segment,
+    shell: ShellType,
+) -> Option<tokenize::Segment> {
+    let base = normalize_cmd_base(seg.command.as_deref()?, shell);
+    is_execution_wrapper(&base, shell)
+        .then(|| resolve_effective_segment(seg, shell).ok())
+        .flatten()
+}
+
 pub(crate) fn resolve_effective_command(
     seg: &tokenize::Segment,
     shell: ShellType,
@@ -2578,7 +2859,7 @@ const PHP_PROCESS_CODE_OPTIONS: &[&str] = &[
     "--process-end",
 ];
 
-fn interpreter_inline_options(interpreter: &str) -> &'static [&'static str] {
+pub(super) fn interpreter_inline_options(interpreter: &str) -> &'static [&'static str] {
     match interpreter {
         "php" => &[
             "-r",
@@ -4245,7 +4526,7 @@ fn upstream_fetch_source(segments: &[tokenize::Segment], sink: usize, shell: She
 
 /// Argv words with redirections removed, by the shell's own redirection
 /// grammar (`source /dev/stdin 2>/dev/null` sources `/dev/stdin`).
-fn argv_without_redirections(args: &[String], shell: ShellType) -> Vec<String> {
+pub(super) fn argv_without_redirections(args: &[String], shell: ShellType) -> Vec<String> {
     if shell != ShellType::Fish {
         return crate::escalation::args_without_redirections(args);
     }
@@ -4955,15 +5236,23 @@ fn fish_psub_download_producer(body: &str) -> Option<String> {
     Some(name)
 }
 
-fn check_dotfile_overwrite(segments: &[tokenize::Segment], findings: &mut Vec<Finding>) {
-    for segment in segments {
+fn check_dotfile_overwrite(
+    segments: &[tokenize::Segment],
+    shell: ShellType,
+    cwd: Option<&str>,
+    findings: &mut Vec<Finding>,
+) {
+    let writes = super::shell_flow::start_up_file_writes(segments, shell, cwd);
+    for (index, segment) in segments.iter().enumerate() {
         let raw = &segment.raw;
-        if (raw.contains("> ~/.")
+        // The text match also reaches a redirection inside a quoted command
+        // for another shell (`ssh host 'echo x >> ~/.bashrc'`).
+        let text_match = (raw.contains("> ~/.")
             || raw.contains("> $HOME/.")
             || raw.contains(">> ~/.")
             || raw.contains(">> $HOME/."))
-            && !raw.contains("> /dev/null")
-        {
+            && !raw.contains("> /dev/null");
+        if text_match || writes.contains(&index) {
             findings.push(Finding {
                 rule_id: RuleId::DotfileOverwrite,
                 severity: Severity::High,
@@ -4982,44 +5271,118 @@ fn check_dotfile_overwrite(segments: &[tokenize::Segment], findings: &mut Vec<Fi
     }
 }
 
-fn check_archive_extract(segments: &[tokenize::Segment], findings: &mut Vec<Finding>) {
+/// The directories an archive command extracts to, from its own option
+/// grammar. Nothing for a command that lists or creates an archive.
+fn archive_extract_directories<'a>(command: &str, args: &'a [String]) -> Vec<&'a str> {
+    let (value_options, directory_option) = match command {
+        "tar" => ("bCfFgHIKLNTVX", 'C'),
+        "unzip" => ("dP", 'd'),
+        _ => return Vec::new(),
+    };
+    let mut extracts = command == "unzip";
+    let mut directories = Vec::new();
+    let mut words = args.iter().map(String::as_str).peekable();
+    // tar's old form has no dash, and each letter takes its value from the
+    // words behind the bundle: `tar xfC a.tar /`.
+    if let Some(bundle) = words.next_if(|word| command == "tar" && !word.starts_with('-')) {
+        extracts |= bundle.contains('x');
+        for letter in bundle.chars().filter(|&c| value_options.contains(c)) {
+            let value = words.next();
+            directories.extend(value.filter(|_| letter == directory_option));
+        }
+    }
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            // GNU tar takes a long option by any prefix that names only it.
+            let names = |option: &str| name.len() >= 3 && option.starts_with(name);
+            extracts |= names("extract") || names("get");
+            if command == "tar" && names("directory") {
+                directories.extend(value.or_else(|| words.next()));
+            }
+            continue;
+        }
+        let Some(letters) = word.strip_prefix('-') else {
+            continue;
+        };
+        for (index, letter) in letters.char_indices() {
+            extracts |= letter == 'x';
+            if value_options.contains(letter) {
+                let attached = &letters[index + letter.len_utf8()..];
+                let value = Some(attached)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| words.next());
+                directories.extend(value.filter(|_| letter == directory_option));
+                break;
+            }
+        }
+    }
+    if extracts {
+        directories
+    } else {
+        Vec::new()
+    }
+}
+
+fn check_archive_extract(
+    segments: &[tokenize::Segment],
+    shell: ShellType,
+    findings: &mut Vec<Finding>,
+) {
+    // Any unquoted absolute or home path behind the short option.
+    const TARGET_TEXT: &[&str] = &[
+        "-C /",
+        "-C ~/",
+        "-C $HOME/",
+        "-d /",
+        "-d ~/",
+        "-d $HOME/",
+        "> ~/.",
+        ">> ~/.",
+    ];
     for segment in segments {
-        if let Some(ref cmd) = segment.command {
-            let cmd_base = cmd.rsplit('/').next().unwrap_or(cmd).to_lowercase();
-            if cmd_base == "tar" || cmd_base == "unzip" || cmd_base == "7z" {
-                let raw = &segment.raw;
-                let sensitive_targets = [
-                    "-C /",
-                    "-C ~/",
-                    "-C $HOME/",
-                    "-d /",
-                    "-d ~/",
-                    "-d $HOME/",
-                    "> ~/.",
-                    ">> ~/.",
-                ];
-                for target in &sensitive_targets {
-                    if raw.contains(target) {
-                        findings.push(Finding {
-                            rule_id: RuleId::ArchiveExtract,
-                            severity: Severity::Medium,
-                            title: "Archive extraction to sensitive path".to_string(),
-                            description: format!(
-                                "Archive command '{cmd_base}' extracts to a potentially sensitive location"
-                            ),
-                            evidence: vec![Evidence::CommandPattern {
-                                pattern: "archive extract".to_string(),
-                                matched: redact::redact_shell_assignments(raw),
-                            }],
-                            human_view: None,
-                            agent_view: None,
+        let behind_wrapper = command_behind_wrapper(segment, shell);
+        let effective = behind_wrapper.as_ref().unwrap_or(segment);
+        let Some(cmd) = effective.command.as_deref() else {
+            continue;
+        };
+        let cmd_base = normalize_cmd_base(cmd, shell);
+        if !matches!(cmd_base.as_str(), "tar" | "unzip" | "7z") {
+            continue;
+        }
+        let raw = &segment.raw;
+        // Every other spelling is read as the command reads it. Scripts quote
+        // ordinary targets (`-C "$HOME/.local"`) and administrators install
+        // with `sudo tar -C /opt`, so there only the directories of the system
+        // and the home directory itself count.
+        let sensitive = (behind_wrapper.is_none()
+            && TARGET_TEXT.iter().any(|target| raw.contains(target)))
+            || archive_extract_directories(&cmd_base, &shell_word_values(&effective.args, shell))
+                .into_iter()
+                .any(super::sudo::is_system_or_home_directory);
+        if sensitive {
+            findings.push(Finding {
+                rule_id: RuleId::ArchiveExtract,
+                severity: Severity::Medium,
+                title: "Archive extraction to sensitive path".to_string(),
+                description: format!(
+                    "Archive command '{cmd_base}' extracts to a potentially sensitive location"
+                ),
+                evidence: vec![Evidence::CommandPattern {
+                    pattern: "archive extract".to_string(),
+                    matched: redact::redact_shell_assignments(raw),
+                }],
+                human_view: None,
+                agent_view: None,
                 mitre_id: None,
                 custom_rule_id: None,
-                        });
-                        return;
-                    }
-                }
-            }
+            });
+            return;
         }
     }
 }
@@ -5937,8 +6300,10 @@ fn check_network_destination(
             continue;
         }
 
-        for arg in &args {
-            let trimmed = arg.trim().trim_matches(|c: char| c == '\'' || c == '"');
+        for arg in shell_word_values(&args, shell) {
+            // Next to a variable (`"http://host/"$X`) the address still has its
+            // quotes.
+            let trimmed = arg.trim().trim_matches(['\'', '"']);
             if trimmed.starts_with('-') {
                 // `--url=http://evil.com` style — URL is wedged into the flag value.
                 if let Some((_flag, value)) = trimmed.split_once('=') {
@@ -12842,6 +13207,39 @@ fn upload_environment_may_reroute(segments: &[tokenize::Segment]) -> bool {
     })
 }
 
+/// Whether an argument could turn into an option when the shell expands it: it
+/// starts with a variable or a command substitution.
+fn word_may_be_upload_option(parsed: &ParsedShellWord) -> bool {
+    parsed.literal.starts_with('$')
+        || parsed
+            .substitutions
+            .first()
+            .is_some_and(|substitution| substitution.literal_offset == 0)
+}
+
+/// What `value` would upload if the option in front of it were one of the
+/// upload options: whether it is a secret (`@.env`, `name=@key`, a credential
+/// path), and whether it is standard input (`@-`), judged by what is piped in.
+fn possible_upload(value: &str, shell: ShellType) -> (bool, bool) {
+    let mut transfer = UploadTransferAnalysis::default();
+    for (mode, operation) in [
+        (UploadValueMode::AtFile, DataFlowOperation::RequestBody),
+        (UploadValueMode::FormFile, DataFlowOperation::MultipartForm),
+    ] {
+        apply_upload_option_value(&mut transfer, value, shell, None, mode, operation);
+    }
+    let reads_stdin = transfer.consumes_stdin;
+    apply_upload_option_value(
+        &mut transfer,
+        value,
+        shell,
+        None,
+        UploadValueMode::Path,
+        DataFlowOperation::UploadFile,
+    );
+    (transfer.sensitive_upload.is_some(), reads_stdin)
+}
+
 fn analyze_upload_client(
     segment: &tokenize::Segment,
     shell: ShellType,
@@ -12953,6 +13351,17 @@ fn analyze_upload_client(
             continue;
         }
         let transfer = transfers.last_mut().unwrap();
+        // A word that is a variable may be an option: `curl "$F" @.env URL`
+        // uploads the file when `$F` is `--data-binary`. The value after it
+        // decides whether that matters.
+        if !options_terminated && word_may_be_upload_option(&parsed) {
+            if let Some(value) = segment.args.get(index + 1) {
+                let (sensitive, reads_stdin) = possible_upload(value, shell);
+                transfer.option_incomplete |= sensitive;
+                transfer.sensitive_candidate |= sensitive;
+                transfer.consumes_stdin |= reads_stdin;
+            }
+        }
         match upload_destination_proof(command, raw, shell, None) {
             UploadDestinationProof::Remote => {
                 transfer.remote_destination = true;
@@ -13107,6 +13516,14 @@ fn classified_data_exfiltration_finding(
         mitre_id: None,
         custom_rule_id: None,
     }
+}
+
+/// Whether this is [`unresolved_sensitive_upload_finding`].
+fn is_unresolved_upload_finding(finding: &Finding) -> bool {
+    finding.evidence.iter().any(|evidence| {
+        matches!(evidence, Evidence::Text { detail }
+            if detail.ends_with(";operation=upload_analysis_unresolved"))
+    })
 }
 
 fn unresolved_sensitive_upload_finding() -> Finding {
@@ -16138,6 +16555,100 @@ fn check_data_exfiltration_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_word_value_joins_the_pieces_of_a_word() {
+        for (shell, raw, value) in [
+            (ShellType::Posix, "plain", "plain"),
+            (ShellType::Posix, r#"/"ho"me"#, "/home"),
+            (ShellType::Posix, r"/ho\me", "/home"),
+            (ShellType::Posix, r#"--pri"vileged""#, "--privileged"),
+            (ShellType::Posix, r"$'sh'", "sh"),
+            (ShellType::Posix, r#""a b"/'c d'"#, "a b/c d"),
+            (ShellType::Posix, r#""/home"/*"#, "/home/*"),
+            (ShellType::Posix, r#"~/".bashrc""#, "~/.bashrc"),
+            (ShellType::Posix, r#""$HOME"/.ssh"#, "$HOME/.ssh"),
+            (ShellType::Posix, r#""${HOME}/.s"sh"#, "${HOME}/.ssh"),
+            (ShellType::Posix, r#"$"--privileged""#, "--privileged"),
+            (ShellType::Posix, r#"--pri$"vileged""#, "--privileged"),
+            (ShellType::Posix, r#"$"$HOME/.ssh""#, "$HOME/.ssh"),
+            (ShellType::Fish, r"/ho\me", "/home"),
+            (ShellType::Fish, "/'home'", "/home"),
+            (ShellType::PowerShell, "--pri`vileged", "--privileged"),
+            (ShellType::PowerShell, "--pri'vileged'", "--privileged"),
+            (ShellType::PowerShell, r"C:\Users\me", r"C:\Users\me"),
+            (ShellType::PowerShell, r#""C:\a b""#, r"C:\a b"),
+            (ShellType::Cmd, "r^un", "run"),
+            (ShellType::Cmd, r#"r"u"n"#, "run"),
+            (ShellType::Cmd, "'--privileged'", "--privileged"),
+            (ShellType::Cmd, r"C:\Users\me", r"C:\Users\me"),
+        ] {
+            assert_eq!(shell_word_value(raw, shell), value, "{shell:?}: {raw}");
+        }
+    }
+
+    #[test]
+    fn shell_word_value_keeps_a_word_it_cannot_resolve() {
+        for (shell, raw, value) in [
+            // Another live expansion.
+            (ShellType::Posix, r#""$BUILD"/out"#, r#""$BUILD"/out"#),
+            (ShellType::Posix, r#""$BUILD/out""#, "$BUILD/out"),
+            (ShellType::Posix, r#""$(pwd)"/etc"#, r#""$(pwd)"/etc"#),
+            (ShellType::Posix, r#"$HOMEDIR/"x""#, r#"$HOMEDIR/"x""#),
+            (ShellType::Posix, r#""$HOME"/$X"#, r#""$HOME"/$X"#),
+            (ShellType::Fish, r#"(mktemp -d)/"x""#, r#"(mktemp -d)/"x""#),
+            (ShellType::PowerShell, r#""${PWD}:/src""#, "${PWD}:/src"),
+            (ShellType::Cmd, r#""%CD%":/src"#, r#""%CD%":/src"#),
+            (ShellType::Posix, r#"$"/etc/$NAME""#, "/etc/$NAME"),
+            // `$"` that does not start a piece, or in a shell without it.
+            (ShellType::Posix, r#""5$""#, "5$"),
+            (ShellType::Posix, r#"$$"x""#, r#"$$"x""#),
+            (ShellType::Posix, r#"\$"x""#, r#"\$"x""#),
+            (ShellType::Posix, r#"'a$"b"'"#, r#"a$"b""#),
+            (ShellType::Posix, r#"$'\'$"b"'"#, r#"$'\'$"b"'"#),
+            (ShellType::Fish, r#"$"x""#, r#"$"x""#),
+            (ShellType::PowerShell, r#"$"x""#, r#"$"x""#),
+            // An open quote.
+            (ShellType::Posix, r#""docker"#, r#""docker"#),
+            // A quoted `$` or `~` is text: joined, it would look live.
+            (ShellType::Posix, r"\~", r"\~"),
+            (ShellType::Posix, r"\$HOME", r"\$HOME"),
+            (ShellType::Posix, r#"'$HO'"ME""#, r#"'$HO'"ME""#),
+        ] {
+            assert_eq!(shell_word_value(raw, shell), value, "{shell:?}: {raw}");
+        }
+    }
+
+    #[test]
+    fn archive_directories_follow_the_option_grammar() {
+        let directories = |command: &str, words: &str| {
+            let args: Vec<String> = words.split(' ').map(str::to_string).collect();
+            archive_extract_directories(command, &args)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for (command, words, expected) in [
+            ("tar", "-xf a.tar -C /", vec!["/"]),
+            ("tar", "-xf a.tar -C/", vec!["/"]),
+            ("tar", "-C / -xf a.tar", vec!["/"]),
+            ("tar", "xfC a.tar /", vec!["/"]),
+            ("tar", "--extract --file a.tar --directory=/", vec!["/"]),
+            ("tar", "--get --file a.tar --dir /", vec!["/"]),
+            // `-f` takes the rest of its bundle: the archive is named `C`.
+            ("tar", "-xvfC a.tar /", vec![]),
+            // Creating and listing read from the directory.
+            ("tar", "-czf a.tgz -C / etc", vec![]),
+            ("tar", "-tf a.tar -C /", vec![]),
+            ("tar", "--dereference -xf a.tar", vec![]),
+            ("unzip", "a.zip -d /", vec!["/"]),
+            ("unzip", "a.zip -d/", vec!["/"]),
+            ("unzip", "-od / a.zip", vec!["/"]),
+            ("unzip", "-P d a.zip", vec![]),
+        ] {
+            assert_eq!(directories(command, words), expected, "{command} {words}");
+        }
+    }
 
     #[test]
     fn known_home_command_names_do_not_prove_argv_values() {

@@ -1,8 +1,9 @@
 # Compatibility and Stability
 
-This matrix describes Tirith 0.5.0. The
-[0.5.0 release notes](release-notes-0.5.0.md) cover what that release changes
-and how to upgrade, and the [0.4.0 release notes](release-notes-0.4.0.md)
+This matrix describes Tirith 0.5.1. The
+[0.5.1 release notes](release-notes-0.5.1.md) cover what that release changes
+and how to upgrade, the [0.5.0 release notes](release-notes-0.5.0.md) describe
+the 0.5 line, and the [0.4.0 release notes](release-notes-0.4.0.md)
 summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
@@ -35,7 +36,7 @@ in memory, preserving existing entries and each legacy name's coverage
 across ecosystems. In **both v1 and v2**, each nested entry needs a nonblank
 string `name` and, if present, a string or null `ecosystem`.
 
-A policy that loaded in 0.5.0 can now be rejected **before migration**.
+A policy that loaded in 0.5.x can now be rejected **before migration**.
 Examples include a v1 list such as `[tool, 123]`, an empty or whitespace-only
 name, or a nested entry missing `name`. If the selected policy fails to load,
 even a clean command blocks by default (`tirith check` exits 1). Look for
@@ -43,16 +44,7 @@ even a clean command blocks by default (`tirith check` exits 1). Look for
 Correct the reported field, run `tirith policy validate` on that policy and
 retry the check. The loader does not edit the file.
 
-**CLI callers:** in human output, built-in `Safer:` guidance for a download
-piped to an interpreter now starts on its own line. `Fix:` already did.
-This layout change does not affect `check` exit codes or JSON schemas 3 and 4.
-The decoded `description` can still contain a newline before `Safer:` for
-`curl_pipe_shell`, `wget_pipe_shell`, `httpie_pipe_shell`, `xh_pipe_shell`
-or `pipe_to_interpreter`. Local output piped to an interpreter does not gain
-download guidance. Match `rule_id`, not line breaks or labels. Render
-`description` and `remediation` as untrusted text.
-
-When comparing verdicts, distinguish a [literal POSIX `LD_LIBRARY_PATH`
+**CLI callers:** when comparing verdicts, distinguish a [literal POSIX `LD_LIBRARY_PATH`
 clear](troubleshooting.md#clearing-a-library-search-path) from a list with
 empty components. Only the former avoids that assignment's loader finding.
 A [numeric curl operand](troubleshooting.md#numeric-curl-destinations-and-ports)
@@ -66,21 +58,21 @@ denies on `requires_approval: true` needs no change. Six rule IDs are new:
 `skill_runs_on_install`, `skill_unverified` and `skill_install_blocked`.
 
 The policy key `block_skill_installs` is optional and defaults to `false`.
-Tirith 0.5.0 does not know the key, so it does not enforce it. Upgrade every
+Tirith 0.5.x does not know the key, so it does not enforce it. Upgrade every
 machine that has to follow it.
 
-**Audit log on macOS:** Tirith 0.5.0 waits until the drive has stored every audit
+**Audit log on macOS:** Tirith 0.5.x waits until the drive has stored every audit
 entry. The next minor release writes the entries in the same order but does not
 wait, because that wait was most of the delay before a command. After a power cut
 the last entries can be missing. Set the optional policy key
 `audit_flush_to_disk: true` to keep the wait. It defaults to `false`, a repository
-policy can only turn it on, and 0.5.0 ignores it. Linux and Windows still wait.
+policy can only turn it on, and 0.5.x ignores it. Linux and Windows still wait.
 
 ### Time and YAML migration
 
 **Not published yet.** The next minor release requires Rust **1.89.0** for
-native builds and for Rust programs that use `tirith-core`. Published 0.5.0
-and the 0.5.x maintenance line keep their **1.83.0** minimum. The patched DNS,
+native builds and for Rust programs that use `tirith-core`. The published
+0.5.x releases keep their **1.83.0** minimum. The patched DNS,
 PDF, archive and signature libraries need Rust 1.85 to 1.88, so staying on 1.83
 would mean excusing known advisories in every release.
 
@@ -249,6 +241,16 @@ undo and refusal of an unapproved image, even with the same version label.
 Restoring profile bytes does not test an older reader against newer state
 or qualify a stateful rollback. [Review managed activation](troubleshooting.md#powershell-psreadline-conflicts)
 separately.
+
+## Compatibility changes in 0.5.1
+
+**CLI callers:** In human output, built-in `Safer:` guidance for a download
+piped to an interpreter now starts on its own line. This layout change does
+not affect `check` exit codes or JSON schemas 3 and 4. Read `description`
+and, when present, `remediation` rather than parsing terminal line breaks.
+For `curl_pipe_shell`, `wget_pipe_shell`, `httpie_pipe_shell`, `xh_pipe_shell`
+and `pipe_to_interpreter`, the decoded `description` can still contain a
+newline before `Safer:`.
 
 ## Stability Tiers
 

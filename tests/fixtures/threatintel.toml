@@ -387,6 +387,316 @@ expected_action = "allow"
 expected_rules = []
 forbidden_rules = ["threat_malicious_package"]
 
+# npm options in front of the package. Each form was compared with npm's own
+# argument parser: one dash works like two, shorthands and newer options take a
+# value, and a value that a switch does not accept becomes the command.
+
+[[fixture]]
+name = "npx_single_dash_long_switch"
+min_milestone = 1
+input = "npx -parseable evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_single_dash_prefer_online"
+min_milestone = 1
+input = "npx -prefer-online evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_single_dash_package_option"
+min_milestone = 1
+input = "npx -package evil-package@1.0.0 tool"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_newer_number_option"
+min_milestone = 1
+input = "npx --min-release-age 0 evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_newer_choice_option"
+min_milestone = 1
+input = "npx --allow-git all evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_newer_text_option"
+min_milestone = 1
+input = "npx --allow-scripts tool evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_registry_shorthand"
+min_milestone = 1
+input = "npx --reg https://registry.npmjs.org evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_date_shorthand"
+min_milestone = 1
+input = "npx --enjoy-by 2026-01-01 evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_browser_is_a_switch"
+min_milestone = 1
+input = "npx --browser evil-package@1.0.0 tool"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_switch_with_foreign_value"
+min_milestone = 1
+input = "npx --yes=evil-package@1.0.0 tool"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_unknown_option_value_reading"
+min_milestone = 1
+input = "npx --future-option value evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_unknown_option_switch_reading"
+min_milestone = 1
+input = "npx --future-option evil-package@1.0.0 tool"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_attached_short_command_reading"
+min_milestone = 1
+input = "npx -ptool evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_newer_number_option"
+min_milestone = 1
+input = "npm exec --min-release-age 0 evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_package_after_the_command"
+min_milestone = 1
+input = "npm exec tool --package evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_package_before_the_subcommand"
+min_milestone = 1
+input = "npm --package=evil-package@1.0.0 exec tool"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_behind_several_options"
+min_milestone = 1
+input = "npm --prefix ./app --cache ./cache --loglevel error exec evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_separator_before_the_subcommand"
+min_milestone = 1
+input = "npm -- exec evil-package@1.0.0 --package react"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_browser_takes_the_separator"
+min_milestone = 1
+input = "npx --browser tool --package evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_newer_switch_keeps_child_arguments"
+min_milestone = 1
+input = "npx --strict-npmrc safe-package reacct"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["threat_malicious_package", "threat_package_typosquat"]
+
+[[fixture]]
+name = "npx_newer_setting_keeps_child_arguments"
+min_milestone = 1
+input = "npx --min-release-age 7 safe-package reacct"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["threat_malicious_package", "threat_package_typosquat"]
+
+[[fixture]]
+name = "npx_negated_option_keeps_child_arguments"
+min_milestone = 1
+input = "npx --no-cache safe-package reacct"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["threat_malicious_package", "threat_package_typosquat"]
+
+[[fixture]]
+name = "npm_exec_separator_ends_npm_options"
+min_milestone = 1
+input = "npm exec -- safe-package --package evil-package@1.0.0"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["threat_malicious_package", "threat_package_typosquat"]
+
+[[fixture]]
+name = "npm_exec_command_from_a_named_package"
+min_milestone = 1
+input = "npm exec reacct --package=react"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["threat_malicious_package", "threat_package_typosquat"]
+
+[[fixture]]
+name = "npm_exec_behind_a_quoted_separator"
+min_milestone = 1
+input = "npm --heading 'a;b & c' --cache ./cache --loglevel error exec evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_install_misspelling_behind_options"
+min_milestone = 1
+input = "npm --prefix ./app --cache ./cache isntall evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_install_test_behind_options"
+min_milestone = 1
+input = "npm --prefix ./app --loglevel error it evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_switch_value_is_an_install_misspelling"
+min_milestone = 1
+input = "npm --yes=isntall evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_short_form"
+min_milestone = 1
+input = "npm exe evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_install_test_short_form"
+min_milestone = 1
+input = "npm install-t evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_short_group_that_ends_with_a_value"
+min_milestone = 1
+input = "npx -cC . evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npm_exec_negated_color_value"
+min_milestone = 1
+input = "npm exec --no-color always evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "npx_dropped_switch_before_package_option"
+min_milestone = 1
+input = "npx --shrinkwrap react --package evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+# A version number is not an address, whatever follows in the next command.
+[[fixture]]
+name = "npm_version_before_git_add"
+min_milestone = 1
+input = "npm version 1.2.3 && git add package.json"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "npm_depth_before_git_add"
+min_milestone = 1
+input = "npm ls --depth 0 && git add ."
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "npm_install_pinned_version_behind_options"
+min_milestone = 1
+input = "npm --prefix ./web --loglevel error install safe-package@5.6.2"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "npm_install_two_pinned_versions_behind_options"
+min_milestone = 1
+input = "npm --prefix ./web --cache ./.cache install --save-dev safe-package@5.6.2 react@18.2.0"
+context = "exec"
+expected_action = "allow"
+expected_rules = []
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
 # `pnpm exec` runs a binary already installed in the project; it fetches
 # nothing, so its first positional is not a package name.
 [[fixture]]
@@ -397,6 +707,33 @@ context = "exec"
 expected_action = "allow"
 expected_rules = []
 forbidden_rules = ["threat_malicious_package", "threat_unresolved_malicious_package"]
+
+# `-w` takes a workspace in npm. For pnpm it is the switch for the workspace
+# root, and so is `-W` for yarn.
+[[fixture]]
+name = "pnpm_add_to_the_workspace_root"
+min_milestone = 1
+input = "pnpm add -w evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+forbidden_rules = ["raw_ip_url", "schemeless_to_sink"]
+
+[[fixture]]
+name = "pnpm_workspace_root_before_the_subcommand"
+min_milestone = 1
+input = "pnpm -w add evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
+
+[[fixture]]
+name = "yarn_add_to_the_workspace_root"
+min_milestone = 1
+input = "yarn add -W evil-package@1.0.0"
+context = "exec"
+expected_action = "block"
+expected_rules = ["threat_malicious_package"]
 
 # `npm run <script>` is package.json indirection. A script may be NAMED after a
 # malicious package without being one, and this grammar never reads package.json.

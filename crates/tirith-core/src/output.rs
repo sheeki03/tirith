@@ -550,13 +550,18 @@ fn write_analysis_coverage_note(verdict: &Verdict, mut w: impl Write) -> std::io
     Ok(())
 }
 
-/// Pair bounded findings with their original fields. Neither projection
-/// (e.g. stripping an escape sequence) nor redaction may manufacture layout.
+/// Only the original finding can authorize layout for its display slot.
+#[derive(Clone, Copy)]
+struct FindingSource {
+    index: usize,
+    trusted_guidance: bool,
+}
+
 struct HumanVerdict<'a> {
     original: &'a Verdict,
     display: Verdict,
-    retained: Option<Vec<usize>>,
-    trusted_guidance: [bool; crate::verdict::MAX_PRESENTED_FINDINGS],
+    // The omission marker has neither a source nor permission to split a row.
+    sources: [Option<FindingSource>; crate::verdict::MAX_PRESENTED_FINDINGS],
 }
 
 impl<'a> HumanVerdict<'a> {
@@ -566,34 +571,33 @@ impl<'a> HumanVerdict<'a> {
     ) -> std::io::Result<Self> {
         let mut display = project_verdict(original)?;
         crate::redact::redact_verdict_with_compiled(&mut display, compiled);
-        let retained = (original.findings.len() > crate::verdict::MAX_PRESENTED_FINDINGS)
+        let mut display = project_verdict(&display)?;
+        let mut sources = [None; crate::verdict::MAX_PRESENTED_FINDINGS];
+        let retained = (original.findings.len() > sources.len())
             .then(|| crate::verdict::retained_finding_indices_for_output(&original.findings));
-        let mut view = Self {
+        let count = retained.as_ref().map_or(original.findings.len(), Vec::len);
+
+        // A genuine probe can exceed the description budget. Match the complete
+        // field before bounding, using the same source as the trust advisory.
+        for (slot, source) in sources[..count].iter_mut().enumerate() {
+            let index = retained.as_ref().map_or(slot, |indices| indices[slot]);
+            let raw = &original.findings[index];
+            let projected = &display.findings[index];
+            *source = Some(FindingSource {
+                index,
+                trusted_guidance: FetchPipe::from_finding(raw, projected).is_some(),
+            });
+        }
+        crate::verdict::bound_verdict_for_output(&mut display);
+        debug_assert_eq!(
+            display.findings.len(),
+            count + usize::from(retained.is_some())
+        );
+        Ok(Self {
             original,
-            display: project_verdict(&display)?,
-            retained,
-            trusted_guidance: [false; crate::verdict::MAX_PRESENTED_FINDINGS],
-        };
-
-        // A genuine probe can exceed the description budget. Validate the
-        // complete field now, recording only layout permission by display slot.
-        for index in 0..view.trusted_guidance.len() {
-            let Some(source) = view.original_index(index) else {
-                break;
-            };
-            let raw = &original.findings[source];
-            let projected = &view.display.findings[source];
-            view.trusted_guidance[index] = FetchPipe::from_finding(raw, projected).is_some();
-        }
-        crate::verdict::bound_verdict_for_output(&mut view.display);
-        Ok(view)
-    }
-
-    fn original_index(&self, index: usize) -> Option<usize> {
-        match &self.retained {
-            Some(indices) => indices.get(index).copied(), // no source for the omission marker
-            None => (index < self.original.findings.len()).then_some(index),
-        }
+            display,
+            sources,
+        })
     }
 
     fn write_description(
@@ -606,7 +610,9 @@ impl<'a> HumanVerdict<'a> {
         let text =
             crate::redact::redact_sanitize_redact_with_compiled(&finding.description, compiled);
         // Never restore omitted bytes or split a field changed by final DLP.
-        if self.trusted_guidance[index] && text == finding.description {
+        if self.sources[index].is_some_and(|source| source.trusted_guidance)
+            && text == finding.description
+        {
             if let Some((summary, guidance)) = text.split_once(FetchPipe::SEPARATOR) {
                 return writeln!(w, "    {summary}\n    {guidance}");
             }
@@ -788,9 +794,10 @@ fn write_block_advisories(
     // source by index so omitted evidence can never create an invisible allow
     // command and a pre-redacted placeholder can never become a trust target.
     for (index, displayed) in verdict.findings.iter().enumerate() {
-        let Some(original_index) = view.original_index(index) else {
+        let Some(source) = view.sources[index] else {
             continue;
         };
+        let original_index = source.index;
         let finding = &original_verdict.findings[original_index];
         if finding.severity < crate::verdict::Severity::High || displayed.rule_id != finding.rule_id
         {
@@ -2502,6 +2509,45 @@ mod tests {
             );
             assert!(rows.next().unwrap().contains("Fix:"));
             assert!(!out.contains(r"\n  Safer: run"));
+        }
+    }
+
+    #[test]
+    fn issue_295_source_and_versioned_sinks_keep_physical_row() {
+        use crate::tokenize::ShellType::{Fish, Posix, PowerShell};
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        // Parse inert text: the renderer receives the resolved interpreter,
+        // not necessarily the command spelling that appears in the title.
+        for (shell, source, sink, resolved) in [
+            (Posix, "curl", "source /dev/stdin", "sh"),
+            (Fish, "curl", "source /dev/stdin", "fish"),
+            (Posix, "wget -qO-", ". /dev/stdin", "sh"),
+            (Posix, "curl", "python3.12", "python3"),
+            (Posix, "https", "nodejs", "node"),
+            (Posix, "xh", "busybox hush", "sh"),
+            (PowerShell, "irm", "Invoke-Expression", "invoke-expression"),
+        ] {
+            let input = format!("{source} https://example.test/install | {sink}");
+            let findings = crate::rules::command::check(
+                &input,
+                shell,
+                None,
+                crate::extract::ScanContext::Exec,
+            );
+            let verdict = Verdict::from_findings(findings, 3, Timings::default());
+            let interpreter = format!("directly to interpreter '{resolved}'.");
+            for color in [false, true] {
+                let out = render_decision(&verdict, false, color);
+                let mut rows = out.lines().map(str::trim_start);
+                assert!(
+                    rows.any(|row| row.contains(&interpreter)),
+                    "{input}: {out:?}"
+                );
+                assert_eq!(rows.next(), Some(FetchPipe::GUIDANCE), "{input}: {out:?}");
+                assert_eq!(out.matches("Safer:").count(), 1, "{input}: {out:?}");
+                assert!(!out.contains(r"\n  Safer:"), "{input}: {out:?}");
+            }
         }
     }
 

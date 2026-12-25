@@ -298,6 +298,51 @@ struct PatternEntry {
     notes: &'static str,
 }
 
+/// The parts of a shell word in which a separator does not end the command:
+/// quotes, substitutions, escapes and redirections. The gate does not know the
+/// shell, so a quoted part may or may not have backslash escapes.
+macro_rules! npm_quoted {
+    () => {
+        r"'[^']*'|'(?:\\(?s:.)|[^'\\])*'|\x22[^\x22]*\x22|\x22(?:\\(?s:.)|[^\x22\\])*\x22|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\\(?s:.)|[<>][&|]|&>"
+    };
+}
+
+/// One piece of a shell word. Shells split words at ASCII blanks only, and
+/// Unicode classes here made every check start noticeably slower.
+macro_rules! npm_word {
+    () => {
+        concat!(r"(?:", npm_quoted!(), r"|[^ \t\r\n;|&'\x22\\])")
+    };
+}
+
+/// A word that can name a start-up file: a part of it starts with a dot, or it
+/// is a home path with a part that only the shell can spell out
+/// (`~/$'\x2ebashrc'`), or it starts at a variable that stands for such a path.
+macro_rules! start_up_path {
+    () => {
+        concat!(
+            r"(?:(?:[^ \t\r\n;|&<>]*[/'\x22\\{,}])?\.[^ \t\r\n/.]",
+            r"|['\x22]?(?:~|\$\{?(?i:(?:env:)?(?:HOME|USERPROFILE|ZDOTDIR))\b|/(?:home|Users|root|var/root)/)[^ \t\r\n;|&<>]*[$\\\[?*`]",
+            r"|['\x22]?\$\{?(?i:(?:env:)?(?:XDG_CONFIG_HOME|PROFILE))\b)"
+        )
+    };
+}
+
+/// A write to a file, anywhere behind the text before it.
+macro_rules! file_write {
+    () => {
+        r"(?s:.*)(?:>|\b(?:tee|sponge)\s|\bof=)"
+    };
+}
+
+/// The space between two words of one command. A newline ends the command,
+/// unless a shell's escape character continues the line.
+macro_rules! npm_gap {
+    () => {
+        r"(?:[ \t\r]|[\\`^]\r?\n)+"
+    };
+}
+
 const PATTERN_TABLE: &[PatternEntry] = &[
     PatternEntry {
         id: "standard_url",
@@ -411,19 +456,19 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "httpie",
-        tier1_exec_fragments: &[r"(?:^|\s)https?\s"],
+        tier1_exec_fragments: &[r"(?:^|[\s&])https?\s"],
         tier1_paste_only_fragments: &[],
         notes: "HTTPie CLI download command (http/https)",
     },
     PatternEntry {
         id: "xh",
-        tier1_exec_fragments: &[r"(?:^|\s)xh\s"],
+        tier1_exec_fragments: &[r"(?:^|[\s&])xh\s"],
         tier1_paste_only_fragments: &[],
         notes: "xh CLI download command (HTTPie-compatible)",
     },
     PatternEntry {
         id: "ssh_connect",
-        tier1_exec_fragments: &[r"(?:^|\s)ssh\s"],
+        tier1_exec_fragments: &[r"(?:^|[\s&])ssh\s"],
         tier1_paste_only_fragments: &[],
         notes: "SSH connection — trigger threat DB IP lookup",
     },
@@ -453,9 +498,40 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "dotfile_overwrite",
-        tier1_exec_fragments: &[r">\s*~/\.", r">\s*\$HOME/\."],
+        // The path is read by the shell-aware rule; these only have to match every
+        // spelling it accepts: any operator (`>|`, `>&`), quotes, `${HOME}`, the
+        // absolute home, a name relative to a directory changed to (`cd ~`), and
+        // the commands that write the file they are given. Such a file has a part
+        // that starts with a dot, so `> ./dev.log` and `| tee dev.log` do not
+        // open the gate.
+        tier1_exec_fragments: &[
+            r">\s*~/\.",
+            r">\s*\$HOME/\.",
+            concat!(r">[>|&!?]*[\s\\]*", start_up_path!()),
+            concat!(
+                r"\b(?:tee|sponge)\s(?:[^\r\n;|&]*[ \t])?",
+                start_up_path!()
+            ),
+            // The path set in a variable first: `RC=$HOME/.bashrc; echo x >> "$RC"`.
+            concat!(
+                r"(?:^|[\s;&|({'\x22])[A-Za-z_][A-Za-z0-9_]*=",
+                start_up_path!(),
+                file_write!()
+            ),
+            concat!(
+                r"\bfor\s+\w+\s+in\s(?:[^\r\n;]*[ \t])?",
+                start_up_path!(),
+                file_write!()
+            ),
+            // A name relative to a start-up directory: `cd ~/.ssh; echo x >> config`.
+            concat!(
+                r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*\.(?:config|ssh)\b",
+                file_write!()
+            ),
+            r"\bdd\s(?s:.*)\bof=",
+        ],
         tier1_paste_only_fragments: &[],
-        notes: "Redirect output to dotfiles in home directory (> ~/.bashrc, >> $HOME/.profile)",
+        notes: "Write to dotfiles in home directory (> ~/.bashrc, >> \"${HOME}\"/.profile, tee)",
     },
     PatternEntry {
         id: "git_sink",
@@ -477,6 +553,14 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         id: "base64_decode_execute",
         tier1_exec_fragments: &[
             r"base64\s",
+            r"\bg?base(?:64|32|nc)\b",
+            r"\bxxd\b",
+            r"\buudecode\b",
+            r"\bopenssl\s",
+            r"(?i:\bcertutil\b)",
+            r"decode_base64|base64_decode|a2b_base64|decode64|unhexlify|fromhex",
+            r"Buffer\.from\b",
+            r"(?i:FromBase64String)",
             r"b64decode",
             r"atob\s*\(",
             r"(?i)-(?:EncodedCommand|enc|ec)\b",
@@ -571,16 +655,38 @@ const PATTERN_TABLE: &[PatternEntry] = &[
             // (`yarn global add`, `yarn workspace <name> add`, `yarn
             // --network-timeout 100000 add`), and a fragment that demands
             // adjacency gates those forms out of exec context entirely.
-            r"(?i:\b(?:npm|npx|yarn|pnpm|bun)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:install|i|add|ci|clean-install)\b)",
-            // npm's historical install misspellings and the install-test
-            // family. They install exactly as `install` does, so without them
-            // one extra keystroke buys an unanalyzed install.
-            r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|ic|install-clean|isntall-clean|install-test|it|install-ci-test|cit|clean-install-test|sit)\b)",
+            r"(?i:\b(?:npx|yarn|pnpm|bun)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:install|i|add|ci|clean-install)\b)",
             r"(?i:\bnpx(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s)",
             // The fetch-and-run half of the npm family (`crate::npm_command`).
             // Every form the shared grammar recognizes needs a fragment here or
             // it is gated out of exec context and never reaches tier 3.
-            r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}(?:exec|x)\b)",
+            // npm takes any number of options, each with at most one more word,
+            // before the subcommand, and `--yes=exec` leaves `exec` as one. The
+            // pattern stays inside the command: `npm version 1.2.3 && git add .`
+            // is no install. Words are npm's own names, historical misspellings
+            // and accepted short forms; `install` also covers `install-test`
+            // and the like. A name with quotes inside (`e"xe"c`) counts too.
+            concat!(
+                r"(?i:\bnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?)['\x22]?",
+                npm_gap!(),
+                // An option can be quoted or come from a variable, so every word
+                // counts that does not begin with a letter. So does `2>file`.
+                r"(?:(?:",
+                npm_quoted!(),
+                r"|[0-9]+[<>][&|]?|[^A-Za-z0-9_ \t\r\n;|&'\x22\\])",
+                npm_word!(),
+                r"*",
+                npm_gap!(),
+                r"(?:",
+                npm_word!(),
+                r"+",
+                npm_gap!(),
+                r")?)*(?:[^ \t\r\n;|&]+",
+                npm_gap!(),
+                r"){0,3}(?:-",
+                npm_word!(),
+                r"*=)?['\x22\\$]*(?:(?i:exec|exe|x|install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add|ad|ci|clean-install|ic|it|cit|sit)\b|[A-Za-z]+['\x22\\]+[A-Za-z])",
+            ),
             r"(?i:\bpnpm(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\byarn(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}dlx\b)",
             r"(?i:\bbun(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}x\b)",

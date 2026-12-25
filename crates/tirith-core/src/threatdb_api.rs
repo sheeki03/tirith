@@ -2175,8 +2175,8 @@ fn incomplete_enrichment_finding(
     let mut reasons: Vec<String> = Vec::new();
     if extraction_truncated {
         reasons.push(format!(
-            "the command names more than {} distinct packages in one invocation, so package \
-             extraction stopped at that cap",
+            "the command names more than {} distinct packages in one invocation, or its options \
+             can be read in too many ways, so package extraction stopped early",
             crate::npm_command::MAX_PACKAGES_PER_INVOCATION
         ));
     }
@@ -4204,7 +4204,7 @@ mod tests {
         );
 
         for (extraction, package, url, expected) in [
-            (true, false, false, "package extraction stopped at that cap"),
+            (true, false, false, "package extraction stopped early"),
             (false, true, false, "were admitted for package lookups"),
             (false, false, true, "were admitted for Safe Browsing"),
         ] {
@@ -4231,7 +4231,7 @@ mod tests {
         };
         let all = incomplete_enrichment_finding(true, true, coverage).expect("disclosed");
         for expected in [
-            "package extraction stopped at that cap",
+            "package extraction stopped early",
             "were admitted for package lookups",
             "were admitted for Safe Browsing",
             "offline mode forbids DNS and HTTP",

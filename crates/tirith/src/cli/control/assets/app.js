@@ -135,7 +135,7 @@
       const coverage = panel('Collection coverage'); coverage.append(badge(data.availability), paragraph(`${[...rows.values()].filter(event => event.semantics === 'recorded_check').length} recorded checks among ${rows.size} loaded records (at most 1,000 retained in the browser). These counts do not establish execution or attacks prevented.`),
         paragraph(data.detail || (data.earlier_history_uninspected ? 'Older history has not been inspected in this bounded view.' : 'Coverage is limited to the inspected records.')),
         paragraph(`Malformed records: ${data.malformed_lines || 0}. Oversized records: ${data.oversized_lines || 0}. Unfinished tail: ${data.incomplete_tail ? 'yes' : 'no'}. Audit integrity: ${data.integrity || 'not verified by this reader'}.`, 'muted'));
-      if (data.audit_recording) coverage.append(paragraph(data.audit_recording.detail, data.audit_recording.state === 'failure_observed' ? 'notice' : 'muted'), rawDetails('Audit writer observations', data.audit_recording));
+      if (data.audit_recording) coverage.append(paragraph(data.audit_recording.detail, data.audit_recording.log_obstacle || data.audit_recording.state === 'failure_observed' ? 'notice' : 'muted'), rawDetails('Audit writer observations', data.audit_recording));
       result.append(coverage);
       if (!rows.size) result.append(paragraph('No recorded activity is available for this selection.', 'empty'));
       const list = panel('Recorded activity'); const counts = new Map();

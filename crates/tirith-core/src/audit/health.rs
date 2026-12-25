@@ -94,6 +94,14 @@ pub(crate) fn record_append_failure(path: &Path) {
             std::io::stderr(),
             "tirith: audit append failed; recorded history may be incomplete."
         );
+        if let Some(obstacle) = super::repair::log_obstacle(path) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "tirith: {} {}",
+                obstacle.explain(),
+                obstacle.remedy()
+            );
+        }
     }
 }
 

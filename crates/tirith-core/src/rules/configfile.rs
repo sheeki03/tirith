@@ -961,6 +961,7 @@ fn is_sensitive_bind_source(src: &str) -> bool {
         Err(()) => return true,
     };
     let path = normalized.trim_end_matches('/');
+
     crate::sensitive_assets::is_sensitive_bind_path(path)
 }
 
@@ -2079,7 +2080,7 @@ fn push_mcp_analysis_incomplete(path: &Path, reason: &str, findings: &mut Vec<Fi
 /// editor rewriting. A security scan additionally rejects an unterminated block
 /// comment so an invalid suffix cannot be stripped into an apparently clean
 /// prefix.
-fn jsonc_comments_are_terminated(input: &str) -> bool {
+pub(crate) fn jsonc_comments_are_terminated(input: &str) -> bool {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut in_string = false;

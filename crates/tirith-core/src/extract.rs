@@ -1,6 +1,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+use crate::npm_command::NpmWord;
 use crate::parse::{self, UrlLike};
 use crate::tokenize::{self, Segment, ShellType};
 
@@ -2122,12 +2123,17 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                 } else {
                     None
                 };
+                let npm_words = npm_words(&cmd.name, args, shell);
                 for (arg_idx, arg) in args.iter().enumerate() {
+                    let npm_word = npm_words.get(arg_idx).copied().unwrap_or(NpmWord::Other);
+                    if npm_word == NpmWord::Setting {
+                        continue;
+                    }
                     // Skip args that are output-file flag values
                     if is_non_destination_flag_value(&cmd.name, args, arg_idx, shell) {
                         continue;
                     }
-                    if is_registry_package_operand(&cmd.name, args, arg_idx, shell) {
+                    if is_registry_package_operand(&cmd.name, args, arg_idx, shell, npm_word) {
                         continue;
                     }
                     if let Some(skip_from) = go_install_skip_from {
@@ -2149,6 +2155,9 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                         // Validate the spec shape (for downstream policy) but
                         // never emit schemeless for remote specs or local files.
                         let _ = parse_scp_remote_spec(&clean, shell);
+                        continue;
+                    }
+                    if takes_packages(&cmd.name) && is_plain_number(&clean) {
                         continue;
                     }
                     push_schemeless_operand(clean, seg_idx, &mut results);
@@ -16699,7 +16708,7 @@ fn powershell_static_scriptblock_end(
 }
 
 fn powershell_scriptblock_argument_executes(prefix: &str) -> bool {
-    let words = tokenize::split_words(prefix.trim());
+    let words = tokenize::split_words(tokenize::powershell_without_invocation_operator(prefix));
     let Some(command) = words.first() else {
         return false;
     };
@@ -16749,25 +16758,30 @@ fn powershell_scriptblock_argument_executes(prefix: &str) -> bool {
 }
 
 fn powershell_dynamic_scriptblock_argument(raw: &str) -> bool {
-    let words = tokenize::split_words(raw.trim());
+    let words = tokenize::split_words(tokenize::powershell_without_invocation_operator(raw));
     let Some(command) = words.first() else {
         return false;
     };
+    // `where.exe` is a program, not the alias of `Where-Object`.
+    let program = crate::rules::command::normalize_shell_token(command, ShellType::PowerShell)
+        .to_ascii_lowercase()
+        .ends_with(".exe");
     let command = crate::rules::command::normalize_cmd_base(command, ShellType::PowerShell);
-    let positional_consumer = matches!(
-        command.as_str(),
-        "%" | "?"
-            | "where"
-            | "foreach-object"
-            | "where-object"
-            | "invoke-command"
-            | "icm"
-            | "start-job"
-            | "sajb"
-            | "start-threadjob"
-            | "measure-command"
-            | "new-module"
-    );
+    let positional_consumer = !program
+        && matches!(
+            command.as_str(),
+            "%" | "?"
+                | "where"
+                | "foreach-object"
+                | "where-object"
+                | "invoke-command"
+                | "icm"
+                | "start-job"
+                | "sajb"
+                | "start-threadjob"
+                | "measure-command"
+                | "new-module"
+        );
     let dynamic = |word: &str| {
         let word = crate::rules::command::normalize_shell_token(word, ShellType::PowerShell);
         word.starts_with('$') || word.starts_with('@') || word.starts_with('[')
@@ -17291,6 +17305,7 @@ fn scan_powershell_fragment_at_hashtable_depth(
     let bytes = raw.as_bytes();
     let mut quote = None::<(PowerShellFunctionQuote, bool)>;
     let mut token_class = PowerShellLexTokenClass::Start;
+    let value_start = tokenize::powershell_assigned_value_start(raw);
     let mut i = 0usize;
 
     if powershell_dynamic_scriptblock_argument(raw) {
@@ -17473,14 +17488,9 @@ fn scan_powershell_fragment_at_hashtable_depth(
             }
         }
 
-        let is_call = byte == b'&' && tokenize::powershell_ampersand_is_call(&raw[..i]);
-        let is_dot_source = byte == b'.'
-            && raw
-                .get(i + 1..)
-                .and_then(|suffix| suffix.chars().next())
-                .is_some_and(char::is_whitespace)
-            && tokenize::powershell_ampersand_is_call(&raw[..i]);
-        if is_call || is_dot_source {
+        if matches!(byte, b'&' | b'.')
+            && tokenize::powershell_is_invocation_operator(raw, value_start, i)
+        {
             let operand = skip_powershell_whitespace(raw, i + 1);
             match bytes.get(operand).copied() {
                 Some(b'{') => {
@@ -18630,6 +18640,31 @@ fn powershell_body_crosses_dispatch_state(
     false
 }
 
+/// Whether `statement` dot-sources a script block that only evaluates or assigns
+/// variables and literals, such as `. {$x = 1; $x}`. Without a call, a pipeline
+/// or a nested block it runs no command, so there is nothing left to analyze.
+fn powershell_dot_sources_plain_values(statement: &str) -> bool {
+    let block = tokenize::powershell_without_invocation_operator(statement);
+    if !block.starts_with('{') {
+        return false;
+    }
+    let Some(body) = find_shell_delimiter_close(block, 0, ShellType::PowerShell)
+        .and_then(|close| block.get(1..close))
+    else {
+        return false;
+    };
+    !body.contains(['(', '{', '|', '&'])
+        && tokenize::tokenize(body, ShellType::PowerShell)
+            .iter()
+            .all(|part| {
+                part.raw[tokenize::powershell_assigned_value_start(&part.raw)..]
+                    .trim_start()
+                    .starts_with(|ch: char| {
+                        ch == '$' || ch.is_ascii_digit() || powershell_function_quote(ch).is_some()
+                    })
+            })
+}
+
 fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionScan {
     let mut scan = ExecutableSubstitutionScan::default();
     let mut functions: Vec<PowerShellFunctionDefinition> = Vec::new();
@@ -18759,7 +18794,7 @@ fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionS
             }
             push_literal_powershell_expression(&direct_args, &mut scan);
         }
-        if direct == "." {
+        if direct == "." && !powershell_dot_sources_plain_values(&segment.raw) {
             match direct_args
                 .first()
                 .and_then(|arg| static_wrapper_word(arg, ShellType::PowerShell))
@@ -19029,6 +19064,15 @@ fn is_source_command(cmd: &str) -> bool {
     )
 }
 
+/// Commands that fetch packages by name. A bare number in their arguments is an
+/// option's value or belongs to a script, never an address.
+fn takes_packages(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "pip" | "pip3" | "npm" | "npx" | "yarn" | "pnpm" | "go" | "cargo"
+    )
+}
+
 fn registry_package_name(raw: &str) -> bool {
     let (name, selector) = if let Some(scoped) = raw.strip_prefix('@') {
         let Some(slash) = scoped.find('/') else {
@@ -19092,7 +19136,6 @@ fn package_option_value(args: &[String], index: usize, shell: ShellType) -> bool
             | "--cwd"
             | "--config"
             | "-c"
-            | "-w"
             | "-C"
     )
 }
@@ -19126,7 +19169,6 @@ fn first_package_runner_operand(args: &[String], start: usize, shell: ShellType)
                     | "--cwd"
                     | "--config"
                     | "-c"
-                    | "-w"
                     | "-C"
             ) {
                 2
@@ -19234,6 +19276,20 @@ fn npm_named_url_selector(raw: &str) -> Option<&str> {
         .then_some(selector)
 }
 
+/// What the grammar of a JavaScript package manager says about each of its
+/// arguments. Empty for every other command.
+fn npm_words(command: &str, args: &[String], shell: ShellType) -> Vec<NpmWord> {
+    use crate::npm_command::{npm_word_roles, NpmLauncher};
+    let Some(launcher) = NpmLauncher::from_basename(command) else {
+        return Vec::new();
+    };
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| crate::rules::command::normalize_shell_token(arg, shell))
+        .collect();
+    npm_word_roles(launcher, &args)
+}
+
 /// Package-manager registry specs such as `eslint.config@^1` contain dots but
 /// are not schemeless network destinations. This classifier is deliberately
 /// positional and grammar-bounded: URL/tarball operands that contain a host
@@ -19243,6 +19299,7 @@ fn is_registry_package_operand(
     args: &[String],
     index: usize,
     shell: ShellType,
+    npm_word: NpmWord,
 ) -> bool {
     let Some(raw) = args
         .get(index)
@@ -19262,6 +19319,11 @@ fn is_registry_package_operand(
     {
         return true;
     }
+    match npm_word {
+        NpmWord::Package => return true,
+        NpmWord::Address => return false,
+        _ => {}
+    }
 
     let normalized: Vec<String> = args
         .iter()
@@ -19273,19 +19335,15 @@ fn is_registry_package_operand(
                 return false;
             };
             if matches!(subcommand.as_str(), "exec" | "x") {
-                return first_package_runner_operand(args, 1, shell) == Some(index)
-                    || (index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p"));
+                return index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p");
             }
             index > 0
                 && matches!(
                     subcommand.as_str(),
-                    "install" | "i" | "add" | "update" | "up" | "uninstall" | "remove" | "rm"
+                    "update" | "up" | "uninstall" | "remove" | "rm"
                 )
         }
-        "npx" => {
-            first_package_runner_operand(args, 0, shell) == Some(index)
-                || (index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p"))
-        }
+        "npx" => index > 0 && matches!(normalized[index - 1].as_str(), "--package" | "-p"),
         "pnpm" => {
             let Some(subcommand) = normalized.first() else {
                 return false;
@@ -19560,9 +19618,9 @@ fn parse_schemeless_destination_inner(s: &str, apply_noise_heuristic: bool) -> O
     // proven network positions keeps the client's interpretation unchanged.
     if apply_noise_heuristic
         && (matches!(raw, "." | "..")
-            || raw.starts_with("./")
-            || raw.starts_with("../")
-            || raw.starts_with("~/"))
+            || ["./", "../", "~/", ".\\", "..\\", "~\\"]
+                .iter()
+                .any(|start| raw.starts_with(start)))
     {
         return None;
     }
@@ -19602,6 +19660,17 @@ fn parse_schemeless_destination_inner(s: &str, apply_noise_heuristic: bool) -> O
         .unwrap_or(raw.len());
     let path = raw[tail_start..].to_string();
     Some(UrlLike::SchemelessHostPath { host, path })
+}
+
+/// Whether a word is a number or a version rather than an address: `--port 3000`,
+/// `--retry 0.5`, `release 1.2.3`. The URL standard reads each of them as an IPv4
+/// address. A whole address written as one number has at least eight digits.
+fn is_plain_number(word: &str) -> bool {
+    let mut parts = 0;
+    word.split('.').all(|part| {
+        parts += 1;
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }) && (parts == 2 || parts == 3 || (parts == 1 && word.len() < 8))
 }
 
 fn looks_like_schemeless_host(s: &str) -> bool {
@@ -21192,7 +21261,15 @@ mod tests {
 
     #[test]
     fn schemeless_local_paths_are_only_filtered_in_generic_argv() {
-        for input in ["./...", "../...", "./pkg/...", "~/.local/lib/python3.11"] {
+        for input in [
+            "./...",
+            "../...",
+            "./pkg/...",
+            "~/.local/lib/python3.11",
+            r".\build.log",
+            r"..\logs\build.log",
+            r"~\build.log",
+        ] {
             assert!(parse_schemeless_destination(input).is_none(), "{input}");
         }
         // When the client's grammar proves this is a URL operand, retain its
@@ -21206,6 +21283,10 @@ mod tests {
             "evil.example/payload",
             "//evil.example/payload",
             "evil.zip/payload",
+            "192.0.2.10",
+            "3221225994",
+            "0xC000020A",
+            "[2001:db8::1]",
         ] {
             assert!(parse_schemeless_destination(input).is_some(), "{input}");
         }
@@ -21246,6 +21327,192 @@ mod tests {
             assert!(
                 urls.iter().any(|url| url.parsed.host() == Some(host)),
                 "artifact URL disappeared: {input} -> {urls:?}"
+            );
+        }
+    }
+
+    /// npm's own grammar says which words are packages and settings, also
+    /// behind options in front of the subcommand.
+    #[test]
+    fn npm_packages_and_settings_behind_options_are_not_destinations() {
+        for input in [
+            "npm --prefix ./web --loglevel error install typescript@5.6.2",
+            "npm --prefix ./web --cache ./.cache install --save-dev typescript@5.6.2 eslint@9.1.0",
+            "npm --prefix ./web --cache /tmp/c exec -- eslint@9.1.0 src",
+            "npm --workspace web --loglevel error --prefix . i lodash@4.17.21",
+            "npm --fetch-timeout 60000 --prefix ./web --loglevel error install",
+            "npm --loglevel error exec tool --package typescript@5.6.2",
+            "npm ls --depth 0",
+            "npx --min-release-age 7 typescript@5.6.2",
+            "npx --fetch-timeout 60000 typescript@5.6.2 --init",
+            "npx --name a typescript@5.6.2",
+            "npm version 1.2.3",
+            "npm version 1.2.3 -m 'add feature'",
+            "npm --prefix ./web version v1.2.3-rc.1+build.5",
+            "npm --prefix ./web update typescript@5.6.2",
+            "pnpm version 1.2.3",
+            "pnpm --filter web add typescript@5.6.2",
+            "pnpm --filter web remove lodash.merge",
+            "yarn version --new-version 1.2.3",
+            "yarn --cwd web upgrade typescript@5.6.2",
+            "bunx typescript@5.6.2 --init",
+            // Numbers and versions for a script or a tool.
+            "npm run dev -- --port 3000",
+            "npm run release -- 1.2.3",
+            "yarn jest --maxWorkers 2",
+            "npx some-tool 4.1.11 --retry 0.5",
+            "pip install --timeout 60 requests",
+            "go test -count 1 ./...",
+            "cargo test -j 4",
+        ] {
+            let urls = extract_urls(input, ShellType::Posix);
+            assert!(urls.is_empty(), "{input}: {urls:?}");
+        }
+        for (input, host) in [
+            (
+                "npm --loglevel error --registry 192.0.2.10 install left-pad",
+                "192.0.2.10",
+            ),
+            ("npx --registry 192.0.2.10 left-pad", "192.0.2.10"),
+            ("npx --https-proxy 192.0.2.10 left-pad", "192.0.2.10"),
+            (
+                "npm --prefix ./web --loglevel error install artifacts.example/package.tgz",
+                "artifacts.example",
+            ),
+            (
+                "npx --future artifacts.example/a.tgz tool",
+                "artifacts.example",
+            ),
+            ("npx some-tool files.example/a", "files.example"),
+            // For a download program the same numbers are addresses.
+            ("xh 10.1", "10.0.0.1"),
+            ("wget 1.2.3", "1.2.0.3"),
+            ("npx some-tool 192.0.2.10", "192.0.2.10"),
+            ("npx some-tool 3221225994", "192.0.2.10"),
+            ("npx some-tool 0xC000020A", "192.0.2.10"),
+            ("npx some-tool 192.0.2.10:3000", "192.0.2.10"),
+            ("npm version 1.2.3 --registry 192.0.2.10", "192.0.2.10"),
+            ("npm install --proxy 192.0.2.10 left-pad", "192.0.2.10"),
+            (
+                "npm install --https-proxy proxy.example.com left-pad",
+                "proxy.example.com",
+            ),
+            (
+                "npm install -registry registry.example.com left-pad",
+                "registry.example.com",
+            ),
+            (
+                "yarn add --proxy proxy.example.com left-pad",
+                "proxy.example.com",
+            ),
+            (
+                "npm uninstall --reg registry.example.com left-pad",
+                "registry.example.com",
+            ),
+            ("npm version 192.0.2.10", "192.0.2.10"),
+            (
+                "pnpm --filter web add --registry 192.0.2.10 left-pad",
+                "192.0.2.10",
+            ),
+        ] {
+            let urls = extract_urls(input, ShellType::Posix);
+            assert!(
+                urls.iter().any(|url| url.parsed.host() == Some(host)),
+                "{input}: {urls:?}"
+            );
+        }
+    }
+
+    /// The gate opens for a write to a start-up file in every spelling the rule
+    /// reads, and not for a log file in the project or in the home directory.
+    #[test]
+    fn tier1_tells_start_up_files_from_other_written_files() {
+        for input in [
+            "echo x >| ~/.bashrc",
+            "echo x >> \"${HOME}\"/.bashrc",
+            r"echo x >> ~/$'\x2ebashrc'",
+            "echo x >> ~/{.bashrc,.zshrc}",
+            "echo x >> /home/alice/.bashrc",
+            "echo x >> \"$XDG_CONFIG_HOME/fish/config.fish\"",
+            "echo x | tee -a out.log ~/.zshrc",
+            "echo x | sponge \"$HOME/.zshrc\"",
+            "RC=$HOME/.bashrc; echo x | tee -a \"$RC\"",
+            "N=.bashrc; echo x >> ~/$N",
+            "cd ~; echo x >> ./.bashrc",
+            "cd ~/.ssh && echo x | tee -a config",
+            "for f in .bashrc .zshrc; do echo x >> ~/$f; done",
+            r"echo x >> $HOME\.bashrc",
+            "echo x | tee $PROFILE",
+            r"echo x >> $env:USERPROFILE\.ssh\config",
+        ] {
+            assert!(tier1_scan(input, ScanContext::Exec), "{input}");
+        }
+        for input in [
+            "npm run dev -- --port 3000 2>&1 | tee dev.log",
+            "npm start > ./dev.log",
+            "npm start > ../logs/dev.log",
+            "npm start > ~/dev.log",
+            "npm start > \"$HOME/dev.log\"",
+            "npm start | tee /home/alice/logs/dev.log",
+            "LOG=~/dev.log; npm start > \"$LOG\"",
+            "go list -m example.com/tool | tee modules.txt",
+            "pip show zope.interface > ./out.txt",
+            "for f in a.log b.log; do npm start > $f; done",
+        ] {
+            assert!(!tier1_scan(input, ScanContext::Exec), "{input}");
+        }
+    }
+
+    /// The npm subcommand is found behind any number of options, but only in
+    /// the words of the same command.
+    #[test]
+    fn tier1_reads_npm_options_up_to_the_end_of_the_command() {
+        for input in [
+            "npm --prefix ./a --cache ./b --tag c exec tool",
+            "npm --prefix ./a --cache ./b isntall left-pad",
+            "npm --prefix ./a --loglevel error it left-pad",
+            "npm --prefix ./a --loglevel error exe tool",
+            "npm --yes=exec tool",
+            "npm --yes=isntall left-pad",
+            "npm \\\n --prefix ./a \\\n --cache ./b \\\n exec tool",
+            "npm --heading 'a;b & c' --cache ./b --tag c exec tool",
+            "npm --heading 'a;b' --cache ./b --tag c 'exec' tool",
+            "npm --heading \"a\\\"; b\" --cache ./b --tag c exec tool",
+            "npm --heading $'a\\';b' --cache ./b --tag c exec tool",
+            "npm '--heading' 'a;b' --cache ./b --tag c exec tool",
+            "npm --prefix $(cd ./a && pwd) --cache ./b --tag c exec tool",
+            "npm --prefix $(cd $(pwd) && pwd) --cache ./b --tag c exec tool",
+            "npm --heading 'a;b' --cache ./b --tag c e\"xe\"c tool",
+            "npm --heading 'a;b' --cache ./b --tag c 'isn'tall left-pad",
+            "npm 2>/dev/null --prefix ./a --cache ./b --tag c exec tool",
+            "npm --prefix ./a 2>&1 --cache ./b --tag c exec tool",
+        ] {
+            assert!(
+                tier1_scan_for_shell(input, ScanContext::Exec, ShellType::Posix),
+                "{input}"
+            );
+        }
+        assert!(tier1_scan_for_shell(
+            "npm `\n --prefix ./a `\n --cache ./b `\n exec tool",
+            ScanContext::Exec,
+            ShellType::PowerShell
+        ));
+        for input in [
+            "npm version 1.2.3 && git add package.json",
+            "npm version 1.2.3; echo 'now install it'",
+            "npm version 1.2.3\nnpm publish --access public\ngit add -A\ngit push",
+            "npm version 1.2.3\ngit add -A",
+            "npm --silent version 1.2.3\ngit add -A",
+            "npm ls --depth 0 && git add .",
+            "npm test -- --seed 0 | wc -l; git add .",
+            "npm --prefix ./web --loglevel error run build && git add dist",
+            "npm --prefix \"$DIR\"/web --loglevel error run 'build' && git add dist",
+            "npm run dev -- --host 0.0.0.0 && echo exec",
+            "npm run release -- --version 5.6.2 --notes add",
+        ] {
+            assert!(
+                !tier1_scan_for_shell(input, ScanContext::Exec, ShellType::Posix),
+                "{input}"
             );
         }
     }
@@ -21312,7 +21579,7 @@ mod tests {
         ] {
             let args = vec!["view".into(), selector.into(), "version".into()];
             assert!(
-                !is_registry_package_operand("npm", &args, 1, ShellType::Posix),
+                !is_registry_package_operand("npm", &args, 1, ShellType::Posix, NpmWord::Other),
                 "{selector}"
             );
         }
@@ -21322,6 +21589,21 @@ mod tests {
                 urls.iter().any(|url| url.parsed.host() == Some("4.1.0.11")),
                 "{shell:?}: {urls:?}"
             );
+        }
+    }
+
+    /// pnpm's `-w` and yarn's `-W` are switches, so the word behind them is a
+    /// package. npm's `-w` takes a workspace.
+    #[test]
+    fn a_package_behind_the_workspace_root_switch_is_not_a_destination() {
+        for input in [
+            "pnpm add -w typescript@5.6.2",
+            "pnpm dlx -w typescript@5.6.2",
+            "yarn add -W typescript@5.6.2",
+            "npm install -w web.app typescript@5.6.2",
+        ] {
+            let urls = extract_urls(input, ShellType::Posix);
+            assert!(urls.is_empty(), "{input}: {urls:?}");
         }
     }
 

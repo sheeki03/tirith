@@ -67,9 +67,9 @@ fn maven_intent_from_opt_token(token: Option<&str>) -> VersionIntent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtractedPackages {
     pub packages: Vec<PackageRef>,
-    /// True when a per-invocation cap
-    /// ([`crate::npm_command::MAX_PACKAGES_PER_INVOCATION`]) cut the list. The
-    /// retained packages are a deterministic ordered prefix.
+    /// True when a per-invocation cap cut the list (see
+    /// [`crate::npm_command::NpmInvocation::truncated`]). The retained packages
+    /// are a deterministic ordered prefix.
     pub truncated: bool,
 }
 
@@ -255,11 +255,11 @@ fn truncated_package_list_finding() -> Finding {
         severity: Severity::High,
         title: "Package list exceeded the analysis budget".to_string(),
         description: format!(
-            "The command names more than {} distinct packages in a single invocation. Tirith \
-             assessed the first {} and cannot vouch for the rest, so the command is reported as \
-             incompletely analyzed instead of clean. Split the install into smaller commands to \
-             have every package assessed.",
-            crate::npm_command::MAX_PACKAGES_PER_INVOCATION,
+            "The command names more than {} distinct packages in a single invocation, or its \
+             options can be read in more ways than Tirith follows. Tirith assessed the packages \
+             it found first and cannot vouch for the rest, so the command is reported as \
+             incompletely analyzed instead of clean. Split it into smaller commands with fewer \
+             options to have every package assessed.",
             crate::npm_command::MAX_PACKAGES_PER_INVOCATION
         ),
         evidence: vec![Evidence::CommandPattern {
@@ -1725,6 +1725,24 @@ mod tests {
                     && finding.severity == Severity::High),
             "a truncated package list must never read as a complete assessment"
         );
+
+        // Options with too many readings cut the list as well, and the text
+        // must fit this cause too.
+        let unread = check(
+            &format!("npm {}install left-pad", "--name exec ".repeat(9)),
+            ShellType::Posix,
+            &[],
+            Some(&db),
+        );
+        assert!(
+            unread
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::AnalysisIncomplete
+                    && finding
+                        .description
+                        .contains("more ways than Tirith follows")),
+            "{unread:?}"
+        );
     }
 
     /// The threat-intelligence path must see the same install forms the rest of
@@ -2022,13 +2040,14 @@ mod tests {
 
     #[test]
     fn npx_attached_package_forms_extract_the_explicit_package() {
-        for command in [
-            "npx --package=evil-package@1.0.0 entrypoint",
-            "npx -pevil-package@1.0.0 entrypoint",
-            "npx -p=evil-package@1.0.0 entrypoint",
+        for (command, count) in [
+            ("npx --package=evil-package@1.0.0 entrypoint", 1),
+            // Only npx up to npm 6 reads a package here. Later ones fetch `entrypoint`.
+            ("npx -pevil-package@1.0.0 entrypoint", 2),
+            ("npx -p=evil-package@1.0.0 entrypoint", 1),
         ] {
             let pkgs = tokenize_and_extract(command);
-            assert_eq!(pkgs.len(), 1, "attached form missed: {command}");
+            assert_eq!(pkgs.len(), count, "attached form missed: {command}");
             assert_eq!(pkgs[0].name, "evil-package");
             assert_eq!(pkgs[0].version, VersionIntent::Exact("1.0.0".into()));
         }
@@ -2072,13 +2091,23 @@ mod tests {
     }
 
     #[test]
-    fn npx_color_consumes_only_its_documented_explicit_values() {
-        for value in ["always", "true", "false", "ALWAYS"] {
+    fn npx_runs_the_word_behind_color() {
+        // npx ends its own options at the first word behind a switch, so this
+        // word is the package, also where npm would take it as the value.
+        for (value, names) in [
+            ("always", &["always", "evil-package"][..]),
+            ("true", &["true", "evil-package"]),
+            ("false", &["false", "evil-package"]),
+            ("evil-package@1.0.0", &["evil-package"]),
+        ] {
             let command = format!("npx --color {value} evil-package@1.0.0");
             let pkgs = tokenize_and_extract(&command);
-            assert_eq!(pkgs.len(), 1, "color value was not consumed: {value}");
-            assert_eq!(pkgs[0].name, "evil-package");
+            let found: Vec<&str> = pkgs.iter().map(|pkg| pkg.name.as_str()).collect();
+            assert_eq!(found, names, "{command}");
         }
+        let pkgs = tokenize_and_extract("npm exec --color always evil-package@1.0.0");
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].name, "evil-package");
     }
 
     #[test]
