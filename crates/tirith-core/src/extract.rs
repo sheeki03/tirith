@@ -11300,11 +11300,34 @@ fn runs_brought_code(words: &[String], shell: ShellType) -> bool {
         .skip(1)
         .position(|word| !word.starts_with('-'))
         .map(|at| words[at + 1..].join(" "));
+    // Only the substitution itself: `bash "$(pwd)/run.sh" --url http://…` runs a
+    // file of this computer.
     is_shell
         && program.is_some_and(|text| {
-            let text = text.trim_start_matches('"');
-            ["<(", "$(", "`"].iter().any(|open| text.starts_with(open)) && brings_in_code(text)
+            leading_substitution(text.trim_start_matches('"')).is_some_and(brings_in_code)
         })
+}
+
+/// The commands in the substitution a text starts with.
+fn leading_substitution(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix('`') {
+        return rest.split('`').next();
+    }
+    let rest = text
+        .strip_prefix("<(")
+        .or_else(|| text.strip_prefix("$("))?;
+    let mut open = 1usize;
+    for (at, ch) in rest.char_indices() {
+        match ch {
+            '(' => open += 1,
+            ')' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return Some(&rest[..at]);
+        }
+    }
+    Some(rest)
 }
 
 /// What downloads a text in PowerShell, in lowercase.
@@ -11340,6 +11363,34 @@ fn powershell_kept_command(raw: &str) -> Option<&str> {
         .iter()
         .any(|name| lower.contains(name))
         .then_some(command)
+}
+
+/// Whether `iex` gets a text that a download brings (`iex (irm $url)`). A text
+/// that is written out can be read, whatever words are in it.
+fn powershell_runs_download(command: &str) -> bool {
+    let command = command.trim_start();
+    let end = command
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+        .unwrap_or(command.len());
+    let (name, rest) = command.split_at(end);
+    if !["iex", "invoke-expression"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return false;
+    }
+    let rest = rest.to_ascii_lowercase();
+    let text = rest.trim_matches([' ', '\t', ')', ';']);
+    let text = text.strip_prefix("-command").unwrap_or(text).trim_start();
+    let written_out = ['\'', '"'].iter().any(|quote| {
+        text.strip_prefix(*quote)
+            .and_then(|text| text.strip_suffix(*quote))
+            .is_some_and(|text| !text.contains(*quote) && !text.contains("$("))
+    });
+    !written_out
+        && rest
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+            .any(|word| POWERSHELL_DOWNLOADS.contains(&word))
 }
 
 /// Skip short options from `index` on. `valued` lists the letters that take a
@@ -11381,7 +11432,8 @@ fn multiplexer_command_line(command: &str, args: &[String], shell: ShellType) ->
         if options().any(|word| word.starts_with('-') && word.ends_with('X')) {
             let stuffs = words.get(start)?.as_deref() == Some("stuff");
             let text = args.get(start + 1).filter(|_| stuffs)?;
-            return Some(shell_text(text, shell));
+            // `^M` is the Enter key.
+            return Some(shell_text(text, shell).trim_end_matches("^M").to_string());
         }
         // Attaching to a session or listing them starts no command.
         if options().any(|word| {
@@ -11412,19 +11464,26 @@ fn multiplexer_command_line(command: &str, args: &[String], shell: ShellType) ->
     let line = &args[start..end];
     if valued == "Nt" {
         // Text that is typed runs only with the Enter key behind it.
-        let is_enter = |word: &String| matches!(word.as_str(), "Enter" | "C-m" | "KPEnter" | "C-j");
-        let (enter, text) = line.split_last()?;
+        let is_enter = |word: &Option<String>| {
+            word.as_deref().is_some_and(|word| {
+                ["Enter", "C-m", "KPEnter", "C-j"]
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(word))
+            })
+        };
+        let keys = &words[start..end];
         let literal = words[name + 1..start]
             .iter()
             .flatten()
             .any(|word| word.starts_with('-') && word.contains('l'));
-        if !is_enter(enter) || literal {
+        if !keys.last().is_some_and(is_enter) || literal {
             return None;
         }
-        let typed: Vec<String> = text
+        let typed: Vec<String> = line
             .iter()
-            .filter(|word| !is_enter(word))
-            .map(|word| shell_text(word, shell))
+            .zip(keys)
+            .filter(|(_, key)| !is_enter(key))
+            .map(|(word, _)| shell_text(word, shell))
             .collect();
         return Some(typed.join(" "));
     }
@@ -11478,14 +11537,20 @@ fn shell_program_text(words: &[String], shell: ShellType) -> Option<String> {
     double_quoted_text(words.get(option + 2)?)
 }
 
-/// Whether a command line may download or decode something.
+/// Whether a command line may download or decode something. Only whole names
+/// count: `rsync` ends in `nc` and `fetch-data.sh` is a file.
 fn brings_in_code(text: &str) -> bool {
-    [
-        "curl", "wget", "fetch", "aria2c", "http", "base64", "base32", "b64", "xxd", "openssl",
-        "/dev/tcp", "/dev/udp", "ncat", "nc ", "socat",
-    ]
-    .iter()
-    .any(|name| text.contains(name))
+    const NAMES: &[&str] = &[
+        "curl", "wget", "fetch", "aria2c", "http", "https", "xh", "base64", "gbase64", "base32",
+        "basenc", "uudecode", "xxd", "openssl", "nc", "ncat", "netcat", "socat",
+    ];
+    ["://", "/dev/tcp/", "/dev/udp/", "b64decode"]
+        .iter()
+        .any(|sign| text.contains(sign))
+        || text
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || "_./-+".contains(ch)))
+            .filter_map(|word| word.rsplit('/').next())
+            .any(|name| NAMES.contains(&name.strip_suffix(".exe").unwrap_or(name)))
 }
 
 /// The command line of `npx -c '…'`, `npm exec -c '…'` and `pnpm dlx -c …`,
@@ -14085,10 +14150,7 @@ fn scan_literal_shell_wrappers(raw: &str, shell: ShellType, scan: &mut Executabl
         if shell == ShellType::PowerShell {
             if let Some(kept) = powershell_kept_command(&segment.raw) {
                 // `$x = iex (irm $url)`: the text is not there to be read.
-                let lower = kept.trim_start().to_ascii_lowercase();
-                if (lower.starts_with("iex") || lower.starts_with("invoke-expression"))
-                    && POWERSHELL_DOWNLOADS.iter().any(|name| lower.contains(name))
-                {
+                if powershell_runs_download(kept) {
                     record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
                 }
                 push_best_effort_command_line(Some(kept.to_string()), shell, &segment, scan);
