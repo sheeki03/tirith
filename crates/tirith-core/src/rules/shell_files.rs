@@ -332,10 +332,12 @@ pub(crate) fn expand_braces(word: &str) -> Vec<String> {
             let inner = &word[open + 1..];
             let close = open + 1 + inner.find('}')?;
             let body = &word[open + 1..close];
+            // A list longer than the limit is not read, which bounds the work.
             (!word[..open].ends_with(['$', '\\'])
-                && !ends_in_quotes(&word[..open])
                 && body.contains(',')
-                && !body.contains(['{', '"', '\'', '$', '`']))
+                && body.matches(',').count() < MAX_BRACE_WORDS
+                && !body.contains(['{', '"', '\'', '$', '`'])
+                && !ends_in_quotes(&word[..open]))
             .then_some((open, close))
         });
         let Some((open, close)) = group else {
@@ -730,18 +732,57 @@ fn below_absolute_home(path: &str) -> Option<&str> {
 /// Whether the text may name a start-up file. Checked first, so an ordinary
 /// copy or download costs a few text searches.
 pub(super) fn may_name_start_up_file(text: &str) -> bool {
+    // PowerShell's variable names ignore case (`$profile`).
     let plain: String = text
         .chars()
         .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
+        .map(|ch| ch.to_ascii_lowercase())
         .collect();
     let last = |path: &'static str| path.trim_end_matches('/').rsplit('/').next();
     plain.contains("rc")
-        || plain.contains("PROFILE")
+        || plain.contains("profile")
         || START_UP_FILES
             .iter()
             .chain(START_UP_DIRECTORIES)
             .filter_map(|path| last(path))
             .any(|name| plain.contains(name))
+}
+
+/// Whether a file of this name in a start-up directory is loaded. A copy with
+/// another ending (`app.service.bak`, `nvm.fish.off`) is not.
+fn loads_from(directory: &str, name: &str) -> bool {
+    // Below it, only systemd reads some folders (`app.service.d/x.conf`).
+    if let Some((folder, _)) = name.rsplit_once('/') {
+        if ![".d", ".wants", ".requires"]
+            .iter()
+            .any(|kind| folder.ends_with(kind))
+        {
+            return false;
+        }
+    }
+    let kinds: &[&str] = if directory.contains("autostart") {
+        &[".desktop"]
+    } else if directory.contains("fish") {
+        &[".fish"]
+    } else if directory.contains("environment.d") {
+        &[".conf"]
+    } else if directory.contains("powershell") {
+        &[".ps1"]
+    } else {
+        &[
+            ".service",
+            ".timer",
+            ".socket",
+            ".path",
+            ".target",
+            ".mount",
+            ".automount",
+            ".slice",
+            ".conf",
+        ]
+    };
+    // A variable or a pattern can stand for any name.
+    kinds.iter().any(|kind| name.ends_with(kind)) || name.ends_with('*') || name.contains('$')
 }
 
 /// Whether this file (a [`file_key`]) is one of the start-up files in a home
@@ -759,9 +800,10 @@ pub(super) fn is_start_up_file(key: &str) -> bool {
                 && (rest.ends_with("rc") || rest.ends_with("profile"));
             named_by_variable
                 || START_UP_FILES.contains(&rest)
-                || START_UP_DIRECTORIES
-                    .iter()
-                    .any(|directory| rest.starts_with(directory))
+                || START_UP_DIRECTORIES.iter().any(|directory| {
+                    rest.strip_prefix(directory)
+                        .is_some_and(|name| loads_from(directory, name))
+                })
         })
 }
 

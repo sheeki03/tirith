@@ -721,7 +721,12 @@ fn parse_sudo_args(
             parsed.inner_args = nested.inner_args;
             return Some(parsed);
         }
-        let Some(next) = unwrap_one_interpreter_layer(&inner, shell) else {
+        let next = if super::command::SURROUNDING_WRAPPERS.contains(&parsed.inner_cmd.as_str()) {
+            None
+        } else {
+            unwrap_one_interpreter_layer(&inner, shell)
+        };
+        let Some(next) = next else {
             parsed.inner_args = shell_word_values(&inner.args, shell);
             return Some(parsed);
         };

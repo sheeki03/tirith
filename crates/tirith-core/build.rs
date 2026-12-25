@@ -346,7 +346,7 @@ macro_rules! file_changer {
         concat!(
             r"\b(?:g?(?:cp|mv|ln|install|sed)|perl|ruby|curl|wget|https?|xh|aria2c|scp|rsync",
             r"|(?i:(?:add|set|clear)-content|out-file|tee-object|(?:copy|move)-item|copy|move|cpi|mi|sc|ac",
-            r"|invoke-(?:webrequest|restmethod)|iwr|irm))\s"
+            r"|invoke-(?:webrequest|restmethod)|iwr|irm|start-bitstransfer)|(?i:curl|wget)\.exe)\s"
         )
     };
 }
@@ -528,9 +528,11 @@ const PATTERN_TABLE: &[PatternEntry] = &[
                 r"\b(?:tee|sponge)\s(?:[^\r\n;|&]*[ \t])?",
                 start_up_path!()
             ),
+            // The script of `sed -i 's|a|b|; …' ~/.bashrc` has separators in it.
+            concat!(file_changer!(), r"(?s:.*)", start_up_path!()),
+            // `(New-Object Net.WebClient).DownloadFile($url, $PROFILE)`.
             concat!(
-                file_changer!(),
-                r"(?:[^\r\n;|&]*[ \t=:])?",
+                r"(?i:\.DownloadFile|::(?:Write|Append)All\w+)\s*\((?s:.*)",
                 start_up_path!()
             ),
             // `$(echo ~)/.bashrc`, `$"$HOME/.bashrc"`.

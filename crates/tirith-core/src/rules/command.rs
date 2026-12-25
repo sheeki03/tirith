@@ -1325,9 +1325,10 @@ pub fn check_with_inherited_python_inspect(
             if weak
                 || (crate::extract::is_incompleteness_finding(&finding)
                     && !is_unresolved_upload_finding(&finding))
-                || findings
-                    .iter()
-                    .any(|known| known.rule_id == finding.rule_id)
+                // A warning about one command does not cover a block for another.
+                || findings.iter().any(|known| {
+                    known.rule_id == finding.rule_id && known.severity >= finding.severity
+                })
             {
                 continue;
             }
@@ -2261,13 +2262,20 @@ fn unwrap_one_wrapper_segment(
 
 /// Process wrappers that run their child command with the caller's stdin and
 /// argv unchanged: they only adjust scheduling, a timeout, a session, a CPU
-/// mask, a lock, a namespace or the root directory, or trace the child. A pipe into one of them feeds the child.
-/// Their option grammars are the executable-body scan's
+/// mask, a lock, a namespace or the root directory, or trace the child. A pipe
+/// into one of them feeds the child. Their option grammars are the executable-body scan's
 /// ([`crate::extract::delegation_utility_child`]).
 pub(crate) const PIPE_TRANSPARENT_PROCESS_WRAPPERS: &[&str] = &[
     "nice", "timeout", "setsid", "taskset", "ionice", "flock", "chrt", "strace", "ltrace",
     "chroot", "unshare", "nsenter",
 ];
+
+/// The wrappers that run their command in other surroundings: traced, in other
+/// namespaces, or below another root directory. Administrators open shells with
+/// them all the time (`sudo chroot /mnt bash`, `sudo nsenter -t 1 -n sh`), so
+/// the `sudo` rules do not look behind them.
+pub(super) const SURROUNDING_WRAPPERS: &[&str] =
+    &["strace", "ltrace", "chroot", "unshare", "nsenter"];
 
 /// Peel ONE process-wrapper layer that [`unwrap_one_wrapper_segment`] does not
 /// model: a [`PIPE_TRANSPARENT_PROCESS_WRAPPERS`] word whose option grammar
@@ -4425,14 +4433,23 @@ fn python_pipe_sink_data_program(
     let mut peeled = None;
     for _ in 0..MAX_WRAPPER_DEPTH {
         let outer = peeled.as_ref().unwrap_or(seg);
-        // These can set a variable for the child or run a different program of
-        // the same name.
-        if outer.command.as_deref().is_some_and(|command| {
-            matches!(
-                normalize_cmd_base(command, shell).as_str(),
-                "strace" | "ltrace" | "chroot" | "unshare" | "nsenter"
-            )
-        }) {
+        // These can set a variable for the child, or run a different program of
+        // the same name from another root directory.
+        let changes = match normalize_cmd_base(outer.command.as_deref()?, shell).as_str() {
+            "chroot" => return None,
+            "strace" | "ltrace" => ("Eu", ["--env", "--user"]),
+            "unshare" => ("RSGw", ["--root", "--wd"]),
+            "nsenter" => ("aemrwSGW", ["--", "--"]),
+            _ => ("", ["", ""]),
+        };
+        if !changes.0.is_empty()
+            && outer.args.iter().any(|arg| match arg.strip_prefix("--") {
+                Some(_) => changes.1.iter().any(|name| arg.starts_with(name)),
+                None => arg
+                    .strip_prefix('-')
+                    .is_some_and(|letters| letters.contains(|ch| changes.0.contains(ch))),
+            })
+        {
             return None;
         }
         match unwrap_process_wrapper_segment(outer, shell) {
@@ -5268,29 +5285,29 @@ fn check_dotfile_overwrite(
             || raw.contains(">> ~/.")
             || raw.contains(">> $HOME/."))
             && !raw.contains("> /dev/null");
-        let write = if text_match {
-            Some(StartUpWrite::Output)
-        } else {
-            writes.get(&index).copied()
+        let (write, file) = match writes.get(&index) {
+            _ if text_match => (Some(StartUpWrite::Output), String::new()),
+            Some((write, file)) => (Some(*write), redact::redact_command_text(file, &[])),
+            None => (None, String::new()),
         };
         if let Some(write) = write {
             let (severity, title, description, pattern) = match write {
                 StartUpWrite::Output => (
                     Severity::High,
                     "Dotfile overwrite detected",
-                    "Command redirects output to a dotfile in the home directory, which could overwrite shell configuration",
+                    "Command redirects output to a dotfile in the home directory, which could overwrite shell configuration".to_string(),
                     "redirect to dotfile",
                 ),
                 StartUpWrite::Download => (
                     Severity::High,
                     "Download written to a start-up file",
-                    "Command saves a download as a file that a shell, a login or an SSH server reads by itself, so the remote text takes effect without being read first. Save it under another name, read it, then copy it.",
+                    format!("Command saves a download as {file}, which programs load by themselves, so the remote text takes effect without being read first. Save it under another name, read it, then copy it."),
                     "download to start-up file",
                 ),
                 StartUpWrite::Local => (
                     Severity::Medium,
                     "Start-up file replaced or edited",
-                    "Command copies, moves, links or edits a file that a shell, a login or an SSH server reads by itself. Check that you know the new content.",
+                    format!("Command replaces or edits {file}, which programs load by themselves. Look at the new content first."),
                     "copy or edit of start-up file",
                 ),
             };
@@ -5298,7 +5315,7 @@ fn check_dotfile_overwrite(
                 rule_id: RuleId::DotfileOverwrite,
                 severity,
                 title: title.to_string(),
-                description: description.to_string(),
+                description,
                 evidence: vec![Evidence::CommandPattern {
                     pattern: pattern.to_string(),
                     matched: redact::redact_shell_assignments(raw),
@@ -5420,6 +5437,7 @@ fn check_archive_extract(
         // with `sudo tar -C /opt`, so there only the directories of the system
         // and the home directory itself count.
         let sensitive = (behind_wrapper.is_none()
+            && matches!(cmd_base.as_str(), "tar" | "unzip" | "7z")
             && TARGET_TEXT.iter().any(|target| raw.contains(target)))
             || archive_extract_directories(grammar, &shell_word_values(&effective.args, shell))
                 .into_iter()
