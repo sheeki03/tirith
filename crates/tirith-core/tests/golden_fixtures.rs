@@ -904,6 +904,54 @@ const ALL_FIXTURE_FILES: &[&str] = &[
 /// `engine::analyze`; output fixtures need `engine::analyze_output`).
 const OUTPUT_FIXTURE_FILES: &[&str] = &["output.toml"];
 
+/// Spellings of commands that must get the same verdict: one
+/// `[action, shell, command]` per line. They run through the whole engine, so
+/// a form the tier-1 gate does not let through fails here too.
+#[test]
+fn test_command_forms() {
+    let _state = isolate_fixture_state();
+    let path = fixtures_dir().join("command_forms.jsonl");
+    let forms = fs::read_to_string(&path).expect("read command_forms.jsonl");
+    let mut wrong = Vec::new();
+    for line in forms.lines() {
+        let (expected, shell, input): (String, String, String) =
+            serde_json::from_str(line).expect("[action, shell, command]");
+        let verdict = engine::analyze(&AnalysisContext {
+            input: input.clone(),
+            shell: shell.parse().expect("shell name"),
+            scan_context: ScanContext::Exec,
+            raw_bytes: None,
+            interactive: true,
+            cwd: None,
+            file_path: None,
+            repo_root: None,
+            is_config_override: false,
+            clipboard_html: None,
+            card_ref: None,
+            clipboard_source: tirith_core::clipboard::ClipboardSourceState::AbsentOrInvalid,
+            python_inspect_inherited: false,
+            cdpath_inherited: false,
+            interactive_comments: true,
+        });
+        let action = match verdict.action {
+            Action::Allow => "allow",
+            Action::Block => "block",
+            _ => "warn",
+        };
+        if action != expected {
+            let rules: Vec<String> = verdict
+                .findings
+                .iter()
+                .map(|finding| finding.rule_id.to_string())
+                .collect();
+            wrong.push(format!(
+                "{shell} {input:?}: {action} {rules:?}, not {expected}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Every RuleId variant (snake_case). Add new variants here; the test fails otherwise.
 const ALL_RULE_IDS: &[&str] = &[
     // Hostname
