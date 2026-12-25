@@ -55,6 +55,8 @@ struct Step {
     parsed: SimpleCommand,
     /// The commands of a group.
     group: Option<Vec<Step>>,
+    /// The position in its level, for a command that is not in a group.
+    place: Option<usize>,
 }
 
 fn is_pipe(separator: Option<&str>) -> bool {
@@ -118,6 +120,7 @@ fn steps_at_depth(segments: &[Segment], shell: ShellType, depth: usize) -> Vec<S
                 group: inner.map(|(body, _)| {
                     steps_at_depth(&tokenize::tokenize(&body, shell), shell, depth + 1)
                 }),
+                place: (depth == 0).then_some(index),
             }
         })
         .collect()
@@ -775,10 +778,10 @@ impl Writes {
         )
     }
 
-    /// Whether a copying command takes its content from a download of the same
-    /// command line, so nobody can read it in between.
-    fn copies_download(&self, step: &Step, shell: ShellType) -> bool {
-        step.segment.args.iter().any(|word| {
+    /// Whether one of the words a copying command reads is a download of the
+    /// same command line, so nobody can read it in between.
+    fn copies_download(&self, words: &[String], shell: ShellType) -> bool {
+        words.iter().any(|word| {
             word_downloads(word, shell, 0)
                 || (self.carries_download
                     && matches!(
@@ -799,10 +802,16 @@ impl Writes {
         self.carries_download = fetches || (self.carries_download && step.piped_in);
         let output: Vec<String> = written_words(step, shell);
         let changed = changed_words(step, shell);
+        // `cp LOCAL FILE` replaces what was downloaded; options may prevent it.
+        let args = step.segment.args.as_slice();
+        let replaces = matches!(base.as_deref(), Some("cp" | "mv"))
+            && args.len() == 2
+            && args.iter().all(|arg| !is_option(arg, shell));
+        let sources = if replaces { &args[..1] } else { args };
         let copies_download = changed
             .first()
             .is_some_and(|(_, kind)| *kind == StartUpWrite::Local)
-            && self.copies_download(step, shell);
+            && self.copies_download(sources, shell);
         let words: Vec<FoundWrite> = output
             .into_iter()
             .map(|word| (StartUpWrite::Output, word))
@@ -818,6 +827,8 @@ impl Writes {
             };
             if self.carries_download || kind == StartUpWrite::Download {
                 self.downloaded.insert(key.clone());
+            } else if replaces && kind == StartUpWrite::Local {
+                self.downloaded.remove(&key);
             }
             if is_start_up_file(&key) && found.as_ref().is_none_or(|(known, _)| *known < kind) {
                 found = Some((kind, key));
@@ -1259,8 +1270,16 @@ impl DecodedFiles {
 fn variables_in(word: &str, shell: ShellType) -> impl Iterator<Item = String> + '_ {
     let word = if word.starts_with('\'') { "" } else { word };
     word.match_indices('$').filter_map(move |(at, _)| {
-        let escapes = word[..at].bytes().rev().take_while(|b| *b == b'\\').count();
-        if shell != ShellType::PowerShell && escapes % 2 == 1 {
+        let escape = match shell {
+            ShellType::PowerShell => b'`',
+            _ => b'\\',
+        };
+        let escapes = word[..at]
+            .bytes()
+            .rev()
+            .take_while(|b| *b == escape)
+            .count();
+        if escapes % 2 == 1 {
             return None;
         }
         let rest = word[at + 1..].trim_start_matches('{');
@@ -1809,10 +1828,16 @@ struct Followed {
 /// can nest, so without a limit a short line could cost any amount of work.
 const MAX_CALLED_TEXT: usize = 256 * 1024;
 
+/// A level of the input and a command in it, by their positions.
+type Place = (usize, usize);
+
 /// The functions an input defines, and the calls that are being followed.
 #[derive(Default)]
 struct Functions {
-    bodies: BTreeMap<String, String>,
+    /// The definitions of each name in order, with the place of each one.
+    bodies: BTreeMap<String, Vec<(Place, String)>>,
+    /// The command of the input that is being read.
+    at: Cell<Place>,
     open: RefCell<Vec<String>>,
     spent: Cell<usize>,
     /// The comparisons of [`finds_decoded_file`] so far.
@@ -1828,7 +1853,15 @@ impl Functions {
         }
         // The name as written: function names keep their case.
         let (name, args) = step.parsed.command_words().split_first()?;
-        let body = self.bodies.get(name)?;
+        // A call uses the last definition before it. Without one in the same
+        // level, the order is not known.
+        let definitions = self.bodies.get(name)?;
+        let at = self.at.get();
+        let (_, body) = definitions
+            .iter()
+            .rev()
+            .find(|(place, _)| place.0 == at.0 && place.1 < at.1)
+            .or(definitions.last())?;
         if self.open.borrow().contains(name) {
             return None;
         }
@@ -1902,6 +1935,9 @@ fn follow_decoded_files(
     // The files `exec 4<FILE` opened to be read.
     let mut reading: BTreeMap<Fd, String> = BTreeMap::new();
     for (index, step) in steps.iter().enumerate() {
+        if let Some(place) = step.place {
+            functions.at.set((functions.at.get().0, place));
+        }
         if !step.piped_in {
             carried = input.cloned().filter(|_| index == 0);
             given = false;
@@ -1910,24 +1946,21 @@ fn follow_decoded_files(
         if step.parsed.command_words() == ["exec"] {
             for item in &step.redirections {
                 for fd in &item.fds {
-                    if item.kind == RedirectionKind::Read {
-                        reading.insert(fd.clone(), item.target.clone());
-                    }
-                    match item.kind {
-                        RedirectionKind::Write | RedirectionKind::ReadWrite => {
-                            opened.insert(fd.clone(), item.target.clone());
-                        }
+                    let source = descriptor_reference(&item.target);
+                    let file_in = |files: &BTreeMap<Fd, String>, opens: bool| match item.kind {
                         RedirectionKind::Duplicate => {
-                            match descriptor_reference(&item.target)
-                                .and_then(|source| opened.get(&source).cloned())
-                            {
-                                Some(file) => opened.insert(fd.clone(), file),
-                                None => opened.remove(fd),
-                            };
+                            source.as_ref().and_then(|fd| files.get(fd).cloned())
                         }
-                        _ => {
-                            opened.remove(fd);
-                        }
+                        _ => opens.then(|| item.target.clone()),
+                    };
+                    let both = item.kind == RedirectionKind::ReadWrite;
+                    let written = both || item.kind == RedirectionKind::Write;
+                    let read = both || item.kind == RedirectionKind::Read;
+                    for (files, opens) in [(&mut opened, written), (&mut reading, read)] {
+                        match file_in(files, opens) {
+                            Some(file) => files.insert(fd.clone(), file),
+                            None => files.remove(fd),
+                        };
                     }
                 }
             }
@@ -2267,14 +2300,15 @@ fn check_decoded_file_run(levels: &[Level], cwd: Option<&str>, findings: &mut Ve
         .iter()
         .map(|level| steps(&level.segments, level.shell))
         .collect();
-    let functions = Functions {
-        bodies: levels
-            .iter()
-            .filter(|level| level.shell == ShellType::Posix)
-            .flat_map(|level| crate::extract::literal_posix_functions(&level.text))
-            .collect(),
-        ..Functions::default()
-    };
+    let mut functions = Functions::default();
+    for (at, level) in levels.iter().enumerate() {
+        if level.shell == ShellType::Posix {
+            for (index, name, body) in crate::extract::literal_posix_functions(&level.segments) {
+                let definitions = functions.bodies.entry(name).or_default();
+                definitions.push(((at, index), body));
+            }
+        }
+    }
     // What each level leaves behind; a second round follows a copy made in
     // one level of a file decoded in another.
     let mut left: Vec<DecodedFiles> = vec![DecodedFiles::default(); levels.len()];
@@ -2291,6 +2325,7 @@ fn check_decoded_file_run(levels: &[Level], cwd: Option<&str>, findings: &mut Ve
                     }
                 }
             }
+            functions.at.set((index, 0));
             let after = follow_decoded_files(
                 &read[index],
                 level.shell,

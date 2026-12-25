@@ -11665,6 +11665,20 @@ fn package_runner_command_line(command: &str, args: &[String], shell: ShellType)
     Some(line.join(" "))
 }
 
+/// Whether the wrapper runs its child below another root directory. The paths
+/// there are not this computer's (`chroot rootfs rm -rf /home`), so only a
+/// command that can bring in foreign code counts.
+fn enters_other_root(wrapper: &str, args: &[String], shell: ShellType) -> bool {
+    if wrapper != "chroot" {
+        return false;
+    }
+    let root = match delegation_utility_child(wrapper, args, shell) {
+        DelegationChild::Argv(index) => index.checked_sub(1).and_then(|at| args.get(at)),
+        _ => None,
+    };
+    !root.is_some_and(|root| matches!(root.trim_matches('"'), "/" | "/proc/1/root"))
+}
+
 /// `chrt PRIORITY COMMAND`'s child in a POSIX shell, which the released
 /// analysis never read (`chrt 10 bash -c "$(curl …)"`). As with fish's
 /// external wrappers ([`push_fish_wrapper_child`]), a child the grammar proves
@@ -11681,17 +11695,11 @@ fn push_best_effort_delegation_child(
 ) {
     let mut child = ExecutableSubstitutionScan::default();
     scan_posix_delegation_utility(wrapper, args, shell, &mut child);
-    // The paths below another root directory are not this computer's
-    // (`chroot rootfs rm -rf /home`), so there only a command that can bring
-    // in foreign code counts.
     let start = match delegation_utility_child(wrapper, args, shell) {
         DelegationChild::Argv(index) => Some(index),
         _ => None,
     };
-    let elsewhere = wrapper == "chroot"
-        && !start
-            .and_then(|index| args.get(index.checked_sub(1)?))
-            .is_some_and(|root| matches!(root.trim_matches('"'), "/" | "/proc/1/root"));
+    let elsewhere = enters_other_root(wrapper, args, shell);
     let counts = |text: &str| !elsewhere || brings_in_code(text);
     if child.gap.is_some() {
         // A variable in the child: read it as written.
@@ -11737,6 +11745,7 @@ fn push_fish_wrapper_child(
     if child.gap.is_some() {
         return;
     }
+    let mut elsewhere = enters_other_root(wrapper, args, shell);
     for _ in 0..MAX_FISH_WRAPPER_CHAIN {
         let [body] = child.bodies.as_slice() else {
             break;
@@ -11760,9 +11769,13 @@ fn push_fish_wrapper_child(
         if next.gap.is_some() || next.bodies.is_empty() {
             break;
         }
+        elsewhere |= enters_other_root(&leader, &inner_segment.args, shell);
         child = next;
     }
     for mut body in child.bodies {
+        if elsewhere && !brings_in_code(&body.input) {
+            continue;
+        }
         body.best_effort = true;
         // The wrapper hands the child its own stdin/stdout/stderr, exactly as
         // a shell wrapper hands them to its `-c` body.
@@ -14789,15 +14802,18 @@ pub(crate) fn literal_posix_function_bodies(raw: &str) -> Vec<String> {
     bodies
 }
 
-/// The complete literal POSIX function definitions at the top level of `raw`:
-/// name and body.
-pub(crate) fn literal_posix_functions(raw: &str) -> Vec<(String, String)> {
-    tokenize::tokenize(raw, ShellType::Posix)
+/// The complete literal POSIX function definitions among these commands:
+/// position, name and body.
+pub(crate) fn literal_posix_functions(
+    segments: &[tokenize::Segment],
+) -> Vec<(usize, String, String)> {
+    segments
         .iter()
+        .enumerate()
         .filter_map(
-            |segment| match parse_posix_function_definition(&segment.raw, 0) {
+            |(index, segment)| match parse_posix_function_definition(&segment.raw, 0) {
                 PosixFunctionParse::Complete { definition, .. } => {
-                    Some((definition.name, definition.body))
+                    Some((index, definition.name, definition.body))
                 }
                 _ => None,
             },
