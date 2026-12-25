@@ -726,6 +726,12 @@ fn tokenize_posix(
                 i += 1;
                 continue;
             }
+            '\n' if top_level && line_break_continues(&current, preceding_sep.as_deref()) => {
+                current.clear();
+                at_word_start = true;
+                i += 1;
+                continue;
+            }
             '\n' if top_level => {
                 push_posix_segment(
                     &mut segments,
@@ -1815,6 +1821,16 @@ fn tokenize_powershell(input: &str, limits: TokenizeLimits) -> (Vec<Segment>, To
                 token_class = PowerShellTokenClass::Generic;
                 i += 1;
             }
+            '\r' | '\n'
+                if paren_depth == 0
+                    && brace_depth == 0
+                    && line_break_continues(&current, preceding_sep.as_deref()) =>
+            {
+                current.clear();
+                token_class = PowerShellTokenClass::Start;
+                i += 1;
+                continue;
+            }
             '\r' | '\n' if paren_depth == 0 && brace_depth == 0 => {
                 push_segment(
                     &mut segments,
@@ -1997,6 +2013,13 @@ fn tokenize_cmd(input: &str, limits: TokenizeLimits) -> (Vec<Segment>, TokenizeB
                 }
                 continue;
             }
+            '\n' if paren_depth == 0
+                && line_break_continues(&current, preceding_sep.as_deref()) =>
+            {
+                current.clear();
+                i += 1;
+                continue;
+            }
             '\n' if paren_depth == 0 => {
                 push_segment(
                     &mut segments,
@@ -2051,6 +2074,13 @@ fn push_segment(
     search_cursor: &mut usize,
 ) {
     push_segment_impl(segments, raw, preceding_sep, input, search_cursor, false);
+}
+
+/// Whether the command goes on behind a line break: a line that ends in `|`,
+/// `||` or `&&` is not complete, so `curl URL |` and `sh` on the next line are
+/// one pipeline.
+fn line_break_continues(current: &str, preceding_sep: Option<&str>) -> bool {
+    matches!(preceding_sep, Some("|" | "|&" | "||" | "&&")) && current.trim().is_empty()
 }
 
 fn push_segment_impl(
@@ -2528,6 +2558,32 @@ mod tests {
         assert_eq!(segs[0].command.as_deref(), Some("echo"));
         assert_eq!(segs[1].command.as_deref(), Some("grep"));
         assert_eq!(segs[1].preceding_separator.as_deref(), Some("|"));
+    }
+
+    #[test]
+    fn a_line_break_behind_an_operator_continues_the_command() {
+        for shell in [ShellType::Posix, ShellType::Fish, ShellType::PowerShell] {
+            for (input, separators) in [
+                ("a |\n b", vec![None, Some("|")]),
+                ("a |\r\n b", vec![None, Some("|")]),
+                ("a |\n\n  \n b | c", vec![None, Some("|"), Some("|")]),
+                ("a &&\n b", vec![None, Some("&&")]),
+                ("a ||\n b\nc", vec![None, Some("||"), Some("\n")]),
+                ("a\nb", vec![None, Some("\n")]),
+                ("a;\nb", vec![None, Some("\n")]),
+            ] {
+                let segments = tokenize(input, shell);
+                let found: Vec<Option<&str>> = segments
+                    .iter()
+                    .map(|segment| segment.preceding_separator.as_deref())
+                    .collect();
+                assert_eq!(found, separators, "{shell:?} {input:?}");
+                for segment in &segments {
+                    let written = &input[segment.byte_range.clone()];
+                    assert_eq!(written.trim(), segment.raw, "{shell:?} {input:?}");
+                }
+            }
+        }
     }
 
     #[test]
