@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Tirith follows a decoded file into more programs that run it: `make -f`, `awk -f`, `at -f`, `xargs`, `find -exec`, `tmux`, `screen`, `systemd-run` and a function's arguments. It also follows decoded text through a variable or an open file descriptor.
+- A download saved as a shell start-up file (`curl -o ~/.bashrc`) is blocked like a redirect. Copying, moving, linking or editing one in place (`cp`, `mv`, `ln`, `install`, `sed -i`) is now a **warning**, because dotfile managers do the same. Backing up a start-up file is not reported. More spellings of the path are read, and fish and PowerShell variables that hold it.
+- Commands behind `strace`, `ltrace`, `chroot`, `unshare` and `nsenter`, and in `npx -c`, `npm exec -c` and `pnpm dlx -c`, are analyzed like the same command alone.
+- `docker container run` is checked like `docker run`, the attached form `-v/etc:/x` is read, and a writable mount of the host's root directory is blocked. A read-only one is allowed.
+- `rm -rf /{home,}` is read as the paths it names. Extracting into a system directory is reported for `bsdtar`, `gtar`, `7z` and `tar --one-top-level=DIR` too, and PowerShell's `$x = iex (iwr …)` and `return iex (…)` like `iex (iwr …)`.
 - The dependency graph no longer needs any RustSec exception. Current `hickory`, `lopdf`, `zip`, SQLite, date and YAML releases replace the versions that `deny.toml` and `.cargo/audit.toml` excused on the Rust 1.83 graph. One of those advisories is reachable in 0.5.x: a malicious resolver, or a spoofed response to one of Tirith's own DNS lookups, can make the decoder reserve about 18 MB for the length of that lookup (RUSTSEC-2026-0491). These releases need Rust 1.89, which is why the minimum version moves.
 
 ## [0.5.1] - 2026-12-25
