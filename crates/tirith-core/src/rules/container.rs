@@ -446,14 +446,22 @@ fn sensitive_mount(spec: &str) -> Option<String> {
 /// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
 /// source path; returns the matched source.
 fn sensitive_bind_mount(args: &[String]) -> Option<String> {
+    // Two words in a row that are no options: the second is the image or
+    // belongs to the program in the container, and so does all behind it.
+    let mut in_program = false;
+    let mut after_word = true;
     let mut iter = args.iter().peekable();
     while let Some(a) = iter.next() {
+        let is_word = !a.starts_with('-') && !a.contains(['$', '`', '(']);
+        in_program |= is_word && after_word;
+        after_word = is_word || matches!(a.as_str(), "-v" | "--volume" | "--mount");
         let volume = if a == "--volume" {
             Some(None)
         } else {
             a.strip_prefix("--volume=")
                 .map(Some)
-                .or_else(|| short_volume(a))
+                // `grep -iv PATTERN` in the container is no mount.
+                .or_else(|| short_volume(a).filter(|_| !in_program || a.starts_with("-v")))
         };
         let found = if let Some(attached) = volume {
             match attached {
