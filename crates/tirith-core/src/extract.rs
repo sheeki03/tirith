@@ -10953,6 +10953,7 @@ const STRACE_GRAMMAR: ChildGrammar = ChildGrammar {
         "--summary",
         "--summary-only",
         "--summary-wall-clock",
+        "--summary-syscall-overhead",
         "--no-abbrev",
         "--failed-only",
         "--successful-only",
@@ -10973,6 +10974,8 @@ const STRACE_GRAMMAR: ChildGrammar = ChildGrammar {
         "--env",
         "--attach",
         "--detach-on",
+        "--summary-sort-by",
+        "--summary-columns",
         "--inject",
         "--fault",
         "--read",
@@ -10994,12 +10997,25 @@ const STRACE_GRAMMAR: ChildGrammar = ChildGrammar {
     ],
     short: &[
         'A', 'c', 'C', 'd', 'D', 'f', 'F', 'h', 'i', 'k', 'n', 'N', 'q', 'r', 't', 'T', 'v', 'V',
-        'w', 'x', 'y', 'Y', 'z', 'Z', 'L', 'S',
+        'w', 'x', 'y', 'Y', 'z', 'Z', 'L',
     ],
     short_valued: &[
-        'a', 'b', 'e', 'E', 'I', 'o', 'O', 'p', 'P', 's', 'u', 'U', 'X', 'l',
+        'a', 'b', 'e', 'E', 'I', 'o', 'O', 'p', 'P', 's', 'S', 'u', 'U', 'X', 'l',
     ],
     terminal_long: &["--attach", "--help", "--version"],
+    terminal_short: &['p', 'h', 'V'],
+    operands: 0,
+};
+
+const LTRACE_GRAMMAR: ChildGrammar = ChildGrammar {
+    long: &["--demangle", "--no-signals", "--help", "--version"],
+    long_valued: &["--config", "--output", "--library", "--indent", "--where"],
+    long_optional: &["--debug"],
+    short: &['b', 'c', 'C', 'f', 'h', 'i', 'L', 'r', 'S', 't', 'T', 'V'],
+    short_valued: &[
+        'a', 'A', 'D', 'e', 'F', 'l', 'n', 'o', 'p', 's', 'u', 'w', 'x',
+    ],
+    terminal_long: &["--help", "--version"],
     terminal_short: &['p', 'h', 'V'],
     operands: 0,
 };
@@ -11142,6 +11158,24 @@ const SYSTEMD_RUN_GRAMMAR: ChildGrammar = ChildGrammar {
     operands: 0,
 };
 
+/// The index behind the shell word that starts at `index`. A substitution with
+/// blanks in it (`$(pidof x)`) arrives as several words.
+fn whole_word_end(args: &[String], index: usize) -> usize {
+    let mut open = 0i32;
+    for (offset, arg) in args[index..].iter().enumerate() {
+        open += arg.matches("$(").count() as i32;
+        if open > 0 {
+            open -= arg.matches(')').count() as i32;
+        }
+        if open <= 0 {
+            return index + offset + 1;
+        }
+    }
+    args.len()
+}
+
+/// Where the child command starts. A value may hold a variable: these bodies
+/// only add findings, so an uncertain reading costs nothing.
 fn child_behind_options(
     args: &[String],
     grammar: &ChildGrammar,
@@ -11149,9 +11183,7 @@ fn child_behind_options(
 ) -> DelegationChild {
     let mut index = 0usize;
     while let Some(arg) = args.get(index) {
-        let Some(option) = static_wrapper_word(arg, shell) else {
-            return DelegationChild::Ambiguous;
-        };
+        let option = crate::rules::command::normalize_shell_token(arg, shell);
         if option == "--" {
             index += 1;
             break;
@@ -11159,31 +11191,59 @@ fn child_behind_options(
         if !option.starts_with('-') || option == "-" {
             break;
         }
-        let name = option.split('=').next().unwrap_or(&option);
-        if grammar.long_optional.contains(&name) {
-            index += 1;
-            continue;
-        }
-        let next = args.get(index + 1);
-        let parsed = if option.starts_with("--") {
-            static_long_option(&option, next, grammar.long, grammar.long_valued, shell)
-        } else {
-            static_short_option_cluster(&option, next, grammar.short, grammar.short_valued, shell)
-        };
-        match parsed {
-            Some(parsed) if parsed.terminal(grammar.terminal_long, grammar.terminal_short) => {
-                return DelegationChild::Nothing
+        let takes_next = if let Some(long) = option.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (&option[..name.len() + 2], Some(value)),
+                None => (option.as_str(), None),
+            };
+            if grammar.terminal_long.contains(&name) {
+                return DelegationChild::Nothing;
             }
-            Some(parsed) => index += parsed.words,
-            None => return DelegationChild::Ambiguous,
+            if grammar.long_valued.contains(&name) {
+                value.is_none()
+            } else if grammar.long_optional.contains(&name) || grammar.long.contains(&name) {
+                false
+            } else {
+                return DelegationChild::Ambiguous;
+            }
+        } else {
+            let letters = &option[1..];
+            let mut takes_next = false;
+            for (at, letter) in letters.char_indices() {
+                if grammar.terminal_short.contains(&letter) {
+                    return DelegationChild::Nothing;
+                }
+                if grammar.short_valued.contains(&letter) {
+                    takes_next = at + letter.len_utf8() == letters.len();
+                    break;
+                }
+                if !grammar.short.contains(&letter) {
+                    return DelegationChild::Ambiguous;
+                }
+            }
+            takes_next
+        };
+        index = whole_word_end(args, index);
+        if takes_next {
+            if index >= args.len() {
+                return DelegationChild::Nothing;
+            }
+            index = whole_word_end(args, index);
         }
     }
+    // `strace $OPTS make`: the variable may hold the options.
+    if grammar.operands == 0
+        && args
+            .get(index)
+            .is_some_and(|word| word.starts_with(['$', '`']))
+    {
+        return DelegationChild::Ambiguous;
+    }
     for _ in 0..grammar.operands {
-        match args.get(index) {
-            None => return DelegationChild::Nothing,
-            Some(operand) if wrapper_operand_is_one_word(operand, shell) => index += 1,
-            Some(_) => return DelegationChild::Ambiguous,
+        if index >= args.len() {
+            return DelegationChild::Nothing;
         }
+        index = whole_word_end(args, index);
     }
     DelegationChild::Argv(index)
 }
@@ -11193,21 +11253,93 @@ fn child_behind_options(
 /// analysis incomplete.
 fn push_best_effort_command_line(
     line: Option<String>,
+    shell: ShellType,
     segment: &tokenize::Segment,
     scan: &mut ExecutableSubstitutionScan,
 ) {
     let Some(input) = line.filter(|line| !line.trim().is_empty()) else {
         return;
     };
-    scan.bodies.push(ExecutableBody {
-        best_effort: true,
-        input,
-        shell: ShellType::Posix,
-        origin: Some(ExecutableBodyOrigin {
-            parent_range: segment.byte_range.clone(),
-            relation: ExecutableRelation::WrapperReplacement,
-        }),
+    // `bash -c "cd $DIR; …"`: its text cannot be read exactly, but as written.
+    let mut inputs = Vec::new();
+    if shell != ShellType::PowerShell {
+        if let Some(first) = tokenize::tokenize(&input, shell).into_iter().next() {
+            let words: Vec<String> = first.command.into_iter().chain(first.args).collect();
+            inputs.extend(shell_program_text(&words, shell).filter(|text| text.contains('$')));
+            if runs_brought_code(&words, shell) {
+                record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
+            }
+        }
+    }
+    inputs.push(input);
+    for input in inputs {
+        scan.bodies.push(ExecutableBody {
+            best_effort: true,
+            input,
+            shell,
+            origin: Some(ExecutableBodyOrigin {
+                parent_range: segment.byte_range.clone(),
+                relation: ExecutableRelation::WrapperReplacement,
+            }),
+        });
+    }
+}
+
+/// Whether a shell takes its program from a download or a decoder:
+/// `bash <(curl URL)`, `sh -c "$(… | base64 -d)"`. Nobody sees that text, so it
+/// stops the check behind a wrapper just as it does without one.
+fn runs_brought_code(words: &[String], shell: ShellType) -> bool {
+    let is_shell = words.first().is_some_and(|word| {
+        matches!(
+            crate::rules::command::normalize_cmd_base(word, shell).as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "ksh"
+        )
     });
+    let program = words
+        .iter()
+        .skip(1)
+        .position(|word| !word.starts_with('-'))
+        .map(|at| words[at + 1..].join(" "));
+    is_shell
+        && program.is_some_and(|text| {
+            let text = text.trim_start_matches('"');
+            ["<(", "$(", "`"].iter().any(|open| text.starts_with(open)) && brings_in_code(text)
+        })
+}
+
+/// What downloads a text in PowerShell, in lowercase.
+const POWERSHELL_DOWNLOADS: &[&str] = &[
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "curl",
+    "wget",
+    "downloadstring",
+];
+
+/// The command whose output a PowerShell statement keeps, returns or drops
+/// (`$x = iex …`, `return iex …`, `[void](iex …)`), when it can run text.
+fn powershell_kept_command(raw: &str) -> Option<&str> {
+    static KEEPS: Lazy<Regex> = Lazy::new(|| {
+        let target = r"\$(?:\{[^}]*\}|[\w:]+)(?:\.\w+|\[[^\]]*\])*";
+        Regex::new(&format!(
+            r"^\s*(?:(?:\[[\w.\[\]]+\]\s*)?{target}(?:\s*,\s*{target})*\s*(?:[-+*/%]|\?\?)?=\s*|(?i:return|throw)\s+|\[(?i:void)\]\s*|\$?\(\s*)+"
+        ))
+        .expect("KEEPS")
+    });
+    if !raw
+        .trim_start()
+        .starts_with(['$', '[', '(', 'r', 'R', 't', 'T'])
+    {
+        return None;
+    }
+    let command = &raw[KEEPS.find(raw)?.end()..];
+    let lower = command.to_ascii_lowercase();
+    ["iex", "invoke-expression", "powershell", "pwsh"]
+        .iter()
+        .any(|name| lower.contains(name))
+        .then_some(command)
 }
 
 /// Skip short options from `index` on. `valued` lists the letters that take a
@@ -11242,109 +11374,230 @@ fn multiplexer_command_line(command: &str, args: &[String], shell: ShellType) ->
         .iter()
         .map(|arg| static_wrapper_word(arg, shell))
         .collect();
-    let (start, keys) = if command == "screen" {
+    if command == "screen" {
         let start = skip_short_options(&words, 0, "cehpsStT");
         let options = || words[..start].iter().flatten();
         // `screen -S work -X stuff 'make^M'` types into a running session.
         if options().any(|word| word.starts_with('-') && word.ends_with('X')) {
-            if words.get(start)?.as_deref() != Some("stuff") {
-                return None;
-            }
-            (start + 1, false)
-        } else if options().any(|word| {
-            // Attaching to a session or listing them starts no command.
+            let stuffs = words.get(start)?.as_deref() == Some("stuff");
+            let text = args.get(start + 1).filter(|_| stuffs)?;
+            return Some(shell_text(text, shell));
+        }
+        // Attaching to a session or listing them starts no command.
+        if options().any(|word| {
             word.strip_prefix('-')
                 .is_some_and(|letters| letters.starts_with(['r', 'R', 'x', 'l', 'w']))
         }) {
             return None;
-        } else {
-            (start, false)
         }
-    } else {
-        let name = skip_short_options(&words, 0, "cfLST");
-        let valued = match words.get(name)?.as_deref()? {
-            "new-session" | "new" => "ceFnstxyf",
-            "new-window" | "neww" => "ceFnt",
-            "split-window" | "splitw" => "celptF",
-            "respawn-pane" | "respawnp" | "respawn-window" | "respawnw" => "cet",
-            "run-shell" | "run" => "cdt",
-            "pipe-pane" | "pipep" => "t",
-            "send-keys" | "send" => "Nt",
-            _ => return None,
-        };
-        (
-            skip_short_options(&words, name + 1, valued),
-            words[name]
-                .as_deref()
-                .is_some_and(|name| name.starts_with("send")),
-        )
+        // Screen starts the program itself, so the quotes stay.
+        return Some(args[start..].join(" "));
+    }
+    let name = skip_short_options(&words, 0, "cfLST");
+    let valued = match words.get(name)?.as_deref()? {
+        "new-session" | "new" => "ceFnstxyf",
+        "new-window" | "neww" => "ceFnt",
+        "split-window" | "splitw" => "celptF",
+        "respawn-pane" | "respawnp" | "respawn-window" | "respawnw" => "cet",
+        "run-shell" | "run" => "cdt",
+        "pipe-pane" | "pipep" => "t",
+        "send-keys" | "send" => "Nt",
+        _ => return None,
     };
-    let line: Option<Vec<String>> = words
-        .get(start..)?
+    let start = skip_short_options(&words, name + 1, valued);
+    let end = words[start..]
         .iter()
-        .take_while(|word| !matches!(word.as_deref(), Some(";" | "\\;")))
-        .filter(|word| {
-            !(keys && matches!(word.as_deref(), Some("Enter" | "C-m" | "KPEnter" | "C-j")))
-        })
-        .cloned()
-        .collect();
-    line.map(|words| words.join(" "))
+        .position(|word| matches!(word.as_deref(), Some(";" | "\\;")))
+        .map_or(args.len(), |at| start + at);
+    let line = &args[start..end];
+    if valued == "Nt" {
+        // Text that is typed runs only with the Enter key behind it.
+        let is_enter = |word: &String| matches!(word.as_str(), "Enter" | "C-m" | "KPEnter" | "C-j");
+        let (enter, text) = line.split_last()?;
+        let literal = words[name + 1..start]
+            .iter()
+            .flatten()
+            .any(|word| word.starts_with('-') && word.contains('l'));
+        if !is_enter(enter) || literal {
+            return None;
+        }
+        let typed: Vec<String> = text
+            .iter()
+            .filter(|word| !is_enter(word))
+            .map(|word| shell_text(word, shell))
+            .collect();
+        return Some(typed.join(" "));
+    }
+    Some(match line {
+        // One word is a line for the shell, several are a program and its words.
+        [text] => shell_text(text, shell),
+        _ => line.join(" "),
+    })
+}
+
+/// The command line a word holds: its text without the quotes, a variable in it
+/// left as it is. A word that cannot be read that way becomes `sh -c WORD`.
+fn shell_text(word: &str, shell: ShellType) -> String {
+    static_wrapper_word(word, shell)
+        .or_else(|| double_quoted_text(word))
+        .unwrap_or_else(|| format!("sh -c {word}"))
+}
+
+/// The text of `"…"` when only plain variables are open in it.
+fn double_quoted_text(word: &str) -> Option<String> {
+    let inner = word.strip_prefix('"')?.strip_suffix('"')?;
+    let mut text = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '`' => return None,
+            '$' if chars.peek() == Some(&'(') => return None,
+            '\\' => match chars.peek() {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some('"' | '\\' | '$' | '`') => text.extend(chars.next()),
+                _ => text.push(ch),
+            },
+            _ => text.push(ch),
+        }
+    }
+    Some(text)
+}
+
+/// The program text of `bash -c "cd $DIR; …"`, with the variable left in it.
+fn shell_program_text(words: &[String], shell: ShellType) -> Option<String> {
+    let base = crate::rules::command::normalize_cmd_base(words.first()?, shell);
+    if !matches!(base.as_str(), "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        return None;
+    }
+    let option = words[1..].iter().position(|word| {
+        word.strip_prefix('-')
+            .is_some_and(|letters| !letters.starts_with('-') && letters.contains('c'))
+    })?;
+    double_quoted_text(words.get(option + 2)?)
+}
+
+/// Whether a command line may download or decode something.
+fn brings_in_code(text: &str) -> bool {
+    [
+        "curl", "wget", "fetch", "aria2c", "http", "base64", "base32", "b64", "xxd", "openssl",
+        "/dev/tcp", "/dev/udp", "ncat", "nc ", "socat",
+    ]
+    .iter()
+    .any(|name| text.contains(name))
 }
 
 /// The command line of `npx -c '…'`, `npm exec -c '…'` and `pnpm dlx -c …`,
 /// which these tools run in a shell.
 fn package_runner_command_line(command: &str, args: &[String], shell: ShellType) -> Option<String> {
-    // The options in front of `-c` that take the next word as their value.
+    // The options that take the next word as their value, and those that never
+    // do. Behind any other long option a word without a dash may be its value.
     const VALUED: &[&str] = &[
-        "-p",
-        "--package",
-        "-w",
-        "--workspace",
-        "--prefix",
-        "--registry",
-        "--cache",
-        "--userconfig",
-        "--loglevel",
-        "--script-shell",
-        "-C",
-        "--dir",
-        "--filter",
-        "-F",
+        "package",
+        "workspace",
+        "prefix",
+        "registry",
+        "cache",
+        "userconfig",
+        "loglevel",
+        "script-shell",
+        "dir",
+        "filter",
+        "tag",
+    ];
+    const SWITCHES: &[&str] = &[
+        "yes",
+        "no",
+        "no-install",
+        "quiet",
+        "silent",
+        "offline",
+        "prefer-online",
+        "prefer-offline",
+        "workspaces",
+        "include-workspace-root",
+        "ignore-scripts",
+        "global",
+        "recursive",
+        "parallel",
     ];
     let pnpm = command.starts_with("pnp");
     let mut selected = matches!(command, "npx" | "pnpx");
     let mut shell_mode = false;
+    let mut maybe_value = false;
     let mut index = 0usize;
     while let Some(arg) = args.get(index) {
-        let word = static_wrapper_word(arg, shell)?;
         index += 1;
+        // `npx -y \` with the next option on a line of its own.
+        let arg = arg.trim_start_matches("\\\n").trim_start_matches("\\\r\n");
+        if arg.is_empty() {
+            continue;
+        }
+        let word = static_wrapper_word(arg, shell).unwrap_or_else(|| arg.to_string());
         if word == "--" {
             break;
         }
-        if let Some(line) = word.strip_prefix("--call=").filter(|_| !pnpm) {
-            return Some(line.to_string());
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            if name == "call" && selected && !pnpm {
+                return match value {
+                    Some(value) => Some(value.to_string()),
+                    None => Some(shell_text(args.get(index)?, shell)),
+                };
+            }
+            shell_mode |= pnpm && name == "shell-mode";
+            if value.is_none() && VALUED.contains(&name) {
+                index += 1;
+            }
+            maybe_value = value.is_none()
+                && !VALUED.contains(&name)
+                && !SWITCHES.contains(&name)
+                && name != "shell-mode";
+            continue;
+        }
+        if let Some(letters) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            maybe_value = false;
+            let bundle = letters.split('=').next().unwrap_or(letters);
+            if bundle.len() <= 4 && bundle.ends_with('c') {
+                if pnpm {
+                    shell_mode = true;
+                } else if selected {
+                    return match letters.split_once('=') {
+                        Some((_, value)) => Some(value.to_string()),
+                        None => Some(shell_text(args.get(index)?, shell)),
+                    };
+                }
+            } else if matches!(letters, "p" | "w" | "C" | "F") {
+                index += 1;
+            }
+            continue;
+        }
+        if selected && !maybe_value {
+            index -= 1;
+            break;
         }
         match word.as_str() {
-            "-c" | "--call" if selected && !pnpm => {
-                return args
-                    .get(index)
-                    .and_then(|line| static_wrapper_word(line, shell));
-            }
-            "-c" | "--shell-mode" if selected && pnpm => shell_mode = true,
-            option if VALUED.contains(&option) => index += 1,
-            option if option.starts_with('-') => {}
-            "exec" | "x" if !selected => selected = true,
-            "dlx" if !selected && pnpm => selected = true,
-            _ => {
-                index -= 1;
-                break;
-            }
+            "exec" | "x" => selected = true,
+            "dlx" if pnpm => selected = true,
+            _ if maybe_value => {}
+            _ => return None,
         }
+        maybe_value = false;
     }
-    if !shell_mode {
+    if !shell_mode || !selected {
         return None;
     }
-    join_static_wrapper_words(args.get(index..)?, shell)
+    // pnpm joins the words and gives the line to a shell.
+    let line: Vec<String> = args
+        .get(index..)?
+        .iter()
+        .map(|word| shell_text(word, shell))
+        .collect();
+    Some(line.join(" "))
 }
 
 /// `chrt PRIORITY COMMAND`'s child in a POSIX shell, which the released
@@ -11363,16 +11616,35 @@ fn push_best_effort_delegation_child(
 ) {
     let mut child = ExecutableSubstitutionScan::default();
     scan_posix_delegation_utility(wrapper, args, shell, &mut child);
+    // The paths below another root directory are not this computer's
+    // (`chroot rootfs rm -rf /home`), so there only a command that can bring
+    // in foreign code counts.
+    let start = match delegation_utility_child(wrapper, args, shell) {
+        DelegationChild::Argv(index) => Some(index),
+        _ => None,
+    };
+    let elsewhere = wrapper == "chroot"
+        && !start
+            .and_then(|index| args.get(index.checked_sub(1)?))
+            .is_some_and(|root| matches!(root.trim_matches('"'), "/" | "/proc/1/root"));
+    let counts = |text: &str| !elsewhere || brings_in_code(text);
     if child.gap.is_some() {
+        // A variable in the child: read it as written.
+        let words = start.and_then(|index| args.get(index..));
+        push_best_effort_command_line(
+            words
+                .map(|words| words.join(" "))
+                .filter(|text| counts(text)),
+            shell,
+            segment,
+            scan,
+        );
         return;
     }
-    for mut body in child.bodies {
-        body.best_effort = true;
-        body.origin.get_or_insert_with(|| ExecutableBodyOrigin {
-            parent_range: segment.byte_range.clone(),
-            relation: ExecutableRelation::WrapperReplacement,
-        });
-        scan.bodies.push(body);
+    for body in child.bodies {
+        if counts(&body.input) {
+            push_best_effort_command_line(Some(body.input), body.shell, segment, scan);
+        }
     }
 }
 
@@ -12101,7 +12373,8 @@ pub(crate) fn delegation_utility_child(
                 _ => DelegationChild::Ambiguous,
             }
         }
-        "strace" | "ltrace" => child_behind_options(args, &STRACE_GRAMMAR, shell),
+        "strace" => child_behind_options(args, &STRACE_GRAMMAR, shell),
+        "ltrace" => child_behind_options(args, &LTRACE_GRAMMAR, shell),
         "chroot" => child_behind_options(args, &CHROOT_GRAMMAR, shell),
         "unshare" => child_behind_options(args, &UNSHARE_GRAMMAR, shell),
         "nsenter" => child_behind_options(args, &NSENTER_GRAMMAR, shell),
@@ -13809,6 +14082,18 @@ fn without_output_discards(text: &str) -> Option<&str> {
 
 fn scan_literal_shell_wrappers(raw: &str, shell: ShellType, scan: &mut ExecutableSubstitutionScan) {
     for segment in tokenize::tokenize(raw, shell) {
+        if shell == ShellType::PowerShell {
+            if let Some(kept) = powershell_kept_command(&segment.raw) {
+                // `$x = iex (irm $url)`: the text is not there to be read.
+                let lower = kept.trim_start().to_ascii_lowercase();
+                if (lower.starts_with("iex") || lower.starts_with("invoke-expression"))
+                    && POWERSHELL_DOWNLOADS.iter().any(|name| lower.contains(name))
+                {
+                    record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
+                }
+                push_best_effort_command_line(Some(kept.to_string()), shell, &segment, scan);
+            }
+        }
         let Some((command, args)) = resolve_wrapped_command_for_shell(&segment, shell) else {
             let unresolved_wrapper = segment
                 .command
@@ -14021,6 +14306,7 @@ fn scan_literal_shell_wrappers(raw: &str, shell: ShellType, scan: &mut Executabl
             "tmux" | "screen" if matches!(shell, ShellType::Posix | ShellType::Fish) => {
                 push_best_effort_command_line(
                     multiplexer_command_line(&command, &args, shell),
+                    ShellType::Posix,
                     &segment,
                     scan,
                 );
@@ -14028,6 +14314,7 @@ fn scan_literal_shell_wrappers(raw: &str, shell: ShellType, scan: &mut Executabl
             "npx" | "npm" | "pnpm" | "pnpx" => {
                 push_best_effort_command_line(
                     package_runner_command_line(&command, &args, shell),
+                    ShellType::Posix,
                     &segment,
                     scan,
                 );
@@ -26589,8 +26876,11 @@ mod tests {
             ("strace -fe trace=open --quiet=exit make", Some("make")),
             ("strace -p 1234", None),
             ("ltrace -S make", Some("make")),
-            ("chroot /mnt make install", Some("make install")),
-            ("chroot --userspec=0:0 /mnt make", Some("make")),
+            ("chroot / make install", Some("make install")),
+            ("chroot --userspec=0:0 / make", Some("make")),
+            // Paths below another root are not this computer's.
+            ("chroot /mnt rm -rf /home", None),
+            ("chroot /mnt wget x", Some("wget x")),
             ("chroot /mnt", None),
             ("unshare -rm --mount-proc make", Some("make")),
             ("unshare -R /mnt make", Some("make")),
@@ -26602,10 +26892,19 @@ mod tests {
             ("tmux new-session -d -s work 'make all'", Some("make all")),
             ("tmux -L sock new -d make all", Some("make all")),
             ("tmux send-keys -t work 'make all' Enter", Some("make all")),
+            ("tmux send-keys -t work 'make all'", None),
+            ("tmux send-keys -l -t work 'make all' Enter", None),
+            ("tmux new -d \"cd $PWD && make\"", Some("cd $PWD && make")),
+            ("tmux new -d bash -c 'make all'", Some("bash -c 'make all'")),
+            ("tmux new -d grep 'a|sh' log", Some("grep 'a|sh' log")),
             ("tmux run-shell -b 'make all'", Some("make all")),
             ("tmux attach -t work", None),
             ("tmux new -s work", None),
             ("screen -dmS work make all", Some("make all")),
+            (
+                "screen -dmS work bash -c 'make all'",
+                Some("bash -c 'make all'"),
+            ),
             ("screen -r work", None),
             ("screen -S", None),
             ("tmux new -s", None),
@@ -26620,6 +26919,14 @@ mod tests {
             ("npm exec --package=pkg -c 'make all'", Some("make all")),
             ("npm x --call='make all'", Some("make all")),
             ("pnpm exec -c 'make all'", Some("make all")),
+            ("npx -yc 'make all'", Some("make all")),
+            ("npx -c='make all'", Some("make all")),
+            ("npx --tag latest -c 'make all'", Some("make all")),
+            ("npx --other latest -c 'make all'", Some("make all")),
+            ("npx -y \\\n -c 'make all'", Some("make all")),
+            ("npx -c \"cd $PWD; make\"", Some("cd $PWD; make")),
+            ("pnpm -c exec 'make all'", Some("make all")),
+            ("pnpm -r -c exec 'make all'", Some("make all")),
             ("npm run build -c x", None),
             ("npm install -c x", None),
             ("npx eslint -c eslint.config.js .", None),
@@ -26627,9 +26934,14 @@ mod tests {
             ("pnpm dlx eslint -c eslint.config.js", None),
             // What cannot be read keeps the verdict it had.
             ("strace -f $OPTS make", None),
-            ("chroot $ROOT_AND_MORE make", None),
+            ("chroot \"$ROOT\" make", None),
+            ("chroot \"$ROOT\" curl x", Some("curl x")),
+            ("nsenter -t \"$PID\" -m make", Some("make")),
+            ("strace -c -S calls make", Some("make")),
+            ("ltrace -x malloc make", Some("make")),
+            ("strace -f grep 'a|sh' log", Some("grep 'a|sh' log")),
             ("unshare --future make", None),
-            ("npx -c \"$CMD\"", None),
+            ("npx -c \"$CMD\"", Some("$CMD")),
         ] {
             let scan = executable_substitution_scan(input, ShellType::Posix);
             assert!(scan.gap.is_none(), "{input:?} -> {scan:?}");
