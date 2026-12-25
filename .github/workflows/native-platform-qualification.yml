@@ -84,7 +84,7 @@ jobs:
           $version = rustc --version
           if ($LASTEXITCODE -ne 0 -or !$version.StartsWith("rustc $env:RUSTUP_TOOLCHAIN ")) { throw 'Unexpected Rust compiler' }
           "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: '3.14'
