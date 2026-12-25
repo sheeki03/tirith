@@ -1319,7 +1319,10 @@ pub fn check_with_inherited_python_inspect(
         seen.insert(view);
         texts.extend(nested);
         for mut finding in extra {
-            if finding.severity < Severity::High
+            // `RC=~/.bashrc; cp x "$RC"` is a warning like `cp x ~/.bashrc`.
+            let weak =
+                finding.severity < Severity::High && finding.rule_id != RuleId::DotfileOverwrite;
+            if weak
                 || (crate::extract::is_incompleteness_finding(&finding)
                     && !is_unresolved_upload_finding(&finding))
                 || findings
@@ -2256,13 +2259,14 @@ fn unwrap_one_wrapper_segment(
     })
 }
 
-/// Process wrappers that run their child command with the caller's stdin,
-/// environment and argv unchanged: they only adjust scheduling, a timeout, a
-/// session, a CPU mask or a lock. A pipe into one of them feeds the child.
+/// Process wrappers that run their child command with the caller's stdin and
+/// argv unchanged: they only adjust scheduling, a timeout, a session, a CPU
+/// mask, a lock, a namespace or the root directory, or trace the child. A pipe into one of them feeds the child.
 /// Their option grammars are the executable-body scan's
 /// ([`crate::extract::delegation_utility_child`]).
 pub(crate) const PIPE_TRANSPARENT_PROCESS_WRAPPERS: &[&str] = &[
-    "nice", "timeout", "setsid", "taskset", "ionice", "flock", "chrt",
+    "nice", "timeout", "setsid", "taskset", "ionice", "flock", "chrt", "strace", "ltrace",
+    "chroot", "unshare", "nsenter",
 ];
 
 /// Peel ONE process-wrapper layer that [`unwrap_one_wrapper_segment`] does not
@@ -4420,7 +4424,18 @@ fn python_pipe_sink_data_program(
     // environment (PYTHONINSPECT) or the identity, and stay refused.
     let mut peeled = None;
     for _ in 0..MAX_WRAPPER_DEPTH {
-        match unwrap_process_wrapper_segment(peeled.as_ref().unwrap_or(seg), shell) {
+        let outer = peeled.as_ref().unwrap_or(seg);
+        // These can set a variable for the child or run a different program of
+        // the same name.
+        if outer.command.as_deref().is_some_and(|command| {
+            matches!(
+                normalize_cmd_base(command, shell).as_str(),
+                "strace" | "ltrace" | "chroot" | "unshare" | "nsenter"
+            )
+        }) {
+            return None;
+        }
+        match unwrap_process_wrapper_segment(outer, shell) {
             Some(inner) => peeled = Some(inner),
             None => break,
         }
@@ -5242,6 +5257,7 @@ fn check_dotfile_overwrite(
     cwd: Option<&str>,
     findings: &mut Vec<Finding>,
 ) {
+    use super::shell_flow::StartUpWrite;
     let writes = super::shell_flow::start_up_file_writes(segments, shell, cwd);
     for (index, segment) in segments.iter().enumerate() {
         let raw = &segment.raw;
@@ -5252,14 +5268,39 @@ fn check_dotfile_overwrite(
             || raw.contains(">> ~/.")
             || raw.contains(">> $HOME/."))
             && !raw.contains("> /dev/null");
-        if text_match || writes.contains(&index) {
+        let write = if text_match {
+            Some(StartUpWrite::Output)
+        } else {
+            writes.get(&index).copied()
+        };
+        if let Some(write) = write {
+            let (severity, title, description, pattern) = match write {
+                StartUpWrite::Output => (
+                    Severity::High,
+                    "Dotfile overwrite detected",
+                    "Command redirects output to a dotfile in the home directory, which could overwrite shell configuration",
+                    "redirect to dotfile",
+                ),
+                StartUpWrite::Download => (
+                    Severity::High,
+                    "Download written to a start-up file",
+                    "Command saves a download as a file that a shell, a login or an SSH server reads by itself, so the remote text takes effect without being read first. Save it under another name, read it, then copy it.",
+                    "download to start-up file",
+                ),
+                StartUpWrite::Local => (
+                    Severity::Medium,
+                    "Start-up file replaced or edited",
+                    "Command copies, moves, links or edits a file that a shell, a login or an SSH server reads by itself. Check that you know the new content.",
+                    "copy or edit of start-up file",
+                ),
+            };
             findings.push(Finding {
                 rule_id: RuleId::DotfileOverwrite,
-                severity: Severity::High,
-                title: "Dotfile overwrite detected".to_string(),
-                description: "Command redirects output to a dotfile in the home directory, which could overwrite shell configuration".to_string(),
+                severity,
+                title: title.to_string(),
+                description: description.to_string(),
                 evidence: vec![Evidence::CommandPattern {
-                    pattern: "redirect to dotfile".to_string(),
+                    pattern: pattern.to_string(),
                     matched: redact::redact_shell_assignments(raw),
                 }],
                 human_view: None,
@@ -5277,6 +5318,17 @@ fn archive_extract_directories<'a>(command: &str, args: &'a [String]) -> Vec<&'a
     let (value_options, directory_option) = match command {
         "tar" => ("bCfFgHIKLNTVX", 'C'),
         "unzip" => ("dP", 'd'),
+        "7z" => {
+            // `7z x ARCHIVE -oDIR`: the command first, the directory attached.
+            let extracts = args.iter().find(|word| !word.starts_with('-'));
+            return if extracts.is_some_and(|word| matches!(word.as_str(), "x" | "e")) {
+                args.iter()
+                    .filter_map(|word| word.strip_prefix("-o"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        }
         _ => return Vec::new(),
     };
     let mut extracts = command == "unzip";
@@ -5304,6 +5356,10 @@ fn archive_extract_directories<'a>(command: &str, args: &'a [String]) -> Vec<&'a
             extracts |= names("extract") || names("get");
             if command == "tar" && names("directory") {
                 directories.extend(value.or_else(|| words.next()));
+            }
+            // The value is optional, so it only counts behind `=`.
+            if command == "tar" && names("one-top-level") {
+                directories.extend(value);
             }
             continue;
         }
@@ -5352,9 +5408,12 @@ fn check_archive_extract(
             continue;
         };
         let cmd_base = normalize_cmd_base(cmd, shell);
-        if !matches!(cmd_base.as_str(), "tar" | "unzip" | "7z") {
-            continue;
-        }
+        let grammar = match cmd_base.as_str() {
+            "tar" | "gtar" | "bsdtar" => "tar",
+            "unzip" => "unzip",
+            "7z" | "7za" | "7zr" | "7zz" => "7z",
+            _ => continue,
+        };
         let raw = &segment.raw;
         // Every other spelling is read as the command reads it. Scripts quote
         // ordinary targets (`-C "$HOME/.local"`) and administrators install
@@ -5362,7 +5421,7 @@ fn check_archive_extract(
         // and the home directory itself count.
         let sensitive = (behind_wrapper.is_none()
             && TARGET_TEXT.iter().any(|target| raw.contains(target)))
-            || archive_extract_directories(&cmd_base, &shell_word_values(&effective.args, shell))
+            || archive_extract_directories(grammar, &shell_word_values(&effective.args, shell))
                 .into_iter()
                 .any(super::sudo::is_system_or_home_directory);
         if sensitive {
@@ -16645,6 +16704,12 @@ mod tests {
             ("unzip", "a.zip -d/", vec!["/"]),
             ("unzip", "-od / a.zip", vec!["/"]),
             ("unzip", "-P d a.zip", vec![]),
+            ("tar", "xf a.tar --one-top-level=/etc", vec!["/etc"]),
+            ("tar", "xf a.tar --one-top-level /etc", vec![]),
+            ("7z", "x a.7z -o/etc", vec!["/etc"]),
+            ("7z", "-y e a.7z -o/", vec!["/"]),
+            ("7z", "a out.7z -o/etc", vec![]),
+            ("7z", "l a.7z", vec![]),
         ] {
             assert_eq!(directories(command, words), expected, "{command} {words}");
         }

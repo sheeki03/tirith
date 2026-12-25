@@ -331,7 +331,23 @@ macro_rules! start_up_path {
 /// A write to a file, anywhere behind the text before it.
 macro_rules! file_write {
     () => {
-        r"(?s:.*)(?:>|\b(?:tee|sponge)\s|\bof=)"
+        concat!(
+            r"(?s:.*)(?:>|\b(?:tee|sponge)\s|\bof=|",
+            file_changer!(),
+            ")"
+        )
+    };
+}
+
+/// A command that writes a file it names itself: a copy, an edit in place, a
+/// download.
+macro_rules! file_changer {
+    () => {
+        concat!(
+            r"\b(?:g?(?:cp|mv|ln|install|sed)|perl|ruby|curl|wget|https?|xh|aria2c|scp|rsync",
+            r"|(?i:(?:add|set|clear)-content|out-file|tee-object|(?:copy|move)-item|copy|move|cpi|mi|sc|ac",
+            r"|invoke-(?:webrequest|restmethod)|iwr|irm))\s"
+        )
     };
 }
 
@@ -512,6 +528,21 @@ const PATTERN_TABLE: &[PatternEntry] = &[
                 r"\b(?:tee|sponge)\s(?:[^\r\n;|&]*[ \t])?",
                 start_up_path!()
             ),
+            concat!(
+                file_changer!(),
+                r"(?:[^\r\n;|&]*[ \t=:])?",
+                start_up_path!()
+            ),
+            // `$(echo ~)/.bashrc`, `$"$HOME/.bashrc"`.
+            r">\s*(?:\$\(|`)\s*(?:echo|printf)\s",
+            r">\s*\$\x22",
+            // fish and PowerShell variables.
+            concat!(
+                r"\bset\s+(?:-\S+\s+)*\w+\s+",
+                start_up_path!(),
+                file_write!()
+            ),
+            concat!(r"\$\w+\s*=\s*", start_up_path!(), file_write!()),
             // The path set in a variable first: `RC=$HOME/.bashrc; echo x >> "$RC"`.
             concat!(
                 r"(?:^|[\s;&|({'\x22])[A-Za-z_][A-Za-z0-9_]*=",
@@ -525,7 +556,7 @@ const PATTERN_TABLE: &[PatternEntry] = &[
             ),
             // A name relative to a start-up directory: `cd ~/.ssh; echo x >> config`.
             concat!(
-                r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*\.(?:config|ssh)\b",
+                r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*(?:\.(?:config|ssh)|XDG_CONFIG_HOME)\b",
                 file_write!()
             ),
             r"\bdd\s(?s:.*)\bof=",
@@ -545,7 +576,7 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "archive_extract_sensitive",
-        tier1_exec_fragments: &[r"(?:tar|unzip|7z)\s"],
+        tier1_exec_fragments: &[r"(?:tar|unzip|7z[arz]?)\s"],
         tier1_paste_only_fragments: &[],
         notes: "Archive extraction commands that may target sensitive paths",
     },

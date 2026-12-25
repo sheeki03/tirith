@@ -25,6 +25,8 @@ pub mod rendered;
 pub mod shared;
 mod shell_files;
 mod shell_flow;
+
+pub(crate) use shell_files::expand_braces;
 pub mod ssh_context;
 pub mod sudo;
 pub mod terminal;

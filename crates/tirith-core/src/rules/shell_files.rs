@@ -323,7 +323,7 @@ pub(super) fn simple_command(raw: &str, shell: ShellType) -> SimpleCommand {
 }
 
 /// The words `~/{.bashrc,.zshrc}` stands for; any other word stands for itself.
-pub(super) fn expand_braces(word: &str) -> Vec<String> {
+pub(crate) fn expand_braces(word: &str) -> Vec<String> {
     let mut words = vec![word.to_string()];
     let mut index = 0usize;
     while index < words.len() && words.len() < MAX_BRACE_WORDS {
@@ -333,6 +333,7 @@ pub(super) fn expand_braces(word: &str) -> Vec<String> {
             let close = open + 1 + inner.find('}')?;
             let body = &word[open + 1..close];
             (!word[..open].ends_with(['$', '\\'])
+                && !ends_in_quotes(&word[..open])
                 && body.contains(',')
                 && !body.contains(['{', '"', '\'', '$', '`']))
             .then_some((open, close))
@@ -348,6 +349,24 @@ pub(super) fn expand_braces(word: &str) -> Vec<String> {
         words.splice(index..=index, expanded);
     }
     words
+}
+
+/// Whether what follows this start of a word is inside quotes.
+fn ends_in_quotes(start: &str) -> bool {
+    let mut quote = None;
+    let mut chars = start.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (None, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+    }
+    quote.is_some()
 }
 
 /// A command that is a group, `( … )` or `{ …; }`: the text in it and what
@@ -458,6 +477,19 @@ fn known_directory(name: &str, shell: ShellType) -> Option<&'static str> {
     }
 }
 
+/// The directory a substitution such as `$(echo ~)` prints.
+fn printed_directory(body: &str, shell: ShellType) -> Option<String> {
+    let command = simple_command(body, shell);
+    match command.words.as_slice() {
+        [name, word]
+            if matches!(name.as_str(), "echo" | "printf") && !word.contains(['`', '(']) =>
+        {
+            file_key(word, shell, None).filter(|key| key.starts_with(HOME))
+        }
+        _ => None,
+    }
+}
+
 /// The file a word names, spelled one way: quotes removed, the home directory
 /// written as `~`, and empty, `.` and `..` components resolved. A variable
 /// that is not a known directory stays as `${NAME}`, so two uses of the same
@@ -525,9 +557,30 @@ pub(super) fn file_key(
                 text.push_str(&super::command::normalize_shell_token(&body, shell));
                 index = end;
             }
+            // Bash's `$"…"` is a double-quoted string that may be translated.
+            '$' if !quoted && chars.get(index + 1) == Some(&'"') && shell == ShellType::Posix => {
+                index += 1;
+            }
             '$' if chars.get(index + 1) == Some(&'(') => {
                 let end = skip_balanced(&chars, index + 2, '(', ')');
-                text.extend(&chars[index..end]);
+                let body: String = chars[index + 2..end.saturating_sub(1).max(index + 2)]
+                    .iter()
+                    .collect();
+                match printed_directory(&body, shell).filter(|_| text.is_empty()) {
+                    Some(directory) => text.push_str(&directory),
+                    None => text.extend(&chars[index..end]),
+                }
+                index = end;
+            }
+            '`' if shell == ShellType::Posix => {
+                let end = skip_opaque(&chars, index, shell)?;
+                let body: String = chars[index + 1..end.saturating_sub(1).max(index + 1)]
+                    .iter()
+                    .collect();
+                match printed_directory(&body, shell).filter(|_| text.is_empty()) {
+                    Some(directory) => text.push_str(&directory),
+                    None => text.extend(&chars[index..end]),
+                }
                 index = end;
             }
             '$' => {
@@ -672,6 +725,23 @@ fn below_absolute_home(path: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether the text may name a start-up file. Checked first, so an ordinary
+/// copy or download costs a few text searches.
+pub(super) fn may_name_start_up_file(text: &str) -> bool {
+    let plain: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
+        .collect();
+    let last = |path: &'static str| path.trim_end_matches('/').rsplit('/').next();
+    plain.contains("rc")
+        || plain.contains("PROFILE")
+        || START_UP_FILES
+            .iter()
+            .chain(START_UP_DIRECTORIES)
+            .filter_map(|path| last(path))
+            .any(|name| plain.contains(name))
 }
 
 /// Whether this file (a [`file_key`]) is one of the start-up files in a home
