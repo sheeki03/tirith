@@ -1979,6 +1979,81 @@ fn fish_checks_every_key_that_runs_the_line() {
     shell.close();
 }
 
+/// Ctrl-V puts the checked text into the command line, where Enter runs it. It
+/// was only printed, so Enter ran an empty line.
+#[test]
+fn fish_ctrl_v_inserts_the_checked_text() {
+    let mut env = IsolatedEnv::new();
+    let clipboard = env.workdir.join("clipboard");
+    let ran = env.workdir.join("ran");
+    let Some(mut shell) = fish_session(&mut env) else {
+        eprintln!("skipping: fish not installed");
+        return;
+    };
+    // Fish asks `pbpaste` first on every system, so no real clipboard is read.
+    shell.send_line(&format!(
+        "function pbpaste; cat '{}'; end",
+        clipboard.display()
+    ));
+    let mut expected = String::new();
+    for (typed, pasted, shown, rest, output) in [
+        ("", "echo allowed >> ran", "allowed", "", "allowed\n"),
+        (
+            "",
+            "echo https://bit.ly/pasted >> ran",
+            "WARNING",
+            "",
+            "https://bit.ly/pasted\n",
+        ),
+        (
+            "",
+            "echo first >> ran\necho second >> ran",
+            "second",
+            "",
+            "first\nsecond\n",
+        ),
+        // Inside a quoted word, the text stays part of that word.
+        ("echo '", "it's a\\b", "s a", "' >> ran", "it's a\\b\n"),
+        // Blocked text left in front of the next command would stop it too.
+        (
+            "",
+            "printf true | sh; echo no >> ran",
+            "BLOCKED",
+            "echo clean >> ran",
+            "clean\n",
+        ),
+    ] {
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        shell.clear_buffer();
+        std::fs::write(&clipboard, pasted).unwrap();
+        shell.send_raw(typed.as_bytes());
+        shell.send_raw(b"\x16");
+        shell.expect(shown);
+        shell.wait_idle(QUIET, SETTLE_MAX);
+        shell.send_line(rest);
+        expected.push_str(output);
+        let deadline = std::time::Instant::now() + MARKER_MAX;
+        while std::fs::read_to_string(&ran).unwrap_or_default() != expected
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap_or_default(),
+            expected,
+            "pasting {pasted:?} after {typed:?}, shown:\n{}",
+            shell.output()
+        );
+    }
+    // Redirected, the function prints the text, like fish's own.
+    std::fs::write(&clipboard, "printed").unwrap();
+    shell.wait_idle(QUIET, SETTLE_MAX);
+    shell.send_line("fish_clipboard_paste >> ran; echo ' end' >> ran");
+    expected.push_str("printed end\n");
+    assert_eq!(wait_for_marker(&ran, " end", MARKER_MAX), expected);
+    shell.close();
+}
+
 /// Contract (e): a *warned* command still executes in fish and runs once.
 #[test]
 fn fish_warned_command_executes_once() {
