@@ -702,6 +702,17 @@ class ConsumerSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "embedded lock"):
             self.admit(detail)
 
+    def test_a_candidate_cli_names_its_exact_library_and_the_published_one_a_caret(self):
+        caret, exact = f'version = "{self.version}"', f'version = "={self.version}"'
+        self.assertTrue(HEALTH.cli_package(self.cli_archive("a" * 64, caret), self.version))
+        with self.assertRaisesRegex(ValueError, "normalized"):
+            HEALTH.cli_package(self.cli_archive("a" * 64, exact), self.version)
+        self.version = "9.8.7"
+        self.assertTrue(HEALTH.cli_package(self.cli_archive("a" * 64, 'version = "=9.8.7"'), self.version))
+        for loose in ('version = "9.8.7"', 'version = "=9.8.6"', 'version = ">=9.8.7"'):
+            with self.subTest(loose=loose), self.assertRaisesRegex(ValueError, "normalized"):
+                HEALTH.cli_package(self.cli_archive("a" * 64, loose), self.version)
+
     def test_cli_archive_forbids_path_overrides_links_and_unbounded_payloads(self):
         for dependency in ('version = "0.4.9"', f'version = "{self.version}"\npath = "../core"',
                            f'version = "{self.version}"\nfeatures = ["test-network-seams"]'):

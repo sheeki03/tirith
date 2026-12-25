@@ -17,7 +17,9 @@ license = "AGPL-3.0-only"
 rust-version = "1.89.0"
 
 [workspace.dependencies]
-tirith-core = { version = "0.5.1", path = "crates/tirith-core" }
+# Exact, so that a later library release can never change what an already
+# published `tirith` builds against (`cargo install` without `--locked`).
+tirith-core = { version = "=0.5.1", path = "crates/tirith-core" }
 tirith-test-support = { path = "crates/tirith-test-support" }
 clap = { version = "4", features = ["derive"] }
 url = "2.5.9"

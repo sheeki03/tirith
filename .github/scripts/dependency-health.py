@@ -316,9 +316,11 @@ def cli_package(archive, version, project=None):
     package = manifest.get("package")
     dependencies = manifest.get("dependencies")
     features = manifest.get("features")
+    # Since 0.5.3 the CLI names its library exactly. The published 0.5.0 used a caret.
+    exact = version if version == PUBLISHED_CORE else "=" + version
     if (not isinstance(package, dict) or package.get("name") != "tirith" or package.get("version") != version
             or "workspace" in package or any(key in manifest for key in ("workspace", "patch", "replace"))
-            or not isinstance(dependencies, dict) or dependencies.get("tirith-core") != {"version": version}
+            or not isinstance(dependencies, dict) or dependencies.get("tirith-core") != {"version": exact}
             or not isinstance(features, dict) or features.get("default") != [] or not metadata.get("Cargo.lock")):
         raise ValueError("wrong normalized CLI package, core dependency or default features")
     return metadata["Cargo.lock"]
