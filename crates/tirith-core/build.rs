@@ -345,8 +345,8 @@ macro_rules! file_changer {
     () => {
         concat!(
             r"\b(?:g?(?:cp|mv|ln|install|sed)|perl|ruby|curl|wget|https?|xh|aria2c|scp|rsync",
-            r"|(?i:(?:add|set|clear)-content|out-file|tee-object|(?:copy|move)-item|copy|move|cpi|mi|sc|ac",
-            r"|invoke-(?:webrequest|restmethod)|iwr|irm|start-bitstransfer)|(?i:curl|wget)\.exe)\s"
+            r"|(?i-u:(?:add|set|clear)-content|out-file|tee-object|(?:copy|move)-item|copy|move|cpi|mi|sc|ac",
+            r"|invoke-(?:webrequest|restmethod)|iwr|irm|start-bitstransfer|(?:curl|wget)\.exe))\s"
         )
     };
 }
@@ -523,42 +523,28 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         tier1_exec_fragments: &[
             r">\s*~/\.",
             r">\s*\$HOME/\.",
-            concat!(r">[>|&!?]*[\s\\]*", start_up_path!()),
+            // Every use of the long path pattern costs time at every start, so all
+            // that can stand before a path share one.
             concat!(
-                r"\b(?:tee|sponge)\s(?:[^\r\n;|&]*[ \t])?",
-                start_up_path!()
-            ),
-            // The script of `sed -i 's|a|b|; …' ~/.bashrc` has separators in it.
-            concat!(file_changer!(), r"(?s:.*)", start_up_path!()),
-            // `(New-Object Net.WebClient).DownloadFile($url, $PROFILE)`.
-            concat!(
-                r"(?i:\.DownloadFile|::(?:Write|Append)All\w+)\s*\((?s:.*)",
+                r"(?:>[>|&!?]*[\s\\]*|\b(?:tee|sponge)\s(?:[^\r\n;|&]*[ \t])?|",
+                // The script of `sed -i 's|a|b|; …' ~/.bashrc` has separators in it.
+                file_changer!(),
+                r"(?s:.*)|",
+                // `(New-Object Net.WebClient).DownloadFile($url, $PROFILE)`.
+                r"(?i-u:\.DownloadFile|::(?:Write|Append)All[a-z]+)\s*\((?s:.*))",
                 start_up_path!()
             ),
             // `$(echo ~)/.bashrc`, `$"$HOME/.bashrc"`.
             r">\s*(?:\$\(|`)\s*(?:echo|printf)\s",
             r">\s*\$\x22",
-            // fish and PowerShell variables.
+            // The path set in a variable first (`RC=$HOME/.bashrc; echo x >> "$RC"`,
+            // also in fish and PowerShell), or a name relative to a start-up
+            // directory (`cd ~/.ssh; echo x >> config`).
             concat!(
-                r"\bset\s+(?:-\S+\s+)*\w+\s+",
+                r"(?:(?:(?:^|[\s;&|({'\x22])[A-Za-z_][A-Za-z0-9_]*=|\$[A-Za-z0-9_]+\s*=\s*",
+                r"|\bset\s+(?:-[^\s;|&]+\s+)*[^\s;|&]+\s+|\bfor\s+[^\s;|&]+\s+in\s(?:[^\r\n;]*[ \t])?)",
                 start_up_path!(),
-                file_write!()
-            ),
-            concat!(r"\$\w+\s*=\s*", start_up_path!(), file_write!()),
-            // The path set in a variable first: `RC=$HOME/.bashrc; echo x >> "$RC"`.
-            concat!(
-                r"(?:^|[\s;&|({'\x22])[A-Za-z_][A-Za-z0-9_]*=",
-                start_up_path!(),
-                file_write!()
-            ),
-            concat!(
-                r"\bfor\s+\w+\s+in\s(?:[^\r\n;]*[ \t])?",
-                start_up_path!(),
-                file_write!()
-            ),
-            // A name relative to a start-up directory: `cd ~/.ssh; echo x >> config`.
-            concat!(
-                r"\b(?:cd|pushd|chdir|(?i:Set-Location))\s[^;&|\n]*(?:\.(?:config|ssh)|XDG_CONFIG_HOME)\b",
+                r"|\b(?:cd|pushd|chdir|(?i-u:Set-Location))\s[^;&|\n]*(?:\.(?:config|ssh)|XDG_CONFIG_HOME)\b)",
                 file_write!()
             ),
             r"\bdd\s(?s:.*)\bof=",
