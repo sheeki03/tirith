@@ -10915,8 +10915,437 @@ fn push_static_child_from(
 /// External programs that run a child command, read in fish with the same
 /// option grammar as POSIX (`scan_posix_delegation_utility`).
 const FISH_EXTERNAL_WRAPPERS: &[&str] = &[
-    "nice", "timeout", "setsid", "stdbuf", "taskset", "ionice", "flock", "chrt",
+    "nice",
+    "timeout",
+    "setsid",
+    "stdbuf",
+    "taskset",
+    "ionice",
+    "flock",
+    "chrt",
+    "strace",
+    "ltrace",
+    "chroot",
+    "unshare",
+    "nsenter",
+    "systemd-run",
 ];
+
+/// The options of a utility that runs the command behind its own options.
+struct ChildGrammar {
+    long: &'static [&'static str],
+    long_valued: &'static [&'static str],
+    /// `--mount[=FILE]`: a value only behind `=`.
+    long_optional: &'static [&'static str],
+    short: &'static [char],
+    short_valued: &'static [char],
+    /// Options with which no command is run (help, an existing process).
+    terminal_long: &'static [&'static str],
+    terminal_short: &'static [char],
+    /// Operands in front of the command (`chroot NEWROOT COMMAND`).
+    operands: usize,
+}
+
+const STRACE_GRAMMAR: ChildGrammar = ChildGrammar {
+    long: &[
+        "--follow-forks",
+        "--output-append-mode",
+        "--summary",
+        "--summary-only",
+        "--summary-wall-clock",
+        "--no-abbrev",
+        "--failed-only",
+        "--successful-only",
+        "--syscall-number",
+        "--stack-traces",
+        "--instruction-pointer",
+        "--help",
+        "--version",
+    ],
+    long_valued: &[
+        "--output",
+        "--trace",
+        "--signal",
+        "--status",
+        "--trace-path",
+        "--string-limit",
+        "--user",
+        "--env",
+        "--attach",
+        "--detach-on",
+        "--inject",
+        "--fault",
+        "--read",
+        "--write",
+        "--interruptible",
+        "--columns",
+        "--const-print-style",
+    ],
+    long_optional: &[
+        "--decode-fds",
+        "--quiet",
+        "--strings-in-hex",
+        "--relative-timestamps",
+        "--absolute-timestamps",
+        "--timestamps",
+        "--syscall-times",
+        "--daemonize",
+        "--seccomp-bpf",
+    ],
+    short: &[
+        'A', 'c', 'C', 'd', 'D', 'f', 'F', 'h', 'i', 'k', 'n', 'N', 'q', 'r', 't', 'T', 'v', 'V',
+        'w', 'x', 'y', 'Y', 'z', 'Z', 'L', 'S',
+    ],
+    short_valued: &[
+        'a', 'b', 'e', 'E', 'I', 'o', 'O', 'p', 'P', 's', 'u', 'U', 'X', 'l',
+    ],
+    terminal_long: &["--attach", "--help", "--version"],
+    terminal_short: &['p', 'h', 'V'],
+    operands: 0,
+};
+
+const CHROOT_GRAMMAR: ChildGrammar = ChildGrammar {
+    long: &["--skip-chdir", "--help", "--version"],
+    long_valued: &["--groups", "--userspec"],
+    long_optional: &[],
+    short: &['n'],
+    short_valued: &['g', 'G', 'u'],
+    terminal_long: &["--help", "--version"],
+    terminal_short: &[],
+    operands: 1,
+};
+
+const UNSHARE_GRAMMAR: ChildGrammar = ChildGrammar {
+    long: &[
+        "--fork",
+        "--map-root-user",
+        "--map-current-user",
+        "--map-auto",
+        "--keep-caps",
+        "--help",
+        "--version",
+    ],
+    long_valued: &[
+        "--root",
+        "--wd",
+        "--setuid",
+        "--setgid",
+        "--map-user",
+        "--map-group",
+        "--map-users",
+        "--map-groups",
+        "--propagation",
+        "--setgroups",
+        "--monotonic",
+        "--boottime",
+    ],
+    long_optional: &[
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--user",
+        "--cgroup",
+        "--time",
+        "--mount-proc",
+        "--mount-binfmt",
+        "--kill-child",
+    ],
+    short: &[
+        'm', 'u', 'i', 'n', 'p', 'U', 'C', 'T', 'f', 'r', 'c', 'h', 'V',
+    ],
+    short_valued: &['R', 'w', 'S', 'G'],
+    terminal_long: &["--help", "--version"],
+    terminal_short: &['h', 'V'],
+    operands: 0,
+};
+
+const NSENTER_GRAMMAR: ChildGrammar = ChildGrammar {
+    long: &[
+        "--all",
+        "--preserve-credentials",
+        "--keep-caps",
+        "--no-fork",
+        "--follow-context",
+        "--env",
+        "--join-cgroup",
+        "--help",
+        "--version",
+    ],
+    long_valued: &["--target", "--setuid", "--setgid", "--wdns"],
+    long_optional: &[
+        "--mount", "--uts", "--ipc", "--net", "--pid", "--user", "--cgroup", "--time", "--root",
+        "--wd",
+    ],
+    short: &[
+        'a', 'm', 'u', 'i', 'n', 'p', 'U', 'C', 'T', 'F', 'Z', 'e', 'r', 'w', 'c', 'h', 'V',
+    ],
+    short_valued: &['t', 'S', 'G', 'W'],
+    terminal_long: &["--help", "--version"],
+    terminal_short: &['h', 'V'],
+    operands: 0,
+};
+
+const SYSTEMD_RUN_GRAMMAR: ChildGrammar = ChildGrammar {
+    long: &[
+        "--user",
+        "--system",
+        "--scope",
+        "--remain-after-exit",
+        "--send-sighup",
+        "--no-block",
+        "--wait",
+        "--same-dir",
+        "--pty",
+        "--pipe",
+        "--quiet",
+        "--collect",
+        "--shell",
+        "--no-ask-password",
+        "--slice-inherit",
+        "--ignore-failure",
+        "--help",
+        "--version",
+    ],
+    long_valued: &[
+        "--unit",
+        "--property",
+        "--description",
+        "--slice",
+        "--service-type",
+        "--uid",
+        "--gid",
+        "--nice",
+        "--working-directory",
+        "--setenv",
+        "--host",
+        "--machine",
+        "--on-active",
+        "--on-boot",
+        "--on-startup",
+        "--on-unit-active",
+        "--on-unit-inactive",
+        "--on-calendar",
+        "--timer-property",
+        "--path-property",
+        "--socket-property",
+        "--background",
+        "--expand-environment",
+        "--job-mode",
+    ],
+    long_optional: &["--on-timezone-change", "--on-clock-change"],
+    short: &['r', 'd', 't', 'P', 'q', 'G', 'S', 'h'],
+    short_valued: &['u', 'p', 'E', 'H', 'M'],
+    terminal_long: &["--help", "--version"],
+    terminal_short: &['h'],
+    operands: 0,
+};
+
+fn child_behind_options(
+    args: &[String],
+    grammar: &ChildGrammar,
+    shell: ShellType,
+) -> DelegationChild {
+    let mut index = 0usize;
+    while let Some(arg) = args.get(index) {
+        let Some(option) = static_wrapper_word(arg, shell) else {
+            return DelegationChild::Ambiguous;
+        };
+        if option == "--" {
+            index += 1;
+            break;
+        }
+        if !option.starts_with('-') || option == "-" {
+            break;
+        }
+        let name = option.split('=').next().unwrap_or(&option);
+        if grammar.long_optional.contains(&name) {
+            index += 1;
+            continue;
+        }
+        let next = args.get(index + 1);
+        let parsed = if option.starts_with("--") {
+            static_long_option(&option, next, grammar.long, grammar.long_valued, shell)
+        } else {
+            static_short_option_cluster(&option, next, grammar.short, grammar.short_valued, shell)
+        };
+        match parsed {
+            Some(parsed) if parsed.terminal(grammar.terminal_long, grammar.terminal_short) => {
+                return DelegationChild::Nothing
+            }
+            Some(parsed) => index += parsed.words,
+            None => return DelegationChild::Ambiguous,
+        }
+    }
+    for _ in 0..grammar.operands {
+        match args.get(index) {
+            None => return DelegationChild::Nothing,
+            Some(operand) if wrapper_operand_is_one_word(operand, shell) => index += 1,
+            Some(_) => return DelegationChild::Ambiguous,
+        }
+    }
+    DelegationChild::Argv(index)
+}
+
+/// Analyze a command line that another program runs in a shell. Like the child
+/// of a wrapper that is only read for its findings, it never makes the
+/// analysis incomplete.
+fn push_best_effort_command_line(
+    line: Option<String>,
+    segment: &tokenize::Segment,
+    scan: &mut ExecutableSubstitutionScan,
+) {
+    let Some(input) = line.filter(|line| !line.trim().is_empty()) else {
+        return;
+    };
+    scan.bodies.push(ExecutableBody {
+        best_effort: true,
+        input,
+        shell: ShellType::Posix,
+        origin: Some(ExecutableBodyOrigin {
+            parent_range: segment.byte_range.clone(),
+            relation: ExecutableRelation::WrapperReplacement,
+        }),
+    });
+}
+
+/// Skip short options from `index` on. `valued` lists the letters that take a
+/// value, attached or as the next word.
+fn skip_short_options(words: &[Option<String>], mut index: usize, valued: &str) -> usize {
+    while let Some(Some(word)) = words.get(index) {
+        let Some(letters) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            break;
+        };
+        index += 1;
+        if letters == "-" {
+            break;
+        }
+        if letters.starts_with('-') {
+            continue;
+        }
+        if letters
+            .find(|letter| valued.contains(letter))
+            .is_some_and(|at| at + 1 == letters.len())
+        {
+            index += 1;
+        }
+    }
+    // The last option may lack its value.
+    index.min(words.len())
+}
+
+/// The command line `tmux new -d '…'`, `tmux send-keys '…' Enter` or `screen
+/// -dm …` starts in a new terminal.
+fn multiplexer_command_line(command: &str, args: &[String], shell: ShellType) -> Option<String> {
+    let words: Vec<Option<String>> = args
+        .iter()
+        .map(|arg| static_wrapper_word(arg, shell))
+        .collect();
+    let (start, keys) = if command == "screen" {
+        let start = skip_short_options(&words, 0, "cehpsStT");
+        let options = || words[..start].iter().flatten();
+        // `screen -S work -X stuff 'make^M'` types into a running session.
+        if options().any(|word| word.starts_with('-') && word.ends_with('X')) {
+            if words.get(start)?.as_deref() != Some("stuff") {
+                return None;
+            }
+            (start + 1, false)
+        } else if options().any(|word| {
+            // Attaching to a session or listing them starts no command.
+            word.strip_prefix('-')
+                .is_some_and(|letters| letters.starts_with(['r', 'R', 'x', 'l', 'w']))
+        }) {
+            return None;
+        } else {
+            (start, false)
+        }
+    } else {
+        let name = skip_short_options(&words, 0, "cfLST");
+        let valued = match words.get(name)?.as_deref()? {
+            "new-session" | "new" => "ceFnstxyf",
+            "new-window" | "neww" => "ceFnt",
+            "split-window" | "splitw" => "celptF",
+            "respawn-pane" | "respawnp" | "respawn-window" | "respawnw" => "cet",
+            "run-shell" | "run" => "cdt",
+            "pipe-pane" | "pipep" => "t",
+            "send-keys" | "send" => "Nt",
+            _ => return None,
+        };
+        (
+            skip_short_options(&words, name + 1, valued),
+            words[name]
+                .as_deref()
+                .is_some_and(|name| name.starts_with("send")),
+        )
+    };
+    let line: Option<Vec<String>> = words
+        .get(start..)?
+        .iter()
+        .take_while(|word| !matches!(word.as_deref(), Some(";" | "\\;")))
+        .filter(|word| {
+            !(keys && matches!(word.as_deref(), Some("Enter" | "C-m" | "KPEnter" | "C-j")))
+        })
+        .cloned()
+        .collect();
+    line.map(|words| words.join(" "))
+}
+
+/// The command line of `npx -c '…'`, `npm exec -c '…'` and `pnpm dlx -c …`,
+/// which these tools run in a shell.
+fn package_runner_command_line(command: &str, args: &[String], shell: ShellType) -> Option<String> {
+    // The options in front of `-c` that take the next word as their value.
+    const VALUED: &[&str] = &[
+        "-p",
+        "--package",
+        "-w",
+        "--workspace",
+        "--prefix",
+        "--registry",
+        "--cache",
+        "--userconfig",
+        "--loglevel",
+        "--script-shell",
+        "-C",
+        "--dir",
+        "--filter",
+        "-F",
+    ];
+    let pnpm = command.starts_with("pnp");
+    let mut selected = matches!(command, "npx" | "pnpx");
+    let mut shell_mode = false;
+    let mut index = 0usize;
+    while let Some(arg) = args.get(index) {
+        let word = static_wrapper_word(arg, shell)?;
+        index += 1;
+        if word == "--" {
+            break;
+        }
+        if let Some(line) = word.strip_prefix("--call=").filter(|_| !pnpm) {
+            return Some(line.to_string());
+        }
+        match word.as_str() {
+            "-c" | "--call" if selected && !pnpm => {
+                return args
+                    .get(index)
+                    .and_then(|line| static_wrapper_word(line, shell));
+            }
+            "-c" | "--shell-mode" if selected && pnpm => shell_mode = true,
+            option if VALUED.contains(&option) => index += 1,
+            option if option.starts_with('-') => {}
+            "exec" | "x" if !selected => selected = true,
+            "dlx" if !selected && pnpm => selected = true,
+            _ => {
+                index -= 1;
+                break;
+            }
+        }
+    }
+    if !shell_mode {
+        return None;
+    }
+    join_static_wrapper_words(args.get(index..)?, shell)
+}
 
 /// `chrt PRIORITY COMMAND`'s child in a POSIX shell, which the released
 /// analysis never read (`chrt 10 bash -c "$(curl …)"`). As with fish's
@@ -11672,6 +12101,11 @@ pub(crate) fn delegation_utility_child(
                 _ => DelegationChild::Ambiguous,
             }
         }
+        "strace" | "ltrace" => child_behind_options(args, &STRACE_GRAMMAR, shell),
+        "chroot" => child_behind_options(args, &CHROOT_GRAMMAR, shell),
+        "unshare" => child_behind_options(args, &UNSHARE_GRAMMAR, shell),
+        "nsenter" => child_behind_options(args, &NSENTER_GRAMMAR, shell),
+        "systemd-run" => child_behind_options(args, &SYSTEMD_RUN_GRAMMAR, shell),
         _ => DelegationChild::Nothing,
     }
 }
@@ -13579,8 +14013,24 @@ fn scan_literal_shell_wrappers(raw: &str, shell: ShellType, scan: &mut Executabl
             {
                 scan_posix_delegation_utility(&command, &args, shell, scan)
             }
-            "chrt" if shell == ShellType::Posix => {
+            "chrt" | "strace" | "ltrace" | "chroot" | "unshare" | "nsenter" | "systemd-run"
+                if shell == ShellType::Posix =>
+            {
                 push_best_effort_delegation_child(&command, &args, &segment, shell, scan);
+            }
+            "tmux" | "screen" if matches!(shell, ShellType::Posix | ShellType::Fish) => {
+                push_best_effort_command_line(
+                    multiplexer_command_line(&command, &args, shell),
+                    &segment,
+                    scan,
+                );
+            }
+            "npx" | "npm" | "pnpm" | "pnpx" => {
+                push_best_effort_command_line(
+                    package_runner_command_line(&command, &args, shell),
+                    &segment,
+                    scan,
+                );
             }
             wrapper if shell == ShellType::Fish && FISH_EXTERNAL_WRAPPERS.contains(&wrapper) => {
                 push_fish_wrapper_child(wrapper, &args, &segment, scan);
@@ -13988,6 +14438,22 @@ pub(crate) fn literal_posix_function_bodies(raw: &str) -> Vec<String> {
         }
     }
     bodies
+}
+
+/// The complete literal POSIX function definitions at the top level of `raw`:
+/// name and body.
+pub(crate) fn literal_posix_functions(raw: &str) -> Vec<(String, String)> {
+    tokenize::tokenize(raw, ShellType::Posix)
+        .iter()
+        .filter_map(
+            |segment| match parse_posix_function_definition(&segment.raw, 0) {
+                PosixFunctionParse::Complete { definition, .. } => {
+                    Some((definition.name, definition.body))
+                }
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 fn literal_posix_function_names(raw: &str) -> std::collections::HashSet<String> {
@@ -26113,6 +26579,63 @@ mod tests {
                 Some(child) => assert_eq!(bodies, vec![child], "{input:?}"),
                 None => assert!(bodies.is_empty(), "{input:?} has no child: {bodies:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn commands_behind_tracers_namespaces_and_terminals_are_read() {
+        for (input, child) in [
+            ("strace -f -o log make", Some("make")),
+            ("strace -fe trace=open --quiet=exit make", Some("make")),
+            ("strace -p 1234", None),
+            ("ltrace -S make", Some("make")),
+            ("chroot /mnt make install", Some("make install")),
+            ("chroot --userspec=0:0 /mnt make", Some("make")),
+            ("chroot /mnt", None),
+            ("unshare -rm --mount-proc make", Some("make")),
+            ("unshare -R /mnt make", Some("make")),
+            ("unshare --help", None),
+            ("nsenter -t 1 -m -u make", Some("make")),
+            ("nsenter --target 1 --all make", Some("make")),
+            ("systemd-run --user -p Nice=5 make", Some("make")),
+            ("systemd-run --on-calendar daily make", Some("make")),
+            ("tmux new-session -d -s work 'make all'", Some("make all")),
+            ("tmux -L sock new -d make all", Some("make all")),
+            ("tmux send-keys -t work 'make all' Enter", Some("make all")),
+            ("tmux run-shell -b 'make all'", Some("make all")),
+            ("tmux attach -t work", None),
+            ("tmux new -s work", None),
+            ("screen -dmS work make all", Some("make all")),
+            ("screen -r work", None),
+            ("screen -S", None),
+            ("tmux new -s", None),
+            ("tmux -L", None),
+            ("npx -p", None),
+            ("screen -x work", None),
+            ("screen -ls", None),
+            ("screen -S work -X stuff 'make all'", Some("make all")),
+            ("screen -S work -X quit", None),
+            ("npx -c 'make all'", Some("make all")),
+            ("npx -p pkg --call 'make all'", Some("make all")),
+            ("npm exec --package=pkg -c 'make all'", Some("make all")),
+            ("npm x --call='make all'", Some("make all")),
+            ("pnpm exec -c 'make all'", Some("make all")),
+            ("npm run build -c x", None),
+            ("npm install -c x", None),
+            ("npx eslint -c eslint.config.js .", None),
+            ("npx -- eslint -c eslint.config.js .", None),
+            ("pnpm dlx eslint -c eslint.config.js", None),
+            // What cannot be read keeps the verdict it had.
+            ("strace -f $OPTS make", None),
+            ("chroot $ROOT_AND_MORE make", None),
+            ("unshare --future make", None),
+            ("npx -c \"$CMD\"", None),
+        ] {
+            let scan = executable_substitution_scan(input, ShellType::Posix);
+            assert!(scan.gap.is_none(), "{input:?} -> {scan:?}");
+            assert!(scan.bodies.iter().all(|body| body.best_effort), "{input:?}");
+            let bodies: Vec<&str> = scan.bodies.iter().map(|body| body.input.as_str()).collect();
+            assert_eq!(bodies, Vec::from_iter(child), "{input:?}");
         }
     }
 
