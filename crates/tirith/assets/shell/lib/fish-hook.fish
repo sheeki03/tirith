@@ -500,6 +500,15 @@ function _tirith_insert_paste
     set -l quotes (__fish_tokenizer_state -- (commandline -ct | string collect))
     if contains -- "$quotes" single single-escaped
         set lines (string replace -a -- \\ \\\\ $lines | string replace -a -- "'" "\\'")
+    else if set -q lines[2]
+        # Fish indents by itself, so only text in quotes keeps its indentation.
+        for index in (seq (count $lines))
+            set -l line $lines[$index]
+            if test $index -gt 1 -a "$quotes" = normal
+                set lines[$index] (string trim -l -- $line)
+            end
+            set quotes (__fish_tokenizer_state -i "$quotes" -- $line)
+        end
     end
     # A leading space would keep the command out of the history.
     if not string length -q -- (commandline -c)
