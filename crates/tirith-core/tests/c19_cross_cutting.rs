@@ -547,7 +547,7 @@ fn task_provenance_fixtures_hold_end_to_end() {
         let trusted_keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         let verification = ReceiptVerification {
             trusted_keys: &trusted_keys,
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             policy_identity: None,
         };
         let provenance = envelope
@@ -1046,7 +1046,7 @@ fn run_chain(chain: &LaunderingChain, relabel: bool) -> tirith_core::task::TaskD
         };
         let verification = ReceiptVerification {
             trusted_keys: &trusted_keys,
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             policy_identity: None,
         };
         provenance.push(assign_provenance(
@@ -1661,6 +1661,145 @@ fn redaction_is_idempotent_and_its_replacement_is_inert() {
                 .map(|finding| finding.rule_id.to_string())
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn presentation_receipts_preserve_warning_and_evidence_counts() {
+    use tirith_core::verdict::{
+        bound_verdict_for_output, Evidence, RuleId, Severity, Timings, Verdict,
+        MAX_EVIDENCE_PER_FINDING, MAX_EVIDENCE_TEXT_BYTES, MAX_PRESENTED_FINDINGS,
+    };
+
+    isolate_engine_environment();
+    let mut sample = tirith_core::rules::terminal::check_bytes("\u{fe00}".as_bytes());
+    tirith_core::redact::redact_findings(&mut sample, &[]);
+    let warning = sample.pop().expect("variation selector");
+    assert_eq!(warning.rule_id, RuleId::VariationSelector);
+    assert_eq!(warning.severity, Severity::Medium);
+    let cap = MAX_PRESENTED_FINDINGS;
+    for count in [0, cap - 1, cap, cap + 1] {
+        let mut display =
+            Verdict::from_findings(vec![warning.clone(); count], 3, Timings::default());
+        let action = if count == 0 {
+            Action::Allow
+        } else {
+            Action::Warn
+        };
+        assert_eq!(display.action, action);
+        bound_verdict_for_output(&mut display);
+        assert_eq!(display.action, action);
+        assert_eq!(display.findings.len(), count.min(cap));
+        let retained = if count > cap { cap - 1 } else { count };
+        assert!(display.findings[..retained]
+            .iter()
+            .all(|f| f.rule_id == RuleId::VariationSelector));
+        if count > cap {
+            let receipt = &display.findings[retained];
+            assert_eq!(receipt.rule_id, RuleId::AnalysisIncomplete);
+            assert_eq!(receipt.severity, Severity::Medium);
+            assert!(
+                matches!(receipt.evidence.as_slice(), [Evidence::Text { detail }]
+                if detail == "omitted_findings=2")
+            );
+        }
+    }
+
+    // One omitted item displaces one more to make room for the receipt.
+    let cap = MAX_EVIDENCE_PER_FINDING;
+    for count in [0, cap - 1, cap, cap + 1] {
+        let mut finding = warning.clone();
+        finding.evidence = vec![warning.evidence[0].clone(); count];
+        let mut display = Verdict::from_findings(vec![finding], 3, Timings::default());
+        bound_verdict_for_output(&mut display);
+        assert_eq!(display.action, Action::Warn);
+        let evidence = &display.findings[0].evidence;
+        assert_eq!(evidence.len(), count.min(cap));
+        assert_eq!(
+            matches!(evidence.last(), Some(Evidence::Text { detail })
+                if detail == "omitted_evidence_items=2"),
+            count > cap
+        );
+    }
+
+    // The aggregate text ceiling reserves 64 bytes for the receipt. Fill
+    // four findings with 1 KiB entries except for the last, variable one.
+    let limit = MAX_EVIDENCE_TEXT_BYTES - 64;
+    for size in [limit - 1, limit, limit + 1] {
+        let mut findings = vec![warning.clone(); 4];
+        let mut remaining = size;
+        for finding in &mut findings {
+            finding.evidence = (0..16)
+                .map(|_| {
+                    let bytes = remaining.min(1024);
+                    remaining -= bytes;
+                    Evidence::Text {
+                        detail: "x".repeat(bytes),
+                    }
+                })
+                .collect();
+        }
+        let mut display = Verdict::from_findings(findings, 3, Timings::default());
+        bound_verdict_for_output(&mut display);
+        assert_eq!(display.action, Action::Warn);
+        assert_eq!(
+            display.findings[3].evidence.len(),
+            if size > limit { 15 } else { 16 }
+        );
+        assert_eq!(
+            matches!(display.findings[0].evidence.last(), Some(Evidence::Text { detail })
+                if detail == "omitted_evidence_items=2"),
+            size > limit
+        );
+    }
+}
+
+#[test]
+fn json_byte_limit_keeps_scan_status_separate_from_presentation_loss() {
+    use tirith_core::verdict::{
+        bound_json_value_for_output, RuleId, Timings, Verdict, MAX_PRESENTATION_BYTES,
+    };
+
+    isolate_engine_environment();
+    for (count, action, gap) in [(16, Action::Warn, false), (17, Action::Block, true)] {
+        let input = "\u{fe00}".repeat(count);
+        let findings = tirith_core::rules::terminal::check_bytes(input.as_bytes());
+        let verdict = Verdict::from_findings(findings, 3, Timings::default());
+        assert_eq!(verdict.action, action);
+        let incomplete = verdict
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RuleId::AnalysisIncomplete);
+        assert_eq!(incomplete, gap);
+        let base = serde_json::json!({
+            "action": verdict.action,
+            "analysis_incomplete": incomplete,
+            "findings": verdict.findings,
+            "detail": "",
+        });
+        // Pretty JSON plus the CLI newline. Six-byte escapes keep the input
+        // small while placing the wire size precisely on each boundary.
+        let initial = serde_json::to_vec_pretty(&base).unwrap().len() + 1;
+        let cap = MAX_PRESENTATION_BYTES;
+        for wire in [initial, cap - 1, cap, cap + 1] {
+            let mut value = base.clone();
+            let padding = wire - initial;
+            let mut detail = "\u{1}".repeat(padding / 6);
+            detail.push_str(&"x".repeat(padding % 6));
+            value["detail"] = detail.into();
+            let bounded = bound_json_value_for_output(value);
+            assert_eq!(bounded["action"], serde_json::json!(action));
+            assert_eq!(bounded.get("presentation_truncated").is_some(), wire > cap);
+            if wire > cap {
+                assert_eq!(bounded["presentation_truncated"], true);
+                assert_eq!(bounded["original_serialized_bytes"], wire - 1);
+                assert_eq!(bounded["summary"]["analysis_incomplete"], gap);
+                assert_eq!(bounded["summary"]["action"], serde_json::json!(action));
+            } else {
+                assert_eq!(bounded["analysis_incomplete"], gap);
+                assert!(bounded["findings"] == base["findings"]);
+            }
+        }
     }
 }
 

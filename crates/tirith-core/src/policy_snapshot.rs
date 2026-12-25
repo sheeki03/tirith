@@ -3,6 +3,8 @@
 //! it and revalidate immediately before their atomic, authorized write.
 
 use crate::policy::{Policy, PolicyScope};
+use crate::utc;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -305,7 +307,9 @@ impl EffectivePolicySnapshot {
             primary_input_revision: captured.primary,
             operator_targets,
             trust_generation: captured.trust_generation,
-            next_trust_expiry: captured.next_trust_expiry.map(|t| t.to_rfc3339()),
+            next_trust_expiry: captured
+                .next_trust_expiry
+                .map(utc::GrantDeadline::to_rfc3339),
             requested_profile,
             custom_profile_overrides,
             remote: captured.remote,
@@ -378,8 +382,9 @@ impl EffectivePolicySnapshot {
             });
         }
         if self.next_trust_expiry.as_ref().is_some_and(|expiry| {
-            chrono::DateTime::parse_from_rfc3339(expiry)
-                .map(|expiry| chrono::Utc::now() >= expiry)
+            expiry
+                .parse::<utc::GrantDeadline>()
+                .map(|expiry| utc::GrantDeadline::from(Timestamp::now()) >= expiry)
                 .unwrap_or(true)
         }) {
             return Err(PolicyConflict {
@@ -779,7 +784,7 @@ struct CapturedResolution {
     trusted_path: Option<(PathBuf, PolicyScope)>,
     repo_path: Option<PathBuf>,
     trust_generation: Option<String>,
-    next_trust_expiry: Option<chrono::DateTime<chrono::Utc>>,
+    next_trust_expiry: Option<utc::GrantDeadline>,
     remote: RemotePolicyEvidence,
     requested_profile: Option<crate::protection_profiles::ProfileSelection>,
 }
@@ -1245,7 +1250,7 @@ pub(crate) fn observe_constraint(field: &str, source: PolicySource, reason: &str
     });
 }
 
-pub(crate) fn observe_trust_expiry(expiry: chrono::DateTime<chrono::Utc>) {
+pub(crate) fn observe_trust_expiry(expiry: utc::GrantDeadline) {
     with_capture(|capture| {
         if capture.next_trust_expiry.is_none_or(|old| expiry < old) {
             capture.next_trust_expiry = Some(expiry);
@@ -1295,6 +1300,7 @@ pub(crate) fn observe_remote_response() {
 mod tests {
     use super::*;
     use crate::policy::{FailMode, PolicyScope};
+    use jiff::SignedDuration;
     use tirith_test_support::GlobalStateGuard;
 
     fn team_document(yaml: &str) -> crate::policy_team::PolicyDocument {
@@ -1697,13 +1703,82 @@ mod tests {
     }
 
     #[test]
+    fn private_replay_guard_preserves_legacy_trust_deadlines() {
+        let _state = GlobalStateGuard::new().unwrap();
+        // Isolate the expiry component of the journal commitment. Changing
+        // the trust file itself would independently change its byte witness.
+        let capture = |deadline: Timestamp| {
+            let capture = ResolutionCapture::start();
+            observe_trust_expiry(deadline.into());
+            EffectivePolicySnapshot::finish_resolution(
+                None,
+                ResolutionMode::Runtime,
+                Policy::default(),
+                capture,
+            )
+        };
+        for (legacy, source) in [
+            ("2030-01-01T00:00:00+00:00", "2030-01-01T00:00:00Z"),
+            (
+                "2030-01-01T00:00:00.100+00:00",
+                "2029-12-31T19:00:00.1-05:00",
+            ),
+            (
+                "2030-01-01T00:00:00.123400+00:00",
+                "2030-01-01T05:30:00.1234+05:30",
+            ),
+        ] {
+            let original = capture(utc::parse_rfc3339(legacy).unwrap());
+            assert_eq!(original.next_trust_expiry.as_deref(), Some(legacy));
+            let journal = serde_json::to_vec(&original.private_replay_guard()).unwrap();
+            let pending: PrivatePolicyReplayGuard = serde_json::from_slice(&journal).unwrap();
+
+            let deadline = utc::parse_rfc3339(source).unwrap();
+            let resumed = capture(deadline);
+            assert_eq!(resumed.next_trust_expiry.as_deref(), Some(legacy));
+            assert_eq!(pending, resumed.private_replay_guard());
+            let changed = capture(deadline + SignedDuration::from_nanos(1));
+            assert_ne!(pending, changed.private_replay_guard());
+        }
+    }
+
+    #[test]
+    fn last_civil_day_grants_keep_the_earliest_revalidation_boundary() {
+        let _state = GlobalStateGuard::new().unwrap();
+        let config = crate::policy::config_dir().unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("trust.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version":1, "entries":[
+                    {"pattern":"late.example","ttl_expires":"9999-12-31T23:59:59Z"},
+                    {"pattern":"first.example","ttl_expires":"9999-12-31T22:58:60.1-01:00"},
+                    {"pattern":"invalid.example","ttl_expires":"9999-12-31T23:58:61Z"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let snapshot = EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime);
+        assert!(snapshot.policy.is_allowlisted("https://late.example"));
+        assert!(snapshot.policy.is_allowlisted("https://first.example"));
+        assert!(!snapshot.policy.is_allowlisted("https://invalid.example"));
+        assert_eq!(
+            snapshot.next_trust_expiry.as_deref(),
+            Some("9999-12-31T23:58:60.100+00:00")
+        );
+        assert!(snapshot.revalidate_inputs().is_ok());
+    }
+
+    #[test]
     fn trust_generation_and_deadline_use_only_accepted_live_grants() {
         let _state = GlobalStateGuard::new().unwrap();
         let config = crate::policy::config_dir().unwrap();
         std::fs::create_dir_all(&config).unwrap();
-        let expiry = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
-        let later = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
-        let invalid_earlier = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let now = Timestamp::now();
+        let expiry = utc::rfc3339(now + SignedDuration::from_hours(2));
+        let later = utc::rfc3339(now + SignedDuration::from_hours(3));
+        let invalid_earlier = utc::rfc3339(now + SignedDuration::from_hours(1));
         std::fs::write(
             config.join("trust.json"),
             serde_json::to_vec(&serde_json::json!({"version":1,"entries":[

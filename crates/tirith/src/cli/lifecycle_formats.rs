@@ -17,7 +17,8 @@ pub(crate) const INVENTORY_SCOPE: &str =
 /// and team Runtime enforcement with report/rollout recovery. A candidate or
 /// rollback binary is compatible only if it reads this version. Changing any of
 /// these requires a new version and a reviewed release generator contract.
-pub(crate) const STATE_CONTRACT_VERSION: u32 = 1;
+/// Contract 2 adds offline shell receipts (5/6) to the online formats (3/4).
+pub(crate) const STATE_CONTRACT_VERSION: u32 = 2;
 
 /// The stored-surface readers of [`STATE_CONTRACT_VERSION`]. Local stores
 /// whose declared version is outside this table cannot be vouched for.
@@ -397,13 +398,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn state_contract_v1_pins_every_persisted_reader() {
+    fn state_contract_v2_pins_every_persisted_reader() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // Independent literals: deriving expectations from the implementation
         // constants would let a format change slip past the contract version.
         // Changing a reader means bumping STATE_CONTRACT_VERSION (and the
         // release generator's contract table) instead of editing this table.
-        assert_eq!(STATE_CONTRACT_VERSION, 1);
+        assert_eq!(STATE_CONTRACT_VERSION, 2);
         let current = PersistedFormats::current();
         let readers: Vec<_> = current
             .readers()
@@ -413,7 +414,7 @@ mod tests {
         assert_eq!(
             readers,
             [
-                ("shell_execution_receipt", vec![3, 4]),
+                ("shell_execution_receipt", vec![3, 4, 5, 6]),
                 ("team_connection", vec![1]),
                 ("team_enrollment", vec![1]),
                 ("team_report", vec![1]),
@@ -472,11 +473,17 @@ mod tests {
                 &receipts.join(format!(".hook-presence-{}.record", "b".repeat(64))),
                 b"not inventoried",
             );
-            for (index, version) in [3, 4, 99].into_iter().enumerate() {
+            for (index, version) in [3, 4, 5, 6, 99].into_iter().enumerate() {
+                let mut receipt = serde_json::json!({
+                    "schema_version": version,
+                    "private": "receipt-secret",
+                });
+                if matches!(version, 5 | 6) {
+                    receipt["offline"] = serde_json::json!(true);
+                }
                 file(
                     &receipts.join(format!("{index:064x}.json")),
-                    format!(r#"{{"schema_version":{version},"private":"receipt-secret"}}"#)
-                        .as_bytes(),
+                    &serde_json::to_vec(&receipt).unwrap(),
                 );
                 file(&receipts.join(format!("{index:064x}.lock")), b"");
             }
@@ -485,13 +492,12 @@ mod tests {
                 .iter()
                 .filter(|fact| fact.surface == "shell_execution_receipt")
                 .collect();
-            assert_eq!(receipts_facts.len(), 3);
             assert_eq!(
                 receipts_facts
                     .iter()
                     .map(|fact| fact.declared_version)
                     .collect::<Vec<_>>(),
-                vec![Some(3), Some(4), Some(99)]
+                vec![Some(3), Some(4), Some(5), Some(6), Some(99)]
             );
             assert!(!serde_json::to_string(&facts)
                 .unwrap()

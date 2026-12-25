@@ -252,7 +252,7 @@ fn authorize_then_check_with_audit<T>(
         }
     };
     let assessment = pending.assessment().clone();
-    let permit = match pending.consume_default_for_operation(&operation, chrono::Utc::now()) {
+    let permit = match pending.consume_default_for_operation(&operation, jiff::Timestamp::now()) {
         Ok(permit) => permit,
         Err(error) => {
             if assessment.is_recordable() {
@@ -264,7 +264,7 @@ fn authorize_then_check_with_audit<T>(
             });
         }
     };
-    let lease = match permit.into_effect_lease_at(&operation, chrono::Utc::now()) {
+    let lease = match permit.into_effect_lease_at(&operation, jiff::Timestamp::now()) {
         Ok(lease) => lease,
         Err(error) => {
             if assessment.is_recordable() {
@@ -279,7 +279,7 @@ fn authorize_then_check_with_audit<T>(
     drop(operation);
     let authorization: std::sync::Arc<CloakingEffectAuthorizer> = std::sync::Arc::new(move || {
         lease
-            .authorize_effect_at(&binding.operation(), chrono::Utc::now())
+            .authorize_effect_at(&binding.operation(), jiff::Timestamp::now())
             .map_err(|error| format!("cloaking task authorization refused: {error}"))
     });
     if assessment.is_recordable() {
@@ -895,10 +895,8 @@ mod tests {
         )
         .unwrap();
         let operation = binding.operation();
-        let deadline = chrono::DateTime::parse_from_rfc3339("2026-08-18T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let before_deadline = deadline - chrono::TimeDelta::milliseconds(1);
+        let deadline = crate::utc::parse_rfc3339("2026-08-18T12:00:00Z").unwrap();
+        let before_deadline = deadline - jiff::SignedDuration::from_millis(1);
         let permit = crate::task_boundary::TaskBoundaryPermit::<
             crate::task_boundary::FetchCloakingBoundary,
         >::for_test_with_deadline(&operation, deadline);

@@ -9,7 +9,37 @@ fn posix_single_quote(path: &str) -> String {
 }
 
 fn powershell_single_quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', "''"))
+    if path.is_ascii() && !path.contains(char::is_control) {
+        return format!("'{}'", path.replace('\'', "''"));
+    }
+    // A Windows PowerShell 5.1 profile without a BOM uses the local code
+    // page. Keep inserted text ASCII without changing the user's encoding.
+    // This also keeps smart quotes and newlines out of the script grammar.
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(path);
+    format!("([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))")
+}
+
+pub(super) fn powershell_path_literal(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .filter(|_| path.is_absolute())
+        .ok_or("PowerShell requires an absolute UTF-8 path")?;
+    // canonicalize() returns a verbatim path on Windows. Windows PowerShell
+    // cannot reliably invoke that syntax. Only shorten an identical DOS path.
+    #[cfg(windows)]
+    let text = if let Some(dos) = text.strip_prefix(r"\\?\") {
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| "cannot verify the native PowerShell path")?;
+        if !Path::new(dos).is_absolute() || std::fs::canonicalize(dos).ok() != Some(canonical) {
+            return Err("PowerShell cannot represent the selected path without ambiguity".into());
+        }
+        dos
+    } else {
+        text
+    };
+    Ok(powershell_single_quote(text))
 }
 
 fn fish_single_quote(path: &str) -> String {
@@ -18,35 +48,58 @@ fn fish_single_quote(path: &str) -> String {
     format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+fn receipt_hook(shell: &str) -> Option<(&'static str, &'static str)> {
+    match shell {
+        "bash" => Some(("bash-hook.bash", assets::BASH_HOOK)),
+        "zsh" => Some(("zsh-hook.zsh", assets::ZSH_HOOK)),
+        "fish" => Some(("fish-hook.fish", assets::FISH_HOOK)),
+        _ => None,
+    }
+}
+
 /// Offer a version handoff before sourcing. Only newly initialized hook code
 /// consumes it; a successful double-source return cannot relabel older functions.
 /// An external bundle must match the embedded bytes to receive a known version.
 pub(crate) fn integration_stamp(shell: &str, hook_dir: &Path) -> String {
     let (file, expected) = match shell {
-        "bash" => ("bash-hook.bash", assets::BASH_HOOK),
-        "zsh" => ("zsh-hook.zsh", assets::ZSH_HOOK),
-        "fish" => ("fish-hook.fish", assets::FISH_HOOK),
         "powershell" | "pwsh" => ("powershell-hook.ps1", assets::POWERSHELL_HOOK),
         "nushell" | "nu" => ("nushell-hook.nu", assets::NUSHELL_HOOK),
-        _ => return String::new(),
+        _ => match receipt_hook(shell) {
+            Some(hook) => hook,
+            None => return String::new(),
+        },
     };
-    use std::io::Read as _;
-    let matches = std::fs::File::open(hook_dir.join("lib").join(file))
-        .ok()
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(expected.len() as u64 + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            Some(bytes == expected.as_bytes())
-        })
-        .unwrap_or(false);
-    let version = if matches {
+    let matches = matches_embedded_hook(&hook_dir.join("lib").join(file), expected);
+    let version = if matches == Some(true) {
         env!("CARGO_PKG_VERSION")
     } else {
         "unknown"
     };
     integration_handoff(shell, version)
+}
+
+// A readable custom script can differ in length. An absent, unreadable or
+// non-regular file is not an alternate implementation to source.
+fn matches_embedded_hook(path: &Path, expected: &str) -> Option<bool> {
+    use std::io::Read as _;
+    use tirith_core::util::{open_regular_capped, OpenRegularError};
+    let mut file = match open_regular_capped(path, expected.len() as u64) {
+        Ok(file) => file,
+        Err(OpenRegularError::TooLarge) => return Some(false),
+        Err(_) => return None,
+    };
+    let mut remaining = expected.as_bytes();
+    let mut chunk = [0; 8192];
+    loop {
+        let len = file.read(&mut chunk).ok()?;
+        if len == 0 {
+            return Some(remaining.is_empty());
+        }
+        let Some(rest) = remaining.strip_prefix(&chunk[..len]) else {
+            return Some(false);
+        };
+        remaining = rest;
+    }
 }
 
 pub(crate) fn integration_handoff(shell: &str, version: &str) -> String {
@@ -164,6 +217,99 @@ fn mark_shadow_warned() {
     }
 }
 
+/// Stream the actual initializer, including the embedded hook for binary-only
+/// installs. Profile recognition tests use this same output without launching
+/// a shell or relying on the machine's installed hook layout.
+pub(super) struct PowerShellInit<'a> {
+    pub(super) shell: &'a str,
+    pub(super) hook: Option<&'a str>,
+    pub(super) launcher: &'a str,
+}
+
+impl std::fmt::Display for PowerShellInit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let version = integration_handoff(self.shell, env!("CARGO_PKG_VERSION"));
+        writeln!(f, "{version}\ntry {{")?;
+        if let Some(hook) = self.hook {
+            writeln!(f, "    . {hook} -TirithExecutable {}", self.launcher)?;
+        } else {
+            writeln!(
+                f,
+                "    . {{\n{}\n    }} -TirithExecutable {}",
+                assets::POWERSHELL_HOOK,
+                self.launcher
+            )?;
+        }
+        write!(
+            f,
+            "}} finally {{ {} }}",
+            integration_handoff_cleanup(self.shell)
+        )
+    }
+}
+
+// A second init can add the prompt without replacing the first hook. Only
+// that hook knows the active, PowerShell-compatible physical executable.
+const POWERSHELL_PROMPT_STATUS: &str = r#"# >>> tirith prompt-status (M8 ch6) >>>
+if (-not $global:_TIRITH_PROMPT_STATUS_LOADED) {
+    $global:_TIRITH_PROMPT_STATUS_LOADED = $true
+    if (Test-Path Function:prompt) {
+        Copy-Item Function:prompt Function:_tirith_orig_prompt -Force
+    }
+    function global:prompt {
+        $line = '[tirith:unknown]'
+        if ($global:_TIRITH_PS_LOADED -and $global:_TIRITH_BIN -and
+            [IO.Path]::GetFullPath($global:_TIRITH_BIN) -ceq $global:_TIRITH_BIN) {
+            # Snapshot the value, not just the mutable PSVariable. Restore it
+            # before the owner's prompt, which may run native commands itself.
+            $_tpsExit = $ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')
+            if ($null -ne $_tpsExit) { $_tpsCode = $_tpsExit.Value }
+            $_tps = $env:TIRITH_STATUS
+            $env:TIRITH_STATUS = $global:TIRITH_STATUS
+            try { $line = (& $global:_TIRITH_BIN prompt-status --short) 2>$null }
+            finally {
+                $env:TIRITH_STATUS = $_tps
+                if ($null -ne $_tpsExit) {
+                    $global:LASTEXITCODE = $_tpsCode
+                } else {
+                    $ExecutionContext.SessionState.PSVariable.Remove('global:LASTEXITCODE')
+                }
+            }
+        }
+        if (Test-Path Function:_tirith_orig_prompt) {
+            "$line $(_tirith_orig_prompt)"
+        } else {
+            "$line PS $($executionContext.SessionState.Path.CurrentLocation)> "
+        }
+    }
+}
+# <<< tirith prompt-status (M8 ch6) <<<"#;
+
+fn powershell_init(shell: &str, prompt_status: bool) -> Result<(), String> {
+    let executable = tirith_core::trusted_child::TrustedExecutable::current()
+        .map_err(|error| format!("cannot bind PowerShell to the running executable: {error}"))?;
+    let launcher = powershell_path_literal(executable.path())?;
+    // A binary-only package (including Scoop) can initialize directly from
+    // its own embedded hook. Startup never installs or repairs files, nor
+    // does an unrelated older script get to rediscover a launcher on PATH.
+    let hook = installed_hook_dir()
+        .and_then(|(dir, _)| dir.join("lib/powershell-hook.ps1").canonicalize().ok())
+        .filter(|path| matches_embedded_hook(path, assets::POWERSHELL_HOOK) == Some(true))
+        .map(|path| powershell_path_literal(&path))
+        .transpose()?;
+    executable.revalidate().map_err(|error| error.to_string())?;
+    let script = PowerShellInit {
+        shell,
+        hook: hook.as_deref(),
+        launcher: &launcher,
+    };
+    println!("{script}");
+    if prompt_status {
+        println!("{POWERSHELL_PROMPT_STATUS}");
+    }
+    Ok(())
+}
+
 pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
     // Throttled (once/24h) + `--quiet`-gated: a sourced `tirith init` runs on every
     // new shell. The PATH walk is skipped entirely when a warning isn't due.
@@ -175,6 +321,15 @@ pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
     }
 
     let shell = shell.unwrap_or_else(|| detect_shell());
+    if matches!(shell, "powershell" | "pwsh") {
+        return match powershell_init(shell, prompt_status) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("tirith: {error}");
+                1
+            }
+        };
+    }
 
     let prompt_executable = if prompt_status {
         match tirith_core::trusted_child::TrustedExecutable::current() {
@@ -188,138 +343,50 @@ pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
         None
     };
 
-    let hook_dir = find_hook_dir();
-    // npm and version-manager launchers add a process between the shell and
-    // Tirith. Receipt registration requires the native binary to be the shell's
-    // direct child. Bind each new initialization to this running installation,
-    // rather than resolving the launcher again from PATH inside the hook.
-    let native_executable = if matches!(shell, "bash" | "zsh" | "fish") {
-        match std::env::current_exe().and_then(std::fs::canonicalize) {
-            Ok(path) => Some(path),
+    if let Some((file, _)) = receipt_hook(shell) {
+        // A launcher between the shell and Tirith would break direct-parent
+        // registration. Keep the native executable and its own hook together.
+        let executable = match std::env::current_exe().and_then(std::fs::canonicalize) {
+            Ok(path) => path,
             Err(error) => {
                 eprintln!("tirith: cannot locate the native executable for shell hooks: {error}");
                 return 1;
             }
+        };
+        let (source, dir) = prepare_hook_dir(shell);
+        let Some(dir) = dir else {
+            if source == HookSource::ExplicitUnavailable {
+                eprintln!("tirith: TIRITH_SHELL_DIR has no readable {file}. Unset the override or install the requested hook.");
+            } else {
+                eprintln!("tirith: could not locate or materialize matching shell hooks.");
+            }
+            return 1;
+        };
+        let line = match native_hook_source_line(shell, &dir.join("lib").join(file), &executable) {
+            Ok(line) => line,
+            Err(error) => {
+                eprintln!("tirith: {error}");
+                return 1;
+            }
+        };
+        let version = if source == HookSource::ExplicitMismatch {
+            eprintln!("tirith: explicit shell hook differs from this CLI. Unset TIRITH_SHELL_DIR or install matching hooks, then start a new shell.");
+            "unknown"
+        } else {
+            env!("CARGO_PKG_VERSION")
+        };
+        println!("{}", integration_handoff(shell, version));
+        println!("{line}");
+        println!("{}", integration_handoff_cleanup(shell));
+        if let Some(executable) = prompt_executable {
+            println!("{}", prompt_status_snippet_for(shell, executable.path()));
         }
-    } else {
-        None
-    };
+        return 0;
+    }
 
     match shell {
-        "zsh" => {
-            if let Some(dir) = &hook_dir {
-                match native_hook_source_line(
-                    shell,
-                    &dir.join("lib/zsh-hook.zsh"),
-                    native_executable.as_ref().unwrap(),
-                ) {
-                    Ok(line) => {
-                        println!("{}", integration_stamp(shell, dir));
-                        println!("{line}");
-                        println!("{}", integration_handoff_cleanup(shell));
-                    }
-                    Err(error) => {
-                        eprintln!("tirith: {error}");
-                        return 1;
-                    }
-                }
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for("zsh", prompt_executable.as_ref().unwrap().path())
-                );
-            }
-            0
-        }
-        "bash" => {
-            if let Some(dir) = &hook_dir {
-                match native_hook_source_line(
-                    shell,
-                    &dir.join("lib/bash-hook.bash"),
-                    native_executable.as_ref().unwrap(),
-                ) {
-                    Ok(line) => {
-                        println!("{}", integration_stamp(shell, dir));
-                        println!("{line}");
-                        println!("{}", integration_handoff_cleanup(shell));
-                    }
-                    Err(error) => {
-                        eprintln!("tirith: {error}");
-                        return 1;
-                    }
-                }
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for("bash", prompt_executable.as_ref().unwrap().path())
-                );
-            }
-            0
-        }
-        "fish" => {
-            if let Some(dir) = &hook_dir {
-                match native_hook_source_line(
-                    shell,
-                    &dir.join("lib/fish-hook.fish"),
-                    native_executable.as_ref().unwrap(),
-                ) {
-                    Ok(line) => {
-                        println!("{}", integration_stamp(shell, dir));
-                        println!("{line}");
-                        println!("{}", integration_handoff_cleanup(shell));
-                    }
-                    Err(error) => {
-                        eprintln!("tirith: {error}");
-                        return 1;
-                    }
-                }
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for("fish", prompt_executable.as_ref().unwrap().path())
-                );
-            }
-            0
-        }
-        "powershell" | "pwsh" => {
-            if let Some(dir) = &hook_dir {
-                println!("{}", integration_stamp(shell, dir));
-                println!(
-                    ". {}",
-                    powershell_single_quote(
-                        &dir.join("lib/powershell-hook.ps1").display().to_string()
-                    )
-                );
-                println!("{}", integration_handoff_cleanup(shell));
-            } else {
-                eprintln!("tirith: could not locate or materialize shell hooks.");
-                return 1;
-            }
-            if prompt_status {
-                println!(
-                    "{}",
-                    prompt_status_snippet_for(
-                        "powershell",
-                        prompt_executable.as_ref().unwrap().path(),
-                    )
-                );
-            }
-            0
-        }
         "nushell" | "nu" => {
-            if let Some(dir) = &hook_dir {
+            if let (_, Some(dir)) = prepare_hook_dir(shell) {
                 let hook_path = dir.join("lib/nushell-hook.nu");
                 if !hook_path.is_file() {
                     eprintln!(
@@ -334,7 +401,7 @@ pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
                     );
                     return 1;
                 };
-                println!("{}", integration_stamp(shell, dir));
+                println!("{}", integration_stamp(shell, &dir));
                 println!("source {}", nushell_string_literal(hook_path));
                 println!("{}", integration_handoff_cleanup(shell));
             } else {
@@ -363,14 +430,13 @@ pub fn run(shell: Option<&str>, prompt_status: bool) -> i32 {
     }
 }
 
-/// Render the opt-in `--prompt-status` snippet for `shell`. Each snippet is
+/// Render the non-PowerShell `--prompt-status` snippet. Each snippet is
 /// guarded against double-eval (so PS1/PROMPT isn't double-wrapped) and uses
 /// single quotes around the command substitution so it defers to prompt-render
 /// time (the only quoting that produces a live status).
 pub(crate) fn prompt_status_snippet_for(shell: &str, executable: &std::path::Path) -> String {
     let executable = executable.display().to_string();
     let posix_executable = posix_single_quote(&executable);
-    let powershell_executable = powershell_single_quote(&executable);
     match shell {
         "zsh" => {
             let substitution = posix_single_quote(&format!(
@@ -416,26 +482,6 @@ pub(crate) fn prompt_status_snippet_for(shell: &str, executable: &std::path::Pat
             "        end".to_string(),
             "    end".to_string(),
             "end".to_string(),
-            "# <<< tirith prompt-status (M8 ch6) <<<".to_string(),
-        ]
-        .join("\n"),
-        "powershell" | "pwsh" => [
-            "# >>> tirith prompt-status (M8 ch6) >>>".to_string(),
-            "if (-not $global:_TIRITH_PROMPT_STATUS_LOADED) {".to_string(),
-            "    $global:_TIRITH_PROMPT_STATUS_LOADED = $true".to_string(),
-            "    if (Test-Path Function:prompt) {".to_string(),
-            "        Copy-Item Function:prompt Function:_tirith_orig_prompt -Force".to_string(),
-            "    }".to_string(),
-            "    function global:prompt {".to_string(),
-            "        $_tps = $env:TIRITH_STATUS; $env:TIRITH_STATUS = $global:TIRITH_STATUS".to_string(),
-            format!("        try {{ $line = (& {powershell_executable} prompt-status --short) 2>$null }} finally {{ if ($null -eq $_tps) {{ Remove-Item Env:\\TIRITH_STATUS -ErrorAction SilentlyContinue }} else {{ $env:TIRITH_STATUS = $_tps }} }}"),
-            "        if (Get-Command _tirith_orig_prompt -ErrorAction SilentlyContinue) {".to_string(),
-            "            \"$line $(_tirith_orig_prompt)\"".to_string(),
-            "        } else {".to_string(),
-            "            \"$line PS $($executionContext.SessionState.Path.CurrentLocation)> \"".to_string(),
-            "        }".to_string(),
-            "    }".to_string(),
-            "}".to_string(),
             "# <<< tirith prompt-status (M8 ch6) <<<".to_string(),
         ]
         .join("\n"),
@@ -920,80 +966,154 @@ fn detect_shell_from_parent() -> Option<ShellIdentity> {
     None
 }
 
-/// Find the shell hooks directory using the following search order:
-/// 1. TIRITH_SHELL_DIR env var (explicit override)
-/// 2. ../share/tirith/shell relative to binary (Homebrew layout)
-/// 3. /usr/share/tirith/shell (.deb layout)
-/// 4. ../shell relative to binary (cargo install / dev layout)
-/// 5. ../../shell relative to binary (workspace dev layout; a symlink to the
-///    embedded hook sources), then ../../crates/tirith/assets/shell for
-///    checkouts where that symlink is not materialized (e.g. Windows)
-/// 6. Fallback: materialize embedded hooks to data dir
-pub fn find_hook_dir() -> Option<PathBuf> {
-    installed_hook_dir().or_else(materialize_hooks)
+/// Disk selection only. A matching file does not establish what's loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HookSource {
+    Packaged,
+    Explicit,
+    ExplicitMismatch,
+    ExplicitUnavailable,
+    Materialized,
+    Stale,
+    Unavailable,
 }
 
-/// Steps 1-5 of [`find_hook_dir`]: an explicit, packaged or development hook
-/// directory. Never creates anything.
-fn installed_hook_dir() -> Option<PathBuf> {
+fn installed_hook_dir() -> Option<(PathBuf, HookSource)> {
     if let Ok(dir) = std::env::var("TIRITH_SHELL_DIR") {
-        let p = PathBuf::from(&dir);
-        if p.join("lib").exists() {
-            return Some(p);
+        let dir = PathBuf::from(dir);
+        if dir.join("lib").exists() {
+            return Some((dir, HookSource::Explicit));
         }
     }
+    packaged_hook_dir().map(|dir| (dir, HookSource::Packaged))
+}
 
-    let exe = std::env::current_exe().ok()?;
-    let bin_dir = exe.parent()?;
-    let brew_dir = bin_dir.join("../share/tirith/shell");
-    if brew_dir.join("lib").exists() {
-        return Some(brew_dir.canonicalize().unwrap_or(brew_dir));
-    }
-
+// A user-local package and the default data directory can both name
+// ~/.local/share/tirith/shell. Compare existing directories, not spellings.
+fn directory_identity(path: &Path) -> std::io::Result<impl Eq> {
     #[cfg(unix)]
     {
-        let sys_dir = PathBuf::from("/usr/share/tirith/shell");
-        if sys_dir.join("lib").exists() {
-            return Some(sys_dir);
-        }
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
     }
-
-    for relative in [
-        "../shell",
-        "../../shell",
-        "../../crates/tirith/assets/shell",
-    ] {
-        let dir = bin_dir.join(relative);
-        if dir.join("lib").exists() {
-            return Some(dir.canonicalize().unwrap_or(dir));
-        }
+    #[cfg(not(unix))]
+    {
+        path.canonicalize()
     }
-    None
 }
 
-/// Find the shell hooks directory without materializing (read-only variant for diagnostics).
-pub fn find_hook_dir_readonly() -> Option<PathBuf> {
-    if let Some(dir) = installed_hook_dir() {
-        return Some(dir);
-    }
-
-    // Check if hooks were previously materialized, but do not create or trust a
-    // presence-only bundle. Every byte and the exact version frame must match
-    // the currently embedded assets.
-    if let Some(data_dir) = tirith_core::policy::data_dir() {
-        let shell_dir = data_dir.join("shell");
-        if materialized_hooks_match_at(&data_dir).unwrap_or(false) {
-            return Some(shell_dir);
+fn private_hook_root() -> Option<PathBuf> {
+    let mut data = tirith_core::policy::data_dir()?;
+    // A partial installation still owns its loader, even when a later
+    // package supplies the first discoverable library.
+    let mut installed = Vec::new();
+    for package in packaged_hook_dirs() {
+        for path in [&package, &package.join("lib")] {
+            match directory_identity(path) {
+                Ok(id) => installed.push(id),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return None,
+            }
         }
     }
-
-    None
+    if !installed.is_empty() {
+        let shared = |path: &Path| match directory_identity(path) {
+            Ok(id) => Some(installed.contains(&id)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        };
+        let overlaps = |root: &Path| {
+            let shell = root.join("shell");
+            Some(shared(&shell)? || shared(&shell.join("lib"))?)
+        };
+        if shared(&data)? {
+            return None;
+        }
+        if overlaps(&data)? {
+            data.push("bundled");
+            if shared(&data)? || overlaps(&data)? {
+                return None;
+            }
+        }
+    }
+    Some(data)
 }
 
-/// Write embedded hook files to the user data dir, returning the shell dir.
-fn materialize_hooks() -> Option<PathBuf> {
-    let data_dir = tirith_core::policy::data_dir()?;
-    match materialize_hooks_at(&data_dir) {
+/// Homebrew, system package, then development layouts. Never creates anything.
+fn packaged_hook_dirs() -> impl Iterator<Item = PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .into_iter()
+        .flat_map(|mut bin_dir| {
+            bin_dir.pop();
+            [
+                "../share/tirith/shell",
+                #[cfg(unix)]
+                "/usr/share/tirith/shell",
+                "../shell",
+                "../../shell",
+                "../../crates/tirith/assets/shell",
+            ]
+            .into_iter()
+            .map(move |relative| bin_dir.join(relative))
+        })
+}
+
+fn packaged_hook_dir() -> Option<PathBuf> {
+    let dir = packaged_hook_dirs().find(|dir| dir.join("lib").exists())?;
+    Some(dir.canonicalize().unwrap_or(dir))
+}
+
+type HookDirectory = (HookSource, Option<PathBuf>);
+
+// Only a deliberate override may select a script with different bytes.
+// Both callers must consult the same private location on package drift.
+fn select_hook_dir(shell: &str, private: fn(&Path) -> HookDirectory) -> HookDirectory {
+    if let Some((file, expected)) = receipt_hook(shell) {
+        if let Some(dir) = std::env::var_os("TIRITH_SHELL_DIR") {
+            let dir = PathBuf::from(dir);
+            let matches = if dir.as_os_str().is_empty() {
+                None
+            } else {
+                matches_embedded_hook(&dir.join("lib").join(file), expected)
+            };
+            return match matches {
+                Some(true) => (HookSource::Explicit, Some(dir)),
+                Some(false) => (HookSource::ExplicitMismatch, Some(dir)),
+                None => (HookSource::ExplicitUnavailable, None),
+            };
+        }
+        if let Some(dir) = packaged_hook_dir() {
+            if matches_embedded_hook(&dir.join("lib").join(file), expected) == Some(true) {
+                return (HookSource::Packaged, Some(dir));
+            }
+        }
+    } else if let Some((dir, source)) = installed_hook_dir() {
+        return (source, Some(dir));
+    }
+    match private_hook_root() {
+        Some(root) => private(&root),
+        None => (HookSource::Unavailable, None),
+    }
+}
+
+pub(super) fn find_hook_dir_readonly(shell: &str) -> HookDirectory {
+    select_hook_dir(shell, |data| {
+        let dir = data.join("shell");
+        if materialized_hooks_match_at(data).unwrap_or(false) {
+            (HookSource::Materialized, Some(dir))
+        } else if dir.is_dir() {
+            (HookSource::Stale, None)
+        } else {
+            (HookSource::Unavailable, None)
+        }
+    })
+}
+
+pub(super) fn prepare_hook_dir(shell: &str) -> HookDirectory {
+    select_hook_dir(shell, |data| match materialize_hooks_at(data) {
         Ok((shell_dir, wrote)) => {
             if wrote {
                 eprintln!(
@@ -1001,36 +1121,32 @@ fn materialize_hooks() -> Option<PathBuf> {
                     shell_dir.display()
                 );
             }
-            Some(shell_dir)
+            (HookSource::Materialized, Some(shell_dir))
         }
         Err(error) => {
             eprintln!("tirith: failed to materialize shell hooks: {error}");
-            None
+            (HookSource::Unavailable, None)
         }
-    }
+    })
 }
 
-fn expected_materialized_files<'a>(
-    shell_dir: &Path,
-    version: &'a [u8],
-) -> Vec<(PathBuf, &'a [u8])> {
-    let lib_dir = shell_dir.join("lib");
-    vec![
-        (shell_dir.join("tirith.sh"), assets::TIRITH_SH.as_bytes()),
-        (lib_dir.join("zsh-hook.zsh"), assets::ZSH_HOOK.as_bytes()),
-        (lib_dir.join("bash-hook.bash"), assets::BASH_HOOK.as_bytes()),
-        (lib_dir.join("fish-hook.fish"), assets::FISH_HOOK.as_bytes()),
-        (
-            lib_dir.join("powershell-hook.ps1"),
-            assets::POWERSHELL_HOOK.as_bytes(),
-        ),
-        (
-            lib_dir.join("nushell-hook.nu"),
-            assets::NUSHELL_HOOK.as_bytes(),
-        ),
-        (shell_dir.join(".hooks-version"), version),
-    ]
-}
+// Publication order: the exact version frame comes last, and is never a
+// substitute for checking the contents of every script.
+const MATERIALIZED_FILES: [(&str, &[u8]); 7] = [
+    ("tirith.sh", assets::TIRITH_SH.as_bytes()),
+    ("lib/zsh-hook.zsh", assets::ZSH_HOOK.as_bytes()),
+    ("lib/bash-hook.bash", assets::BASH_HOOK.as_bytes()),
+    ("lib/fish-hook.fish", assets::FISH_HOOK.as_bytes()),
+    (
+        "lib/powershell-hook.ps1",
+        assets::POWERSHELL_HOOK.as_bytes(),
+    ),
+    ("lib/nushell-hook.nu", assets::NUSHELL_HOOK.as_bytes()),
+    (
+        ".hooks-version",
+        concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+    ),
+];
 
 const MATERIALIZED_READ_RETRIES: u64 = 20;
 
@@ -1074,8 +1190,8 @@ fn prepared_file_matches(
 
 fn materialized_hooks_match_at(data_dir: &Path) -> Result<bool, String> {
     let shell_dir = data_dir.join("shell");
-    let version = format!("{}\n", env!("CARGO_PKG_VERSION"));
-    for (path, expected) in expected_materialized_files(&shell_dir, version.as_bytes()) {
+    for (name, expected) in MATERIALIZED_FILES {
+        let path = shell_dir.join(name);
         let destination =
             match tirith_core::util::ContainedAtomicFile::prepare(data_dir, &path, false) {
                 Ok(destination) => destination,
@@ -1098,53 +1214,71 @@ fn materialized_hooks_match_at(data_dir: &Path) -> Result<bool, String> {
 /// prepared before the first write and each file is published atomically, but
 /// the group is not transactional: a later failure can leave earlier files
 /// published. Any error denotes failed materialization, successful completion
-/// verifies every file, and the version is attempted last.
+/// verifies every file, and a stale version is published last.
 fn materialize_hooks_at(data_dir: &Path) -> Result<(PathBuf, bool), String> {
+    use tirith_core::util::ContainedAtomicFile;
+
+    struct PreparedHook {
+        path: PathBuf,
+        expected: &'static [u8],
+        destination: ContainedAtomicFile,
+        needs_write: bool,
+    }
+
     let shell_dir = data_dir.join("shell");
-    let version = format!("{}\n", env!("CARGO_PKG_VERSION"));
-    let expected_files = expected_materialized_files(&shell_dir, version.as_bytes());
-    let mut prepared = Vec::with_capacity(expected_files.len());
-
-    for (path, expected) in expected_files {
-        let destination = tirith_core::util::ContainedAtomicFile::prepare(data_dir, &path, true)
-            .map_err(|error| {
-                format!(
-                    "could not bind materialized hook destination {}: {error}",
-                    path.display()
-                )
-            })?;
-        prepared.push((path, expected, destination));
-    }
-
-    let mut needs_write = false;
-    for (path, expected, destination) in &prepared {
-        if !prepared_file_matches(destination, path, expected)? {
-            needs_write = true;
+    let mut prepared: Vec<PreparedHook> = Vec::with_capacity(MATERIALIZED_FILES.len());
+    for (name, expected) in MATERIALIZED_FILES {
+        let path = shell_dir.join(name);
+        // Traverse and durably prepare each parent once. Siblings still bind
+        // and validate their own leaf, relative to that same held directory.
+        let parent = path.parent();
+        let destination = match prepared
+            .iter()
+            .rev()
+            .find(|hook| hook.path.parent() == parent)
+        {
+            Some(hook) => hook.destination.prepare_sibling(path.file_name().unwrap()),
+            None => ContainedAtomicFile::prepare(data_dir, &path, true),
         }
+        .map_err(|error| {
+            format!(
+                "could not bind materialized hook destination {}: {error}",
+                path.display()
+            )
+        })?;
+        let needs_write = !prepared_file_matches(&destination, &path, expected)?;
+        prepared.push(PreparedHook {
+            path,
+            expected,
+            destination,
+            needs_write,
+        });
     }
-    if !needs_write {
+    if !prepared.iter().any(|hook| hook.needs_write) {
         return Ok((shell_dir, false));
     }
 
-    for (path, expected, destination) in &prepared {
-        if let Err(error) = destination.write_atomic(expected, true) {
+    for hook in prepared.iter().filter(|hook| hook.needs_write) {
+        if let Err(error) = hook.destination.write_atomic(hook.expected, true) {
             // Many shells starting at once on a fresh install all publish the
             // same embedded bytes. Losing that publication race is success when
             // the file now named here is exactly what this process would write.
-            if prepared_file_matches(destination, path, expected).unwrap_or(false) {
+            if prepared_file_matches(&hook.destination, &hook.path, hook.expected).unwrap_or(false)
+            {
                 continue;
             }
             return Err(format!(
                 "failed to write materialized hook {}: {error}",
-                path.display()
+                hook.path.display()
             ));
         }
     }
-    for (path, expected, destination) in &prepared {
-        if !prepared_file_matches(destination, path, expected)? {
+    // Recheck the entire bundle, including members not rewritten by us.
+    for hook in &prepared {
+        if !prepared_file_matches(&hook.destination, &hook.path, hook.expected)? {
             return Err(format!(
                 "materialized hook did not verify after publication: {}",
-                path.display()
+                hook.path.display()
             ));
         }
     }
@@ -1516,34 +1650,149 @@ mod tests {
         assert!(s.contains("_TIRITH_PROMPT_STATUS_LOADED"));
     }
 
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        unix,
+        ignore = "requires TIRITH_NATIVE_PROFILE_EXECUTABLE pointing to pwsh"
+    )]
     #[test]
-    fn prompt_status_snippet_powershell_forwards_status_env() {
-        let s = prompt_status_snippet("powershell");
-        // PowerShell stores $global:TIRITH_STATUS (a PS variable, NOT $env:), which
-        // a child process cannot see — forward it via $env: for the call, restored
-        // in `finally` so it does not leak into the session.
-        assert!(s.contains("$env:TIRITH_STATUS = $global:TIRITH_STATUS"));
-        assert!(s.contains("finally"));
-        assert!(s.contains("_TIRITH_PROMPT_STATUS_LOADED"));
-    }
+    fn prompt_status_powershell_uses_only_the_loaded_checker() {
+        use super::{powershell_path_literal, PowerShellInit, POWERSHELL_PROMPT_STATUS};
+        use std::fs;
+        use std::path::PathBuf;
 
-    #[test]
-    fn prompt_status_snippet_powershell_wraps_prompt_function() {
-        for shell in ["powershell", "pwsh"] {
-            let s = prompt_status_snippet(shell);
-            assert!(s.contains("function global:prompt"), "shell={shell}");
-            assert!(
-                s.contains("'/opt/Tirith Bin/tirith' prompt-status --short"),
-                "shell={shell}"
-            );
-            assert!(s.contains("$global:_TIRITH_PROMPT_STATUS_LOADED"));
-        }
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let cwd = &state.roots().cwd;
+        // Emptying this file makes both native checkers exit 1 without output.
+        fs::write(cwd.join("--short"), "active prompt-status\r\n").unwrap();
+        #[cfg(unix)]
+        let (host, checker) = {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let host = PathBuf::from(std::env::var_os("TIRITH_NATIVE_PROFILE_EXECUTABLE").unwrap());
+            let checker = cwd.join("owner's $checker");
+            fs::write(
+                &checker,
+                r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = prompt-status ] && [ "$2" = --short ] && [ "$TIRITH_STATUS" = blocks ] || exit 1
+[ -s ./--short ] || exit 1
+printf 'active prompt-status\n'
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&checker, fs::Permissions::from_mode(0o700)).unwrap();
+            (host, checker)
+        };
+        #[cfg(windows)]
+        let (host, checker) = {
+            // Exercise a real .exe from Windows PowerShell 5.1: findstr
+            // searches the file "--short" for the pattern "prompt-status".
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            (
+                system.join("WindowsPowerShell/v1.0/powershell.exe"),
+                system.join("findstr.exe"),
+            )
+        };
+        assert!(host.is_absolute());
+        let child = powershell_path_literal(&host).unwrap();
+        let active = powershell_path_literal(&checker.canonicalize().unwrap()).unwrap();
+        let other = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let init = PowerShellInit {
+            shell: if cfg!(windows) { "powershell" } else { "pwsh" },
+            hook: None,
+            launcher: &powershell_path_literal(&other).unwrap(),
+        };
+        // Like the other double-source tests, start at the shipped guard:
+        // this script host is not evidence of interactive PSReadLine activation.
+        let script = cwd.join("prompt.ps1");
+        fs::write(
+            &script,
+            format!(
+                r#"{bom}$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+function Get-CallerExit {{
+    $code = Get-Variable -Scope Global -Name LASTEXITCODE -ErrorAction Ignore
+    if ($null -eq $code) {{ return 'unset' }}
+    if ($null -eq $code.Value) {{ return 'null' }}
+    $code.Value
+}}
+$global:ownerRunsChild = $false
+function global:prompt {{
+    "owner=$env:TIRITH_STATUS code=$(Get-CallerExit)"
+    if ($global:ownerRunsChild) {{ & {child} -NoLogo -NoProfile -NonInteractive -Command 'exit 0' }}
+}}
+function Show-Prompt {{
+    $rendered = prompt
+    if ($rendered -isnot [string]) {{ throw 'unexpected prompt output' }}
+    [Console]::Out.WriteLine("$rendered after=$(Get-CallerExit)")
+}}
+$env:TIRITH_STATUS = 'outer'
+$global:TIRITH_STATUS = 'blocks'
+$global:_TIRITH_BIN = {active}
+$global:_TIRITH_PS_LOADED = $true
+{init}
+{POWERSHELL_PROMPT_STATUS}
+{POWERSHELL_PROMPT_STATUS}
+& {child} -NoLogo -NoProfile -NonInteractive -Command 'exit 37'
+Show-Prompt
+$global:_TIRITH_PS_LOADED = $false
+Show-Prompt
+$global:_TIRITH_PS_LOADED = $true
+$global:_TIRITH_BIN = 'tirith'
+function global:tirith {{ throw 'unexpected name lookup' }}
+Show-Prompt
+
+$global:_TIRITH_BIN = {active}
+$global:LASTEXITCODE = $null
+Show-Prompt
+Remove-Variable -Scope Global -Name LASTEXITCODE
+Set-StrictMode -Version Latest
+Show-Prompt
+$global:ownerRunsChild = $true
+Show-Prompt
+$global:ownerRunsChild = $false
+[IO.File]::WriteAllText([IO.Path]::Combine($PSScriptRoot, '--short'), '')
+Show-Prompt
+
+$global:_TIRITH_BIN = [IO.Path]::Combine($PSScriptRoot, 'missing.exe')
+try {{ $null = prompt; throw 'missing checker did not fail' }}
+catch [System.Management.Automation.CommandNotFoundException] {{
+    [Console]::Out.WriteLine("failed=$env:TIRITH_STATUS after=$(Get-CallerExit)")
+}}
+"#,
+                bom = '\u{feff}'
+            ),
+        )
+        .unwrap();
+        let output = state
+            .apply_to_command(&mut std::process::Command::new(host))
+            .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+            .env("POWERSHELL_UPDATECHECK", "Off")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(
+            stdout.lines().eq([
+                "active prompt-status owner=outer code=37 after=37",
+                "[tirith:unknown] owner=outer code=37 after=37",
+                "[tirith:unknown] owner=outer code=37 after=37",
+                "active prompt-status owner=outer code=null after=null",
+                "active prompt-status owner=outer code=unset after=unset",
+                "active prompt-status owner=outer code=unset after=0",
+                " owner=outer code=0 after=0",
+                "failed=outer after=0",
+            ]),
+            "{stdout:?}"
+        );
     }
 
     #[test]
     fn prompt_status_snippet_quotes_an_executable_with_a_single_quote() {
         let executable = Path::new("/opt/Tirith's Bin/tirith");
-        for shell in ["zsh", "bash", "fish", "powershell"] {
+        for shell in ["zsh", "bash", "fish"] {
             let snippet = prompt_status_snippet_for(shell, executable);
             assert!(snippet.contains("Tirith"), "shell={shell}: {snippet}");
             assert!(!snippet.contains(" tirith prompt-status --short"));
@@ -1626,6 +1875,50 @@ mod tests {
         );
         let (_, rewrote_current_bundle) = materialize_hooks_at(data_dir.path()).unwrap();
         assert!(!rewrote_current_bundle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialization_keeps_exact_siblings_in_place_during_repair() {
+        use std::fs::{self, File};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let data = tempfile::tempdir().unwrap();
+        let (shell, _) = materialize_hooks_at(data.path()).unwrap();
+        // Hold the old files open so a replacement cannot recycle an inode.
+        let original =
+            super::MATERIALIZED_FILES.map(|(name, _)| File::open(shell.join(name)).unwrap());
+        let damaged = "lib/fish-hook.fish";
+        let mut bytes = assets::FISH_HOOK.as_bytes().to_vec();
+        bytes[0] ^= 1;
+        fs::write(shell.join(damaged), bytes).unwrap();
+        assert!(materialize_hooks_at(data.path()).unwrap().1);
+        assert!(!materialize_hooks_at(data.path()).unwrap().1);
+        for ((name, expected), old) in super::MATERIALIZED_FILES.into_iter().zip(original) {
+            let path = shell.join(name);
+            let replaced = fs::metadata(&path).unwrap().ino() != old.metadata().unwrap().ino();
+            assert_eq!(replaced, name == damaged, "{name}");
+            assert!(fs::read(path).unwrap() == expected, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialization_refuses_a_linked_version_before_publishing_repairs() {
+        let data = tempfile::tempdir().unwrap();
+        let (shell, _) = materialize_hooks_at(data.path()).unwrap();
+        let damaged = shell.join("lib/bash-hook.bash");
+        std::fs::write(&damaged, b"stale\n").unwrap();
+        let version = shell.join(".hooks-version");
+        let target = data.path().join("version");
+        std::fs::rename(&version, &target).unwrap();
+        std::os::unix::fs::symlink(&target, version).unwrap();
+        assert!(materialize_hooks_at(data.path()).is_err());
+        assert_eq!(std::fs::read(damaged).unwrap(), b"stale\n");
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+        );
     }
 
     #[test]

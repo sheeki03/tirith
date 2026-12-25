@@ -789,6 +789,35 @@ mod tests {
     }
 
     #[test]
+    fn setup_preserves_aliased_tagged_and_merge_entries_outside_the_edit() {
+        use tirith_core::policy::Policy;
+
+        let text = concat!(
+            "---\r\n",
+            "# réglages\r\n",
+            "settings: &settings {strict_warn: true}\r\n",
+            "<<: *settings\r\n",
+            "allowlist: &hosts [docs.example.invalid]\r\n",
+            "blocklist: *hosts\r\n",
+            "scan:\r\n",
+            "  require_complete: !!bool true  # keep tag\r\n",
+            "...\r\n",
+        );
+        // A literal merge key does not provide a policy value to overwrite.
+        assert!(!Policy::try_parse_yaml(text).unwrap().strict_warn);
+        let edited = set(text, "/strict_warn", json!(true));
+        assert_eq!(
+            edited,
+            text.replace("...\r\n", "strict_warn: true\r\n...\r\n")
+        );
+        let policy = Policy::try_parse_yaml(&edited).unwrap();
+        assert!(policy.strict_warn && policy.scan.require_complete);
+        assert_eq!(policy.blocklist, ["docs.example.invalid"]);
+        assert_eq!(policy.allowlist, policy.blocklist);
+        assert_eq!(remove(&edited, "/strict_warn"), text);
+    }
+
+    #[test]
     fn quoting_styles_of_values_and_keys_are_kept() {
         let text = "'fail_mode': 'open'\n\"paranoia\": 2\nmode: \"warn\"   # dq\nplain: text\n";
         let edited = set(text, "/fail_mode", json!("closed"));
@@ -1121,6 +1150,8 @@ mod tests {
         for (text, pointer) in [
             ("a: 1\na: 1\n", "/b"),
             ("a: 1\n\"a\": 1\n", "/b"),
+            ("a: 1\n\"\\u0061\": 3\n", "/a"),
+            ("s: {a: 1, !!str a: 3}\n", "/b"),
             ("s:\n  b: 1\n  b: 1\nc: 1\n", "/c"),
             ("s:\n  b: 1\n  'b': 1\n", "/s/d"),
         ] {

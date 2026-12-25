@@ -296,8 +296,8 @@ impl ReplayCache {
 pub struct ReceiptVerification<'a> {
     /// Issuer key id -> ed25519 public key.
     pub trusted_keys: &'a BTreeMap<String, [u8; 32]>,
-    /// Current time, RFC 3339.
-    pub now: chrono::DateTime<chrono::Utc>,
+    /// Current instant supplied by the caller.
+    pub now: jiff::Timestamp,
     pub policy_identity: Option<&'a str>,
 }
 
@@ -412,10 +412,10 @@ pub fn verify_receipt(
         }
     }
 
-    let Ok(expires) = chrono::DateTime::parse_from_rfc3339(&receipt.expires_at) else {
+    let Ok(expires) = crate::utc::parse_rfc3339(&receipt.expires_at) else {
         return ReceiptStatus::Unsupported;
     };
-    if verification.now > expires.with_timezone(&chrono::Utc) {
+    if verification.now > expires {
         return ReceiptStatus::Expired;
     }
 
@@ -1652,9 +1652,7 @@ mod tests {
             "2099-01-01T00:00:00Z",
             &secret,
         );
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::utc::parse_rfc3339("2026-06-01T00:00:00Z").unwrap();
         let verification = ReceiptVerification {
             trusted_keys: &keys,
             now,
@@ -1789,9 +1787,7 @@ mod tests {
             "2099-01-01T00:00:00Z",
             &secret,
         );
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::utc::parse_rfc3339("2026-06-01T00:00:00Z").unwrap();
         let verification = ReceiptVerification {
             trusted_keys: &keys,
             now,

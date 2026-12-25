@@ -21,16 +21,8 @@ artifact-hash-lookup = []
 # Enables hermetic, per-instance DNS lookup injection for cross-crate network
 # boundary tests. Never enabled by production/default builds.
 test-network-seams = []
-# native-yara (yara-x): DEFERRED by the PR-0 dependency spike, NOT wired here.
-# The plan pencilled in `native-yara = ["dep:yara-x"]` with yara-x 0.14, but on the
-# current registry yara-x 0.14 requires `intaglio >= 1.10`, and intaglio 1.10 (its
-# lowest available release) bumped its MSRV to Rust 1.85. yara-x 0.14 also pulls
-# `ar_archive_writer` (Rust 1.88) and a newer `time` (1.88) transitively. There is
-# no version of the yara-x 0.14 closure that builds on our MSRV 1.83, so the
-# feature and the `yara-x` dependency are intentionally omitted. The engine already
-# treats an absent native-yara feature as `native_yara_rules: unavailable` (not
-# "incomplete"), so this is a clean no-op. Revisit when the workspace MSRV rises to
-# >= 1.85 or a yara-x line with a 1.83-compatible closure ships.
+# Native YARA was deferred on Rust 1.83. It remains unconfigured; the engine
+# reports `native_yara_rules: unavailable`, not an incomplete scan.
 
 [dependencies]
 url = { workspace = true }
@@ -44,7 +36,7 @@ once_cell = { workspace = true }
 base64 = { workspace = true }
 etcetera = { workspace = true }
 home = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 sha2 = { workspace = true }
 # Lowercase-hex decode for the artifact / file SHA-256 known-malicious lookup
 # (the `[u8; 32]` keys the v2 threat-DB hash indices take). Tiny, permissive
@@ -62,19 +54,20 @@ uuid = { workspace = true }
 tempfile = "3"
 toml = "0.8"
 ed25519-dalek = { workspace = true }
+# Enforce the curve backend floor in packaged core and downstream resolutions;
+# ed25519-dalek 3.0 alone also accepts 5.0.
+curve25519-dalek = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 # Socket-based DNS with cancellable async lookups. The resolver worker in
 # `network::dns` drives this on a private current-thread runtime so core callers
 # retain a synchronous API without using libc's non-interruptible resolver.
-# hickory-resolver 0.24.4 declares Rust 1.71.1, below workspace MSRV 1.83.
-hickory-resolver = { version = "0.24.4", default-features = false, features = ["system-config", "tokio-runtime"] }
+# Its `system-config` feature is enabled below, for every system but macOS.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 csv = { workspace = true }
 owo-colors = { workspace = true }
-zip = { version = "2", default-features = false, features = ["deflate"] }
-# repo-0332: flate-decode PDF compressed object streams for the nesting
-# preflight (lopdf 0.34 cannot be trusted to parse them safely). Same version
-# already in the lockfile via `zip`.
+zip = { workspace = true }
+# Decode compressed PDF object streams for the nesting preflight before parsing.
 flate2 = "1"
 # B7 native binary triage. A vetted, pure-Rust, READ-ONLY object-format parser
 # (gimli-rs/object), used to read ELF / fat (universal) Mach-O / PE+TLS section,
@@ -82,7 +75,7 @@ flate2 = "1"
 # minimized to exactly the formats we triage: no `write`/`build` (we never emit
 # objects), no `compression`/`archive`/`wasm`/`xcoff`. `pe` pulls `coff`. We
 # enable `std` for the borrowed-data `read` API and `std::io::Error`. MSRV: the
-# crate declares rust-version 1.65, under our workspace MSRV 1.83. Reviewed under
+# crate declares rust-version 1.65, below the workspace minimum. Reviewed under
 # the repo `cargo deny` gate (Apache-2.0 OR MIT, both allowlisted). This replaces
 # hand-rolling ELF + fat Mach-O + PE/TLS parsing, which is a far larger
 # malformed-input attack surface; `object` is widely fuzzed and read-only.
@@ -178,19 +171,27 @@ seccompiler = { version = "0.4", default-features = false }
 
 # arboard has no Android backend. The clipboard wrapper reports NoBackend
 # on Android while the existing desktop backends remain unchanged.
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "macos")))'.dependencies]
 arboard = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config"] }
+
+# On macOS both crates above link AppKit and SystemConfiguration, which every
+# start then loads. `src/macos.rs` loads them only when they are used.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
 
 [build-dependencies]
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 
 [dev-dependencies]
 tirith-test-support = { workspace = true }
 toml = "0.8"
 criterion = { version = "0.5", features = ["html_reports"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
 
 [[bench]]
 name = "perf"

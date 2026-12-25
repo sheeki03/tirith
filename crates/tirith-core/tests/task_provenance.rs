@@ -362,7 +362,7 @@ fn an_unverifiable_receipt_never_upgrades_authority() {
     let trusted_keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let verification = ReceiptVerification {
         trusted_keys: &trusted_keys,
-        now: chrono::Utc::now(),
+        now: jiff::Timestamp::now(),
         policy_identity: None,
     };
     let mut replay = ReplayCache::new();

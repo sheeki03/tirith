@@ -74,14 +74,34 @@ const LONG_AFTER_HELP: &str = concat!(tasks_help_text!(), "\n\n", commands_by_ca
     after_help = TASKS_HELP,
     after_long_help = LONG_AFTER_HELP
 )]
-pub struct Cli {
+struct CommandLine<C: Subcommand> {
     /// Suppress low-value advisory output (clean "no issues" lines, shadow-binary
     /// warnings, tips). Never hides errors, verdicts, JSON, or security notices.
     #[arg(long, global = true)]
     quiet: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: C,
+}
+
+type Cli = CommandLine<Commands>;
+
+fn parse_cli(args: Vec<std::ffi::OsString>) -> Cli {
+    // Only an exact first subcommand selects the smaller graph. Clap owns
+    // global flags, help, trailing operands and errors on both paths.
+    if args
+        .get(1)
+        .and_then(|word| word.to_str())
+        .is_some_and(ShellCommands::has_subcommand)
+    {
+        let CommandLine { quiet, command } = CommandLine::<ShellCommands>::parse_from(args);
+        Cli {
+            quiet,
+            command: Commands::Shell(command),
+        }
+    } else {
+        Cli::parse_from(args)
+    }
 }
 
 /// Shared help text for the two `watch` spellings (`tirith watch …` and
@@ -254,6 +274,10 @@ enum ExecutionReceiptAction {
         /// failing every receipt operation.
         #[arg(long)]
         require_cwd: bool,
+        /// Append a fresh session UUID to the protocol line. This read-only
+        /// probe does not register the shell or issue a receipt capability.
+        #[arg(long)]
+        new_session: bool,
     },
     Register {
         #[arg(long, value_enum)]
@@ -305,16 +329,10 @@ enum ExecutionReceiptAction {
     },
 }
 
+// Preserve declaration order when flattened into the full command tree:
+// completion generators and the manual consume that tree directly.
 #[derive(Subcommand)]
-enum Commands {
-    /// Explicit read-only review of selected dependency, hook, AI and MCP files
-    Review {
-        /// Replace known-surface discovery with project-relative files
-        #[arg(long = "path")]
-        paths: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
+enum ShellCommands {
     /// Internal authenticated caller-shell diagnostic. Invoked only by the
     /// loaded shell helper with a narrowly scoped protocol-v3 capability.
     #[command(name = "__shell-verification", hide = true)]
@@ -484,6 +502,20 @@ Examples:
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Explicit read-only review of selected dependency, hook, AI and MCP files
+    Review {
+        /// Replace known-surface discovery with project-relative files
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(flatten)]
+    Shell(ShellCommands),
 
     /// Check pasted content for security issues
     #[command(after_help = "\
@@ -1351,6 +1383,9 @@ command. `tirith agent policy init` scaffolds an opt-in
 `.tirith/agent-policy.yaml.example` from observed origins. `tirith agent
 allow` validates and emits a matcher snippet for the policy.
 
+`tirith agent codex-pre-tool-use` is a separate, opt-in native Codex
+hook. It reads one Bash PreToolUse event from stdin; it installs nothing.
+
 **Enforcement is live.** Chunk 2 shipped the surface and the policy
 schema; chunk 3 wired `agent_rules` into verdict gating via
 `escalation::apply_agent_rules`. A non-bypass verdict whose
@@ -1399,7 +1434,7 @@ Examples:
   tirith setup opencode
   tirith setup fx
   tirith setup prime-agent
-  tirith setup copilot-cli
+  tirith setup copilot-cli --scope user
   tirith setup kiro --scope user
   tirith setup claude-code --dry-run")]
     Setup {
@@ -6873,7 +6908,7 @@ Examples:
     },
     /// Change a typed personal setting (use reset to remove the override)
     Setting {
-        #[arg(value_parser = ["strict_warn", "allow_bypass_env", "allow_bypass_env_noninteractive", "scan_require_complete", "env_guard_enabled", "context_guard_enabled", "exec_guard_enabled", "hooks_guard_enabled", "baseline_enabled", "mcp_redact_injection", "fail_mode", "paranoia", "rule_severity"])]
+        #[arg(value_parser = ["strict_warn", "allow_bypass_env", "allow_bypass_env_noninteractive", "scan_require_complete", "env_guard_enabled", "context_guard_enabled", "exec_guard_enabled", "hooks_guard_enabled", "block_skill_installs", "audit_flush_to_disk", "baseline_enabled", "mcp_redact_injection", "fail_mode", "paranoia", "rule_severity"])]
         name: String,
         value: String,
         #[arg(long)]
@@ -7885,6 +7920,28 @@ Examples:
 
 #[derive(Subcommand)]
 enum AgentAction {
+    /// Check a Codex Bash PreToolUse event on stdin without running the command
+    #[command(after_help = "\
+Opt-in hook for POSIX shell commands. Use a trusted absolute Tirith path
+in the host's Bash matcher. Installs nothing. Exits 0 with a JSON denial
+or no decision (Codex's own permissions still apply). Never asks or grants
+permission. A host that skips or times out the hook can still run the tool.
+
+Warnings defer by default; TIRITH_HOOK_WARN_ACTION=deny or ask refuses.
+TIRITH_FAIL_OPEN=1 defers on errors without a verdict, never on a block
+or a required approval or acknowledgement.
+
+Example hook command:
+  /opt/tirith/bin/tirith agent codex-pre-tool-use")]
+    CodexPreToolUse {
+        /// Internal check JSON schema; this does not change the Codex response format
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(3..=4))]
+        json_schema: u8,
+        /// Deadline for reading and checking one event; set below the host timeout
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..=5000))]
+        timeout_ms: u64,
+    },
+
     /// List recent audit-log sessions grouped by agent origin
     #[command(after_help = "\
 Reads the local JSONL audit log (default: $XDG_DATA_HOME/tirith/log.jsonl)
@@ -8263,7 +8320,7 @@ fn main() {
     let handle = std::thread::Builder::new()
         .name("tirith-main".to_string())
         .stack_size(16 * 1024 * 1024)
-        .spawn(run)
+        .spawn(move || run(raw_args))
         .expect("failed to spawn tirith main thread");
     if handle.join().is_err() {
         // `run` panicked (hook already reported it); exit 101 without re-panicking.
@@ -8271,27 +8328,16 @@ fn main() {
     }
 }
 
-fn run() {
-    // Reset SIGPIPE to default so piping to head/grep exits cleanly instead of panicking.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
-    let cli = Cli::parse();
-    cli::init_quiet(cli.quiet);
-    cli::audit_health::install_sink();
-
-    let exit_code = match cli.command {
-        Commands::Review { paths, json } => cli::project_review::run(paths, json),
-        Commands::ShellVerificationInternal {
+fn run_shell(command: ShellCommands) -> i32 {
+    match command {
+        ShellCommands::ShellVerificationInternal {
             action,
             id,
             channel,
         } => cli::shell_verification::run(&action, id.as_deref(), channel.into()),
-        Commands::ExecutionReceiptInternal { action } => match action {
-            ExecutionReceiptAction::Capability { require_cwd: _ } => {
-                cli::check::receipt_capability()
+        ShellCommands::ExecutionReceiptInternal { action } => match action {
+            ExecutionReceiptAction::Capability { new_session, .. } => {
+                cli::check::receipt_capability(new_session)
             }
             ExecutionReceiptAction::Register { family, shell_pid } => {
                 cli::check::register_receipt_instance(shell_pid, family.into())
@@ -8319,20 +8365,20 @@ fn run() {
                 cli::check::acknowledge_receipt_compat()
             }
         },
-        Commands::SessionIdInternal => {
+        ShellCommands::SessionIdInternal => {
             println!("{}", tirith_core::session::new_session_id());
             0
         }
-        Commands::HookPresenceInternal { family, shell_pid } => {
+        ShellCommands::HookPresenceInternal { family, shell_pid } => {
             cli::hook_freshness::register_presence(family.into(), shell_pid)
         }
-        Commands::Daemon { action } => match action {
+        ShellCommands::Daemon { action } => match action {
             DaemonAction::Start { detach } => cli::daemon::start(detach),
             DaemonAction::Stop => cli::daemon::stop(),
             DaemonAction::Status => cli::daemon::status(),
         },
 
-        Commands::Check {
+        ShellCommands::Check {
             shell,
             format,
             json,
@@ -8375,16 +8421,20 @@ fn run() {
                 }
             };
             match cli::reconstruct_shell_command(&cmd, shell_type) {
-                Ok(command) => cli::check::run(
-                    &command,
+                Ok(command) => cli::check::Request {
+                    cmd: command,
                     shell_type,
-                    json,
-                    json_schema.unwrap_or(3),
-                    non_interactive,
-                    interactive,
-                    cli::interactive_comments_reading(no_interactive_comments),
+                    json_schema: json.then_some(json_schema.unwrap_or(3)),
+                    interactive: if interactive {
+                        Some(true)
+                    } else {
+                        non_interactive.then_some(false)
+                    },
+                    interactive_comments: cli::interactive_comments_reading(
+                        no_interactive_comments,
+                    ),
                     approval_check,
-                    execution_receipt.map(tirith_core::execution_state::ShellReceiptChannel::from),
+                    execution_receipt: execution_receipt.map(Into::into),
                     strict_warn,
                     no_daemon,
                     warn_only,
@@ -8392,7 +8442,8 @@ fn run() {
                     offline,
                     suggest_safe_command,
                     card,
-                ),
+                }
+                .run(),
                 Err(reason) => {
                     if json {
                         let error = serde_json::json!({ "error": reason });
@@ -8408,7 +8459,24 @@ fn run() {
                 }
             }
         }
+    }
+}
 
+fn run(raw_args: Vec<std::ffi::OsString>) {
+    // Reset SIGPIPE to default so piping to head/grep exits cleanly instead of panicking.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
+    // Consume exactly the OS arguments inspected above, including argv[0].
+    let cli = parse_cli(raw_args);
+    cli::init_quiet(cli.quiet);
+    cli::audit_health::install_sink();
+
+    let exit_code = match cli.command {
+        Commands::Review { paths, json } => cli::project_review::run(paths, json),
+        Commands::Shell(command) => run_shell(command),
         Commands::Paste {
             shell,
             format,
@@ -8916,6 +8984,10 @@ fn run() {
         },
 
         Commands::Agent { action } => match action {
+            AgentAction::CodexPreToolUse {
+                json_schema,
+                timeout_ms,
+            } => cli::agent::codex::run(json_schema, std::time::Duration::from_millis(timeout_ms)),
             AgentAction::Sessions { log, format, json } => {
                 let (_, json) = HumanJsonFormat::resolve(format, json);
                 cli::agent::sessions(log.as_deref(), json)
@@ -10615,7 +10687,7 @@ mod help_category_tests {
             use clap::Parser;
             let parsed_command = |argv: &[&str]| match super::Cli::try_parse_from(argv) {
                 Ok(Cli {
-                    command: Commands::Check { cmd, json, .. },
+                    command: Commands::Shell(super::ShellCommands::Check { cmd, json, .. }),
                     ..
                 }) => Ok((cmd, json)),
                 Ok(_) => panic!("{argv:?} parsed as another command"),

@@ -159,7 +159,7 @@ fn receipt_timestamp(value: &Value) -> bool {
             && text.split_once('.').is_none_or(|(_, suffix)| {
                 matches!(suffix.bytes().take_while(u8::is_ascii_digit).count(), 1..=9)
             })
-            && chrono::DateTime::parse_from_rfc3339(text).is_ok()
+            && crate::utc::parse_rfc3339(text).is_ok()
     })
 }
 
@@ -189,7 +189,7 @@ fn protocol_field(schema: Projection, key: &str, value: &Value) -> bool {
             .is_some_and(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())),
         (ThreatDbSource, "pin_selected_at") => value
             .as_str()
-            .is_some_and(|text| chrono::DateTime::parse_from_rfc3339(text).is_ok()),
+            .is_some_and(|text| crate::utc::parse_rfc3339(text).is_ok()),
         (ThreatDbUpdate, "status") => token(value, &["partial", "failed", "complete"]),
         (ThreatDbUpdate, "phase") => token(value, &THREATDB_UPDATE_PHASES),
         (ThreatDbUpdate, "failure_category") => token(value, &THREATDB_UPDATE_CATEGORIES),
@@ -282,7 +282,7 @@ fn protocol_field(schema: Projection, key: &str, value: &Value) -> bool {
         ),
         (HistoryRecord, "timestamp") => value
             .as_str()
-            .is_some_and(|text| chrono::DateTime::parse_from_rfc3339(text).is_ok()),
+            .is_some_and(|text| crate::utc::parse_rfc3339(text).is_ok()),
         (HistoryRecord, "event_id") => value
             .as_str()
             .is_some_and(|text| uuid::Uuid::parse_str(text).is_ok()),

@@ -489,8 +489,31 @@ fn plan_install_inner(
 
     let online_in_use = !matches!(request.online, OnlineMode::Off);
     for pkg in extracted.into_iter().filter(|p| p.ecosystem == eco) {
-        let (signals, signal_gap) =
+        let (signals, mut signal_gap) =
             gather_package_signals(request, eco, &pkg, registry_source_verified, &mut notes);
+        if let Some(reason) = crate::registry_api::package_age_policy_gap(
+            &signals.api,
+            &request.policy.package_policy,
+        ) {
+            let reason =
+                format!("the configured package age policy could not be evaluated: {reason}");
+            notes.push(format!("{}: {reason}", pkg.name));
+            // Preserve both the exact release evidence and any more specific
+            // source/lookup failure without counting a failed lookup twice.
+            if let Some(gap) = &mut signal_gap {
+                gap.reason.push_str("; ");
+                gap.reason.push_str(&reason);
+            } else {
+                signal_gap = Some(InstallCoverageGap {
+                    kind: InstallCoverageGapKind::ProvenanceUnavailable,
+                    argument: match pkg.version.exact_version() {
+                        Some(version) => format!("{}@{version}", pkg.name),
+                        None => pkg.name.clone(),
+                    },
+                    reason,
+                });
+            }
+        }
         if let Some(gap) = signal_gap {
             coverage.push(gap);
         }
@@ -4514,6 +4537,36 @@ mod tests {
             .gaps
             .iter()
             .any(|gap| { gap.kind == InstallCoverageGapKind::ProvenanceUnavailable }));
+    }
+
+    #[test]
+    fn explicit_age_policy_reports_offline_gap_without_duplicating_strict_refusal() {
+        let _global = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let mut policy = Policy::default();
+        policy.package_policy.warn_newer_than_days = Some(0);
+        for (mode, action) in [
+            (FailMode::Open, Action::Warn),
+            (FailMode::Closed, Action::Block),
+        ] {
+            policy.fail_mode = mode;
+            let plan = plan_install(&PlanRequest {
+                manager: PackageManager::Pip,
+                user_args: &["probe==1.2.3".into()],
+                db: None,
+                policy: &policy,
+                cwd: None,
+                interactive: false,
+                online: OnlineMode::Off,
+            });
+            assert_eq!(plan.verdict.action, action);
+            assert_eq!(plan.coverage.gaps.len(), 1);
+            assert!(plan.coverage.gaps[0].reason.contains("package age"));
+            assert!(!plan
+                .verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::PackagePolicyNewerThanDays));
+        }
     }
 
     #[test]

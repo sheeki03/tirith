@@ -3,27 +3,27 @@
   "sources": {
     "datadog_malicious_software_packages": {
       "candidate_policy": "default_branch_head",
-      "commit": "31a2ba215bcf891cfc751c3cb769e272bc6158c5",
-      "commit_timestamp": "2026-09-11T08:15:54Z",
+      "commit": "c8768edd47d395b07d04abf00476b2850aabe661",
+      "commit_timestamp": "2026-12-15T17:29:35Z",
       "max_lag_hours": 168,
       "repository": "DataDog/malicious-software-packages-dataset",
-      "selected_at": "2026-09-11T11:43:22Z"
+      "selected_at": "2026-12-23T16:22:05Z"
     },
     "ecosystems_typosquatting_dataset": {
       "candidate_policy": "default_branch_head",
-      "commit": "fd0bde98d200efe5c282a07edc4c68fba13252c6",
-      "commit_timestamp": "2025-12-17T11:33:09Z",
+      "commit": "ccda8797fd8bdf980a320a7fc2ae06eb1664a845",
+      "commit_timestamp": "2026-10-30T16:23:34Z",
       "max_lag_hours": 720,
       "repository": "ecosyste-ms/typosquatting-dataset",
-      "selected_at": "2026-08-31T19:22:30Z"
+      "selected_at": "2026-12-23T16:22:05Z"
     },
     "ossf_malicious_packages": {
       "candidate_policy": "latest_assign_ids",
-      "commit": "fed4af1871531557d07163a06e148ddf3b643140",
-      "commit_timestamp": "2026-09-11T08:26:52Z",
+      "commit": "2b36acc0b51619efa7388dbba332284e6b577b1b",
+      "commit_timestamp": "2026-12-23T12:42:45Z",
       "max_lag_hours": 48,
       "repository": "ossf/malicious-packages",
-      "selected_at": "2026-09-11T11:43:22Z"
+      "selected_at": "2026-12-23T16:22:05Z"
     }
   }
 }

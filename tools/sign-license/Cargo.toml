@@ -13,7 +13,7 @@ ed25519-dalek = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", default-features = false, features = [

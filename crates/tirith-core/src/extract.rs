@@ -1885,10 +1885,20 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
     let mut deferred_fallbacks = std::collections::HashSet::new();
 
     for (seg_idx, segment) in segments.iter().enumerate() {
-        let sink_context = is_sink_context(segment, &segments, shell);
+        let resolved = resolve_segment_command_for_shell(segment, shell);
+        let git = resolved
+            .as_ref()
+            .filter(|cmd| cmd.name == "git")
+            .and_then(|cmd| git_subcommand(&cmd.args, shell));
+        let sink_context = match &git {
+            Some((name, _)) => matches!(
+                name.as_str(),
+                "clone" | "fetch" | "pull" | "submodule" | "remote"
+            ),
+            None => is_sink_context(segment, resolved.as_ref(), shell),
+        };
         // Built on the first URL candidate of the segment, then shared by all.
         let mut url_owners: Option<NestedUrlOwners<'_>> = None;
-        let resolved = resolve_segment_command_for_shell(segment, shell);
         let curl_destinations = resolved
             .as_ref()
             .filter(|command| command.name == "curl")
@@ -2077,6 +2087,20 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
             .is_some_and(|cmd| matches!(cmd.name.as_str(), "docker" | "podman" | "nerdctl"));
         if sink_context && !is_docker_cmd && curl_destinations.is_none() {
             if let Some(cmd) = resolved.as_ref() {
+                // Git global option values are not subcommand operands. Keep
+                // the raw URL scan above independent of this narrower walk.
+                let (client, args) = match git {
+                    Some((name, args)) => ((name == "clone").then_some("git clone"), args),
+                    None => ((cmd.name == "wget").then_some("wget"), cmd.args.as_slice()),
+                };
+                if let Some(client) = client {
+                    for operand in
+                        crate::rules::command::url_fetch_destination_operands(client, args, shell)
+                    {
+                        push_schemeless_operand(operand.text, seg_idx, &mut results);
+                    }
+                    continue;
+                }
                 // scp/rsync args are remote specs (parse_scp_remote_spec below)
                 // or local file paths — never schemeless domains. Skip the
                 // heuristic here; scheme-full URLs still hit URL_REGEX earlier.
@@ -2086,8 +2110,7 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                 // AFTER the `install`/`get` subcommand to avoid a forced WARN on
                 // every `go install`. Scheme-full URLs still hit URL_REGEX.
                 let go_install_skip_from = if cmd.name == "go" {
-                    cmd.args
-                        .iter()
+                    args.iter()
                         .position(|arg| {
                             matches!(
                                 crate::rules::command::normalize_shell_token(arg, shell)
@@ -2100,17 +2123,17 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                 } else {
                     None
                 };
-                let npm_words = npm_words(&cmd.name, &cmd.args, shell);
-                for (arg_idx, arg) in cmd.args.iter().enumerate() {
+                let npm_words = npm_words(&cmd.name, args, shell);
+                for (arg_idx, arg) in args.iter().enumerate() {
                     let npm_word = npm_words.get(arg_idx).copied().unwrap_or(NpmWord::Other);
                     if npm_word == NpmWord::Setting {
                         continue;
                     }
                     // Skip args that are output-file flag values
-                    if is_non_destination_flag_value(&cmd.name, &cmd.args, arg_idx, shell) {
+                    if is_non_destination_flag_value(&cmd.name, args, arg_idx, shell) {
                         continue;
                     }
-                    if is_registry_package_operand(&cmd.name, &cmd.args, arg_idx, shell, npm_word) {
+                    if is_registry_package_operand(&cmd.name, args, arg_idx, shell, npm_word) {
                         continue;
                     }
                     if let Some(skip_from) = go_install_skip_from {
@@ -2121,7 +2144,7 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                     let clean = crate::rules::command::normalize_shell_token(arg, shell);
                     if cmd.name == "npm"
                         && shell == ShellType::Posix
-                        && literal_posix_npm_metadata_operand(&cmd.args) == Some(arg_idx)
+                        && literal_posix_npm_metadata_operand(args) == Some(arg_idx)
                     {
                         if let Some(selector) = npm_named_url_selector(&clean) {
                             push_urls_from_source(selector, shell, seg_idx, true, &mut results);
@@ -2137,17 +2160,7 @@ fn extract_urls_depth(input: &str, shell: ShellType, depth: usize) -> Vec<Extrac
                     if takes_packages(&cmd.name) && is_plain_number(&clean) {
                         continue;
                     }
-                    if !URL_REGEX.is_match(&clean) {
-                        let Some(parsed) = parse_schemeless_destination(&clean) else {
-                            continue;
-                        };
-                        results.push(ExtractedUrl {
-                            raw: clean.clone(),
-                            parsed,
-                            segment_index: seg_idx,
-                            in_sink_context: true,
-                        });
-                    }
+                    push_schemeless_operand(clean, seg_idx, &mut results);
                 }
             }
         }
@@ -3403,41 +3416,46 @@ fn push_urls_from_source_with_curl_operands(
     results: &mut Vec<ExtractedUrl>,
 ) {
     let normalized = crate::rules::command::normalize_shell_token(source, shell);
+    // Both schemes and SCP shorthand require `:`. Shell escapes can supply
+    // it even when the source text contains no literal colon.
+    if !normalized.contains(':') {
+        return;
+    }
     for mat in URL_REGEX.find_iter(&normalized) {
-        let raw = mat.as_str().to_string();
+        let raw = mat.as_str();
         if let Some(operands) = curl_operands {
-            if !has_leading_uri_scheme(&raw) {
+            if !has_leading_uri_scheme(raw) {
                 continue;
             }
             // A complete selected operand owns its URI-looking path text and
             // any scheme suffix (`sftp://` also matches at `ftp://`). Attached
             // --url= / -x values are included; independent data URLs stay visible.
             let inside_complete_operand =
-                operands.with_scheme.candidates(&raw).iter().any(|operand| {
+                operands.with_scheme.candidates(raw).iter().any(|operand| {
                     if operand.len() <= raw.len() {
                         return false;
                     }
                     let suffix_start = operand.len() - raw.len();
-                    operand.get(suffix_start..) == Some(raw.as_str())
+                    operand.get(suffix_start..) == Some(raw)
                         && normalized[..mat.start()].ends_with(&operand[..suffix_start])
                 });
             if inside_complete_operand {
                 continue;
             }
         }
-        let url = if curl_operands.is_some_and(|operands| operands.exact.contains(raw.as_str())) {
-            parse_curl_destination(&raw)
+        let url = if curl_operands.is_some_and(|operands| operands.exact.contains(raw)) {
+            parse_curl_destination(raw)
         } else {
-            parse::parse_url(&raw)
+            parse::parse_url(raw)
         };
         results.push(ExtractedUrl {
-            raw,
+            raw: raw.to_string(),
             parsed: url,
             segment_index,
             in_sink_context,
         });
         push_urls_hidden_in_scp_match(
-            mat.as_str(),
+            raw,
             shell,
             segment_index,
             in_sink_context,
@@ -5017,6 +5035,7 @@ pub(crate) fn is_incompleteness_finding(finding: &crate::verdict::Finding) -> bo
         finding.rule_id,
         crate::verdict::RuleId::AnalysisIncomplete
             | crate::verdict::RuleId::PackageLookupIncomplete
+            | crate::verdict::RuleId::SkillUnverified
     )
 }
 
@@ -8952,9 +8971,15 @@ pub(crate) struct ScanWorkScope {
 impl ScanWorkScope {
     /// The budget for analyzing an input of `input_bytes` bytes.
     pub(crate) fn enter_for(input_bytes: usize) -> Self {
-        Self::enter_with(
-            MAX_SCAN_WORK_BYTES.max(input_bytes.saturating_mul(SCAN_WORK_PER_INPUT_BYTE)),
-        )
+        let Some(scaled) = input_bytes.checked_mul(SCAN_WORK_PER_INPUT_BYTE) else {
+            // Join before exhausting so a nested overflow also consumes the
+            // enclosing analysis's budget. Only the outermost drop clears it.
+            let scope = Self::enter_with(0);
+            SCAN_WORK_REMAINING.with(|remaining| remaining.set(Some(0)));
+            SCAN_WORK_EXHAUSTED.with(|exhausted| exhausted.set(true));
+            return scope;
+        };
+        Self::enter_with(MAX_SCAN_WORK_BYTES.max(scaled))
     }
 
     pub(crate) fn enter_with(limit: usize) -> Self {
@@ -9023,6 +9048,17 @@ pub(crate) fn with_best_effort_scan_work<T>(work: impl FnOnce() -> T) -> T {
 /// Whether the running analysis ran out of scan work.
 pub(crate) fn scan_work_exhausted() -> bool {
     SCAN_WORK_EXHAUSTED.with(std::cell::Cell::get)
+}
+
+/// An active budget's remaining capacity, including zero at the exact limit.
+/// No work can be reused outside the scope or after a failed charge. Reading
+/// this does not reserve capacity or mark an underfunded walk exhausted.
+pub(crate) fn remaining_scan_work() -> Option<usize> {
+    if scan_work_exhausted() {
+        None
+    } else {
+        SCAN_WORK_REMAINING.with(std::cell::Cell::get)
+    }
 }
 
 /// Scan work the running analysis has used, for tests.
@@ -12873,8 +12909,10 @@ fn decode_powershell_encoded_command(raw: &str, shell: ShellType) -> Option<Stri
         return None;
     }
     let wide: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     String::from_utf16(&wide).ok()
 }
@@ -15115,7 +15153,7 @@ fn lexical_executable_substitutions_bounded(
                 // Fail closed, except for a plain `$${NAME}` outside `${...}`
                 // (one word either way; inside `${...}` its `}` may close the
                 // outer one).
-                if dollar_run % 2 == 0
+                if dollar_run.is_multiple_of(2)
                     && (parameter_braces > 0 || !posix_plain_braced_name(&bytes[i + 2..]))
                 {
                     gap.get_or_insert(ShellExecutionGap::AmbiguousExecutableBody);
@@ -15126,7 +15164,7 @@ fn lexical_executable_substitutions_bounded(
             } else if byte == b'$' && bytes.get(i + 1) == Some(&b'(') {
                 // Inside `${...}`, bash reads `$$(` as `$` and `$(`, dash as
                 // `$$` and a plain `(`.
-                if parameter_braces > 0 && dollar_run % 2 == 0 {
+                if parameter_braces > 0 && dollar_run.is_multiple_of(2) {
                     gap.get_or_insert(ShellExecutionGap::AmbiguousExecutableBody);
                 }
             } else if byte == b'}' && parameter_braces > 0 {
@@ -18963,45 +19001,37 @@ fn find_subcommand_token(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 /// Check if a segment is in a "sink" context (executing/downloading).
-fn is_sink_context(segment: &Segment, _all_segments: &[Segment], shell: ShellType) -> bool {
-    if let Some(cmd) = resolve_segment_command_for_shell(segment, shell) {
-        let cmd_lower = cmd.name;
-        // git is only a sink for download subcommands (clone, fetch, pull, etc.)
-        if cmd_lower == "git" {
-            return is_git_sink(&cmd.args, shell);
-        }
-        if is_source_command(&cmd_lower) {
-            return true;
-        }
+fn is_sink_context(
+    segment: &Segment,
+    resolved: Option<&ResolvedCommand>,
+    shell: ShellType,
+) -> bool {
+    let Some(cmd) = resolved else {
+        return false;
+    };
+    if is_source_command(&cmd.name) {
+        return true;
     }
-
-    // Check if this segment pipes into a sink
-    if let Some(sep) = &segment.preceding_separator {
-        if sep == "|" || sep == "|&" {
-            // This segment receives piped input — check if it's an interpreter
-            if let Some(cmd) = resolve_segment_command_for_shell(segment, shell) {
-                if is_interpreter(&cmd.name) {
-                    // A proven python data program (`python3 -m json.tool`)
-                    // parses what it is fed and runs nothing named in it.
-                    if crate::rules::command::python_pipe_sink_is_data_program(segment, shell) {
-                        return false;
-                    }
-                    if shell == ShellType::Posix {
-                        let mut remaining_bodies = MAX_POSIX_DISPATCH_JOIN_BODIES;
-                        return posix_command_accepts_pipeline_as_code(
-                            &cmd.name,
-                            &cmd.args,
-                            0,
-                            &mut remaining_bodies,
-                        );
-                    }
-                    return true;
-                }
-            }
-        }
+    if !matches!(segment.preceding_separator.as_deref(), Some("|" | "|&"))
+        || !is_interpreter(&cmd.name)
+    {
+        return false;
     }
-
-    false
+    // A proven python data program (`python3 -m json.tool`) parses what it
+    // is fed and runs nothing named in it.
+    if crate::rules::command::python_pipe_sink_is_data_program(segment, shell) {
+        return false;
+    }
+    if shell == ShellType::Posix {
+        let mut remaining_bodies = MAX_POSIX_DISPATCH_JOIN_BODIES;
+        return posix_command_accepts_pipeline_as_code(
+            &cmd.name,
+            &cmd.args,
+            0,
+            &mut remaining_bodies,
+        );
+    }
+    true
 }
 
 fn is_source_command(cmd: &str) -> bool {
@@ -19451,24 +19481,21 @@ fn is_valid_scp_host(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Check if a git command is in a sink context (only subcommands that download).
-/// `git add`, `git commit`, `git status`, etc. are NOT sinks.
-fn is_git_sink(args: &[String], shell: ShellType) -> bool {
-    if args.is_empty() {
-        return false;
-    }
-    // First non-flag arg is the subcommand
-    for arg in args {
-        let clean = crate::rules::command::normalize_shell_token(arg, shell);
-        if clean.starts_with('-') {
-            continue;
+/// Keep global option values out of the subcommand's option grammar.
+fn git_subcommand(args: &[String], shell: ShellType) -> Option<(String, &[String])> {
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        let word = crate::rules::command::normalize_shell_token(arg, shell);
+        match word.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            | "--config-env" => {
+                words.next()?;
+            }
+            _ if word.starts_with('-') => continue,
+            _ => return Some((word, words.as_slice())),
         }
-        return matches!(
-            clean.as_str(),
-            "clone" | "fetch" | "pull" | "submodule" | "remote"
-        );
     }
-    false
+    None
 }
 
 fn is_interpreter(cmd: &str) -> bool {
@@ -19489,263 +19516,27 @@ fn is_interpreter(cmd: &str) -> bool {
     )
 }
 
-fn short_option_cluster_consumes_following(token: &str, value_options: &[char]) -> bool {
-    let Some(options) = token
-        .strip_prefix('-')
-        .filter(|options| !options.is_empty() && !options.starts_with('-'))
-    else {
-        return false;
-    };
-    for (offset, option) in options.char_indices() {
-        if value_options.contains(&option) {
-            return offset + option.len_utf8() == options.len();
+fn push_schemeless_operand(raw: String, segment_index: usize, results: &mut Vec<ExtractedUrl>) {
+    if !raw.contains(':') || !URL_REGEX.is_match(&raw) {
+        if let Some(parsed) = parse_schemeless_destination(&raw) {
+            results.push(ExtractedUrl {
+                raw,
+                parsed,
+                segment_index,
+                in_sink_context: true,
+            });
         }
     }
-    false
 }
 
-/// Whether the arg at `arg_index` is a proven non-destination flag value (which
-/// can look like a domain) and should be skipped during schemeless URL detection
-/// and network-policy destination matching.
+/// Clients without a dedicated operand walk in schemeless URL extraction.
 fn is_non_destination_flag_value(
     cmd: &str,
     args: &[String],
     arg_index: usize,
     shell: ShellType,
 ) -> bool {
-    let cmd_lower = cmd.to_lowercase();
-    let cmd_base = cmd_lower.rsplit('/').next().unwrap_or(&cmd_lower);
-
-    match cmd_base {
-        "curl" => {
-            if arg_index > 0 {
-                let prev =
-                    crate::rules::command::normalize_shell_token(&args[arg_index - 1], shell);
-                if matches!(
-                    prev.as_str(),
-                    "-o" | "--output"
-                        | "-T"
-                        | "--upload-file"
-                        | "-u"
-                        | "--user"
-                        | "-U"
-                        | "--proxy-user"
-                        | "-d"
-                        | "--data"
-                        | "--data-ascii"
-                        | "--data-binary"
-                        | "--data-raw"
-                        | "--data-urlencode"
-                        | "--json"
-                        | "-H"
-                        | "--header"
-                        | "--proxy-header"
-                        | "-F"
-                        | "--form"
-                        | "--form-string"
-                        | "-K"
-                        | "--config"
-                        | "-b"
-                        | "--cookie"
-                        | "-c"
-                        | "--cookie-jar"
-                        | "-e"
-                        | "--referer"
-                        | "-A"
-                        | "--user-agent"
-                        | "-X"
-                        | "--request"
-                        | "-w"
-                        | "--write-out"
-                        | "--request-target"
-                        | "--url-query"
-                        | "--output-dir"
-                        | "--stderr"
-                        | "--trace"
-                        | "--trace-ascii"
-                        | "--unix-socket"
-                        | "--abstract-unix-socket"
-                        | "--alt-svc"
-                        | "--aws-sigv4"
-                        | "--cert"
-                        | "-E"
-                        | "--cert-type"
-                        | "--ciphers"
-                        | "-C"
-                        | "--continue-at"
-                        | "--connect-timeout"
-                        | "--create-file-mode"
-                        | "--key"
-                        | "--key-type"
-                        | "--cacert"
-                        | "--capath"
-                        | "--crlfile"
-                        | "--curves"
-                        | "--delegation"
-                        | "--dns-interface"
-                        | "--dns-ipv4-addr"
-                        | "--dns-ipv6-addr"
-                        | "--dns-servers"
-                        | "-D"
-                        | "--dump-header"
-                        | "--egd-file"
-                        | "--engine"
-                        | "--etag-compare"
-                        | "--etag-save"
-                        | "--expect100-timeout"
-                        | "--ftp-account"
-                        | "--ftp-alternative-to-user"
-                        | "--ftp-method"
-                        | "-P"
-                        | "--ftp-port"
-                        | "--ftp-ssl-ccc-mode"
-                        | "--happy-eyeballs-timeout-ms"
-                        | "--haproxy-clientip"
-                        | "-h"
-                        | "--help"
-                        | "--hostpubmd5"
-                        | "--hostpubsha256"
-                        | "--hsts"
-                        | "--interface"
-                        | "--keepalive-time"
-                        | "--krb"
-                        | "--libcurl"
-                        | "--limit-rate"
-                        | "--local-port"
-                        | "--login-options"
-                        | "--mail-auth"
-                        | "--mail-from"
-                        | "--mail-rcpt"
-                        | "--max-filesize"
-                        | "--max-redirs"
-                        | "-m"
-                        | "--max-time"
-                        | "--netrc-file"
-                        | "--noproxy"
-                        | "--oauth2-bearer"
-                        | "--parallel-max"
-                        | "--pass"
-                        | "--pinnedpubkey"
-                        | "--proto"
-                        | "--proto-default"
-                        | "--proto-redir"
-                        | "--proxy-cacert"
-                        | "--proxy-capath"
-                        | "--proxy-cert"
-                        | "--proxy-cert-type"
-                        | "--proxy-ciphers"
-                        | "--proxy-crlfile"
-                        | "--proxy-key"
-                        | "--proxy-key-type"
-                        | "--proxy-pass"
-                        | "--proxy-pinnedpubkey"
-                        | "--proxy-service-name"
-                        | "--proxy-tls13-ciphers"
-                        | "--proxy-tlsauthtype"
-                        | "--proxy-tlspassword"
-                        | "--proxy-tlsuser"
-                        | "--pubkey"
-                        | "-Q"
-                        | "--quote"
-                        | "--random-file"
-                        | "-r"
-                        | "--range"
-                        | "--rate"
-                        | "--retry"
-                        | "--retry-delay"
-                        | "--retry-max-time"
-                        | "--sasl-authzid"
-                        | "--service-name"
-                        | "--socks5-gssapi-service"
-                        | "-Y"
-                        | "--speed-limit"
-                        | "-y"
-                        | "--speed-time"
-                        | "-t"
-                        | "--telnet-option"
-                        | "--tftp-blksize"
-                        | "-z"
-                        | "--time-cond"
-                        | "--tls-max"
-                        | "--tls13-ciphers"
-                        | "--tlsauthtype"
-                        | "--tlspassword"
-                        | "--tlsuser"
-                        | "--trace-config"
-                        | "--variable"
-                ) || short_option_cluster_consumes_following(
-                    &prev,
-                    &[
-                        'A', 'C', 'D', 'E', 'F', 'H', 'K', 'P', 'Q', 'T', 'U', 'X', 'b', 'c', 'd',
-                        'e', 'h', 'm', 'o', 'r', 't', 'u', 'w', 'x', 'y', 'z', 'Y',
-                    ],
-                ) {
-                    return true;
-                }
-            }
-            let current = crate::rules::command::normalize_shell_token(&args[arg_index], shell);
-            if current.starts_with("-o") && current.len() > 2 && !current.starts_with("--") {
-                return true;
-            }
-            if current.starts_with("--output=")
-                || current.starts_with("--user=")
-                || current.starts_with("--proxy-user=")
-            {
-                return true;
-            }
-            false
-        }
-        "wget" => {
-            if arg_index > 0 {
-                let prev =
-                    crate::rules::command::normalize_shell_token(&args[arg_index - 1], shell);
-                if matches!(
-                    prev.as_str(),
-                    "-O" | "--output-document"
-                        | "--user"
-                        | "--password"
-                        | "--http-user"
-                        | "--http-password"
-                        | "--ftp-user"
-                        | "--ftp-password"
-                        | "--proxy-user"
-                        | "--proxy-password"
-                        | "--header"
-                        | "--post-data"
-                        | "--post-file"
-                        | "--body-data"
-                        | "--body-file"
-                        | "--referer"
-                        | "--user-agent"
-                        | "--ca-certificate"
-                        | "--certificate"
-                        | "--private-key"
-                        | "--directory-prefix"
-                        | "--output-file"
-                        | "--append-output"
-                        | "--max-redirect"
-                ) {
-                    return true;
-                }
-            }
-            let current = crate::rules::command::normalize_shell_token(&args[arg_index], shell);
-            if current.starts_with("-O") && current.len() > 2 && !current.starts_with("--") {
-                return true;
-            }
-            if current.starts_with("--output-document=")
-                || current.starts_with("--user=")
-                || current.starts_with("--password=")
-                || current.starts_with("--http-user=")
-                || current.starts_with("--http-password=")
-                || current.starts_with("--ftp-user=")
-                || current.starts_with("--ftp-password=")
-                || current.starts_with("--proxy-user=")
-                || current.starts_with("--proxy-password=")
-            {
-                return true;
-            }
-            false
-        }
+    match cmd {
         "http" | "https" | "xh" => {
             if arg_index > 0 {
                 let prev =
@@ -20636,6 +20427,82 @@ mod tests {
         assert!(!result.has_control_chars);
         assert!(!result.has_bidi_controls);
         assert!(!result.has_zero_width);
+    }
+
+    #[test]
+    fn detection_cost_url_gate_uses_shell_effective_text() {
+        for (source, shell, expected) in [
+            (
+                r"$'https\x3a//mirror.example/λ'",
+                ShellType::Posix,
+                "https://mirror.example/λ",
+            ),
+            (
+                r"git@mirror.example\x3arepo",
+                ShellType::Fish,
+                "git@mirror.example:repo",
+            ),
+            (
+                r#""https`u{3a}//mirror.example/item""#,
+                ShellType::PowerShell,
+                "https://mirror.example/item",
+            ),
+            (
+                r#"htt"ps"^://mirror.example/item"#,
+                ShellType::Cmd,
+                "https://mirror.example/item",
+            ),
+        ] {
+            let mut urls = Vec::new();
+            push_urls_from_source(source, shell, 3, true, &mut urls);
+            assert_eq!(urls.len(), 1, "{source:?}");
+            assert_eq!(urls[0].raw, expected);
+            assert_eq!(urls[0].parsed.host(), Some("mirror.example"));
+            assert_eq!(urls[0].segment_index, 3);
+            assert!(urls[0].in_sink_context);
+        }
+        let mut urls = Vec::new();
+        push_urls_from_source(
+            "pkg@https://mirror.example/item",
+            ShellType::Posix,
+            1,
+            false,
+            &mut urls,
+        );
+        assert_eq!(
+            urls.iter().map(|url| url.raw.as_str()).collect::<Vec<_>>(),
+            [
+                "pkg@https://mirror.example/item",
+                "https://mirror.example/item"
+            ]
+        );
+        let mut plain = Vec::new();
+        push_urls_from_source("mirror.example/item", ShellType::Posix, 2, true, &mut plain);
+        assert!(plain.is_empty());
+        push_schemeless_operand("mirror.example/item".to_string(), 2, &mut plain);
+        assert_eq!(plain.len(), 1);
+        assert!(matches!(
+            plain[0].parsed,
+            UrlLike::SchemelessHostPath { .. }
+        ));
+    }
+
+    #[test]
+    fn detection_cost_curl_operand_exclusions_keep_independent_urls() {
+        let _state = tirith_test_support::SharedStateGuard::acquire();
+        let urls = extract_urls(
+            "curl --url=sftp://mirror.example/item -d https://data.example/body",
+            ShellType::Posix,
+        );
+        assert!(urls
+            .iter()
+            .any(|url| url.raw == "sftp://mirror.example/item"));
+        assert!(!urls
+            .iter()
+            .any(|url| url.raw == "ftp://mirror.example/item"));
+        assert!(urls
+            .iter()
+            .any(|url| url.raw == "https://data.example/body"));
     }
 
     #[test]

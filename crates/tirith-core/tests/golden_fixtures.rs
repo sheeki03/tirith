@@ -11,17 +11,13 @@ use tirith_core::verdict::Action;
 fn isolate_fixture_state() -> tirith_test_support::GlobalStateGuard {
     let mut global =
         tirith_test_support::GlobalStateGuard::new().expect("isolate golden-fixture process state");
-    // Non-threat fixtures must not inherit an operator database override. With
-    // these absent, lookup falls back inside the guard's intentionally empty,
-    // isolated XDG data root.
-    global.remove_env("TIRITH_THREATDB_PATH");
-    global.remove_env("TIRITH_THREATDB_SUPPLEMENTAL_PATH");
+    // Every test in this binary enters here with both DB paths redirected to
+    // fresh, empty locations. Refresh only here, never after restoring the
+    // operator's paths: a newer signed DB would raise the process-wide
+    // generation floor even after the next guard hides its files.
     tirith_core::threatdb::ThreatDb::refresh_cache();
     tirith_core::context_detect::invalidate_cache();
-    global.after_restore(|| {
-        tirith_core::threatdb::ThreatDb::refresh_cache();
-        tirith_core::context_detect::invalidate_cache();
-    });
+    global.after_restore(tirith_core::context_detect::invalidate_cache);
     global
 }
 
@@ -654,25 +650,26 @@ fn test_aifile_fixtures() {
 
 #[test]
 fn test_threatintel_fixtures() {
-    let mut global = isolate_fixture_state();
+    let global = isolate_fixture_state();
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
     use tirith_core::threatdb::{Confidence, Ecosystem, ThreatDbWriter, ThreatSource};
 
-    // Point the threat DB cache at the test fixture DB so DB-dependent rules can fire.
+    // Install only the committed primary so a preferred v2 sibling in the
+    // checkout cannot shadow it during path resolution.
     let test_db_path = fixtures_dir().join("test-threatdb.dat");
-    assert!(
-        test_db_path.exists(),
-        "Test threat DB not found at {}. Run: cargo test -p tirith-core --test generate_test_fixtures -- --ignored",
-        test_db_path.display()
-    );
+    fs::copy(&test_db_path, &global.roots().threatdb).unwrap_or_else(|error| {
+        panic!(
+            "Failed to install test threat DB from {}: {error}. Run: cargo test -p tirith-core --test generate_test_fixtures -- --ignored",
+            test_db_path.display()
+        )
+    });
 
     // The committed primary fixture's signing key is intentionally unavailable.
     // Add the Maven regression record through the supported unsigned local
     // supplemental layer instead of rotating the embedded production trust key.
-    let supplemental_dir = tempfile::tempdir().expect("create supplemental fixture dir");
-    let supplemental_path = supplemental_dir.path().join("maven-supplemental.dat");
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut seed = ed25519_dalek::SecretKey::default();
+    getrandom::fill(&mut seed).expect("obtain OS randomness for the fixture signing key");
+    let signing_key = SigningKey::from_bytes(&seed);
     let mut supplemental = ThreatDbWriter::new(1_700_000_001, 1);
     supplemental.add_package(
         Ecosystem::Maven,
@@ -684,11 +681,9 @@ fn test_threatintel_fixtures() {
         Some("https://example.com/advisory/malicious-maven-plugin"),
     );
     supplemental
-        .write_to(&supplemental_path, &signing_key)
+        .write_to(&global.roots().threatdb_supplemental, &signing_key)
         .expect("write Maven supplemental fixture");
 
-    global.set_env("TIRITH_THREATDB_PATH", &test_db_path);
-    global.set_env("TIRITH_THREATDB_SUPPLEMENTAL_PATH", &supplemental_path);
     tirith_core::threatdb::ThreatDb::refresh_cache();
 
     let fixtures = load_fixtures("threatintel.toml");
@@ -1040,6 +1035,13 @@ const ALL_RULE_IDS: &[&str] = &[
     "threat_suspicious_package",
     "threat_safe_browsing",
     "package_lookup_incomplete",
+    // Agent skills
+    "skill_install_blocked",
+    "skill_unverified",
+    "skill_known_malicious",
+    "skill_hidden_code",
+    "skill_bundled_modules",
+    "skill_runs_on_install",
     // Package reputation rules (M6 ch6)
     "package_not_found_in_registry",
     "package_maintainer_change_recent",
@@ -1280,6 +1282,12 @@ const EXTERNALLY_TRIGGERED_RULES: &[&str] = &[
     // daemon and MCP check paths), which golden fixtures do not run. Covered
     // by `threatdb_api` unit tests and the `check --offline` CLI test.
     "package_lookup_incomplete",
+    // Agent skills: these need a policy switch or real skill files. Covered by
+    // the `skills` unit tests and `tests/skill_protection.rs`.
+    "skill_install_blocked",
+    "skill_hidden_code",
+    "skill_bundled_modules",
+    "skill_runs_on_install",
     // M6 ch6 — package reputation rules from package_risk / install_txn /
     // ecosystem_scan, not the engine; need an `--online` registry-API run.
     "package_not_found_in_registry",
@@ -1725,6 +1733,9 @@ rule_id_variant_registry! {
     // Threat intelligence — real-time lookups
     ThreatOsvVulnerable, ThreatCisaKev, ThreatSuspiciousPackage, ThreatSafeBrowsing,
     PackageLookupIncomplete,
+    // Agent skills
+    SkillInstallBlocked, SkillUnverified, SkillKnownMalicious, SkillHiddenCode,
+    SkillBundledModules, SkillRunsOnInstall,
     // Package reputation rules (M6 ch6)
     PackageNotFoundInRegistry, PackageMaintainerChangeRecent, PackageOwnershipTransferred,
     PackageOsvAdvisoryActive, PackageDependencyConfusion, PackageInstallScriptNetworkCall,

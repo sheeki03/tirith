@@ -69,7 +69,7 @@ if role=='ordinary':
 receipt=role=='tirith' and args[:1]==['__execution-receipt'] and len(args)>1 and args[1] in ('consume','discard','reconcile')
 checker=role=='tirith' and args[:1]==['check']
 paster=role=='tirith' and args[:1]==['paste']
-intended=receipt or checker
+intended=receipt or (checker and '--execution-receipt' in args)
 for name,value in os.environ.items():
  if cap in value and not (intended and name=='_TIRITH_RECEIPT_INSTANCE' and value==cap):issues.append(name)
  if token in value or state in value or command in value:issues.append(name)
@@ -80,10 +80,10 @@ if role=='mktemp':
  failure={capture_failure!r}
  if failure=='exit':raise SystemExit(7)
  if failure=='empty':raise SystemExit(0)
- if failure=='missing':print(root/'absent-capture');raise SystemExit(0)
+ if failure=='missing':print(root/'tmp00000001');raise SystemExit(0)
  fd,name=tempfile.mkstemp(dir=root);os.close(fd)
  if failure=='symlink':
-  link=root/'capture-link';link.symlink_to(name);name=str(link)
+  link=root/'tmp00000002';link.symlink_to(name);name=str(link)
  print(name)
  if failure=='created-then-exit':raise SystemExit(7)
 elif role=='rm':
@@ -94,11 +94,12 @@ elif role=='rm':
   path.unlink(missing_ok=True)
 elif role=='wc':
  if args==['-c']:print(len(data))
- elif args==['-l']:print(data.count(b'\\n'))
+ elif args==['-lc']:print(data.count(b'\\n'),len(data))
  else:raise SystemExit(72)
 elif role=='tirith':
  if checker:
   if args[-1]!=command:raise SystemExit(73)
+  if not intended:raise SystemExit(2)
   if {mode!r}!='block':print('TIRITH_EXECUTION_RECEIPT='+token)
   raise SystemExit({{'allow':0,'block':1,'malformed':42}}[{mode!r}])
  if args[:2]==['__execution-receipt','capability']:print('TIRITH_EXECUTION_RECEIPT_PROTOCOL=3')
@@ -164,6 +165,8 @@ elif role!='ordinary':raise SystemExit(75)
             return "\n".join("set -gu " + key + " " + self.q(value) for key, value in values.items()) + "\nset -g _TIRITH_RECEIPT_SHELL_PID $fish_pid\n"
         return ("builtin unset _TIRITH_RECEIPT_INSTANCE _TIRITH_CAPTURE_LINE _TIRITH_PARSED_RECEIPT\n" +
                 "\n".join(key + "=" + self.q(value) for key, value in values.items()) +
+                # Bash creates its capture files itself: the fault is their folder.
+                ("\nTMPDIR=" + self.q(self.root / "absent") if self.family == "bash" and self.capture_failure else "") +
                 "\n_TIRITH_RECEIPT_SHELL_PID=$$\n")
 
 
@@ -210,14 +213,14 @@ def checker(fixture, outer_preexec=False):
                  "_tirith_preexec_receipt_check", "_tirith_preexec_receipt_check_untraced",
                  "_tirith_new_capture_file", "_tirith_capture_file_is_private", "_tirith_remove_capture_file",
                  "_tirith_read_single_capture_line", "_tirith_parse_v3_receipt_response",
-                 "_tirith_fixed_fd_is_valid", "_tirith_open_exact_input_pipe", "_tirith_close_pending_fd"]
-        names += ["_tirith_untraced_begin", "_tirith_untraced_run", "_tirith_receipt_call", "_tirith_receipt_call_untraced"]
+                 "_tirith_fixed_fd_is_valid", "_tirith_open_exact_input_pipe", "_tirith_close_pending_fd",
+                 "_tirith_receipt_call", "_tirith_receipt_call_untraced", "_tirith_cleanup_failed_consume",
+                 "_tirith_output", "_tirith_comment_reading"]
         if outer_preexec:
             names.append("_tirith_preexec")
         stubs = f"""_tirith_receipt_parent_context_is_valid() {{ return 0; }}
 _tirith_verification_state() {{ builtin printf '%s\\n' {fixture.q(STATE)}; }}
 _tirith_read_history_entry() {{ builtin printf '2|%s\\n' {fixture.q(fixture.command)}; }}
-_tirith_output() {{ :; }}
 _TIRITH_PREEXEC_PHASE=user
 _TIRITH_PREEXEC_ENFORCE=0
 _TIRITH_PREEXEC_RECEIPTS_TRUSTED=1
@@ -225,7 +228,8 @@ _TIRITH_PREEXEC_RECEIPTS_TRUSTED=1
         invoke = "_tirith_preexec 12 1 " + fixture.q(fixture.command) if outer_preexec else "_tirith_preexec_receipt_check " + fixture.q(fixture.command) + " no"
     elif fixture.family == "zsh":
         names = ["_tirith_accept_line", "_tirith_v3_new_capture_file", "_tirith_v3_remove_capture_files",
-                 "_tirith_receipt_call", "_tirith_receipt_discard_or_retain", "_tirith_unresolved_receipt_cleanup"]
+                 "_tirith_v3_counts_match", "_tirith_comment_reading", "_tirith_receipt_call",
+                 "_tirith_receipt_discard_or_retain", "_tirith_unresolved_receipt_cleanup"]
         stubs = f"""BUFFER={fixture.q(fixture.command)}
 unset _TIRITH_UNRESOLVED_RECEIPT
 _tirith_verification_state() {{ builtin printf '%s\\n' {fixture.q(STATE)}; }}
@@ -235,7 +239,9 @@ zle() {{ builtin printf '%s\\n' "$*" >> {fixture.q(fixture.root / 'editor')}; }}
 """
         invoke = "_tirith_accept_line"
     else:
-        names = ["_tirith_check_command", "_tirith_v3_new_capture_file", "_tirith_v3_remove_capture_files", "_tirith_receipt_call", "_tirith_receipt_discard_or_retain", "_tirith_unresolved_receipt_cleanup"]
+        names = ["_tirith_check_command", "_tirith_v3_new_capture_file", "_tirith_v3_remove_capture_files",
+                 "_tirith_v3_helper_matches", "_tirith_v3_counts_match", "_tirith_receipt_call", "_tirith_receipt_discard_or_retain",
+                 "_tirith_unresolved_receipt_cleanup"]
         stubs = f"""function commandline
  if test (count $argv) -eq 0; builtin printf '%s\\n' {fixture.q(fixture.command)}
  else; builtin printf '%s\\n' "$argv" >> {fixture.q(fixture.root / 'editor')}; end
@@ -255,12 +261,27 @@ function _tirith_verification_state; builtin printf '%s\\n' {fixture.q(STATE)}; 
     owned.require(row["stdout"].splitlines() == expected, "checker status/export changed")
     checks = [item for item in events if item["role"] == "tirith" and item["args"][:1] == ["check"]]
     owned.require(len(checks) == 1 and checks[0]["args"][-1] == fixture.command and checks[0]["stdin"] == (STATE + "\n" if fixture.verification else ""), "checker command/state bytes changed")
-    expected_wc = 2 if fixture.family != "bash" else 0 if fixture.mode == "block" else 1
+    if outer_preexec and fixture.capture_failure:
+        owned.require([item["role"] for item in events] == ["tirith", "ordinary"]
+                      and "--warn-only" in checks[0]["args"] and "--execution-receipt" not in checks[0]["args"]
+                      and "execution receipts unavailable" in row["stderr"],
+                      "a pre-scan capture failure must leave one plain warning check and report lost evidence")
+        return
+    # Bash creates and reads the capture files itself.
+    expected_wc = 0 if fixture.family == "bash" else 1
+    wc_input = "" if fixture.mode == "block" else "TIRITH_EXECUTION_RECEIPT=" + TOKEN + "\n"
+    wc_args = ["-lc"]
+    observed_wc = [(item["args"], item["stdin"]) for item in events if item["role"] == "wc"]
+    owned.require(observed_wc == [(wc_args, wc_input)] * expected_wc, "wc arguments or capture bytes changed")
     counts = {role: sum(item["role"] == role for item in events) for role in ("mktemp", "wc", "rm", "ordinary")}
-    owned.require(counts == {"mktemp": 1 if fixture.family == "bash" else 2, "wc": expected_wc, "rm": 1, "ordinary": 1}, "required helper observers missing: " + str(counts))
+    owned.require(counts == {"mktemp": 0 if fixture.family == "bash" else 2, "wc": expected_wc, "rm": 1, "ordinary": 1}, "required helper observers missing: " + str(counts))
     receipts = [(item["args"][1], item["stdin"]) for item in events if item["role"] == "tirith" and item["args"][:1] == ["__execution-receipt"]]
     # One launch per receipt operation; Tirith retires the receipt itself.
     expected = [] if fixture.mode == "block" else [("consume", TOKEN + "\n" + fixture.command)] if fixture.mode == "allow" else [("discard", TOKEN)]
+    if outer_preexec and fixture.operation_exit:
+        expected += [("reconcile", TOKEN), ("discard", TOKEN)]
+        owned.require("execution receipt refused" in row["stderr"] and "re-enter" not in row["stderr"],
+                      "warn-only preexec must report failed recovery without asking for a second submission")
     owned.require(receipts == expected, "receipt operation/bytes changed: " + repr(receipts))
     if fixture.family != "bash":
         editor = (fixture.root / "editor").read_text()
@@ -271,18 +292,21 @@ function _tirith_verification_state; builtin printf '%s\\n' {fixture.q(STATE)}; 
 def capture_umask(fixture):
     """Real capture helpers retain private files without changing caller masks."""
     create = "_tirith_new_capture_file" if fixture.family == "bash" else "_tirith_v3_new_capture_file"
-    definitions = fixture.definitions([create])
+    definitions = fixture.definitions([create, "_tirith_v3_remove_capture_files"] if fixture.family == "fish" else [create])
     if fixture.family == "fish":
         body = f"set -l capture ({create})\nset -l result $status\n"
     else:
         body = f'capture="$({create})"\nresult=$?\n'
     tail = fixture.ordinary() + '\nbuiltin printf "RESULT=%s\\nCAPTURE=%s\\n" "$result" "$capture"\nbuiltin true\n'
     row, events = fixture.run("capture-umask", fixture.setup() + definitions + "\n" + body + tail)
-    expected = 0 if fixture.capture_failure is None else 7 if fixture.family == "bash" else 1
+    expected = 0 if fixture.capture_failure is None else 1
     lines = row["stdout"].splitlines()
     owned.require(len(lines) == 2 and lines[0] == "RESULT=" + str(expected), "capture status changed: " + row["stdout"])
     captures = [item for item in events if item["role"] == "mktemp"]
-    owned.require(len(captures) == 1 and captures[0]["umask"] == 0o077, "capture helper did not inherit a private umask")
+    if fixture.family == "bash":
+        owned.require(not captures, "Bash started a program to create its capture file")
+    else:
+        owned.require(len(captures) == 1 and captures[0]["umask"] == 0o077, "capture helper did not inherit a private umask")
     if fixture.capture_failure is None:
         path = Path(lines[1].removeprefix("CAPTURE="))
         owned.require(path.parent == fixture.root and path.is_file() and not path.is_symlink(), "capture file missing")
@@ -290,7 +314,17 @@ def capture_umask(fixture):
     else:
         owned.require(lines[1] == "CAPTURE=", "failed capture returned a pathname")
         if fixture.capture_failure in ("missing", "symlink", "created-then-exit"):
-            owned.require(sum(item["role"] == "rm" for item in events) == 1, "invalid capture was not cleaned up")
+            removals = [item for item in events if item["role"] == "rm"]
+            if fixture.capture_failure == "missing":
+                owned.require(not removals, "removed a name never created by the helper")
+            else:
+                owned.require(len(removals) == 1, "invalid capture was not cleaned up")
+            remaining = list(fixture.root.glob("tmp*"))
+            if fixture.capture_failure == "symlink":
+                owned.require(len(remaining) == 1 and not remaining[0].is_symlink() and remaining[0].is_file(),
+                              "cleanup must remove the symlink and preserve its target")
+            else:
+                owned.require(not remaining, "invalid capture left a file behind")
 
 
 def fish_paste_umask(fixture):
@@ -402,6 +436,8 @@ def main():
                 plans.append(("instance-consumer-boundary", instance_consumer_boundary, {}))
             if family == "bash":
                 plans.append(("preexec-command-cache", lambda f: checker(f, outer_preexec=True), {}))
+                plans.append(("preexec-failed-consume", lambda f: checker(f, outer_preexec=True), {"operation_exit": 7}))
+                plans.append(("preexec-missing-capture", lambda f: checker(f, outer_preexec=True), {"capture_failure": "exit"}))
                 plans += [(f"deferred-{initial}-{choice}", lambda f, i=initial, c=choice: prompt(f, i, c), {})
                           for initial in (False, True) for choice in ("unchanged", "on", "off")]
             for name, run, options in plans:

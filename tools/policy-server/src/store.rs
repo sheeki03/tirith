@@ -305,11 +305,11 @@ impl Store {
         if page_size != 4096 || pages > 49152 {
             return Err(ErrorCode::CapacityExceeded);
         }
-        connection.set_limit(
+        sql(connection.set_limit(
             rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
             (MAX_REQUEST_BYTES * 2) as i32,
-        );
-        connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024);
+        ))?;
+        sql(connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024))?;
         Ok(connection)
     }
     fn check_files(&self) -> Result<()> {

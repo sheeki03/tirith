@@ -9,11 +9,13 @@ mod webhook_verify;
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::{civil::time, tz::Offset, SignedDuration, Timestamp};
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
 use config::Config;
-use db::Db;
+use db::{parse_event_timestamp, Db};
+use error::AppError;
 use sign::TokenSigner;
 use state::AppState;
 
@@ -98,6 +100,18 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
+fn unix_seconds(now: Timestamp) -> i64 {
+    // Epoch seconds floor rather than truncate fractional pre-epoch times.
+    now.as_second() - i64::from(now.subsec_nanosecond() < 0)
+}
+
+fn token_expiration(now: Timestamp, ttl_days: i64) -> Result<i64, AppError> {
+    ttl_days
+        .checked_mul(86_400)
+        .and_then(|ttl| unix_seconds(now).checked_add(ttl))
+        .ok_or_else(|| AppError::Internal("TOKEN_TTL_DAYS exceeds token timestamp range".into()))
+}
+
 /// Cleanup expired receipts, old dead letters, old tokens — every 10 minutes.
 fn spawn_cleanup_task(db: Db) {
     tokio::spawn(async move {
@@ -140,11 +154,17 @@ async fn retry_dead_letters(
         .map_err(|e| format!("query: {e}"))?;
 
     for entry in entries {
-        let sub_id = match &entry.subscription_id {
-            Some(id) => id.clone(),
-            None => continue,
-        };
+        let sub_id = &entry.subscription_id;
 
+        // A local migration hold takes precedence even over dropping stale
+        // product retries. Keep this entry and continue with unrelated rows.
+        let sub_last = match db::stored_event_timestamp(entry.last_event_at.as_deref()) {
+            Ok(timestamp) => timestamp,
+            Err(error) => {
+                error!(dead_letter_id = entry.id, %error, "holding dead-letter retry");
+                continue;
+            }
+        };
         let lifecycle_reconciliation = entry.reason.starts_with("unorderable_revocation:");
 
         // Product-resolution rows are stale once the tier is fixed. Lifecycle
@@ -156,31 +176,28 @@ async fn retry_dead_letters(
                 sub_id = %sub_id,
                 "tier already resolved, removing stale dead letter"
             );
-            let _ = db.delete_dead_letter(entry.id).await;
+            if let Err(error) = db.delete_dead_letter(entry).await {
+                error!(%error, "failed to discard resolved product retry");
+            }
             continue;
         }
 
-        // Stale if a newer event has landed on the subscription.
-        if let (Some(ref dl_occurred), Some(ref sub_last)) =
-            (&entry.occurred_at, &entry.last_event_at)
-        {
-            // Compare as instants, not raw strings — a different UTC offset or
-            // fractional-second encoding sorts incorrectly lexicographically. If
-            // either timestamp fails to parse, keep the dead letter: its retry
-            // reconciles against the CURRENT subscription state, which is safe.
-            if let (Ok(dl_ts), Ok(sub_ts)) = (
-                chrono::DateTime::parse_from_rfc3339(dl_occurred),
-                chrono::DateTime::parse_from_rfc3339(sub_last),
-            ) {
-                if dl_ts < sub_ts {
-                    info!(
-                        dead_letter_id = entry.id,
-                        sub_id = %sub_id,
-                        "dead letter older than latest event, removing stale entry"
-                    );
-                    let _ = db.delete_dead_letter(entry.id).await;
-                    continue;
+        // Only an orderable delivery can be discarded as older. An
+        // unsupported incoming instant still needs provider reconciliation.
+        if let (Some(dl_ts), Some(sub_ts)) = (
+            entry.occurred_at.as_deref().and_then(parse_event_timestamp),
+            sub_last,
+        ) {
+            if dl_ts < sub_ts {
+                info!(
+                    dead_letter_id = entry.id,
+                    sub_id = %sub_id,
+                    "dead letter older than latest event, removing stale entry"
+                );
+                if let Err(error) = db.delete_dead_letter(entry).await {
+                    error!(%error, "failed to discard stale retry");
                 }
+                continue;
             }
         }
 
@@ -223,94 +240,73 @@ async fn retry_dead_letters(
             }
         };
 
-        let product_id = body.get("product_id").and_then(|v| v.as_str());
-
-        if lifecycle_reconciliation {
-            let current_status = body
-                .get("status")
-                .and_then(|value| value.as_str())
-                .unwrap_or("unknown");
-            let current_tier = product_id.and_then(|pid| config.tier_for_product(pid));
-            match db
-                .apply_retry_lifecycle_fix(
-                    entry.id,
-                    &entry.event_id,
-                    &entry.event_type,
-                    &sub_id,
-                    current_status,
-                    current_tier,
-                    product_id,
-                    entry.last_event_at.clone(),
-                )
-                .await
-            {
-                Ok(true) => info!(
-                    dead_letter_id = entry.id,
-                    sub_id = %sub_id,
-                    status = %current_status,
-                    "reconciled provisional revocation from current Polar state"
-                ),
-                Ok(false) => info!(
-                    dead_letter_id = entry.id,
-                    sub_id = %sub_id,
-                    "discarded lifecycle reconciliation superseded by a newer local event"
-                ),
-                Err(error) => error!(
-                    dead_letter_id = entry.id,
-                    sub_id = %sub_id,
-                    %error,
-                    "failed to apply lifecycle reconciliation"
-                ),
-            }
-            continue;
-        }
-
-        if let Some(pid) = product_id {
-            if let Some(tier) = config.tier_for_product(pid) {
-                info!(
-                    dead_letter_id = entry.id,
-                    sub_id = %sub_id,
-                    tier = %tier,
-                    "resolved product via Polar API retry"
-                );
-                let _ = db
-                    .apply_retry_tier_fix(entry.id, &sub_id, tier, pid, entry.last_event_at.clone())
-                    .await;
-            } else {
-                warn!(
-                    dead_letter_id = entry.id,
-                    sub_id = %sub_id,
-                    product_id = %pid,
-                    "Polar API returned product_id but it still doesn't map to a tier"
-                );
-            }
+        let dead_letter_id = entry.id;
+        if let Err(error) = apply_provider_snapshot(db, config, entry, &body).await {
+            error!(dead_letter_id, %error, "failed to apply subscription retry");
         }
     }
 
     Ok(())
 }
 
+async fn apply_provider_snapshot(
+    db: &Db,
+    config: &Config,
+    entry: db::RetryableDeadLetter,
+    body: &serde_json::Value,
+) -> Result<(), AppError> {
+    let dead_letter_id = entry.id;
+    let product_id = body.get("product_id").and_then(|v| v.as_str());
+    let tier = product_id.and_then(|pid| config.tier_for_product(pid));
+    if tier.is_none() {
+        warn!(
+            dead_letter_id,
+            "Polar subscription product still has no tier mapping"
+        );
+    }
+
+    if entry.requires_lifecycle() {
+        // Even while the product remains unmapped, a confirmed revocation
+        // must invalidate any entitlement held for a canceled subscription.
+        let Some(status) = body.get("status").and_then(|value| value.as_str()) else {
+            warn!(
+                dead_letter_id,
+                "Polar subscription status missing; retaining retry"
+            );
+            return Ok(());
+        };
+        if db
+            .apply_retry_lifecycle_fix(entry, status, tier, product_id)
+            .await?
+        {
+            info!(dead_letter_id, %status, "reconciled subscription from current Polar state");
+        } else {
+            info!(dead_letter_id, "discarded superseded lifecycle response");
+        }
+    } else if let (Some(pid), Some(tier)) = (product_id, tier) {
+        db.apply_retry_tier_fix(entry, tier, pid).await?;
+        info!(dead_letter_id, %tier, "processed product resolution retry");
+    }
+    Ok(())
+}
+
+fn backup_delay(now: Timestamp) -> Duration {
+    let current = Offset::UTC.to_datetime(now).time();
+    let mut delay = current.duration_until(time(3, 0, 0, 0));
+    if !delay.is_positive() {
+        delay += SignedDuration::from_hours(24);
+    }
+    delay.unsigned_abs()
+}
+
 /// Daily SQLite backup at 03:00 UTC — runs local .backup, optionally uploads to R2.
 fn spawn_backup_task(config: Config) {
     tokio::spawn(async move {
         loop {
-            let now = chrono::Utc::now();
-            let next_3am = {
-                let today_3am = now.date_naive().and_hms_opt(3, 0, 0).unwrap();
-                let today_3am_utc = today_3am.and_utc();
-                if today_3am_utc > now {
-                    today_3am_utc
-                } else {
-                    (today_3am + chrono::Duration::days(1)).and_utc()
-                }
-            };
-            let sleep_dur = (next_3am - now)
-                .to_std()
-                .unwrap_or(Duration::from_secs(3600));
-            tokio::time::sleep(sleep_dur).await;
+            tokio::time::sleep(backup_delay(Timestamp::now())).await;
 
             let db_path = config.database_url.clone();
-            let date_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let date_str = Offset::UTC.to_datetime(Timestamp::now()).date().to_string();
 
             let db_dir = std::path::Path::new(&db_path)
                 .parent()
@@ -518,6 +514,38 @@ fn r2_http_client_with_timeout(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn token_expiration_floors_epoch_seconds_and_rejects_overflow() {
+        let before_epoch = Timestamp::from_nanosecond(-1).unwrap();
+        assert_eq!(token_expiration(before_epoch, 30).unwrap(), 2_591_999);
+        let now = Timestamp::from_second(86_400).unwrap();
+        for days in [i64::MAX, i64::MIN, i64::MAX / 86_400] {
+            assert!(matches!(
+                token_expiration(now, days),
+                Err(AppError::Internal(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn backup_waits_until_the_next_three_utc() {
+        for (now, delay) in [
+            ("2024-01-01T02:59:59.999999999Z", Duration::from_nanos(1)),
+            ("2024-01-01T03:00:00Z", Duration::from_secs(86_400)),
+            (
+                "2024-01-01T05:00:00.5+02:00",
+                Duration::new(86_399, 500_000_000),
+            ),
+        ] {
+            assert_eq!(backup_delay(now.parse().unwrap()), delay);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kiro CLI preToolUse hook — runs tirith check on execute_bash tool calls.
+"""Kiro CLI preToolUse hook: runs tirith check on shell tool calls.
 
 Reads JSON from stdin (Kiro CLI hook protocol), extracts the bash command
 from `tool_input`, and delegates to `tirith check --json` for security
@@ -198,11 +198,27 @@ def _approval_reason(verdict, stdout):
     )
 
 
+# Kiro CLI 2 calls its shell tool `execute_bash` or, on Windows, `execute_cmd`,
+# with the alias `shell`. Kiro CLI 3 calls it `execute_bash` or, on Windows,
+# `execute_pwsh`. Its headless mode also names `run_command`.
+SHELL_TOOLS = ("execute_bash", "execute_cmd", "execute_pwsh", "run_command", "shell")
+
+
+def _dialect(tool):
+    """The shell that runs this tool's command, as `tirith check --shell` names it."""
+    if tool == "execute_pwsh":
+        return "powershell"
+    if tool == "execute_cmd":
+        return "cmd"
+    if tool != "execute_bash" and sys.platform == "win32":
+        return "powershell"
+    return "posix"
+
+
 def _extract_command(data):
-    """Pull the bash command out of Kiro's preToolUse stdin JSON.
+    """Pull the shell command out of Kiro's preToolUse stdin JSON.
 
     Kiro wire format: {hook_event_name, cwd, session_id, tool_name, tool_input}.
-    Tool name for shell is "execute_bash" (canonical) or "shell" (alias).
     `tool_input` is an object containing {"command": "..."} for bash tools.
 
     Returns a (kind, value) tuple:
@@ -216,7 +232,9 @@ def _extract_command(data):
     guard against.
     """
     tool = data.get("tool_name") or data.get("toolName")
-    if tool not in ("execute_bash", "shell"):
+    if not isinstance(tool, str) or not tool:
+        return ("deny", "tirith: missing tool name in hook input — blocked for safety")
+    if tool not in SHELL_TOOLS:
         return ("allow", None)
     tool_input = data.get("tool_input") or data.get("toolInput")
     if tool_input is None:
@@ -270,7 +288,7 @@ def main():
                 "--json",
                 "--non-interactive",
                 "--shell",
-                "posix",
+                _dialect(data.get("tool_name") or data.get("toolName")),
                 "--",
                 command,
             ],

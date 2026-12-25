@@ -221,12 +221,13 @@ fn parse_urlhaus_csv_with_limits<R: Read>(
 }
 
 pub fn parse_threatfox_csv<R: Read>(reader: R) -> Result<FeedEntries, String> {
-    parse_threatfox_csv_with_limits(reader, DEFAULT_FEED_LIMITS)
+    parse_threatfox_csv_with_limits(reader, DEFAULT_FEED_LIMITS, None)
 }
 
 fn parse_threatfox_csv_with_limits<R: Read>(
     reader: R,
     limits: FeedLimits,
+    declared_bytes: Option<u64>,
 ) -> Result<FeedEntries, String> {
     let mut csv = csv::ReaderBuilder::new()
         .has_headers(true)
@@ -234,14 +235,12 @@ fn parse_threatfox_csv_with_limits<R: Read>(
         .from_reader(CappedReader::new(reader, limits.input_bytes));
     let headers = csv
         .headers()
-        .map_err(|e| format!("ThreatFox headers: {e}"))?
-        .clone();
-    validate_record("ThreatFox", 0, &headers, limits)?;
+        .map_err(|e| format!("ThreatFox headers: {e}"))?;
+    validate_record("ThreatFox", 0, headers, limits)?;
 
     let ioc_idx = headers.iter().position(|header| header == "ioc");
     let ioc_type_idx = headers.iter().position(|header| header == "ioc_type");
-    let ioc_idx = ioc_idx
-        .ok_or_else(|| format!("ThreatFox schema error: no 'ioc' column in headers {headers:?}"))?;
+    let ioc_idx = ioc_idx.ok_or_else(|| "ThreatFox schema error: no 'ioc' column".to_string())?;
 
     let mut entries = FeedAccumulator::default();
     for (index, record) in csv.records().enumerate() {
@@ -286,10 +285,29 @@ fn parse_threatfox_csv_with_limits<R: Read>(
         }
     }
 
+    if let Some(declared) = declared_bytes {
+        // Finish the same decoder, including its CRC check. A declared length
+        // is neither an EOF nor a substitute for the cap on actual output.
+        let mut member = csv.into_inner();
+        let trailing = member
+            .read(&mut [0])
+            .map_err(|e| format!("ThreatFox ZIP member EOF check failed: {e}"))?;
+        if trailing != 0 || limits.input_bytes - member.remaining != declared {
+            return Err("ThreatFox CSV decompressed size mismatch".to_string());
+        }
+    }
+
     Ok(entries.finish())
 }
 
 pub fn parse_threatfox_zip<R: Read + Seek>(reader: R) -> Result<FeedEntries, String> {
+    parse_threatfox_zip_with_limits(reader, DEFAULT_FEED_LIMITS)
+}
+
+fn parse_threatfox_zip_with_limits<R: Read + Seek>(
+    reader: R,
+    limits: FeedLimits,
+) -> Result<FeedEntries, String> {
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| format!("ThreatFox ZIP open failed: {e}"))?;
     if archive.len() > MAX_FEED_ARCHIVE_MEMBERS {
@@ -302,19 +320,22 @@ pub fn parse_threatfox_zip<R: Read + Seek>(reader: R) -> Result<FeedEntries, Str
         let file = archive
             .by_index(idx)
             .map_err(|e| format!("ThreatFox ZIP read failed: {e}"))?;
-        if !file.name().ends_with(".csv") {
+        let name = file
+            .name()
+            .map_err(|e| format!("ThreatFox ZIP member {idx} name could not be read: {e}"))?;
+        if !name.ends_with(".csv") {
             continue;
         }
 
-        // Stream the decompressed member directly into the bounded CSV parser;
-        // never materialize a second 512 MiB buffer.
-        if file.size() > MAX_FEED_INPUT_BYTES {
+        let declared = file.size();
+        if declared > limits.input_bytes {
             return Err(format!(
-                "ThreatFox CSV exceeds {} MiB decompressed size limit",
-                MAX_FEED_INPUT_BYTES / (1024 * 1024)
+                "ThreatFox CSV exceeds {}-byte decompressed size limit",
+                limits.input_bytes
             ));
         }
-        return parse_threatfox_csv(file).map_err(|e| format!("ThreatFox CSV parse failed: {e}"));
+        return parse_threatfox_csv_with_limits(file, limits, Some(declared))
+            .map_err(|e| format!("ThreatFox CSV parse failed: {e}"));
     }
 
     Err("ThreatFox ZIP did not contain a CSV payload".to_string())
@@ -1130,6 +1151,61 @@ mod tests {
             parse_tor_exit_list_reader_with_limits("203.0.113.1\n203.0.113.2\n".as_bytes(), limits)
                 .unwrap_err();
         assert!(error.contains("unique-indicator limit"), "{error}");
+    }
+
+    #[test]
+    fn threatfox_zip_enforces_actual_decoded_bytes_at_the_limit() {
+        let body = b"ioc\nexample.test\n";
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("feed.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(body).unwrap();
+        let mut archive = writer.finish().unwrap().into_inner();
+        let mut limits = tiny_limits();
+        limits.input_bytes = body.len() as u64;
+        let entries = parse_threatfox_zip_with_limits(Cursor::new(&archive), limits).unwrap();
+        assert_eq!(entries.hostnames, ["example.test"]);
+
+        limits.input_bytes -= 1;
+        let err = parse_threatfox_zip_with_limits(Cursor::new(&archive), limits).unwrap_err();
+        assert!(err.contains("decompressed size limit"), "{err}");
+
+        // Exercise the streaming cap independently of the metadata preflight
+        // and of the ZIP decoder's own size-mismatch rejection.
+        {
+            let mut zip = zip::ZipArchive::new(Cursor::new(&archive)).unwrap();
+            let member = zip.by_index(0).unwrap();
+            let declared = member.size();
+            let err = parse_threatfox_csv_with_limits(member, limits, Some(declared)).unwrap_err();
+            assert!(err.contains("decoded input limit"), "{err}");
+        }
+
+        // The prefix without the final newline is a valid feed. Even if the
+        // directory claims exactly that length, the decoder must reach EOF.
+        let central = archive
+            .windows(4)
+            .rposition(|w| w == b"PK\x01\x02")
+            .unwrap();
+        archive[central + 24..central + 28]
+            .copy_from_slice(&(limits.input_bytes as u32).to_le_bytes());
+        assert!(parse_threatfox_zip_with_limits(Cursor::new(&archive), limits).is_err());
+    }
+
+    #[test]
+    fn threatfox_zip_accepts_csv_at_exact_member_limit() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for index in 1..MAX_FEED_ARCHIVE_MEMBERS {
+            writer
+                .start_file(format!("member-{index}.txt"), options)
+                .unwrap();
+        }
+        writer.start_file("feed.csv", options).unwrap();
+        writer.write_all(b"ioc\nexample.test\n").unwrap();
+        let archive = writer.finish().unwrap().into_inner();
+        let entries = parse_threatfox_zip(Cursor::new(archive)).unwrap();
+        assert_eq!(entries.hostnames, ["example.test"]);
     }
 
     #[test]

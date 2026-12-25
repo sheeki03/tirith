@@ -356,9 +356,30 @@ fn warn_malformed_line(
     }
 }
 
-/// Parse an RFC 3339 timestamp, falling back to lexicographic comparison on failure.
-fn parse_ts(ts: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc3339(ts).ok()
+fn parse_ts(ts: &str) -> Option<jiff::Timestamp> {
+    crate::utc::parse_rfc3339(ts).ok()
+}
+
+enum AuditBound {
+    /// Always `YYYY-MM-DD`: it is compared with the start of a timestamp as text.
+    Date(String),
+    Instant(jiff::Timestamp),
+}
+
+fn parse_bound(value: Option<&str>, flag: &str) -> Result<Option<AuditBound>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if let Some(ts) = parse_ts(value) {
+        return Ok(Some(AuditBound::Instant(ts)));
+    }
+    if let Ok(day) = crate::utc::parse_date(value) {
+        return Ok(Some(AuditBound::Date(day.to_string())));
+    }
+    Err(format!(
+        "invalid {flag} bound: expected YYYY-MM-DD or an RFC 3339 timestamp; \
+         leap seconds and out-of-range instants are unsupported"
+    ))
 }
 
 /// Whether a record's entry_type matches the filter. Empty string and "verdict"
@@ -375,60 +396,57 @@ fn entry_type_matches(record_type: &str, filter_type: &str) -> bool {
     normalized == filter_type
 }
 
-/// Filter records by the given criteria.
-pub fn filter_records(records: &[AuditRecord], filter: &AuditFilter) -> Vec<AuditRecord> {
+/// Validate both bounds before filtering. A query that cannot be evaluated is
+/// an error, never an empty result. Date-only queries retain the original
+/// label cutoffs; an instant comparison requires two representable instants.
+pub fn try_filter_records(
+    records: &[AuditRecord],
+    filter: &AuditFilter,
+) -> Result<Vec<AuditRecord>, String> {
+    let since = parse_bound(filter.since.as_deref(), "--since")?;
+    let until = parse_bound(filter.until.as_deref(), "--until")?;
+    let needs_instant = matches!(since, Some(AuditBound::Instant(_)))
+        || matches!(until, Some(AuditBound::Instant(_)));
     let entry_type_filter = filter.entry_type.as_deref().unwrap_or("verdict");
 
-    records
-        .iter()
-        .filter(|r| {
-            if !entry_type_matches(&r.entry_type, entry_type_filter) {
-                return false;
+    let mut filtered = Vec::new();
+    for (index, r) in records.iter().enumerate() {
+        if !entry_type_matches(&r.entry_type, entry_type_filter)
+            || filter
+                .session_id
+                .as_deref()
+                .is_some_and(|id| r.session_id != id)
+            || filter
+                .action
+                .as_ref()
+                .is_some_and(|action| !r.action.eq_ignore_ascii_case(action))
+            || (!filter.rule_ids.is_empty()
+                && !r.rule_ids.iter().any(|rid| filter.rule_ids.contains(rid)))
+        {
+            continue;
+        }
+        if matches!(&since, Some(AuditBound::Date(day)) if r.timestamp < *day)
+            || matches!(&until, Some(AuditBound::Date(day)) if r.timestamp > *day)
+        {
+            continue;
+        }
+        if needs_instant {
+            let ts = parse_ts(&r.timestamp).ok_or_else(|| {
+                format!(
+                    "cannot apply timestamp bounds: audit record {} has an invalid or unsupported \
+                     RFC 3339 timestamp; use date-only bounds or export without time filters",
+                    index + 1
+                )
+            })?;
+            if matches!(since, Some(AuditBound::Instant(start)) if ts < start)
+                || matches!(until, Some(AuditBound::Instant(end)) if ts > end)
+            {
+                continue;
             }
-            // Parse timestamps for timezone-aware --since/--until; fall back to
-            // lexicographic compare when either side fails to parse.
-            if let Some(ref since) = filter.since {
-                match (parse_ts(&r.timestamp), parse_ts(since)) {
-                    (Some(rt), Some(st)) => {
-                        if rt < st {
-                            return false;
-                        }
-                    }
-                    _ => {
-                        if r.timestamp.as_str() < since.as_str() {
-                            return false;
-                        }
-                    }
-                }
-            }
-            if let Some(ref until) = filter.until {
-                match (parse_ts(&r.timestamp), parse_ts(until)) {
-                    (Some(rt), Some(ut)) => {
-                        if rt > ut {
-                            return false;
-                        }
-                    }
-                    _ => {
-                        if r.timestamp.as_str() > until.as_str() {
-                            return false;
-                        }
-                    }
-                }
-            }
-            if let Some(ref sid) = filter.session_id {
-                if r.session_id != *sid {
-                    return false;
-                }
-            }
-            if let Some(ref action) = filter.action {
-                if !r.action.eq_ignore_ascii_case(action) {
-                    return false;
-                }
-            }
-            filter.rule_ids.is_empty() || r.rule_ids.iter().any(|rid| filter.rule_ids.contains(rid))
-        })
-        .cloned()
-        .collect()
+        }
+        filtered.push(r.clone());
+    }
+    Ok(filtered)
 }
 
 /// Summary statistics over the "verdict" records (empty entry_type counts too).
@@ -440,11 +458,29 @@ pub fn compute_stats(records: &[AuditRecord]) -> AuditStats {
     let mut total_findings = 0usize;
     let mut raw_total_findings = 0usize;
     let mut total_commands = 0usize;
+    let mut time_range = None;
 
-    // Empty entry_type = pre-tagged-union entry; treat it as "verdict".
-    let is_verdict = |r: &&AuditRecord| r.entry_type.is_empty() || r.entry_type == "verdict";
-
-    for record in records.iter().filter(is_verdict) {
+    for record in records
+        .iter()
+        .filter(|r| entry_type_matches(&r.entry_type, "verdict"))
+    {
+        // Once a verdict cannot be placed, the entire range is unknown. Keep
+        // counting, but never restart the range from a later, readable row.
+        if total_commands == 0 || time_range.is_some() {
+            if let Some(ts) = parse_ts(&record.timestamp) {
+                let point = (ts, &record.timestamp);
+                let (first, last) = time_range.get_or_insert((point, point));
+                // Keep the first minimum and last maximum labels on ties.
+                if ts < first.0 {
+                    *first = point;
+                }
+                if ts >= last.0 {
+                    *last = point;
+                }
+            } else {
+                time_range = None;
+            }
+        }
         total_commands += 1;
         *actions.entry(record.action.clone()).or_insert(0) += 1;
         sessions.insert(record.session_id.clone());
@@ -478,34 +514,7 @@ pub fn compute_stats(records: &[AuditRecord]) -> AuditStats {
     top_rules.sort_by_key(|r| std::cmp::Reverse(r.1));
     top_rules.truncate(10);
 
-    let time_range = if total_commands == 0 {
-        None
-    } else {
-        // Parsed-timestamp min/max — records aren't guaranteed in arrival order.
-        let min_ts = records
-            .iter()
-            .filter(is_verdict)
-            .min_by(
-                |a, b| match (parse_ts(&a.timestamp), parse_ts(&b.timestamp)) {
-                    (Some(ta), Some(tb)) => ta.cmp(&tb),
-                    _ => a.timestamp.cmp(&b.timestamp),
-                },
-            )
-            .map(|r| r.timestamp.clone())
-            .unwrap_or_default();
-        let max_ts = records
-            .iter()
-            .filter(is_verdict)
-            .max_by(
-                |a, b| match (parse_ts(&a.timestamp), parse_ts(&b.timestamp)) {
-                    (Some(ta), Some(tb)) => ta.cmp(&tb),
-                    _ => a.timestamp.cmp(&b.timestamp),
-                },
-            )
-            .map(|r| r.timestamp.clone())
-            .unwrap_or_default();
-        Some((min_ts, max_ts))
-    };
+    let time_range = time_range.map(|((_, first), (_, last))| (first.clone(), last.clone()));
 
     let mut raw_top_rules: Vec<(String, usize)> = raw_rule_counts.into_iter().collect();
     raw_top_rules.sort_by_key(|r| std::cmp::Reverse(r.1));
@@ -1130,7 +1139,7 @@ mod tests {
             session_id: Some("sess-001".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 2);
     }
 
@@ -1141,7 +1150,7 @@ mod tests {
             action: Some("Block".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].action, "Block");
     }
@@ -1153,9 +1162,182 @@ mod tests {
             since: Some("2026-01-16T00:00:00Z".into()),
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].session_id, "sess-002");
+    }
+
+    #[test]
+    fn inclusive_bounds_compare_instants_and_preserve_original_offset_labels() {
+        let mut records = sample_records();
+        let first = "2026-01-16T01:30:00.100+02:00";
+        let last = "2026-01-15T18:30:00.100000-05:00";
+        records[0].timestamp = first.into();
+        records[1].timestamp = "2026-01-15T23:30:00.100000001Z".into();
+        records[2].timestamp = last.into();
+        let filter = AuditFilter {
+            since: Some("2026-01-15T23:30:00.1Z".into()),
+            until: Some("2026-01-15T23:30:00.1Z".into()),
+            ..Default::default()
+        };
+        let filtered = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(
+            compute_stats(&filtered).time_range,
+            Some((first.into(), last.into()))
+        );
+    }
+
+    #[test]
+    fn a_date_bound_without_leading_zeros_means_the_same_day() {
+        let mut records = sample_records();
+        for (record, timestamp) in records.iter_mut().zip([
+            "2026-01-02T00:00:00Z",
+            "2026-01-10T00:00:00Z",
+            "2026-02-03T00:00:00Z",
+        ]) {
+            record.timestamp = timestamp.into();
+        }
+        let days = |since: Option<&str>, until: Option<&str>| {
+            let filter = AuditFilter {
+                since: since.map(String::from),
+                until: until.map(String::from),
+                ..Default::default()
+            };
+            let kept = try_filter_records(&records, &filter).unwrap();
+            kept.into_iter()
+                .map(|record| record.timestamp[..10].to_string())
+                .collect::<Vec<_>>()
+        };
+        for since in ["2026-1-5", "2026-01-05"] {
+            assert_eq!(days(Some(since), None), ["2026-01-10", "2026-02-03"]);
+        }
+        for until in ["2026-1-31", "2026-01-31"] {
+            assert_eq!(days(None, Some(until)), ["2026-01-02", "2026-01-10"]);
+        }
+    }
+
+    #[test]
+    fn unsupported_audit_bounds_fail_even_without_matching_records() {
+        for (since, until, flag) in [
+            (Some("2016-12-31T23:59:60Z"), None, "--since"),
+            (None, Some("2016-12-31T18:59:60-05:00"), "--until"),
+            (Some("2016-12-31"), Some("9999-12-31T23:59:59Z"), "--until"),
+            (Some("2026-02-30"), None, "--since"),
+        ] {
+            let filter = AuditFilter {
+                since: since.map(String::from),
+                until: until.map(String::from),
+                ..Default::default()
+            };
+            let error = try_filter_records(&[], &filter).unwrap_err();
+            assert!(
+                error.contains(flag) && error.contains("RFC 3339"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_date_cutoffs_use_labels_and_offset_bounds_use_instants() {
+        let mut records = sample_records();
+        records[0].timestamp = "2016-12-31T20:00:00+00:00".into();
+        records[1].timestamp = "2017-01-01T00:15:00+01:00".into();
+        records[2].timestamp = "2016-12-31T23:15:00.000000001Z".into();
+        let mut filter = AuditFilter {
+            since: Some("2016-12-31".into()),
+            until: Some("2016-12-31T18:15:00-05:00".into()),
+            ..Default::default()
+        };
+        let selected = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].timestamp, records[0].timestamp);
+        assert_eq!(selected[1].timestamp, records[1].timestamp);
+
+        filter.until = Some("2017-01-01".into());
+        let selected = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].timestamp, records[0].timestamp);
+        assert_eq!(selected[1].timestamp, records[2].timestamp);
+
+        // The upper date still cuts off the printed Jan 1 label, even though
+        // that record is exactly at the lower bound in UTC.
+        filter.since = Some("2016-12-31T23:15:00Z".into());
+        let selected = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].timestamp, records[2].timestamp);
+    }
+
+    #[test]
+    fn stats_keep_counts_but_never_order_unplaceable_verdicts_by_label() {
+        let mut records = sample_records();
+        records[0].timestamp = "2016-12-31T23:59:59Z".into();
+        records[1].timestamp = "2016-12-31T18:59:60-05:00".into();
+        records[2].entry_type = "hook_telemetry".into();
+        let filter = AuditFilter {
+            since: Some("2016-12-31".into()),
+            until: Some("2017-01-01".into()),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let selected = try_filter_records(&records, &filter).unwrap();
+            for rows in [records.as_slice(), selected.as_slice()] {
+                let stats = compute_stats(rows);
+                assert_eq!(stats.total_commands, 2);
+                assert_eq!(stats.total_findings, 1);
+                assert_eq!(stats.block_rate, 0.5);
+                assert_eq!(stats.time_range, None);
+            }
+            records.swap(0, 1);
+        }
+        records[1].timestamp = "9999-12-31T23:59:59Z".into();
+        assert_eq!(compute_stats(&records[1..2]).time_range, None);
+    }
+
+    #[test]
+    fn stats_order_only_verdict_instants_and_keep_their_original_labels() {
+        let mut records = sample_records();
+        records[0].entry_type.clear();
+        records[0].timestamp = "2016-12-31T23:30:00Z".into();
+        records[1].timestamp = "2017-01-01T00:15:00+01:00".into();
+        records[2].entry_type = "trust_change".into();
+        records[2].timestamp = "2016-12-31T23:59:60Z".into();
+        let stats = compute_stats(&records);
+        assert_eq!(stats.total_commands, 2);
+        assert_eq!(
+            stats.time_range,
+            Some((records[1].timestamp.clone(), records[0].timestamp.clone()))
+        );
+    }
+
+    #[test]
+    fn historic_audit_records_require_an_instant_only_for_instant_queries() {
+        let mut records = sample_records();
+        records[1].timestamp = "2016-12-31T18:59:60-05:00".into();
+        let mut filter = AuditFilter::default();
+        let all = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(all[1].timestamp, records[1].timestamp);
+
+        filter.until = Some("2017-01-01".into());
+        let by_day = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(by_day.len(), 1);
+        assert_eq!(by_day[0].timestamp, records[1].timestamp);
+
+        // A matching row before the bad timestamp must not turn the failure
+        // into a partial export or a successful empty result.
+        records[0].timestamp = "2016-12-31T23:59:59Z".into();
+        filter.until = Some("2017-01-01T00:00:00Z".into());
+        for label in ["2016-02-30T18:59:59-05:00", "2016-12-31T18:59:60-05:00"] {
+            records[1].timestamp = label.into();
+            let error = try_filter_records(&records, &filter).unwrap_err();
+            assert!(error.contains("audit record 2"), "{error}");
+            assert!(!error.contains(label));
+        }
+
+        filter.action = Some("Block".into());
+        filter.until = Some("2026-01-16T00:00:00Z".into());
+        let only_blocks = try_filter_records(&records, &filter).unwrap();
+        assert_eq!(only_blocks.len(), 1);
+        assert_eq!(only_blocks[0].timestamp, records[0].timestamp);
     }
 
     #[test]
@@ -1165,7 +1347,7 @@ mod tests {
             rule_ids: vec!["curl_pipe_shell".into()],
             ..Default::default()
         };
-        let filtered = filter_records(&records, &filter);
+        let filtered = try_filter_records(&records, &filter).unwrap();
         assert_eq!(filtered.len(), 1);
     }
 

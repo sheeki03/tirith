@@ -28,10 +28,9 @@ pub enum ContentKind {
 pub struct ContentClassification {
     pub kind: ContentKind,
     pub pdf_header_offset: Option<usize>,
-    /// A PDF header coexists with a stronger offset-zero magic or with a
-    /// non-whitespace prefix. Such input is a possible polyglot and must never
-    /// be handed exclusively to the PDF analyzer as though ownership were
-    /// proved.
+    /// A PDF header coexists with stronger offset-zero magic, a non-whitespace
+    /// prefix or a trailing ZIP boundary. Such a possible polyglot must never
+    /// be handed exclusively to the PDF analyzer.
     pub ambiguous_pdf_ownership: bool,
 }
 
@@ -76,11 +75,6 @@ pub fn classify(bytes: &[u8]) -> ContentKind {
 pub fn classify_with_ambiguity(bytes: &[u8]) -> ContentClassification {
     let prefix = &bytes[..bytes.len().min(MAGIC_PREFIX_BYTES)];
     let pdf_header_offset = prefix.windows(5).position(|window| window == b"%PDF-");
-    let trailing_zip_probe = if pdf_header_offset.is_some() {
-        trailing_zip_analysis(bytes).probe
-    } else {
-        ZipTailProbe::AbsentExhaustive
-    };
     let strong_kind = match classify_archive_prefix(bytes) {
         ArchiveMagic::Zip => Some(ContentKind::Zip),
         ArchiveMagic::Gzip => Some(ContentKind::Gzip),
@@ -108,11 +102,9 @@ pub fn classify_with_ambiguity(bytes: &[u8]) -> ContentClassification {
             return ContentClassification {
                 kind: ContentKind::Pdf,
                 pdf_header_offset: Some(offset),
-                ambiguous_pdf_ownership: match trailing_zip_probe {
-                    ZipTailProbe::Present { offset: zip_offset } => zip_offset > offset,
-                    ZipTailProbe::Indeterminate => true,
-                    ZipTailProbe::AbsentExhaustive => false,
-                },
+                // A file-relative ZIP directory needs zero offset correction
+                // even when all its records physically follow the PDF.
+                ambiguous_pdf_ownership: has_trailing_zip_boundary(bytes),
             };
         }
         return ContentClassification {
@@ -405,8 +397,8 @@ impl ClassicEocdFields {
 const ZIP_EOCD_BYTES: usize = 22;
 #[cfg(test)]
 const ZIP_MAX_COMMENT_BYTES: usize = u16::MAX as usize;
-const ZIP64_LOCATOR_BYTES: usize = 20;
-const ZIP64_RECORD_BASE_BYTES: usize = 56;
+pub(crate) const ZIP64_LOCATOR_BYTES: usize = 20;
+pub(crate) const ZIP64_RECORD_BASE_BYTES: usize = 56;
 /// Maximum suffix searched for an EOCD accepted by the locked `zip` reader.
 /// FileScan caps inputs at 10 MiB and archive inspection buffers a member only
 /// through its 64 MiB default ceiling, so both production callers are
@@ -436,16 +428,10 @@ struct Zip64Locator {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum TrailingEocdKind {
-    Classic,
-    Zip64(Zip64Locator),
-}
-
-#[derive(Debug, Clone, Copy)]
 struct TrailingEocdCandidate {
     eocd: usize,
     legacy: ClassicEocdFields,
-    kind: TrailingEocdKind,
+    locator: Option<Zip64Locator>,
 }
 
 struct Zip64RecordIndex {
@@ -455,23 +441,31 @@ struct Zip64RecordIndex {
     search_incomplete: bool,
 }
 
-fn valid_zip64_locator(bytes: &[u8], eocd: usize) -> Option<Zip64Locator> {
-    let offset = eocd.checked_sub(ZIP64_LOCATOR_BYTES)?;
-    if bytes.get(offset..offset.checked_add(4)?) != Some(b"PK\x06\x07")
-        || read_le_u32(bytes, offset.checked_add(4)?)? != 0
-        || read_le_u32(bytes, offset.checked_add(16)?)? != 1
-    {
-        return None;
+/// A ZIP64 trailer can mirror every fitting classic field without sentinels.
+/// Distinguish an absent locator from a malformed one. Its record offset is
+/// archive-relative, while `base` is the file offset of the supplied window.
+pub(crate) fn zip64_locator_record(
+    bytes: &[u8],
+    eocd: usize,
+    base: u64,
+) -> Result<Option<u64>, &'static str> {
+    let Some(offset) = eocd.checked_sub(ZIP64_LOCATOR_BYTES) else {
+        return Ok(None);
+    };
+    if bytes.get(offset..offset + 4) != Some(b"PK\x06\x07") {
+        return Ok(None);
     }
-    let declared_record_offset =
-        usize::try_from(read_le_u64(bytes, offset.checked_add(8)?)?).ok()?;
-    if declared_record_offset > offset.saturating_sub(ZIP64_RECORD_BASE_BYTES) {
-        return None;
+    if read_le_u32(bytes, offset + 4) != Some(0) || read_le_u32(bytes, offset + 16) != Some(1) {
+        return Err("multi-disk ZIP64 locator is unsupported");
     }
-    Some(Zip64Locator {
-        offset,
-        declared_record_offset,
-    })
+    let declared = read_le_u64(bytes, offset + 8).ok_or("incomplete ZIP64 locator")?;
+    let latest = base
+        .checked_add(offset as u64)
+        .and_then(|locator| locator.checked_sub(ZIP64_RECORD_BASE_BYTES as u64));
+    if latest.is_none_or(|last| declared > last) {
+        return Err("ZIP64 locator record offset is inconsistent");
+    }
+    Ok(Some(declared))
 }
 
 /// Index every structurally sized ZIP64 record signature once across the union
@@ -632,9 +626,9 @@ enum ZipTailProbe {
     Indeterminate,
 }
 
-/// Return the physical start of a structurally coherent trailing ZIP archive
-/// plus bounded-work receipts. The EOCD comment may end before EOF because the
-/// locked `zip` 2.4.2 reader deliberately accepts garbage after the comment.
+/// Return the offset correction of a structurally coherent trailing ZIP
+/// plus bounded-work receipts. The EOCD comment may end before EOF because
+/// the ZIP reader accepts garbage after the comment.
 /// The EOCD must describe one
 /// non-spanned standard or ZIP64 central directory. A non-empty archive's first
 /// central entry must resolve to a real local header after accounting for a
@@ -706,31 +700,26 @@ fn trailing_zip_analysis(bytes: &[u8]) -> TrailingZipAnalysis {
             central_size,
             central_offset: declared_central_offset,
         };
-        if legacy.requires_zip64() {
-            let Some(locator) = valid_zip64_locator(bytes, eocd) else {
-                continue;
-            };
-            if candidates.len() >= MAX_ZIP_EOCD_CANDIDATES {
-                eocd_candidate_limit_hit = true;
-                continue;
-            }
-            zip64_locators.insert(locator.offset, locator.declared_record_offset);
-            candidates.push(TrailingEocdCandidate {
-                eocd,
-                legacy,
-                kind: TrailingEocdKind::Zip64(locator),
-            });
-            continue;
-        }
-
+        let locator = match zip64_locator_record(bytes, eocd, 0) {
+            Ok(Some(declared)) => Some(Zip64Locator {
+                offset: eocd - ZIP64_LOCATOR_BYTES,
+                // With base zero the locator bounds this by the slice length.
+                declared_record_offset: declared as usize,
+            }),
+            _ if legacy.requires_zip64() => continue,
+            _ => None,
+        };
         if candidates.len() >= MAX_ZIP_EOCD_CANDIDATES {
             eocd_candidate_limit_hit = true;
             continue;
         }
+        if let Some(locator) = locator {
+            zip64_locators.insert(locator.offset, locator.declared_record_offset);
+        }
         candidates.push(TrailingEocdCandidate {
             eocd,
             legacy,
-            kind: TrailingEocdKind::Classic,
+            locator,
         });
     }
 
@@ -745,11 +734,9 @@ fn trailing_zip_analysis(bytes: &[u8]) -> TrailingZipAnalysis {
             central_size,
             central_offset: declared_central_offset,
         } = candidate.legacy;
-        if let TrailingEocdKind::Zip64(locator) = candidate.kind {
-            let Some(records) = zip64_records.by_locator.get(&locator.offset) else {
-                continue;
-            };
-            for &record in records {
+        if let Some(locator) = candidate.locator {
+            let records = zip64_records.by_locator.get(&locator.offset);
+            for &record in records.into_iter().flatten() {
                 if let Some(offset) =
                     structurally_valid_zip64_offset(bytes, locator, record, candidate.legacy)
                 {
@@ -763,7 +750,11 @@ fn trailing_zip_analysis(bytes: &[u8]) -> TrailingZipAnalysis {
                     };
                 }
             }
-            continue;
+            // Ownership is conservative: a classic directory can still be
+            // real when a file comment happens to resemble a locator.
+            if candidate.legacy.requires_zip64() {
+                continue;
+            }
         }
 
         let Ok(record_offset) = u64::try_from(eocd) else {
@@ -1127,6 +1118,89 @@ mod tests {
                 "accepted {label} archive was not detected: {analysis:?}"
             );
             assert!(classify_with_ambiguity(&bytes).ambiguous_pdf_ownership);
+        }
+    }
+
+    fn mirror_zip64_fields(bytes: &mut [u8]) {
+        let eocd = bytes.len() - ZIP_EOCD_BYTES;
+        let record = eocd - ZIP64_LOCATOR_BYTES - ZIP64_RECORD_BASE_BYTES;
+        bytes.copy_within(record + 24..record + 26, eocd + 8);
+        bytes.copy_within(record + 32..record + 34, eocd + 10);
+        bytes.copy_within(record + 40..record + 44, eocd + 12);
+        bytes.copy_within(record + 48..record + 52, eocd + 16);
+    }
+
+    fn assert_ambiguous_pdf_scan(path: &std::path::Path, bytes: &[u8], origin: usize) {
+        use crate::scan::{scan_single_file, CoverageGapKind, ScanFileOutcome};
+        use sha2::Digest;
+
+        assert_eq!(
+            trailing_zip_analysis(bytes).probe,
+            ZipTailProbe::Present { offset: origin }
+        );
+        assert!(has_trailing_zip_boundary(bytes));
+        let classification = classify_with_ambiguity(bytes);
+        assert_eq!(classification.kind, ContentKind::Pdf);
+        assert!(classification.ambiguous_pdf_ownership);
+
+        std::fs::write(path, bytes).unwrap();
+        let ScanFileOutcome::Skipped(gap) = scan_single_file(path) else {
+            panic!("a PDF with a ZIP tail must not reach exclusive PDF analysis");
+        };
+        assert_eq!(gap.kind, CoverageGapKind::Unsupported);
+        assert_eq!(gap.primary_path(), Some(path));
+        assert_eq!(gap.sha256, Some(hex::encode(sha2::Sha256::digest(bytes))));
+    }
+
+    #[test]
+    fn mirrored_zip64_preserves_prefixed_archive_boundary() {
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let path = state.roots().cwd.join("mirrored.bin");
+        let mut bytes = pdf_with_trailing_zip64();
+        let start = bytes.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let locator = bytes.len() - ZIP_EOCD_BYTES - ZIP64_LOCATOR_BYTES;
+        let record = locator - ZIP64_RECORD_BASE_BYTES;
+        let check_origin = |bytes: &mut [u8], origin| {
+            mirror_zip64_fields(bytes);
+            assert_locked_zip_reader_accepts(bytes, "mirrored ZIP64");
+            assert_ambiguous_pdf_scan(&path, bytes, origin);
+
+            // The trailer alone cannot prove a nonempty archive without a directory.
+            bytes[central] = 0;
+            assert!(!has_trailing_zip_boundary(bytes));
+            assert!(!classify_with_ambiguity(bytes).ambiguous_pdf_ownership);
+            bytes[central] = b'P';
+        };
+        check_origin(&mut bytes, start);
+
+        // The same archive can use file-relative local, central and record offsets.
+        bytes[central + 42..central + 46].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes[record + 48..record + 56].copy_from_slice(&(central as u64).to_le_bytes());
+        bytes[locator + 8..locator + 16].copy_from_slice(&(record as u64).to_le_bytes());
+        check_origin(&mut bytes, 0);
+    }
+
+    #[test]
+    fn empty_mirrored_zip64_tail_precludes_exclusive_pdf_for_both_origins() {
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let path = state.roots().cwd.join("empty.bin");
+        let source = pdf_with_trailing_zip64();
+        let trailer = source.len() - ZIP_EOCD_BYTES - ZIP64_LOCATOR_BYTES - ZIP64_RECORD_BASE_BYTES;
+        for prefix in [b"%PDF-1.7\n%%EOF\n".as_slice(), b" \n%PDF-1.7\n%%EOF\n"] {
+            assert!(!classify_with_ambiguity(prefix).ambiguous_pdf_ownership);
+            let mut bytes = prefix.to_vec();
+            let record = bytes.len();
+            let locator = record + ZIP64_RECORD_BASE_BYTES;
+            bytes.extend_from_slice(&source[trailer..]);
+            bytes[record + 24..record + 48].fill(0); // no entries or directory bytes
+            for origin in [record, 0] {
+                let offset = ((record - origin) as u64).to_le_bytes();
+                bytes[record + 48..record + 56].copy_from_slice(&offset);
+                bytes[locator + 8..locator + 16].copy_from_slice(&offset);
+                mirror_zip64_fields(&mut bytes);
+                assert_ambiguous_pdf_scan(&path, &bytes, origin);
+            }
         }
     }
 

@@ -638,7 +638,7 @@ fn backup_name(destination: &Path, bytes: &[u8]) -> String {
     format!(
         "{BACKUP_MARKER}{}-{}_{}_{}",
         destination_tag(destination),
-        chrono::Local::now().format("%Y%m%d-%H%M%S-%9f"),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S-%9f"),
         content_binding(destination, bytes.len() as u64, &digest),
         uuid::Uuid::new_v4().simple()
     )
@@ -693,7 +693,7 @@ fn new_displaced_path(destination: &Path, expected: &FileGeneration) -> Result<P
     Ok(parent.join(format!(
         "{DISPLACED_MARKER}{}-{}_{}_{}",
         destination_tag(destination),
-        chrono::Local::now().format("%Y%m%d-%H%M%S-%9f"),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S-%9f"),
         recovery_binding(destination, expected),
         uuid::Uuid::new_v4().simple()
     )))
@@ -3692,85 +3692,13 @@ mod tests {
         );
     }
 
-    /// Create an NTFS junction (mount point) natively. `cmd.exe /c mklink /J`
-    /// rejects the runner's paths outright, so coverage builds the reparse
-    /// point through the same kernel interface Windows itself uses:
-    /// `FSCTL_SET_REPARSE_POINT` with a `MountPointReparseBuffer` payload.
-    /// Junctions, unlike symlinks, require no privilege.
-    fn create_junction(link: &Path, target: &Path) -> Result<(), String> {
-        use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-        use windows::Win32::System::IO::DeviceIoControl;
-
-        std::fs::create_dir(link).map_err(|error| format!("create junction dir: {error}"))?;
-        let link_wide = wide(link);
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(link_wide.as_ptr()),
-                FILE_GENERIC_WRITE.0,
-                FILE_SHARE_READ,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
-            )
-        }
-        .map_err(|error| format!("open junction dir: {error}"))?;
-        let dir = OwnedHandle(handle).into_file();
-
-        let rendered = target.display().to_string();
-        let plain = rendered
-            .strip_prefix(r"\\?\")
-            .unwrap_or(rendered.as_str())
-            .to_string();
-        let substitute: Vec<u16> = format!(r"\??\{plain}").encode_utf16().collect();
-        let print: Vec<u16> = plain.encode_utf16().collect();
-
-        // REPARSE_DATA_BUFFER: tag u32, data-length u16, reserved u16, then the
-        // MountPointReparseBuffer (four u16 offsets/lengths + path buffer with
-        // NUL-terminated substitute and print names).
-        let sub_bytes = substitute.len() * 2;
-        let print_bytes = print.len() * 2;
-        let reparse_data_length = 8 + sub_bytes + 2 + print_bytes + 2;
-        let mut buffer = vec![0u8; 8 + reparse_data_length];
-        buffer[0..4].copy_from_slice(&0xA000_0003u32.to_le_bytes()); // IO_REPARSE_TAG_MOUNT_POINT
-        buffer[4..6].copy_from_slice(&(reparse_data_length as u16).to_le_bytes());
-        buffer[8..10].copy_from_slice(&0u16.to_le_bytes());
-        buffer[10..12].copy_from_slice(&(sub_bytes as u16).to_le_bytes());
-        buffer[12..14].copy_from_slice(&((sub_bytes + 2) as u16).to_le_bytes());
-        buffer[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
-        let mut cursor = 16;
-        for unit in substitute
-            .iter()
-            .chain(std::iter::once(&0u16))
-            .chain(print.iter())
-            .chain(std::iter::once(&0u16))
-        {
-            buffer[cursor..cursor + 2].copy_from_slice(&unit.to_le_bytes());
-            cursor += 2;
-        }
-        let mut returned = 0u32;
-        unsafe {
-            DeviceIoControl(
-                HANDLE(dir.as_raw_handle()),
-                FSCTL_SET_REPARSE_POINT,
-                Some(buffer.as_ptr().cast()),
-                buffer.len() as u32,
-                None,
-                0,
-                Some(&mut returned),
-                None,
-            )
-        }
-        .map_err(|error| format!("set reparse point: {error}"))
-    }
-
     #[test]
     fn junction_parent_swap_is_rejected() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let junction = root.path().join("junction");
-        create_junction(&junction, outside.path())
+        tirith_test_support::create_junction(&junction, outside.path())
             .unwrap_or_else(|error| panic!("junction coverage setup failed: {error}"));
         let path = junction.join("config.json");
         assert!(update_with_backup(&path, root.path(), "new").is_err());

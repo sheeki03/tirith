@@ -79,6 +79,124 @@ fn reviewed_rollout_is_read_only_until_activation_and_undo_preserves_unrelated_f
 }
 
 #[test]
+fn leap_metadata_preserves_the_personal_inventory_and_revocation() {
+    let state = GlobalStateGuard::new().unwrap();
+    let config = tirith_core::policy::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let store = config.join("trust-grants.json");
+    let original = br#"{"schema_version":1,"grants":[
+        {"id":"12345678-1234-4234-9234-123456789abc","scope":{"kind":"user"},
+         "pattern":"active.example.invalid","created_at":"2016-12-31T23:59:60Z",
+         "expires_at":"9999-12-31T23:59:59Z"},
+        {"id":"12345678-1234-4234-9234-123456789abd","scope":{"kind":"user"},
+         "pattern":"revoked.example.invalid","created_at":"2015-01-01T00:00:00Z",
+         "revoked_at":"2016-12-31T23:59:60Z","expires_at":"9999-12-31T23:59:59Z"},
+        {"id":"12345678-1234-4234-9234-123456789abe","scope":{"kind":"user"},
+         "pattern":"sibling.example.invalid","created_at":"2015-01-01T00:00:00Z",
+         "expires_at":"2099-01-01T00:00:00Z"}
+    ]}"#;
+    let input: Value = serde_json::from_slice(original).unwrap();
+    let grants = input["grants"].as_array().unwrap();
+    std::fs::write(&store, original).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let prepared = success(run(
+        &state,
+        &[
+            "policy",
+            "rollout",
+            "prepare",
+            "balanced",
+            "--command",
+            "echo inert",
+            "--operation-id",
+            &id,
+            "--json",
+        ],
+    ));
+    let impact = &prepared["impact"];
+    assert_eq!(impact["exception_inventory_complete"], true);
+    assert!(!impact["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "exception_inventory_unavailable"));
+    let records = impact["exceptions"].as_array().unwrap();
+    assert_eq!(records.len(), grants.len());
+    for ((row, grant), expected) in
+        records
+            .iter()
+            .zip(grants)
+            .zip(["effective", "revoked", "effective"])
+    {
+        assert_eq!(row["id"], grant["id"]);
+        assert_eq!(row["expires_at"], grant["expires_at"]);
+        assert_eq!(row["before"], expected);
+        assert_eq!(row["proposed"], expected);
+        assert_eq!(row["permanent"], false);
+    }
+    let shown = success(run(&state, &["policy", "rollout", "show", &id, "--json"]));
+    assert_eq!(shown["impact"], *impact);
+    assert_eq!(std::fs::read(&store).unwrap(), original);
+    assert!(!config.join("policy.yaml").exists());
+
+    let selected = grants[0]["id"].as_str().unwrap();
+    let revoked = success(run(
+        &state,
+        &["trust", "revoke", selected, "--format", "json"],
+    ));
+    assert_eq!(revoked["state"], "revoked");
+    assert_eq!(revoked["grant_id"], selected);
+    let mut written: Value = serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
+    let timestamp = written["grants"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("revoked_at")
+        .unwrap();
+    assert!(tirith_core::utc::parse_rfc3339(timestamp.as_str().unwrap()).is_ok());
+    assert_eq!(written, input);
+}
+
+#[test]
+fn unreadable_revocation_marks_only_the_missing_inventory_incomplete() {
+    let state = GlobalStateGuard::new().unwrap();
+    let config = tirith_core::policy::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let store = config.join("trust-grants.json");
+    let original = br#"{"schema_version":1,"grants":[
+        {"id":"12345678-1234-4234-9234-123456789abc","scope":{"kind":"user"},
+         "pattern":"invalid.example.invalid","created_at":"2015-01-01T00:00:00Z",
+         "revoked_at":"2016-12-31T23:59:61Z"},
+        {"id":"12345678-1234-4234-9234-123456789abd","scope":{"kind":"user"},
+         "pattern":"sibling.example.invalid","created_at":"2015-01-01T00:00:00Z"}
+    ]}"#;
+    std::fs::write(&store, original).unwrap();
+    let prepared = success(run(
+        &state,
+        &[
+            "policy",
+            "rollout",
+            "prepare",
+            "balanced",
+            "--command",
+            "echo inert",
+            "--json",
+        ],
+    ));
+    let impact = &prepared["impact"];
+    assert_eq!(impact["exception_inventory_complete"], false);
+    assert!(impact["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|gap| gap == "exception_inventory_unavailable"));
+    let records = impact["exceptions"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["id"], "12345678-1234-4234-9234-123456789abd");
+    assert_eq!(records[0]["before"], "effective");
+    assert_eq!(std::fs::read(store).unwrap(), original);
+}
+
+#[test]
 fn retry_keeps_original_impact_after_policy_drift_and_changed_intent_refuses() {
     let state = GlobalStateGuard::new().unwrap();
     let id = uuid::Uuid::new_v4().to_string();

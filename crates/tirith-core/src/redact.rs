@@ -1,32 +1,9 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-/// Credential redaction entry. Public output never retains a secret-derived
-/// prefix; the label is fixed registry metadata.
-///
-/// The full regex is compiled on first use. Every redaction pass checks the
-/// entry's small Tier-1 fragment first, and ordinary text matches none of
-/// them, so compiling every full pattern up front cost about 30 ms in each
-/// `tirith check` process (the audit entry redacts the command) for nothing.
-struct CredRedactEntry {
-    label: String,
-    source: String,
-    regex: once_cell::sync::OnceCell<Option<Regex>>,
-    tier1: Regex,
-}
-
-impl CredRedactEntry {
-    /// Entries are admitted only when their pattern parses (see
-    /// `CREDENTIAL_REDACT_PATTERNS`), and a unit test compiles every shipped
-    /// pattern, so `None` (a pattern that parses but cannot be compiled) does
-    /// not occur for the built-in registry; it would only make the entry
-    /// match nothing, as a pattern that failed to compile did before.
-    fn regex(&self) -> Option<&Regex> {
-        self.regex
-            .get_or_init(|| Regex::new(&self.source).ok())
-            .as_ref()
-    }
-}
+use crate::rules::credential::{
+    redaction_patterns, CREDENTIAL_TIER1_FRAGMENTS, CREDENTIAL_TIER1_LITERALS,
+};
 
 /// Target audience for [`redact_for_audience`]. Controls WHAT is redacted on top
 /// of credentials (which are ALWAYS redacted):
@@ -140,66 +117,6 @@ static SHARE_PATTERNS: Lazy<Vec<SharePatternEntry>> = Lazy::new(|| {
     entries
 });
 
-/// Credential patterns loaded from credential_patterns.toml at compile time.
-static CREDENTIAL_REDACT_PATTERNS: Lazy<Vec<CredRedactEntry>> = Lazy::new(|| {
-    #[derive(serde::Deserialize)]
-    struct CredFile {
-        pattern: Option<Vec<CredPat>>,
-        private_key_pattern: Option<Vec<PkPat>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct CredPat {
-        id: String,
-        regex: String,
-        tier1_fragment: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct PkPat {
-        id: String,
-        regex: String,
-        redact_regex: Option<String>,
-        tier1_fragment: String,
-    }
-
-    let toml_str = include_str!("../assets/data/credential_patterns.toml");
-    let cred_file: CredFile = toml::from_str(toml_str).expect("invalid credential_patterns.toml");
-
-    // Parsing is cheap; compiling is not. An entry whose pattern does not
-    // parse is skipped, as one that failed to compile always was.
-    let parses = |pattern: &str| regex_syntax::Parser::new().parse(pattern).is_ok();
-    let mut entries = Vec::new();
-    if let Some(patterns) = cred_file.pattern {
-        for p in patterns {
-            if parses(&p.regex) {
-                entries.push(CredRedactEntry {
-                    label: p.id,
-                    source: p.regex,
-                    regex: once_cell::sync::OnceCell::new(),
-                    tier1: Regex::new(&p.tier1_fragment)
-                        .expect("invalid credential Tier-1 fragment"),
-                });
-            }
-        }
-    }
-    if let Some(pk_patterns) = cred_file.private_key_pattern {
-        for pk in pk_patterns {
-            // `redact_regex` covers the full PEM block; fall back to the
-            // header-only regex when omitted.
-            let redact_pattern = pk.redact_regex.unwrap_or(pk.regex);
-            if parses(&redact_pattern) {
-                entries.push(CredRedactEntry {
-                    label: pk.id,
-                    source: redact_pattern,
-                    regex: once_cell::sync::OnceCell::new(),
-                    tier1: Regex::new(&pk.tier1_fragment)
-                        .expect("invalid private-key Tier-1 fragment"),
-                });
-            }
-        }
-    }
-    entries
-});
-
 /// Cheap superset gate for the authoritative supported-secret registry.
 ///
 /// Large clean MCP leaves otherwise run every credential regex, structural
@@ -210,55 +127,74 @@ static CREDENTIAL_REDACT_PATTERNS: Lazy<Vec<CredRedactEntry>> = Lazy::new(|| {
 /// positive is only a candidate; the full registry still decides whether any
 /// bytes are secret.
 static SUPPORTED_SECRET_TIER1_RE: Lazy<Regex> = Lazy::new(|| {
-    #[derive(serde::Deserialize)]
-    struct CandidateFile {
-        #[serde(default)]
-        pattern: Vec<CandidatePattern>,
-        #[serde(default)]
-        private_key_pattern: Vec<CandidatePattern>,
-    }
-    #[derive(serde::Deserialize)]
-    struct CandidatePattern {
-        tier1_fragment: String,
-    }
-
-    let file: CandidateFile =
-        toml::from_str(include_str!("../assets/data/credential_patterns.toml"))
-            .expect("invalid credential_patterns.toml");
-    let mut fragments = file
-        .pattern
-        .into_iter()
-        .chain(file.private_key_pattern)
-        .map(|pattern| pattern.tier1_fragment)
-        .collect::<Vec<_>>();
-    fragments.extend(
-        [
-            // Compatibility matchers intentionally accept these provider
-            // tokens even when embedded in a larger word, so this superset
-            // must not impose the stricter registry word boundaries.
-            r"(?:sk-|AKIA|ghp_|ghs_|xox[bprs]-)[A-Za-z0-9]",
-            // Protocol credentials need not use a provider-specific shape.
-            r"(?i:\b(?:proxy-)?authorization[ \t]*:[ \t]*bearer[ \t]+)",
-            // Credential-bearing RPC URLs may be bare or follow a field name.
-            r"(?i:\b(?:https?|wss?)://)",
-            // Contextual values handled by sensitive_assets.rs. This is a
-            // deliberately broad superset; exact aliases and value validation
-            // remain authoritative in the full pass.
-            r"(?i:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password)\b)",
-        ]
-        .into_iter()
-        .map(str::to_string),
-    );
-    Regex::new(&format!("(?:{})", fragments.join("|")))
+    Regex::new(&supported_secret_tier1_pattern())
         .expect("supported-secret Tier-1 regex must compile")
 });
 
+fn supported_secret_tier1_pattern() -> String {
+    let fragments = [
+        CREDENTIAL_TIER1_FRAGMENTS,
+        // Compatibility matchers intentionally accept these provider
+        // tokens even when embedded in a larger word, so this superset
+        // must not impose the stricter registry word boundaries.
+        r"(?:sk-|AKIA|ghp_|ghs_|xox[bprs]-)[A-Za-z0-9]",
+        // Protocol credentials need not use a provider-specific shape.
+        r"(?i:\b(?:proxy-)?authorization[ \t]*:[ \t]*bearer[ \t]+)",
+        // Credential-bearing RPC URLs may be bare or follow a field name.
+        r"(?i:\b(?:https?|wss?)://)",
+        // Contextual values handled by sensitive_assets.rs. This is a
+        // deliberately broad superset; exact aliases and value validation
+        // remain authoritative in the full pass.
+        r"(?i:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password)\b)",
+    ];
+    format!("(?:{})", fragments.join("|"))
+}
+
+const SENSITIVE_VALUE_CONTEXT_TIER1: &str = r"(?i:(?:\b(?:https?|wss?)://)|(?:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password|rpc[-_ ]?(?:url|endpoint)|fork[-_ ]?url|provider[-_ ]?url)\b))";
+
 static SENSITIVE_VALUE_CONTEXT_TIER1_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i:(?:\b(?:https?|wss?)://)|(?:\b(?:private[-_ ]?key|mnemonic|seed[-_ ]?phrase|passphrase|password|access[-_ ]?key|jwt[-_ ]?secret|secret[-_ ]?key|keystore[-_ ]?password|rpc[-_ ]?(?:url|endpoint)|fork[-_ ]?url|provider[-_ ]?url)\b))",
-    )
-    .expect("sensitive-value Tier-1 regex must compile")
+    Regex::new(SENSITIVE_VALUE_CONTEXT_TIER1).expect("sensitive-value Tier-1 regex must compile")
 });
+
+/// Inputs above this go straight to the regexes: one search per text would cost
+/// more than building them once.
+const SECRET_PRECHECK_MAX_BYTES: usize = 16 * 1024;
+
+/// Exact pre-check for the two regexes above. `false` means neither can match,
+/// so an ordinary command does not build them. Building both takes 3 to 4 ms at
+/// every start.
+///
+/// Every match starts with one of these texts. In non-ASCII input, case folding
+/// lets another letter stand for `k` or `s`, so that always goes to the regexes.
+fn secret_literal_candidate(input: &str) -> bool {
+    if !input.is_ascii() || input.len() > SECRET_PRECHECK_MAX_BYTES {
+        return true;
+    }
+    CREDENTIAL_TIER1_LITERALS
+        .iter()
+        .chain(&["sk-", "AKIA", "ghp_", "ghs_", "xox", "://"])
+        .any(|literal| input.contains(literal))
+        || {
+            let lowered = input.to_ascii_lowercase();
+            [
+                "authorization",
+                "private",
+                "mnemonic",
+                "seed",
+                "passphrase",
+                "password",
+                "access",
+                "jwt",
+                "secret",
+                "keystore",
+                "rpc",
+                "fork",
+                "provider",
+            ]
+            .iter()
+            .any(|word| lowered.contains(word))
+        }
+}
 
 fn sensitive_value_tier1_candidate(input: &str) -> bool {
     if input.len() > crate::sensitive_assets::MAX_BIP39_SCAN_INPUT_BYTES {
@@ -291,12 +227,13 @@ fn sensitive_value_tier1_candidate(input: &str) -> bool {
     }) || (!input.is_ascii()
         && input.chars().any(char::is_whitespace));
     has_structural_separator
-        && (SENSITIVE_VALUE_CONTEXT_TIER1_RE.is_match(input)
+        && ((secret_literal_candidate(input) && SENSITIVE_VALUE_CONTEXT_TIER1_RE.is_match(input))
             || crate::sensitive_assets::tier1_sensitive_asset_candidate_deep(input))
 }
 
 fn supported_secret_tier1_candidate(input: &str) -> bool {
-    SUPPORTED_SECRET_TIER1_RE.is_match(input) || sensitive_value_tier1_candidate(input)
+    (secret_literal_candidate(input) && SUPPORTED_SECRET_TIER1_RE.is_match(input))
+        || sensitive_value_tier1_candidate(input)
 }
 
 fn ascii_contains_ignore_case(input: &str, needle: &[u8]) -> bool {
@@ -308,10 +245,11 @@ fn ascii_contains_ignore_case(input: &str, needle: &[u8]) -> bool {
 
 fn builtin_redaction_candidate(index: usize, input: &str) -> bool {
     match index {
-        0 | 4 => input.contains("sk-"),
+        0 => input.contains("sk-"),
         1 => input.contains("AKIA"),
         2 => input.contains("ghp_"),
         3 => input.contains("ghs_"),
+        4 => input.contains("sk-ant-"),
         5 => input.contains("xox"),
         6 => input.contains('@'),
         // A future pattern without a paired fast-path check must still reach
@@ -320,33 +258,42 @@ fn builtin_redaction_candidate(index: usize, input: &str) -> bool {
     }
 }
 
-/// Built-in redaction patterns: (label, regex).
-static BUILTIN_PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
-    vec![
-        (
-            "OpenAI API Key",
-            Regex::new(r"sk-[A-Za-z0-9]{20,}").unwrap(),
-        ),
-        ("AWS Access Key", Regex::new(r"AKIA[A-Z0-9]{16}").unwrap()),
-        ("GitHub PAT", Regex::new(r"ghp_[A-Za-z0-9]{36,}").unwrap()),
-        (
-            "GitHub Server Token",
-            Regex::new(r"ghs_[A-Za-z0-9]{36,}").unwrap(),
-        ),
-        (
-            "Anthropic API Key",
-            Regex::new(r"sk-ant-[A-Za-z0-9\-]{20,}").unwrap(),
-        ),
-        (
-            "Slack Token",
-            Regex::new(r"xox[bprs]-[A-Za-z0-9\-]{10,}").unwrap(),
-        ),
-        (
-            "Email Address",
-            Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap(),
-        ),
-    ]
-});
+type BuiltinRegex = std::sync::LazyLock<Regex>;
+
+/// Order determines report labels and overlap priority. Reading a label or
+/// rejecting a candidate must not initialize that entry's regex.
+static BUILTIN_PATTERNS: [(&str, BuiltinRegex); 7] = [
+    (
+        "OpenAI API Key",
+        BuiltinRegex::new(|| Regex::new(r"sk-[A-Za-z0-9]{20,}").unwrap()),
+    ),
+    (
+        "AWS Access Key",
+        BuiltinRegex::new(|| Regex::new(r"AKIA[A-Z0-9]{16}").unwrap()),
+    ),
+    (
+        "GitHub PAT",
+        BuiltinRegex::new(|| Regex::new(r"ghp_[A-Za-z0-9]{36,}").unwrap()),
+    ),
+    (
+        "GitHub Server Token",
+        BuiltinRegex::new(|| Regex::new(r"ghs_[A-Za-z0-9]{36,}").unwrap()),
+    ),
+    (
+        "Anthropic API Key",
+        BuiltinRegex::new(|| Regex::new(r"sk-ant-[A-Za-z0-9\-]{20,}").unwrap()),
+    ),
+    (
+        "Slack Token",
+        BuiltinRegex::new(|| Regex::new(r"xox[bprs]-[A-Za-z0-9\-]{10,}").unwrap()),
+    ),
+    (
+        "Email Address",
+        BuiltinRegex::new(|| {
+            Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap()
+        }),
+    ),
+];
 
 /// Credential carried in an HTTP Authorization header. Provider-specific
 /// token patterns are intentionally narrow, but a Bearer value is sensitive by
@@ -868,19 +815,15 @@ fn collect_base_redaction_spans(
         register_report_label(report_order, "bearer_token");
     }
 
-    for entry in CREDENTIAL_REDACT_PATTERNS.iter() {
+    for entry in redaction_patterns() {
         // The structural scanner above is authoritative for private-key blocks:
         // it stops at an exact matching footer and fails closed to EOF only
         // when that footer is absent. The registry's fallback regexes consume
-        // to EOF unconditionally and are retained for detection, but must not
-        // widen an already validated complete-block redaction span.
-        if matches!(entry.label.as_str(), "private_key" | "pgp_private_key") {
+        // to EOF unconditionally and must not widen a complete block's span.
+        if matches!(entry.label, "private_key" | "pgp_private_key") {
             continue;
         }
-        if !entry.tier1.is_match(input) {
-            continue;
-        }
-        let Some(regex) = entry.regex() else {
+        let Some(regex) = entry.regex_for(input) else {
             continue;
         };
         let mut matches = 0usize;
@@ -891,12 +834,12 @@ fn collect_base_redaction_spans(
                 matched.end(),
                 format!("[REDACTED:{}]", entry.label),
                 credential_priority,
-                report_counts.then_some(entry.label.as_str()),
+                report_counts.then_some(entry.label),
             );
             matches += 1;
         }
         if report_counts && matches > 0 {
-            register_report_label(report_order, &entry.label);
+            register_report_label(report_order, entry.label);
         }
     }
 
@@ -946,25 +889,28 @@ pub fn redact_supported_secrets(input: &str) -> String {
     analyze_supported_secrets(input).redacted
 }
 
+fn collect_supported_secret_spans(
+    input: &str,
+    spans: &mut Vec<RedactionSpan>,
+) -> SupportedSecretStatus {
+    if !supported_secret_tier1_candidate(input) {
+        return SupportedSecretStatus::default();
+    }
+    collect_base_redaction_spans(
+        input,
+        BaseRedactionMode::SupportedSecrets,
+        spans,
+        &mut Vec::new(),
+    )
+}
+
 /// Run the supported-secret registry once and retain the distinction between a
 /// confirmed credential and bounded analysis that could not be completed.
 /// Callers making policy decisions must use this checked form rather than infer
 /// status from a fixed redaction marker.
 pub(crate) fn analyze_supported_secrets(input: &str) -> SupportedSecretAnalysis {
-    if !supported_secret_tier1_candidate(input) {
-        return SupportedSecretAnalysis {
-            redacted: input.to_string(),
-            status: SupportedSecretStatus::default(),
-        };
-    }
     let mut spans = Vec::new();
-    let mut unused_label_order = Vec::new();
-    let status = collect_base_redaction_spans(
-        input,
-        BaseRedactionMode::SupportedSecrets,
-        &mut spans,
-        &mut unused_label_order,
-    );
+    let status = collect_supported_secret_spans(input, &mut spans);
     SupportedSecretAnalysis {
         redacted: render_redaction_spans(input, spans).0,
         status,
@@ -976,8 +922,8 @@ pub(crate) fn analyze_supported_secrets(input: &str) -> SupportedSecretAnalysis 
 /// Security-sensitive internal callers use [`analyze_supported_secrets`] to
 /// preserve that distinction in their public finding identity.
 pub fn contains_supported_secret(input: &str) -> bool {
-    let analysis = analyze_supported_secrets(input);
-    analysis.status.confirmed_secret || analysis.status.analysis_incomplete
+    let status = collect_supported_secret_spans(input, &mut Vec::new());
+    status.confirmed_secret || status.analysis_incomplete
 }
 
 /// Mandatory projection for attacker-controlled text that will participate in
@@ -1005,6 +951,14 @@ pub(crate) fn privacy_project_durable_text(input: &str) -> String {
     });
 
     let projected = redact_supported_secrets(input);
+    // Both regexes need one of these texts or a run of 64 hex digits. Look for
+    // that first: most texts have neither, and building the regexes takes longer
+    // than everything else here.
+    let canary = projected.contains("CANARY") || projected.contains("canary_");
+    let scalar = crate::util::has_hex_run(&projected, 64);
+    if !canary && !scalar {
+        return projected;
+    }
     let mut spans = Vec::new();
     for matched in TIRITH_CANARY_TOKEN.find_iter(&projected) {
         push_redaction_span(
@@ -1039,6 +993,9 @@ pub(crate) fn privacy_project_durable_text(input: &str) -> String {
             PRIORITY_STRUCTURED_WALLET,
             None,
         );
+    }
+    if spans.is_empty() {
+        return projected;
     }
     render_redaction_spans(&projected, spans).0
 }
@@ -1076,9 +1033,7 @@ pub(crate) fn is_fixed_redaction_marker(value: &str) -> bool {
             | "path"
             | "invalid_endpoint"
     ) || BUILTIN_PATTERNS.iter().any(|(fixed, _)| *fixed == label)
-        || CREDENTIAL_REDACT_PATTERNS
-            .iter()
-            .any(|entry| entry.label == label)
+        || redaction_patterns().any(|entry| entry.label == label)
 }
 
 /// Project a free-form key/value pair while retaining the key as context for
@@ -1681,6 +1636,10 @@ pub fn redact_shell_assignments(input: &str) -> String {
 }
 
 fn shell_assignment_value_ranges(input: &str) -> Vec<std::ops::Range<usize>> {
+    // Both NAME=value and $env:NAME = value require a literal equals sign.
+    if !input.contains('=') {
+        return Vec::new();
+    }
     let chars: Vec<char> = input.chars().collect();
     let mut byte_offsets = input
         .char_indices()
@@ -2108,6 +2067,67 @@ mod tests {
     /// still hold exactly the entries an eager compile kept (every shipped
     /// pattern compiles), and a lazily compiled entry must redact exactly as
     /// the eager regex does.
+    /// Every text that can start a match of the two Tier-1 regexes passes the
+    /// quick check, in either ASCII case.
+    #[test]
+    fn the_secret_pre_check_admits_every_possible_match() {
+        for pattern in [
+            supported_secret_tier1_pattern(),
+            SENSITIVE_VALUE_CONTEXT_TIER1.to_string(),
+        ] {
+            assert!(!pattern.contains("(?i)"), "only the scoped form is handled");
+            let hir = regex_syntax::parse(&pattern.replace("(?i:", "(?:")).unwrap();
+            let starts = regex_syntax::hir::literal::Extractor::new()
+                .limit_class(10)
+                .extract(&hir);
+            let starts = starts.literals().expect("a finite set of starts");
+            assert!(starts.len() >= 15, "{}", starts.len());
+            for start in starts {
+                let start = std::str::from_utf8(start.as_bytes()).unwrap();
+                assert!(secret_literal_candidate(start), "{start:?}");
+                assert!(
+                    secret_literal_candidate(&start.to_ascii_uppercase())
+                        || !Regex::new(&format!("^(?:{pattern})"))
+                            .unwrap()
+                            .is_match(&format!("{}a", start.to_ascii_uppercase())),
+                    "{start:?}"
+                );
+            }
+        }
+        assert!(secret_literal_candidate("pa\u{17f}\u{17f}word=x"));
+        assert!(secret_literal_candidate(
+            &"x".repeat(SECRET_PRECHECK_MAX_BYTES + 1)
+        ));
+        for ordinary in ["git status", "ls -la /Users/dev/projects/api", "cargo test"] {
+            assert!(!secret_literal_candidate(ordinary), "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn durable_text_still_hides_canaries_and_bare_scalars() {
+        let scalar = "1".repeat(64);
+        for (input, expected) in [
+            (format!("x {scalar} y"), "x [REDACTED:evm_private_key] y"),
+            (format!("0x{scalar}"), "[REDACTED:evm_private_key]"),
+            (format!("{scalar}1"), ""),
+            (
+                "TIRITH_CANARY_TOKEN=canary_0123456789abcdef01234567".to_string(),
+                "[REDACTED:tirith_canary]",
+            ),
+            (
+                format!("ghp_canary_{}", "a1".repeat(15)),
+                "[REDACTED:tirith_canary]",
+            ),
+        ] {
+            let projected = privacy_project_durable_text(&input);
+            if expected.is_empty() {
+                assert_eq!(projected, input, "65 digits are no scalar");
+            } else {
+                assert_eq!(projected, expected);
+            }
+        }
+    }
+
     #[test]
     fn lazily_compiled_credential_patterns_match_the_eager_registry() {
         #[derive(serde::Deserialize)]
@@ -2143,16 +2163,118 @@ mod tests {
                 (id, regex)
             })
             .collect();
-        assert_eq!(CREDENTIAL_REDACT_PATTERNS.len(), eager.len());
-        for (entry, (id, regex)) in CREDENTIAL_REDACT_PATTERNS.iter().zip(&eager) {
-            assert_eq!(&entry.label, id);
-            assert_eq!(entry.regex().map(Regex::as_str), Some(regex.as_str()));
+        let mut inputs: Vec<_> = registry_examples().into_iter().map(|(s, _)| s).collect();
+        let unicode = format!("github_pat_{}", "λ".repeat(82));
+        inputs.extend([
+            format!("{} {unicode} xoxa-١-٢-A {unicode}", "q".repeat(16 * 1024)),
+            format!("λ{unicode} {unicode}λ"),
+            format!("github_pat_{}", "λ".repeat(81)),
+            "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".to_string(),
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/scope, Signature=abc"
+                .to_string(),
+            "-----BEGIN RSA PRIVATE KEY-----\nbody".to_string(),
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nbody".to_string(),
+        ]);
+        assert_eq!(redaction_patterns().count(), eager.len());
+        for (entry, (id, regex)) in redaction_patterns().zip(&eager) {
+            assert_eq!(entry.label, id.as_str());
+            let mut witnessed = false;
+            for input in &inputs {
+                let spans = |re: &Regex| re.find_iter(input).map(|m| m.range()).collect::<Vec<_>>();
+                let expected = spans(regex);
+                witnessed |= !expected.is_empty();
+                let actual = entry.regex_for(input).map_or_else(Vec::new, |candidate| {
+                    assert_eq!(candidate.as_str(), regex.as_str());
+                    spans(candidate)
+                });
+                assert_eq!(actual, expected, "{id}");
+            }
+            assert!(witnessed, "missing eager match example for {id}");
         }
         // The redaction itself is unchanged for a credential the lazy path
         // compiles on demand.
         let input = format!("token ghp_{} end", "a".repeat(36));
         let redacted = redact(&input);
         assert!(!redacted.contains(&"a".repeat(36)), "{redacted}");
+    }
+
+    #[test]
+    fn detection_cost_builtin_order_and_supported_secret_scope() {
+        // Embed the provider shapes inside words to exercise the permissive
+        // compatibility regexes independently of the stricter provider table.
+        let tokens = [
+            format!("sk-{}", "a".repeat(20)),
+            format!("AKIA{}", "A".repeat(16)),
+            format!("ghp_{}", "a".repeat(36)),
+            format!("ghs_{}", "b".repeat(36)),
+            format!("sk-ant-{}", "a".repeat(20)),
+            format!("xoxb-{}", "a".repeat(10)),
+        ];
+        let email = "dev@mailer.example";
+        assert!(!contains_supported_secret(email));
+        assert_eq!(redact_supported_secrets(email), email);
+        assert_eq!(redact(email), "[REDACTED:Email Address]");
+        let mut input = email.to_string();
+        let mut expected = "[REDACTED:Email Address]".to_string();
+        for (index, token) in tokens.iter().enumerate().rev() {
+            let text = format!("λ{token}");
+            let analysis = analyze_supported_secrets(&text);
+            assert!(analysis.status.confirmed_secret);
+            assert!(contains_supported_secret(&text));
+            let marker = format!("λ[REDACTED:{}]", BUILTIN_PATTERNS[index].0);
+            assert_eq!(analysis.redacted, marker);
+            input.push_str(&format!(" {text}"));
+            expected.push_str(&format!(" {marker}"));
+        }
+        let report = redact_for_audience(&input, ShareAudience::Generic);
+        assert_eq!(report.redacted_content, expected);
+        assert_eq!(
+            report
+                .redactions
+                .iter()
+                .map(|row| (row.label.as_str(), row.count))
+                .collect::<Vec<_>>(),
+            [
+                ("openai_api_key", 1),
+                ("aws_access_key_builtin", 1),
+                ("github_pat_builtin", 1),
+                ("github_server_token", 1),
+                ("anthropic_api_key_builtin", 1),
+                ("slack_token_builtin", 1),
+                ("email_address", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn detection_cost_assignment_guard_keeps_custom_and_non_assignment_spans() {
+        let input = "λ cat ~/.ssh/id_rsa; 'Authorization: Bearer opaque.abc' ticket-42";
+        let compiled = CompiledCustomPatterns::try_new(&[r"ticket-\d+".to_string()]).unwrap();
+        let plain = CompiledCustomPatterns::try_new(&[]).unwrap();
+        for (patterns, tail) in [
+            (&compiled, CUSTOM_REDACTION_MARKER),
+            (&plain, "ticket-42"),
+            (&compiled, CUSTOM_REDACTION_MARKER),
+        ] {
+            assert_eq!(
+                redact_command_text_with_compiled(input, patterns),
+                format!(
+                "λ cat ~/[REDACTED:path]; 'Authorization: Bearer [REDACTED:Bearer Token]' {tail}"
+            )
+            );
+        }
+        for (input, expected) in [
+            ("λ KEY='a ; b' echo ok", "λ KEY=[REDACTED] echo ok"),
+            (
+                "λ $EnV:ITEM = \"a & b\"; next",
+                "λ $EnV:ITEM = [REDACTED]; next",
+            ),
+            ("λ KEY='open quote", "λ KEY=[REDACTED]"),
+            ("λ $env:ITEM =", "λ $env:ITEM =[REDACTED]"),
+            ("λ KEY:value", "λ KEY:value"),
+        ] {
+            assert_eq!(redact_shell_assignments(input), expected);
+        }
     }
 
     #[test]
@@ -2222,9 +2344,8 @@ mod tests {
         assert!(!redacted.contains("SG."));
     }
 
-    #[test]
-    fn registry_redaction_replaces_bare_tokens_with_fixed_labels() {
-        let cases = vec![
+    fn registry_examples() -> Vec<(String, &'static str)> {
+        vec![
             ("AKIAIOSFODNN7EXAMPLE".to_string(), "AKIA"),
             (format!("AIzaSy{}", "A".repeat(33)), "AIzaSy"),
             (format!("ghp_{}", "A".repeat(36)), "ghp_"),
@@ -2249,8 +2370,12 @@ mod tests {
                 format!("AGE-SECRET-KEY-1{}", "A".repeat(58)),
                 "AGE-SECRET-KEY-1",
             ),
-        ];
-        for (secret, prefix) in cases {
+        ]
+    }
+
+    #[test]
+    fn registry_redaction_replaces_bare_tokens_with_fixed_labels() {
+        for (secret, prefix) in registry_examples() {
             assert!(
                 supported_secret_tier1_candidate(&secret),
                 "registry credential must remain reachable through Tier 1: {prefix}"

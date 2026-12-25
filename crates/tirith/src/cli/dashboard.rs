@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::control::http;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tirith_core::dashboard::{self, DashboardSnapshot, HookSummary};
 
 /// Hard TTL for a `serve` token — after this every request 401s even with the
@@ -101,8 +101,8 @@ pub fn authorize(
     host_header: Option<&str>,
     query_token: Option<&str>,
     expected_token: &str,
-    now: DateTime<Utc>,
-    issued_at: DateTime<Utc>,
+    now: Timestamp,
+    issued_at: Timestamp,
 ) -> Decision {
     // 1. DNS-rebinding guard — Host must be loopback.
     match host_header {
@@ -112,11 +112,8 @@ pub fn authorize(
 
     // 2. TTL. A negative age (backward clock jump) is treated as not-expired;
     //    the hard upper bound is what matters here. The mono check enforces it.
-    let age = now.signed_duration_since(issued_at);
-    // Fall back to 1h rather than skipping the check (a skip would let a stale
-    // token live forever); `from_std` can't actually fail for a fixed 1h.
-    let ttl = chrono::Duration::from_std(TOKEN_TTL).unwrap_or_else(|_| chrono::Duration::hours(1));
-    if age >= ttl {
+    let age = now.duration_since(issued_at);
+    if Duration::try_from(age).is_ok_and(|elapsed| elapsed >= TOKEN_TTL) {
         return Decision::Unauthorized;
     }
 
@@ -304,7 +301,7 @@ pub fn export(out: Option<&str>, json: bool) -> i32 {
 fn resolve_export_path(out: Option<&str>) -> Result<PathBuf, String> {
     match out {
         None => {
-            let date = Utc::now().format("%Y-%m-%d").to_string();
+            let date = tirith_core::utc::date(Timestamp::now());
             let filename = format!("tirith-dashboard-{date}.html");
             let dir = home::home_dir()
                 .map(|h| h.join("Documents"))
@@ -437,7 +434,7 @@ pub fn serve(port: Option<u16>, json: bool) -> i32 {
     };
 
     let url = format!("http://127.0.0.1:{actual_port}/?token={token}");
-    let issued_at = Utc::now();
+    let issued_at = Timestamp::now();
     // Monotonic issue instant — the authoritative, clock-jump-resistant TTL
     // reference (see `mono_ttl_expired`), sharing `issued_at`'s logical time.
     let issued_mono = Instant::now();
@@ -507,7 +504,7 @@ fn loop_outcome_exit_code(outcome: LoopOutcome) -> i32 {
 fn serve_loop(
     server: &TcpListener,
     token: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: Timestamp,
     issued_mono: Instant,
 ) -> LoopOutcome {
     let active = Arc::new(AtomicUsize::new(0));
@@ -521,8 +518,7 @@ fn serve_loop(
 
         match server.accept() {
             Ok((stream, _)) => {
-                // Rust 1.99 deprecates `fetch_update` as a rename to
-                // `try_update`, which the 1.83 MSRV does not have.
+                // `fetch_update` works on both Rust 1.83 and 1.89; `try_update` does not.
                 #[allow(deprecated)]
                 let admitted = active
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -570,7 +566,7 @@ fn serve_loop(
 fn respond_to(
     request: &http::Request,
     token: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: Timestamp,
     issued_mono: Instant,
 ) -> (u16, String) {
     // AUTHORITATIVE TTL gate, checked FIRST (R7-4): a monotonic `Instant` can't
@@ -594,7 +590,7 @@ fn respond_to(
         request.header("host"),
         query_token.as_deref(),
         token,
-        Utc::now(),
+        Timestamp::now(),
         issued_at,
     ) {
         // Re-render fresh so a long-lived tab reflects new activity (the
@@ -621,7 +617,7 @@ fn respond_to(
 fn handle_connection(
     mut stream: TcpStream,
     token: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: Timestamp,
     issued_mono: Instant,
 ) {
     let opened = Instant::now();
@@ -680,6 +676,7 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
 
     // F2 — export/serve error branches must honor `--json` (structured JSON on
     // stdout, never a stderr line). We pin the JSON SHAPE on the pure helper and
@@ -848,17 +845,13 @@ mod tests {
         "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
     }
 
-    fn now() -> DateTime<Utc> {
-        Utc::now()
-    }
-
     // Invariant G — authorize() is pure; every branch is unit-tested without a
     // socket.
 
     #[test]
     fn authorize_ok_for_loopback_host_and_good_token() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let n = now();
+        let n = Timestamp::now();
         assert_eq!(
             authorize(Some("127.0.0.1:8080"), Some(token()), token(), n, n),
             Decision::Ok
@@ -882,7 +875,7 @@ mod tests {
     #[test]
     fn authorize_forbids_foreign_host_dns_rebinding() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let n = now();
+        let n = Timestamp::now();
         // A DNS-rebinding attacker's browser sends the attacker hostname in Host.
         assert_eq!(
             authorize(Some("evil.example.com"), Some(token()), token(), n, n),
@@ -919,7 +912,7 @@ mod tests {
     #[test]
     fn authorize_unauthorized_for_missing_or_wrong_token() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let n = now();
+        let n = Timestamp::now();
         // Missing token.
         assert_eq!(
             authorize(Some("127.0.0.1:8080"), None, token(), n, n),
@@ -947,19 +940,30 @@ mod tests {
     #[test]
     fn authorize_unauthorized_when_token_expired() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let issued = Utc::now() - chrono::Duration::hours(2); // older than TTL
-        let n = Utc::now();
-        // Correct Host AND correct token, but the token has aged out → 401.
+        let n = Timestamp::now();
+        let issued = n - SignedDuration::from_hours(2); // older than TTL
+                                                        // Correct Host AND correct token, but the token has aged out → 401.
         assert_eq!(
             authorize(Some("127.0.0.1:8080"), Some(token()), token(), n, issued),
             Decision::Unauthorized
         );
         // Just inside the TTL is still OK.
-        let fresh = n - chrono::Duration::minutes(59);
+        let fresh = n - SignedDuration::from_mins(59);
         assert_eq!(
             authorize(Some("127.0.0.1:8080"), Some(token()), token(), n, fresh),
             Decision::Ok
         );
+    }
+
+    #[test]
+    fn authorize_preserves_wall_clock_ttl_precision_and_backward_jumps() {
+        let tick = Duration::from_nanos(1);
+        let issued = Timestamp::UNIX_EPOCH + tick;
+        let expiry = issued + TOKEN_TTL;
+        let decide = |now| authorize(Some("127.0.0.1"), Some(token()), token(), now, issued);
+        assert_eq!(decide(expiry - tick), Decision::Ok);
+        assert_eq!(decide(expiry), Decision::Unauthorized);
+        assert_eq!(decide(issued - TOKEN_TTL), Decision::Ok);
     }
 
     // R7-4 — the authoritative TTL is monotonic, so a backward clock jump can't
@@ -982,8 +986,8 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // A foreign Host with an expired token + wrong token still reports 403
         // (Forbidden), proving Host is evaluated first.
-        let issued = Utc::now() - chrono::Duration::hours(5);
-        let n = Utc::now();
+        let n = Timestamp::now();
+        let issued = n - SignedDuration::from_hours(5);
         assert_eq!(
             authorize(Some("evil.com"), Some("wrong"), token(), n, issued),
             Decision::Forbidden
@@ -1147,7 +1151,7 @@ mod tests {
     fn serve_connections(
         count: usize,
         token: &str,
-        issued: DateTime<Utc>,
+        issued: Timestamp,
         issued_mono: Instant,
     ) -> (u16, std::thread::JoinHandle<()>) {
         let server = bind_loopback(None).expect("bind 127.0.0.1:0");
@@ -1196,7 +1200,7 @@ mod tests {
     fn serve_loopback_authorizes_real_requests() {
         // A fixed token + fresh issue time so the TTL never expires mid-test.
         let token = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
-        let issued = Utc::now();
+        let issued = Timestamp::now();
         let issued_mono = Instant::now();
 
         // Handle exactly three requests on a worker thread, then drop the server.
@@ -1236,7 +1240,7 @@ mod tests {
     #[test]
     fn unauthorized_responses_carry_hardening_headers() {
         let token = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
-        let issued = Utc::now();
+        let issued = Timestamp::now();
         let issued_mono = Instant::now();
 
         // Handle exactly two requests: one 401, one 403.
@@ -1281,7 +1285,7 @@ mod tests {
         use std::time::Duration as StdDuration;
 
         let token = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
-        let issued = Utc::now();
+        let issued = Timestamp::now();
         let issued_mono = Instant::now();
 
         let (port, handle) = serve_connections(1, token, issued, issued_mono);
@@ -1378,7 +1382,7 @@ mod tests {
         // its status. A deadline-bounded read makes a re-introduced drain fail
         // (not flakily).
         fn serve_one(token: &str, raw_request: &str) -> u16 {
-            let issued = Utc::now();
+            let issued = Timestamp::now();
             let issued_mono = Instant::now();
             let (port, handle) = serve_connections(1, token, issued, issued_mono);
 
@@ -1499,7 +1503,7 @@ mod tests {
     fn report_requests_beyond_the_control_api_shape_still_get_the_report_decision() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let token = "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
-        let (port, handle) = serve_connections(3, token, Utc::now(), Instant::now());
+        let (port, handle) = serve_connections(3, token, Timestamp::now(), Instant::now());
         let send = |raw: String| {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
             stream.write_all(raw.as_bytes()).expect("write request");
@@ -1601,7 +1605,7 @@ mod tests {
             ),
         ];
         for (raw, expected) in cases {
-            let (port, handle) = serve_connections(1, token, Utc::now(), Instant::now());
+            let (port, handle) = serve_connections(1, token, Timestamp::now(), Instant::now());
             let raw = raw.replace("{port}", &port.to_string());
             let (status, took) = status_within(port, &raw);
             assert_eq!(status, expected, "{raw:?}");
@@ -1688,7 +1692,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let run = |raw: &str, head: &[bool]| {
-            let (port, handle) = serve_connections(1, token, Utc::now(), Instant::now());
+            let (port, handle) = serve_connections(1, token, Timestamp::now(), Instant::now());
             let raw = raw
                 .replace("{port}", &port.to_string())
                 .replace("{token}", token);
@@ -1882,7 +1886,7 @@ mod tests {
     /// Answer one raw request on one connection through the production
     /// `handle_connection` (env cleared like the other serve tests).
     fn serve_one(token: &str, raw: &str) -> Vec<Answer> {
-        let (port, handle) = serve_connections(1, token, Utc::now(), Instant::now());
+        let (port, handle) = serve_connections(1, token, Timestamp::now(), Instant::now());
         let raw = raw
             .replace("{port}", &port.to_string())
             .replace("{token}", token);
@@ -1993,10 +1997,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("{raw:?}: no Date header: {answer:?}"));
             // IMF-fixdate, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
             assert_eq!(date.len(), 29, "{raw:?}: {date:?}");
-            let parsed = chrono::NaiveDateTime::parse_from_str(date, "%a, %d %b %Y %H:%M:%S GMT")
-                .unwrap_or_else(|e| panic!("{raw:?}: {date:?} is not an IMF-fixdate: {e}"))
-                .and_utc();
-            let skew = (Utc::now() - parsed).num_seconds().abs();
+            const IMF_FIXDATE: &str = "%a, %d %b %Y %H:%M:%S GMT";
+            let parsed = jiff::civil::DateTime::strptime(IMF_FIXDATE, date)
+                .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt))
+                .unwrap_or_else(|e| panic!("{raw:?}: {date:?} is not an IMF-fixdate: {e}"));
+            assert_eq!(parsed.strftime(IMF_FIXDATE).to_string(), *date, "{raw:?}");
+            let skew = Timestamp::now().duration_since(parsed).as_secs().abs();
             assert!(skew < 120, "{raw:?}: Date {date:?} is {skew} s off");
         }
     }
@@ -2005,7 +2011,7 @@ mod tests {
     // deadline, without an error response.
     #[test]
     fn idle_keep_alive_connection_is_closed_quietly_after_the_head_deadline() {
-        let (port, handle) = serve_connections(1, "token", Utc::now(), Instant::now());
+        let (port, handle) = serve_connections(1, "token", Timestamp::now(), Instant::now());
         let started = Instant::now();
         let (answers, trailing) = exchange(
             port,
@@ -2029,7 +2035,7 @@ mod tests {
         let server = bind_loopback(None).expect("bind 127.0.0.1:0");
         server.set_nonblocking(true).expect("nonblocking listener");
         assert_eq!(
-            serve_loop(&server, "token", Utc::now(), issued_mono),
+            serve_loop(&server, "token", Timestamp::now(), issued_mono),
             LoopOutcome::TtlExpired
         );
     }

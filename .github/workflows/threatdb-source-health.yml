@@ -1,0 +1,49 @@
+name: ThreatDB source health
+
+on:
+  schedule:
+    - cron: '23 6 * * *' # After the daily watcher and publisher, independent of both.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  source-health:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report source lag, publisher coverage and watcher failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          failed=0
+          report="$RUNNER_TEMP/source-health.json"
+          diagnostics="$RUNNER_TEMP/source-health-errors.txt"
+          # Bound response spooling as well as parsed bytes and API calls.
+          ulimit -f 8192
+          if ! python3 -B .github/scripts/threatdb-source-health.py --workflow > "$report" 2> "$diagnostics"; then
+            failed=1
+          fi
+          if [[ ! -s "$report" ]]; then
+            echo '::error::The health checker could not produce a report from the available evidence.'
+            report="$diagnostics"
+            failed=1
+          fi
+          {
+            printf '## ThreatDB source health\n\n'
+            printf 'Publisher freshness is independent of manual lag observations. Unknown event times remain null. A successful workflow is not evidence of pin adoption.\n\n'
+            # Render as bounded, indented plain text; never interpret evidence as workflow commands or Markdown.
+            head -c 16384 "$report" | LC_ALL=C tr -cd '[:print:]\n' | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( failed )); then
+            echo '::error::ThreatDB source health alert. See the job summary for the affected signals.'
+            exit 1
+          fi

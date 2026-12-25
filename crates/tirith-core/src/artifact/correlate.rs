@@ -614,10 +614,9 @@ mod tests {
     // hash or an empty / v1 DB.
     mod hash_lookup {
         use super::*;
-        use crate::threatdb::Confidence;
-        use crate::threatdb::{ThreatDb, ThreatDbFormat, ThreatDbWriter, ThreatSource};
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
+        use crate::threatdb::{
+            test_signing_key, Confidence, ThreatDb, ThreatDbFormat, ThreatDbWriter, ThreatSource,
+        };
 
         /// A deterministic 32-byte digest from a seed (matches the threatdb test
         /// helper), plus its lowercase-hex form for an inspection's `sha256` field.
@@ -633,7 +632,7 @@ mod tests {
         /// generated fresh and discarded; `from_bytes` does not verify against the
         /// embedded production key, so a self-signed DB loads for the read path.
         fn malicious_db() -> ThreatDb {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = test_signing_key();
             let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
             writer.add_artifact_sha256(
                 sha(0xAA),
@@ -657,7 +656,7 @@ mod tests {
 
         /// An EMPTY signed v2 DB (no hash records) — a present DB that knows nothing.
         fn empty_db() -> ThreatDb {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = test_signing_key();
             let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
             let bytes = writer
                 .build_format(ThreatDbFormat::V2, &key)
@@ -715,6 +714,110 @@ mod tests {
                 txt.contains("demo/_payload.so"),
                 "evidence must name the matched member: {txt}"
             );
+        }
+
+        #[test]
+        fn inv15_native_capability_cannot_borrow_another_members_evidence() {
+            use crate::artifact::{evaluate_inspected_artifact, ArtifactFile, ArtifactFileKind};
+            use crate::policy::Policy;
+            use crate::verdict::Action;
+
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            const WHEEL: &str = "demo-1.0-cp311-cp311-linux_x86_64.whl";
+            let db = malicious_db();
+            let mut base = wheel_inspection(WHEEL);
+            let InspectionSubject::Artifact(identity) = &mut base.subject else {
+                panic!("expected a wheel");
+            };
+            // The helper's default digest matches the DB's *whole wheel* record.
+            identity.sha256 = sha_hex(0x33);
+            let loader = SubjectLocation::member(WHEEL, "demo/_core.so");
+            let other = SubjectLocation::member(WHEEL, "demo/_other.so");
+            base.files.push(ArtifactFile {
+                location: loader.clone(),
+                size: 100,
+                sha256: sha_hex(0x11),
+                kind: ArtifactFileKind::NativeModule,
+            });
+            base.signals.push(ArtifactSignal {
+                kind: ArtifactSignalKind::NativeExecutionEntry,
+                location: loader.clone(),
+                evidence: "PyInit__core".into(),
+                confidence: EdgeConfidence::High,
+            });
+            base.signals.push(ArtifactSignal {
+                kind: ArtifactSignalKind::NativeDangerCapability,
+                location: loader,
+                evidence: "dynamic-loader import (dlopen)".into(),
+                confidence: EdgeConfidence::Medium,
+            });
+            base.signals.push(ArtifactSignal {
+                kind: ArtifactSignalKind::NativeCorroboration,
+                location: other.clone(),
+                evidence: "sensitive path (/vault/id_rsa)".into(),
+                confidence: EdgeConfidence::Medium,
+            });
+
+            // Test the evaluator with no precomputed chain: hash and ownership
+            // findings must remain independent. The two-member wheel in
+            // native_context tests the producer with and without a real chain.
+            for (hit, unlisted, action) in [
+                (false, false, Action::Allow),
+                (true, false, Action::Block),
+                (false, true, Action::Block),
+                (true, true, Action::Block),
+            ] {
+                let mut inspection = base.clone();
+                inspection.files.push(ArtifactFile {
+                    location: other.clone(),
+                    size: 120,
+                    sha256: sha_hex(if hit { 0xBB } else { 0x22 }),
+                    kind: ArtifactFileKind::NativeModule,
+                });
+                if unlisted {
+                    inspection.signals.push(ArtifactSignal {
+                        kind: ArtifactSignalKind::UnlistedInstalledFile,
+                        location: other.clone(),
+                        evidence: "native member not listed in RECORD".into(),
+                        confidence: EdgeConfidence::High,
+                    });
+                }
+                let verdict =
+                    evaluate_inspected_artifact(&inspection, &[], &Policy::default(), Some(&db));
+                assert_eq!(verdict.action, action, "hit={hit} unlisted={unlisted}");
+                assert_eq!(
+                    verdict.findings.len(),
+                    usize::from(hit) + usize::from(unlisted)
+                );
+                for (expected, rule, severity, detail) in [
+                    (
+                        hit,
+                        RuleId::ArtifactKnownMalicious,
+                        Severity::Critical,
+                        "confidence: confirmed",
+                    ),
+                    (
+                        unlisted,
+                        RuleId::PythonInstalledIntegrityViolation,
+                        Severity::High,
+                        "RECORD",
+                    ),
+                ] {
+                    let finding = verdict.findings.iter().find(|f| f.rule_id == rule);
+                    assert_eq!(finding.is_some(), expected, "{rule:?}");
+                    if let Some(f) = finding {
+                        assert_eq!(f.severity, severity);
+                        let contains = |needle: &str| {
+                            f.evidence.iter().any(|e| {
+                                matches!(e, Evidence::Text { detail } if detail.contains(needle))
+                            })
+                        };
+                        assert!(contains("!/demo/_other.so"));
+                        assert!(contains(detail));
+                        assert!(!contains("_core.so"));
+                    }
+                }
+            }
         }
 
         #[test]

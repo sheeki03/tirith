@@ -488,7 +488,7 @@ fn backup_name(name: &CStr, state: &StableFileState) -> CString {
     CString::new(format!(
         "{BACKUP_MARKER}{}-{}_{}_{}",
         destination_tag(name),
-        chrono::Local::now().format("%Y%m%d-%H%M%S-%9f"),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S-%9f"),
         backup_binding(name, state),
         uuid::Uuid::new_v4().simple()
     ))

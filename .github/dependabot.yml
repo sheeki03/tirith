@@ -20,3 +20,60 @@ updates:
     # other actions still get grouped auto-updates without noise on this one.
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"
+
+  # Propose lockfile changes, not wider manifest constraints.
+  # The minimum version is Rust 1.89. The 1.83 comparison uses the
+  # unmodified historical revision and its own lockfile.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    versioning-strategy: "lockfile-only"
+    groups:
+      workspace-cargo:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+    # Keep the explicit home cap in Cargo.toml under manual review.
+    # Ignore version proposals only, not security updates.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "home"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+
+  # The nightly fuzz workspace resolves independently of the shipped crates.
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    versioning-strategy: "lockfile-only"
+    groups:
+      fuzz-cargo:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # The evidence verifier is a detached build tool with its own lock.
+  - package-ecosystem: "cargo"
+    directory: "/tools/qualification/rust"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    versioning-strategy: "lockfile-only"
+    groups:
+      verifier-cargo:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

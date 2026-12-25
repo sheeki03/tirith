@@ -16,23 +16,50 @@ tirith setup shell --shell zsh --remove --dry-run
 tirith setup shell --shell zsh --remove
 ```
 
-Select the shell you configured (`bash`, `zsh`, `fish`, `nushell`, `powershell`
-or `pwsh`). The shared resolver accounts for custom shell roots. Managed removal
-preserves manually added lines and unrelated settings; remove your own
-`tirith init` line separately. The paths below are common defaults, not a list
-that overrides `ZDOTDIR`, XDG paths or the actual PowerShell profile:
-
+Replace `zsh` with `bash`, `fish` or `nushell` as appropriate. For PowerShell
+use the instructions below. Managed removal preserves manually added lines
+and unrelated settings; remove your own `tirith init` line separately. The
+paths below are common defaults, not a list that overrides `ZDOTDIR`, XDG
+paths or the actual PowerShell profile:
 
 | Shell | Config file |
 |-------|-------------|
 | zsh | `~/.zshrc` |
 | bash | `~/.bashrc` |
 | fish | `~/.config/fish/config.fish` |
-| PowerShell | `$PROFILE` |
+| PowerShell | `$PROFILE.CurrentUserCurrentHost` in the console for the selected edition |
 | Nushell | `$nu.config-path` |
 
 Open a fresh terminal after removal so the old loaded hook is no longer active.
 Stop any Tirith service you started before deleting its executable or state.
+
+### Remove managed PowerShell activation
+
+Before uninstalling the package, work as the profile owner in a trusted
+console started with `-NoProfile`. [Save a private, readable copy of the
+profile](user-journeys.md#before-changing-a-powershell-profile) before removal.
+Replace this Scoop example with the verified native executable's absolute
+path, not a shim. Double any apostrophe inside the single quotes. If the old
+image is missing or suspect, use another verified copy with managed removal
+support. Do not run the suspect image, even for a preview.
+
+```powershell
+& 'C:\Users\Alex\scoop\apps\tirith\current\tirith.exe' setup shell --shell pwsh --remove --dry-run
+```
+
+Check the target, then repeat without `--dry-run`. Use `--shell powershell`
+for Windows PowerShell 5.1; remove each configured edition separately.
+Removal needs no `--force` or approval of a replacement binary. It removes
+well-formed managed blocks, not personal commands. Repeating it with no
+block leaves the profile unchanged. Review any manual activation, including
+old dot-sourcing lines and custom host profiles, in a text editor. Resolve
+broken markers by hand rather than deleting the profile. Close old consoles
+to retire their loaded handlers.
+
+Save the operation ID. To [undo a removal](user-journeys.md#undo-a-powershell-profile-change),
+review your private copy, not just operation status. Undo can restore an old
+startup command, not its executable. Inspect the restored text from
+`-NoProfile` before normal startup, especially if you have no earlier copy.
 
 ## Remove AI-agent integrations
 

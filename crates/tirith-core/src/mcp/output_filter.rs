@@ -1389,6 +1389,12 @@ fn is_injection_seed_rule(rule_id: RuleId) -> bool {
         | RuleId::MassFileDeletion
         | RuleId::AnalysisIncomplete
         | RuleId::PackageLookupIncomplete
+        | RuleId::SkillInstallBlocked
+        | RuleId::SkillUnverified
+        | RuleId::SkillKnownMalicious
+        | RuleId::SkillHiddenCode
+        | RuleId::SkillBundledModules
+        | RuleId::SkillRunsOnInstall
         | RuleId::PythonInstalledIntegrityViolation
         | RuleId::PythonStartupHookSuspicious
         | RuleId::PythonStartupHookCrossRuntime

@@ -5,13 +5,15 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine;
+use jiff::Timestamp;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 
 use crate::db::{
-    CreatedData, CreatedOutcome, DeadLetterData, RedactedDeadLetterPayload, RevokedData,
+    canonical_event_timestamp, parse_provider_timestamp, status_revokes, CreatedData,
+    CreatedOutcome, DeadLetterData, ProviderTimestamp, RedactedDeadLetterPayload, RevokedData,
     UpdatedData, UpdatedOutcome,
 };
 use crate::error::AppError;
@@ -32,7 +34,7 @@ struct PolarWebhookEnvelope {
 }
 
 fn parse_envelope(body: &[u8]) -> Result<PolarWebhookEnvelope, AppError> {
-    let event: PolarWebhookEnvelope = serde_json::from_slice(body)
+    let mut event: PolarWebhookEnvelope = serde_json::from_slice(body)
         .map_err(|e| AppError::BadWebhook(format!("invalid Polar envelope: {e}")))?;
     if event.event_type.is_empty() {
         return Err(AppError::BadWebhook("empty event type".into()));
@@ -40,10 +42,16 @@ fn parse_envelope(body: &[u8]) -> Result<PolarWebhookEnvelope, AppError> {
     if !event.data.is_object() {
         return Err(AppError::BadWebhook("data must be an object".into()));
     }
-    // Validate this once at the signed-envelope boundary. Handlers normalize
-    // it again when constructing their DB command so the type does not permit
-    // an unchecked timestamp to cross the persistence boundary.
-    let _ = required_event_timestamp(&event)?;
+    // The authenticated envelope time orders the event; the header only
+    // proves delivery freshness. Preserve a valid but unsupported clock for
+    // the DB's provisional revocation path, never for granting benefits.
+    match parse_provider_timestamp(&event.timestamp) {
+        Some(ProviderTimestamp::Ordered(timestamp)) => {
+            event.timestamp = canonical_event_timestamp(timestamp);
+        }
+        Some(ProviderTimestamp::Unsupported) if revoking_event(&event) => {}
+        _ => return Err(AppError::BadWebhook("invalid timestamp".into())),
+    }
     Ok(event)
 }
 
@@ -165,7 +173,7 @@ async fn handle_order_paid(
     let checkout_id = json_str(data, "checkout_id")
         .ok_or_else(|| AppError::BadWebhook("missing checkout_id".into()))?;
 
-    let created_at = required_event_timestamp(event)?;
+    let created_at = event.timestamp.clone();
 
     let product_id = json_str(data, "product_id")
         .ok_or_else(|| AppError::BadWebhook("missing product_id".into()))?;
@@ -234,18 +242,9 @@ async fn handle_sub_active(
     let product_id = json_str(data, "product_id");
     let checkout_id = json_str(data, "checkout_id");
 
-    let created_at = required_event_timestamp(event)?;
+    let created_at = event.timestamp.clone();
 
-    let (tier, tier_unknown) = resolve_tier(
-        state,
-        &sub_id,
-        product_id.as_deref(),
-        event_id,
-        "subscription.active",
-        &Some(created_at.clone()),
-        event,
-    )
-    .await;
+    let (tier, tier_unknown) = resolve_tier(state, &sub_id, product_id.as_deref());
 
     let key_exists = state.db.has_api_key(&sub_id).await?;
 
@@ -374,7 +373,7 @@ async fn handle_sub_revoked(
                     subscription_id: None,
                     event_type: "subscription.revoked".to_string(),
                     reason: "missing_subscription_id".to_string(),
-                    occurred_at: Some(required_event_timestamp(event)?),
+                    occurred_at: Some(event.timestamp.clone()),
                     payload: redact_event(event),
                 },
             )
@@ -384,7 +383,7 @@ async fn handle_sub_revoked(
         }
     };
 
-    let created_at = required_event_timestamp(event)?;
+    let created_at = event.timestamp.clone();
 
     let customer_id = json_str(data, "customer_id");
     let email = data
@@ -410,7 +409,7 @@ async fn handle_sub_revoked(
     if processed {
         info!(sub_id = %sub_id, "subscription revoked — key revoked (terminal)");
     } else {
-        info!(event_id = %event_id, "duplicate revoked event, skipped");
+        info!(event_id = %event_id, "revocation did not advance the subscription timeline");
     }
 
     Ok(StatusCode::OK)
@@ -434,7 +433,7 @@ async fn handle_sub_past_due(
                     subscription_id: None,
                     event_type: "subscription.past_due".to_string(),
                     reason: "missing_subscription_id".to_string(),
-                    occurred_at: Some(required_event_timestamp(event)?),
+                    occurred_at: Some(event.timestamp.clone()),
                     payload: redact_event(event),
                 },
             )
@@ -444,19 +443,10 @@ async fn handle_sub_past_due(
         }
     };
 
-    let created_at = required_event_timestamp(event)?;
+    let created_at = event.timestamp.clone();
 
     let product_id = json_str(data, "product_id");
-    let (tier, tier_unknown) = resolve_tier(
-        state,
-        &sub_id,
-        product_id.as_deref(),
-        event_id,
-        "subscription.past_due",
-        &Some(created_at.clone()),
-        event,
-    )
-    .await;
+    let (tier, tier_unknown) = resolve_tier(state, &sub_id, product_id.as_deref());
 
     let updated_data = UpdatedData {
         event_id: event_id.to_string(),
@@ -528,7 +518,7 @@ async fn handle_sub_status_event(
                     subscription_id: None,
                     event_type: event.event_type.clone(),
                     reason: "missing_subscription_id".to_string(),
-                    occurred_at: Some(required_event_timestamp(event)?),
+                    occurred_at: Some(event.timestamp.clone()),
                     payload: redact_event(event),
                 },
             )
@@ -537,22 +527,13 @@ async fn handle_sub_status_event(
             return Ok(StatusCode::OK);
         }
     };
-    let occurred_at = required_event_timestamp(event)?;
+    let occurred_at = event.timestamp.clone();
     let new_status = forced_status
         .map(str::to_string)
         .or_else(|| json_str(data, "status"))
         .unwrap_or_else(|| "unknown".to_string());
     let product_id = json_str(data, "product_id");
-    let (tier, tier_unknown) = resolve_tier(
-        state,
-        &sub_id,
-        product_id.as_deref(),
-        event_id,
-        &event.event_type,
-        &Some(occurred_at.clone()),
-        event,
-    )
-    .await;
+    let (tier, tier_unknown) = resolve_tier(state, &sub_id, product_id.as_deref());
     let outcome = state
         .db
         .process_subscription_updated(UpdatedData {
@@ -587,76 +568,35 @@ fn json_str(val: &serde_json::Value, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Lifecycle ordering is only safe when Polar supplies a parseable envelope
-/// timestamp. The Standard Webhooks header timestamp proves delivery
-/// freshness; this signed payload timestamp orders the underlying event.
-fn required_event_timestamp(event: &PolarWebhookEnvelope) -> Result<String, AppError> {
-    if event.timestamp.is_empty() {
-        return Err(AppError::BadWebhook("missing timestamp".into()));
+fn revoking_event(event: &PolarWebhookEnvelope) -> bool {
+    match event.event_type.as_str() {
+        "subscription.revoked" | "subscription.past_due" | "subscription.paused" => true,
+        "subscription.updated" => status_revokes(
+            event
+                .data
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown"),
+        ),
+        _ => false,
     }
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
-        .map(|timestamp| {
-            timestamp
-                .to_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-        })
-        .map_err(|_| AppError::BadWebhook("invalid timestamp".into()))
 }
 
-/// Resolve product_id → tier. On unknown product, insert dead-letter and return None.
-async fn resolve_tier(
+/// Enqueue unknown products only in the transaction that accepts the update.
+fn resolve_tier(
     state: &AppState,
     sub_id: &str,
     product_id: Option<&str>,
-    event_id: &str,
-    event_type: &str,
-    created_at: &Option<String>,
-    event: &PolarWebhookEnvelope,
 ) -> (Option<String>, bool) {
-    match product_id {
-        Some(pid) => match state.config.tier_for_product(pid) {
-            Some(t) => (Some(t.to_string()), false),
-            None => {
-                error!(
-                    sub_id = %sub_id,
-                    product_id = %pid,
-                    "unresolvable product_id — setting tier to unknown"
-                );
-                record_dead_letter(
-                    state,
-                    DeadLetterData {
-                        event_id: event_id.to_string(),
-                        subscription_id: Some(sub_id.to_string()),
-                        event_type: event_type.to_string(),
-                        reason: "unresolvable_product".to_string(),
-                        occurred_at: created_at.clone(),
-                        payload: redact_event(event),
-                    },
-                )
-                .await;
-                (None, true)
-            }
-        },
-        None => {
-            warn!(
-                sub_id = %sub_id,
-                "no product_id in event — setting tier to unknown"
-            );
-            record_dead_letter(
-                state,
-                DeadLetterData {
-                    event_id: event_id.to_string(),
-                    subscription_id: Some(sub_id.to_string()),
-                    event_type: event_type.to_string(),
-                    reason: "unresolvable_product".to_string(),
-                    occurred_at: created_at.clone(),
-                    payload: redact_event(event),
-                },
-            )
-            .await;
-            (None, true)
+    let tier = product_id.and_then(|pid| state.config.tier_for_product(pid));
+    if tier.is_none() {
+        if let Some(pid) = product_id {
+            error!(sub_id = %sub_id, product_id = %pid, "unresolvable product_id — setting tier to unknown");
+        } else {
+            warn!(sub_id = %sub_id, "no product_id in event — setting tier to unknown");
         }
     }
+    (tier.map(str::to_owned), tier.is_none())
 }
 
 struct ProvisionResult {
@@ -679,7 +619,7 @@ fn provision_credentials(state: &AppState, tier: &str) -> Result<ProvisionResult
     hasher.update(api_key_raw.as_bytes());
     let key_hash = hex::encode(hasher.finalize());
 
-    let exp_ts = chrono::Utc::now().timestamp() + (state.config.token_ttl_days * 86400);
+    let exp_ts = crate::token_expiration(Timestamp::now(), state.config.token_ttl_days)?;
     let token = state.signer.sign_token(tier, exp_ts);
 
     let mut receipt_bytes = [0u8; 32];
@@ -792,7 +732,7 @@ mod tests {
     }
 
     fn signed_headers(key: &[u8], message_id: &str, body: &[u8]) -> HeaderMap {
-        let delivery_timestamp = chrono::Utc::now().timestamp().to_string();
+        let delivery_timestamp = crate::unix_seconds(Timestamp::now()).to_string();
         let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
         mac.update(message_id.as_bytes());
         mac.update(b".");
@@ -888,15 +828,14 @@ mod tests {
 
     #[test]
     fn lifecycle_timestamp_is_normalized_to_one_utc_encoding() {
-        let event = envelope(serde_json::json!({
+        let body = serde_json::to_vec(&serde_json::json!({
             "type": "subscription.active",
             "timestamp": "2024-03-01T13:30:00.123456+02:00",
             "data": {}
-        }));
-        assert_eq!(
-            required_event_timestamp(&event).unwrap(),
-            "2024-03-01T11:30:00.123456000Z"
-        );
+        }))
+        .unwrap();
+        let event = parse_envelope(&body).unwrap();
+        assert_eq!(event.timestamp, "2024-03-01T11:30:00.123456000Z");
     }
 
     #[test]
@@ -913,7 +852,7 @@ mod tests {
         }))
         .unwrap();
         let message_id = "msg_official_shape";
-        let delivery_timestamp = chrono::Utc::now().timestamp().to_string();
+        let delivery_timestamp = crate::unix_seconds(Timestamp::now()).to_string();
         let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
         mac.update(message_id.as_bytes());
         mac.update(b".");
@@ -939,8 +878,7 @@ mod tests {
         assert_eq!(parsed.data["id"], "sub_official_shape");
     }
 
-    #[tokio::test]
-    async fn signed_pause_resume_and_unknown_update_enforce_lifecycle_state() {
+    async fn active_subscription(occurred_at: &str) -> (AppState, &'static [u8]) {
         let key = b"0123456789abcdef0123456789abcdef";
         let secret = format!(
             "whsec_{}",
@@ -957,7 +895,7 @@ mod tests {
                 email: "customer@example.com".to_string(),
                 tier: "team".to_string(),
                 product_id: "prod_team".to_string(),
-                occurred_at: Some("2024-01-01T00:00:00Z".to_string()),
+                occurred_at: Some(occurred_at.to_string()),
                 checkout_id: None,
                 key_hash: "keyhash_sub_1".to_string(),
                 token: None,
@@ -969,6 +907,369 @@ mod tests {
             .await
             .unwrap();
 
+        (state, key)
+    }
+
+    #[tokio::test]
+    async fn signed_unsupported_revocations_are_provisional_until_redelivery() {
+        let prior = "2016-12-31T23:59:59.999999999Z";
+        for (event_type, status, unsupported) in [
+            ("subscription.revoked", "revoked", "2016-12-31T23:59:60Z"),
+            ("subscription.past_due", "past_due", "9999-12-31T23:59:59Z"),
+            ("subscription.paused", "paused", "2016-12-31T23:59:60.1Z"),
+            ("subscription.updated", "unknown", "2016-12-31T23:59:60Z"),
+        ] {
+            let (state, key) = active_subscription(prior).await;
+            let body = |timestamp: &str| {
+                serde_json::to_vec(&serde_json::json!({
+                    "type": event_type,
+                    "timestamp": timestamp,
+                    "data": {
+                        "id": "sub_1",
+                        "product_id": "prod_team",
+                        "status": status,
+                        "customer": {"email": "private@example.com"},
+                        "metadata": {"secret": "must-not-persist"}
+                    }
+                }))
+                .unwrap()
+            };
+            let deliver = |bytes: Vec<u8>| {
+                webhook(
+                    State(state.clone()),
+                    signed_headers(key, "revocation", &bytes),
+                    Bytes::from(bytes),
+                )
+            };
+            let rejected = webhook(
+                State(state.clone()),
+                signed_headers(key, "revocation", b"other body"),
+                Bytes::from(body(unsupported)),
+            )
+            .await;
+            assert!(matches!(rejected, Err(AppError::Unauthorized(_))));
+            assert!(state
+                .db
+                .lookup_api_key("keyhash_sub_1")
+                .await
+                .unwrap()
+                .is_some());
+
+            let response = deliver(body(unsupported)).await.unwrap().into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(state
+                .db
+                .lookup_api_key("keyhash_sub_1")
+                .await
+                .unwrap()
+                .is_none());
+            let subscription = state.db.get_subscription("sub_1").await.unwrap().unwrap();
+            assert_eq!(subscription.status, "active");
+            assert!(!state.db.event_exists("revocation").await.unwrap());
+            let pending = state
+                .db
+                .get_retryable_dead_letters()
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(pending.reason, "unorderable_revocation:InvalidIncoming");
+            assert_eq!(pending.last_event_at.as_deref(), Some(prior));
+            assert!(pending.occurred_at.is_none());
+
+            // An equal-time correction can revoke, but snapshot comparison
+            // alone would not stop an in-flight retry from undoing it.
+            let corrected = deliver(body(prior)).await.unwrap();
+            assert_eq!(corrected.into_response().status(), StatusCode::OK);
+            let subscription = state.db.get_subscription("sub_1").await.unwrap().unwrap();
+            assert_eq!(subscription.status, status);
+            assert!(state.db.event_exists("revocation").await.unwrap());
+            assert!(state
+                .db
+                .get_retryable_dead_letters()
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(!state
+                .db
+                .apply_retry_lifecycle_fix(pending, "active", Some("team"), Some("prod_team"))
+                .await
+                .unwrap());
+            assert!(state
+                .db
+                .lookup_api_key("keyhash_sub_1")
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    async fn deliver_status(
+        state: &AppState,
+        key: &[u8],
+        id: &str,
+        status: &str,
+        timestamp: &str,
+        product: &str,
+    ) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "type": format!("subscription.{status}"),
+            "timestamp": timestamp,
+            "data": {"id": "sub_1", "status": status, "product_id": product}
+        }))
+        .unwrap();
+        let response = webhook(
+            State(state.clone()),
+            signed_headers(key, id, &body),
+            Bytes::from(body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.into_response().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn signed_distinct_pause_fences_inflight_retry_at_tied_and_later_instants() {
+        for timestamp in ["2016-12-31T23:59:58Z", "2016-12-31T23:59:59Z"] {
+            let (state, key) = active_subscription("2016-12-31T23:59:58Z").await;
+            deliver_status(
+                &state,
+                key,
+                "a",
+                "past_due",
+                "2016-12-31T23:59:60Z",
+                "prod_team",
+            )
+            .await;
+            let retry = state
+                .db
+                .get_retryable_dead_letters()
+                .await
+                .unwrap()
+                .remove(0);
+            deliver_status(&state, key, "b", "paused", timestamp, "prod_team").await;
+            assert!(!state
+                .db
+                .apply_retry_lifecycle_fix(retry, "active", Some("team"), Some("prod_team"))
+                .await
+                .unwrap());
+            assert!(state.db.event_exists("b").await.unwrap());
+            assert_eq!(
+                state
+                    .db
+                    .get_subscription("sub_1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "paused"
+            );
+            assert!(state
+                .db
+                .lookup_api_key("keyhash_sub_1")
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_corrected_unknown_product_preserves_only_tier_work() {
+        let (state, key) = active_subscription("2016-12-31T23:59:58Z").await;
+        deliver_status(
+            &state,
+            key,
+            "due",
+            "past_due",
+            "2016-12-31T23:59:60Z",
+            "unmapped",
+        )
+        .await;
+        let stale = state
+            .db
+            .get_retryable_dead_letters()
+            .await
+            .unwrap()
+            .remove(0);
+        for _ in 0..2 {
+            deliver_status(
+                &state,
+                key,
+                "due",
+                "past_due",
+                "2017-01-01T00:00:00Z",
+                "unmapped",
+            )
+            .await;
+        }
+        assert!(!state
+            .db
+            .apply_retry_lifecycle_fix(stale, "active", Some("team"), Some("prod_team"))
+            .await
+            .unwrap());
+        let mut pending = state.db.get_retryable_dead_letters().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let retry = pending.remove(0);
+        assert_eq!(retry.reason, "unresolvable_product");
+        assert_eq!(retry.current_tier.as_deref(), Some("unknown"));
+        assert_eq!(
+            retry.occurred_at.as_deref(),
+            Some("2017-01-01T00:00:00.000000000Z")
+        );
+        state
+            .db
+            .apply_retry_tier_fix(retry, "pro", "prod_pro")
+            .await
+            .unwrap();
+        assert!(state
+            .db
+            .get_retryable_dead_letters()
+            .await
+            .unwrap()
+            .is_empty());
+        let sub = state.db.get_subscription("sub_1").await.unwrap().unwrap();
+        assert_eq!(sub.tier, "pro");
+        assert_eq!(sub.status, "past_due");
+        assert!(state
+            .db
+            .lookup_api_key("keyhash_sub_1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn reconciled_unmapped_product_blocks_old_tier_until_mapped_retry() {
+        let (mut state, key) = active_subscription("2016-12-31T23:59:58Z").await;
+        deliver_status(
+            &state,
+            key,
+            "due",
+            "past_due",
+            "2016-12-31T23:59:60Z",
+            "prod_team",
+        )
+        .await;
+        let current = serde_json::json!({"status": "active", "product_id": "prod_new"});
+        let retry = state
+            .db
+            .get_retryable_dead_letters()
+            .await
+            .unwrap()
+            .remove(0);
+        crate::apply_provider_snapshot(&state.db, &state.config, retry, &current)
+            .await
+            .unwrap();
+        let sub = state.db.get_subscription("sub_1").await.unwrap().unwrap();
+        assert_eq!(sub.tier, "unknown");
+        assert!(state
+            .db
+            .lookup_api_key("keyhash_sub_1")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state
+                .db
+                .publish_refresh_token_if_authorized(
+                    "keyhash_sub_1",
+                    "sub_1",
+                    "team",
+                    "not-issued",
+                    9_999_999_999,
+                    0,
+                )
+                .await
+                .unwrap(),
+            crate::db::RefreshPublishOutcome::NotAuthorized
+        );
+        let retry = state
+            .db
+            .get_retryable_dead_letters()
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(retry.reason, "unresolvable_product");
+        Arc::make_mut(&mut state.config)
+            .product_tier_map
+            .insert("prod_new".into(), "pro".into());
+        crate::apply_provider_snapshot(&state.db, &state.config, retry, &current)
+            .await
+            .unwrap();
+        assert!(state
+            .db
+            .get_retryable_dead_letters()
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state
+                .db
+                .get_subscription("sub_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .tier,
+            "pro"
+        );
+        assert_eq!(
+            state
+                .db
+                .publish_refresh_token_if_authorized(
+                    "keyhash_sub_1",
+                    "sub_1",
+                    "pro",
+                    "confirmed",
+                    9_999_999_999,
+                    0,
+                )
+                .await
+                .unwrap(),
+            crate::db::RefreshPublishOutcome::Inserted
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_benefit_events_and_malformed_clocks_cannot_change_access() {
+        let (state, key) = active_subscription("2016-12-31T23:59:59Z").await;
+        for (event_type, status, timestamp) in [
+            ("subscription.updated", "active", "2016-12-31T23:59:60Z"),
+            ("subscription.updated", "trialing", "9999-12-31T23:59:59Z"),
+            ("subscription.canceled", "canceled", "2016-12-31T23:59:60Z"),
+            ("subscription.resumed", "active", "2016-12-31T23:59:60Z"),
+            ("subscription.revoked", "revoked", "not-a-time"),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "type": event_type,
+                "timestamp": timestamp,
+                "data": {"id": "sub_1", "status": status}
+            }))
+            .unwrap();
+            let response = webhook(
+                State(state.clone()),
+                signed_headers(key, "invalid", &body),
+                Bytes::from(body),
+            )
+            .await;
+            assert!(matches!(response, Err(AppError::BadWebhook(_))));
+        }
+        assert!(!state.db.event_exists("invalid").await.unwrap());
+        assert!(state
+            .db
+            .get_retryable_dead_letters()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .db
+            .lookup_api_key("keyhash_sub_1")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn signed_pause_resume_and_unknown_update_enforce_lifecycle_state() {
+        let (state, key) = active_subscription("2024-01-01T00:00:00Z").await;
         for (message_id, event_type, timestamp, status, expect_active) in [
             (
                 "pause",

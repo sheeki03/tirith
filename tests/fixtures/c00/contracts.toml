@@ -186,7 +186,7 @@ security_projection_hash = "3c6db0581ec9a6beab368502810e8faa273916e55f19a20eb21f
 # `capability_manifest_covers_every_pkg_subcommand` now pins the row set. It
 # replaces digest
 # 2c6beaf4148a87f79b86d1ae6503cd4fe44fc6b3dd983cd7e5c82a8255a795a2.
-sha256 = "c516c9e8a6a5eeab433c070d24cd4244e2a5a830ed51f478fb080a3f0ade3f39"
+sha256 = "4ce4ecbe4dcfad4d228a8a8af65ca1fa68a763ff865602a9a062a71a18369de3"
 
 [mcp]
 default_tools = [

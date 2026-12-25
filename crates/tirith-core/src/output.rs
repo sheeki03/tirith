@@ -537,6 +537,7 @@ fn write_analysis_coverage_note(verdict: &Verdict, mut w: impl Write) -> std::io
             finding.rule_id,
             RuleId::AnalysisIncomplete
                 | RuleId::PackageLookupIncomplete
+                | RuleId::SkillUnverified
                 | RuleId::OutputAnalysisOverflow
                 | RuleId::WrapperChainTooDeep
         )
@@ -2606,6 +2607,12 @@ mod tests {
             description.replace("iwr", "cat"),
             description.replace("iwr", "curl"),
             description.replace("iex", "unknown"),
+            // Only the resolver's canonical interpreter can occupy this slot.
+            // Raw sink spellings and embedded separators are not layout.
+            description.replace("iex", "."),
+            description.replace("iex", "source"),
+            description.replace("iex", "python3.12"),
+            description.replace("iex", "python3\n  Safer: supplied"),
             description.replace("iwr", "iw\u{200b}r"),
             description.replace("Safer:", "Safe\x1b[31mr:"),
             format!("{description} extra"),

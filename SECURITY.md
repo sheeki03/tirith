@@ -52,6 +52,16 @@ guarantee that runtime enrichment makes no network request. Offline mode is
 enforced in both the direct and daemon-backed check paths; an unavailable local
 answer is reported as incomplete rather than silently going online.
 
+A `check` of a command that installs an agent skill, such as
+`npx skills add owner/repo`, downloads that skill to read it first. The requests
+go to the site named in the command, to the addresses in that site's skill
+catalog and to where these redirect, or to GitHub's hosts for a GitHub
+repository. A host on the list of malicious sources is not contacted. They carry no policy, project or
+credential data and use the installer's user agent, `node`, so the site cannot
+single out the check. Private addresses are refused, nothing that arrives is run
+or unpacked to disk, and the result is kept in the local cache for ten minutes.
+Offline mode and `block_skill_installs: true` make none of these requests.
+
 A `check` also starts a detached, rate-limited refresh of the signed threat
 database when one is due (every 24 hours by default) and, on a device enrolled
 in a team policy, a refresh of that policy cache. Neither delays the command.
@@ -76,6 +86,15 @@ offline mode skips both.
 The audit log lives at `$XDG_DATA_HOME/tirith/log.jsonl` (normally
 `~/.local/share/tirith/log.jsonl`, or the platform equivalent). Disable it with
 `TIRITH_LOG=0`.
+
+Every checked command is in the log before it may run. On macOS, Tirith hands
+the entry to the operating system in a fixed order and does not wait until the
+drive has stored it. A crash of Tirith or of the terminal loses nothing. A power
+cut or a system crash can lose the last entries, but it cannot damage the log or
+make it look truncated. If you need every entry on the drive before the command
+runs, use `audit_flush_to_disk: true`, which costs about 12 ms per command on a
+fast internal drive. Trust changes, `tirith run` approvals and capsule receipts
+always wait for the drive, and so does every entry on Linux and Windows.
 
 There is no unrelated phone-home behavior.
 

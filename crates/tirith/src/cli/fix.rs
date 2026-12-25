@@ -142,11 +142,11 @@ pub fn run(command_parts: &[String], shell: &str, non_interactive: bool, json: b
         interactive_comments: true,
     };
     let (mut raw_verdict, policy) = engine::analyze_without_bypass_returning_policy(&ctx);
-    let runtime_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
+    let runtime_findings = tirith_core::threatdb_api::enrich_command_for_policy(
         &cmd,
         ctx.interactive_comments_reading().as_deref(),
         shell_type,
-        &policy.threat_intel,
+        &policy,
         tirith_core::threatdb_api::RuntimeThreatMode::Inline,
         if crate::cli::offline_env_active() {
             tirith_core::threatdb_api::RuntimeThreatNetwork::CacheOnly

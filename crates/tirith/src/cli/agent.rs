@@ -3,13 +3,15 @@
 //!
 //! [`AgentOrigin`] records *who* invoked tirith through every verdict/audit
 //! entry; this module makes that signal inspectable and surfaces the
-//! `agent_rules` policy schema the engine enforces in `escalation.rs`. Every
-//! command here is a local file operation (no network, off the detection hot
-//! path); runtime enforcement lives in `escalation.rs`, not here.
+//! `agent_rules` policy schema the engine enforces in `escalation.rs`. The
+//! opt-in [`codex`] hook uses the ordinary command preflight, separate from
+//! these local observability commands.
 //!
 //! `tirith agent allow` only validates a matcher and prints a YAML snippet — it
 //! does NOT mutate `.tirith/policy.yaml`; the operator integrates it themselves
 //! so an honest review precedes any widening of trust.
+
+pub(crate) mod codex;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

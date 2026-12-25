@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{self, AnalysisContext};
 use crate::extract::ScanContext;
 use crate::location::SubjectLocation;
+use crate::policy::{Policy, PolicyDiagnosticCapture};
 use crate::tokenize::ShellType;
 use crate::verdict::{Finding, RuleId, Severity};
 
@@ -24,6 +25,63 @@ pub struct ScanConfig {
     pub exclude_patterns: Vec<String>,
     /// Max files to scan (None = unlimited).
     pub max_files: Option<usize>,
+}
+
+/// Enforcement callers need the authority decision separately from the
+/// findings: even a High refusal is below a Critical CI threshold. Other scan
+/// readers still see an `AnalysisIncomplete` finding in the ordinary result.
+pub struct ScanReport<T> {
+    pub result: T,
+    pub policy_unavailable: bool,
+}
+
+impl<T> ScanReport<T> {
+    fn admitted(result: T) -> Self {
+        Self {
+            result,
+            policy_unavailable: false,
+        }
+    }
+
+    // Only the scan driver projects outcomes. Carry the original decision
+    // through each projection, never infer it from a rule ID or severity.
+    fn map<U>(self, project: impl FnOnce(T) -> U) -> ScanReport<U> {
+        ScanReport {
+            result: project(self.result),
+            policy_unavailable: self.policy_unavailable,
+        }
+    }
+}
+
+impl ScanReport<FileScanResult> {
+    /// Refuse a file or stdin before reading any subject data.
+    pub fn refused_file() -> Self {
+        Self {
+            result: FileScanResult::policy_refusal(),
+            policy_unavailable: true,
+        }
+    }
+}
+
+impl ScanReport<ScanResult> {
+    /// Refuse a directory before enumeration, even when the tree is empty.
+    pub fn refused_directory() -> Self {
+        Self {
+            result: ScanResult::policy_refusal(),
+            policy_unavailable: true,
+        }
+    }
+}
+
+impl ScanReport<Vec<FileScanResult>> {
+    // Collection and analysis can both encounter the same refused subtree.
+    // Keep one pathless explanation alongside any admitted siblings.
+    fn record_refusal(&mut self) {
+        if !self.policy_unavailable {
+            self.result.push(FileScanResult::policy_refusal());
+            self.policy_unavailable = true;
+        }
+    }
 }
 
 /// Result of a complete scan operation.
@@ -58,6 +116,27 @@ pub struct FileScanResult {
 }
 
 impl FileScanResult {
+    /// The replacement policy has no trustworthy DLP view of the subject.
+    /// Keep the explanation, never the path, bytes, or replacement-rule evidence.
+    pub fn policy_refusal() -> Self {
+        Self {
+            path: PathBuf::new(),
+            findings: vec![Finding {
+                rule_id: RuleId::AnalysisIncomplete,
+                severity: Severity::High,
+                title: "Effective policy is unavailable".into(),
+                description: "The effective policy is unavailable. Tirith cannot verify the scan against the configured policy.".into(),
+                evidence: Vec::new(),
+                human_view: None,
+                agent_view: None,
+                mitre_id: None,
+                custom_rule_id: None,
+            }],
+            is_config_file: false,
+            coverage_gaps: Vec::new(),
+        }
+    }
+
     /// Analyzer-originated incompleteness is part of the scan result even when
     /// the filesystem driver itself produced no coverage gap.
     pub fn has_analysis_incomplete_finding(&self) -> bool {
@@ -98,13 +177,19 @@ pub enum GuardedScanOutcome {
 struct CandidateScanResult {
     file_results: Vec<FileScanResult>,
     coverage_gaps: Vec<CoverageGap>,
-    intentionally_ignored: bool,
+    disposition: CandidateDisposition,
     /// C15: the bounded cross-workflow model for a `.github/workflows/*.yml`
     /// candidate, built from the SAME decoded bytes this scan already read.
     /// Returned by value rather than written through a captured `&mut` because
     /// `catch_panic_scanning` asserts unwind safety on this call and its contract
     /// requires the closure to capture no mutable state used after a panic.
     workflow: Option<crate::rules::workflow_artifacts::WorkflowModel>,
+}
+
+enum CandidateDisposition {
+    Analyzed,
+    Ignored,
+    PolicyRefused,
 }
 
 enum GuardedCandidateOutcome {
@@ -269,12 +354,167 @@ const PRIORITY_PARENT_DIRS: &[&str] = &[
     ".roo",
 ];
 
+/// The fully resolved target authority, including the engine's read-only
+/// overlays. A CLI that must admit a target before reading stdin or applying
+/// filters can keep this same snapshot for collection, analysis and export.
+pub struct ScanPolicy(Policy);
+
+// Walking up a relative directory would stop at the caller's cwd even when
+// its repository policy is higher. Never use lossy text to choose authority.
+fn resolve_in_directory(directory: Option<&Path>, resolve: fn(Option<&str>) -> Policy) -> Policy {
+    let Some(dir) = directory.filter(|path| !path.as_os_str().is_empty()) else {
+        return resolve(None);
+    };
+    let absolute;
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        let Ok(path) = std::path::absolute(dir) else {
+            return Policy::fail_closed_policy();
+        };
+        absolute = path;
+        absolute.as_path()
+    };
+    match dir.to_str() {
+        Some(cwd) => resolve(Some(cwd)),
+        None => Policy::fail_closed_policy(),
+    }
+}
+
+impl ScanPolicy {
+    pub fn discover(directory: Option<&Path>) -> Self {
+        Self(resolve_in_directory(
+            directory,
+            crate::policy_snapshot::resolve_runtime_policy,
+        ))
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.0
+    }
+
+    /// Report each gap with the authority that admitted its subject. The
+    /// observer can finalize it immediately without retaining a policy per file.
+    pub fn scan(
+        &self,
+        config: &ScanConfig,
+        mut on_gap: impl FnMut(&CoverageGap, &Policy),
+    ) -> ScanReport<ScanResult> {
+        let diagnostics = ScanDiagnosticCapture::new(PolicyDiagnosticCapture::start(), &self.0);
+        scan_directory(config, &self.0, &diagnostics, &mut on_gap)
+    }
+
+    pub fn scan_single_file_guarded(&self, file_path: &Path) -> ScanReport<GuardedScanOutcome> {
+        let _diagnostics = ScanDiagnosticCapture::new(PolicyDiagnosticCapture::start(), &self.0);
+        scan_single_file_guarded_at(file_path, &self.0)
+    }
+
+    /// Present a guarded file scan with skips and panics finalized under the
+    /// same authority as the scan. A refusal is already a pathless result.
+    pub fn scan_file(&self, path: &Path) -> ScanReport<FileScanResult> {
+        self.scan_single_file_guarded(path)
+            .map(|outcome| match outcome {
+                GuardedScanOutcome::Completed(ScanFileOutcome::Scanned(result)) => result,
+                GuardedScanOutcome::Completed(ScanFileOutcome::Skipped(gap))
+                | GuardedScanOutcome::RulePanic(gap) => FileScanResult {
+                    path: path.to_path_buf(),
+                    findings: build_analysis_incomplete_findings(
+                        std::slice::from_ref(&gap),
+                        &self.0,
+                    ),
+                    is_config_file: false,
+                    coverage_gaps: vec![gap],
+                },
+            })
+    }
+
+    pub fn scan_stdin(&self, content: &str, raw_bytes: &[u8]) -> ScanReport<FileScanResult> {
+        let _diagnostics = ScanDiagnosticCapture::new(PolicyDiagnosticCapture::start(), &self.0);
+        scan_stdin_at(content, raw_bytes, &self.0)
+    }
+}
+
+/// Sorted siblings usually share a directory. Keep just its snapshot, never
+/// an unbounded cache of authority documents or a copy for each candidate.
+struct CandidatePolicies<'a> {
+    root: &'a Path,
+    canonical_root: std::cell::OnceCell<Option<PathBuf>>,
+    policy: &'a Policy,
+    nested: Option<(PathBuf, Policy)>,
+}
+
+impl CandidatePolicies<'_> {
+    fn for_path(&mut self, path: &Path) -> &Policy {
+        let Some(parent) = path.parent() else {
+            return self.policy;
+        };
+        if path == self.root || parent == self.root {
+            return self.policy;
+        }
+        if self.nested.as_ref().is_some_and(|(dir, _)| dir != parent) {
+            self.nested = None;
+        }
+        let (_, policy) = self.nested.get_or_insert_with(|| {
+            // Use the logical parent, never a linked config's read target.
+            // A containment failure must not cause discovery outside the walk.
+            let root = self
+                .canonical_root
+                .get_or_init(|| std::fs::canonicalize(self.root).ok());
+            let directory = std::fs::canonicalize(parent)
+                .ok()
+                .filter(|dir| root.as_ref().is_some_and(|root| dir.starts_with(root)));
+            let policy = directory
+                .as_deref()
+                .and_then(|dir| {
+                    // Discovery is part of the per-subject panic guard, but
+                    // cannot disclose the subject before authority is known.
+                    catch_panic_scanning(Path::new("[REDACTED:custom]"), || {
+                        ScanPolicy::discover(Some(dir)).0
+                    })
+                })
+                .filter(|policy| {
+                    // Repository policy cannot set DLP patterns. A different
+                    // trusted plan means the frozen export boundary is stale.
+                    policy.effective_unavailable()
+                        || policy.dlp_custom_patterns == self.policy.dlp_custom_patterns
+                })
+                .unwrap_or_else(Policy::fail_closed_policy);
+            (parent.to_path_buf(), policy)
+        });
+        policy
+    }
+}
+
 /// Run a file scan operation.
 ///
 /// Detection is always free (ADR-13). `max_files` is a caller-provided safety
 /// cap (e.g. for resource-constrained CI), not a license gate.
 pub fn scan(config: &ScanConfig) -> ScanResult {
-    let diagnostics = ScanDiagnosticCapture::start(Some(&config.path));
+    scan_with_policy_status(config).result
+}
+
+/// Preserve a refusal by the root or any candidate's effective policy, even
+/// when other files can be scanned under an available policy.
+pub fn scan_with_policy_status(config: &ScanConfig) -> ScanReport<ScanResult> {
+    let (policy, diagnostics) = ScanDiagnosticCapture::start(Some(&config.path));
+    scan_directory(config, &policy, &diagnostics, &mut |_, _| {})
+}
+
+fn scan_directory(
+    config: &ScanConfig,
+    policy: &Policy,
+    diagnostics: &ScanDiagnosticCapture,
+    on_gap: &mut dyn FnMut(&CoverageGap, &Policy),
+) -> ScanReport<ScanResult> {
+    if policy.effective_unavailable() {
+        return ScanReport::refused_directory();
+    }
+    let mut policies = CandidatePolicies {
+        root: &config.path,
+        canonical_root: std::cell::OnceCell::new(),
+        policy,
+        nested: None,
+    };
     let collected = collect_files_for_scan(
         &config.path,
         config.recursive,
@@ -342,7 +582,7 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
     candidates.truncate(max_candidates);
 
     let mut coverage_gaps = collected.coverage_gaps;
-    let mut file_results = Vec::new();
+    let mut files = ScanReport::admitted(Vec::new());
     let collection_skipped = if collection_work_exhausted {
         collection_unclassified_entries.max(1)
     } else {
@@ -351,6 +591,23 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
     let mut skipped_count = coverage_gaps.len() + budget_skipped + collection_skipped;
     let mut scanned_count = 0usize;
     let mut panic_files = Vec::new();
+    // A matched config link or regular file can fail containment/open during
+    // collection. Do not publish even that gap under an unavailable authority.
+    // Enumeration failures, by contrast, have no admitted file subject.
+    coverage_gaps.retain(|gap| {
+        let authority = match (gap.kind, gap.primary_path()) {
+            (CoverageGapKind::Unreadable, Some(path)) => policies.for_path(path),
+            _ => policy,
+        };
+        if authority.effective_unavailable() {
+            diagnostics.drain_refused_policy_diagnostics();
+            files.record_refusal();
+            return false;
+        }
+        diagnostics.drain_policy_diagnostics();
+        on_gap(gap, authority);
+        true
+    });
 
     // Load the threat DB ONCE for the whole artifact pass (the cache re-checks mtime
     // internally, so this is cheap, but we still hold the Arc rather than re-fetching
@@ -382,18 +639,38 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
                 } else {
                     0
                 };
-                if is_workflow && step_budget == 0 {
-                    workflow_budget.record_truncation(&logical_path, &mut coverage_gaps);
-                }
-                match scan_candidate_guarded_at(
+                let authority = policies.for_path(&logical_path);
+                let outcome = scan_candidate_guarded_at(
                     &read_path,
                     &logical_path,
                     expected_identity,
                     artifact_threat_db.as_deref(),
                     step_budget,
-                ) {
+                    authority,
+                );
+                // Resolve authority before any workflow-budget diagnostic or
+                // coverage gap can publish this candidate's logical path.
+                if let GuardedCandidateOutcome::Completed(CandidateScanResult {
+                    disposition: CandidateDisposition::PolicyRefused,
+                    ..
+                }) = &outcome
+                {
+                    diagnostics.drain_refused_policy_diagnostics();
+                    skipped_count += 1;
+                    if is_workflow {
+                        workflow_budget.complete = false;
+                    }
+                    files.record_refusal();
+                    continue;
+                }
+                diagnostics.drain_policy_diagnostics();
+                let first_gap = coverage_gaps.len();
+                if is_workflow && step_budget == 0 {
+                    workflow_budget.record_truncation(&logical_path, &mut coverage_gaps);
+                }
+                match outcome {
                     GuardedCandidateOutcome::Completed(mut result) => {
-                        if result.intentionally_ignored {
+                        if matches!(result.disposition, CandidateDisposition::Ignored) {
                             continue;
                         }
                         match result.workflow.take() {
@@ -422,7 +699,7 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
                             skipped_count += 1;
                             coverage_gaps.append(&mut result.coverage_gaps);
                         }
-                        file_results.append(&mut result.file_results);
+                        files.result.append(&mut result.file_results);
                     }
                     GuardedCandidateOutcome::RulePanic(gap) => {
                         if is_workflow {
@@ -439,12 +716,11 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
                         );
                     }
                 }
+                for gap in &coverage_gaps[first_gap..] {
+                    on_gap(gap, authority);
+                }
             }
         }
-        // Policy discovery occurs inside each candidate analysis. Drain its
-        // captured raw diagnostics immediately so an unbounded file set cannot
-        // accumulate an unbounded pre-redaction diagnostic vector.
-        diagnostics.drain_policy_diagnostics();
     }
 
     // Anything that dropped a candidate WHOLESALE could have dropped a workflow,
@@ -459,15 +735,19 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
         && !coverage_gaps
             .iter()
             .any(|gap| gap.kind == CoverageGapKind::EnumerationFailed);
+    let first_gap = coverage_gaps.len();
     run_workflow_artifact_post_pass(
-        config,
+        policy,
         &workflow_models,
         workflow_coverage_complete,
-        &mut file_results,
+        &mut files.result,
         &mut coverage_gaps,
         &mut panic_files,
         &mut skipped_count,
     );
+    for gap in &coverage_gaps[first_gap..] {
+        on_gap(gap, policy);
+    }
     diagnostics.drain_policy_diagnostics();
 
     let truncated = budget_skipped > 0 || collection_work_exhausted;
@@ -483,7 +763,7 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
         }
     });
 
-    ScanResult {
+    files.map(|file_results| ScanResult {
         scanned_count,
         skipped_count,
         truncated,
@@ -491,7 +771,7 @@ pub fn scan(config: &ScanConfig) -> ScanResult {
         panic_files,
         coverage_gaps,
         file_results,
-    }
+    })
 }
 
 /// The repository-wide bound on the C15 cross-workflow artifact-flow post-pass:
@@ -617,7 +897,7 @@ fn record_panicked_subject(
 /// file, `scan_single_file_guarded`, the MCP scan tool, and the LSP never run
 /// this post-pass and must keep the original severity.
 fn run_workflow_artifact_post_pass(
-    config: &ScanConfig,
+    policy: &crate::policy::Policy,
     models: &[crate::rules::workflow_artifacts::WorkflowModel],
     coverage_complete: bool,
     file_results: &mut Vec<FileScanResult>,
@@ -649,17 +929,8 @@ fn run_workflow_artifact_post_pass(
         return;
     };
 
-    // Discover policy from the SCAN TARGET (not the caller's cwd) so scanning
-    // another tree applies THAT tree's repo policy, matching the driver's own
-    // `AnalysisIncomplete` synthesis. Only a chain finding needs it, so a tree
-    // with workflows but no chain pays nothing.
-    let policy = (!flow.findings.is_empty())
-        .then(|| crate::policy::Policy::discover(Some(&config.path.display().to_string())));
-
+    // Use the same scan-root authority that admitted the walk.
     for (path, finding) in flow.findings {
-        let Some(policy) = policy.as_ref() else {
-            continue;
-        };
         let verdict = crate::escalation::finalize_static_verdict(
             vec![finding],
             policy,
@@ -718,7 +989,8 @@ fn inspect_artifact_candidate_from_handle(
     file: std::fs::File,
     fallback_sha256: Option<String>,
     threat_db: Option<&crate::threatdb::ThreatDb>,
-) -> (Vec<FileScanResult>, Vec<CoverageGap>) {
+    policy: &Policy,
+) -> CandidateScanResult {
     use crate::artifact::inspect::{inspect_artifact_handle, InspectedArtifact};
 
     let inspected: InspectedArtifact = match inspect_artifact_handle(path, file) {
@@ -726,29 +998,18 @@ fn inspect_artifact_candidate_from_handle(
         Err(e) => {
             // Not inspectable as a wheel: record a coverage gap (best-effort hash
             // for a later content-addressed lookup) so it is never read as clean.
-            return (
-                Vec::new(),
-                vec![CoverageGap {
-                    location: SubjectLocation::from_path(path.to_path_buf()),
-                    kind: e.gap_kind(),
-                    sha256: fallback_sha256,
-                }],
-            );
+            return CandidateScanResult::skipped(CoverageGap {
+                location: SubjectLocation::from_path(path.to_path_buf()),
+                kind: e.gap_kind(),
+                sha256: fallback_sha256,
+            });
         }
     };
-
-    // Discover the operator policy for this path so per-rule severity/action
-    // overrides are honored (the artifact path is a static-verdict site too).
-    let cwd = path
-        .parent()
-        .map(|p| p.display().to_string())
-        .filter(|s| !s.is_empty());
-    let policy = crate::policy::Policy::discover(cwd.as_deref());
 
     let verdict = crate::artifact::evaluate_inspected_artifact(
         &inspected.inspection,
         &inspected.native_findings,
-        &policy,
+        policy,
         threat_db,
     );
 
@@ -808,7 +1069,12 @@ fn inspect_artifact_candidate_from_handle(
         });
     }
 
-    (results, coverage_gaps)
+    CandidateScanResult {
+        file_results: results,
+        coverage_gaps,
+        disposition: CandidateDisposition::Analyzed,
+        workflow: None,
+    }
 }
 
 /// The set of member-qualified location strings (`<wheel>!/<member>`) the
@@ -906,13 +1172,16 @@ struct ScanDiagnosticState {
 /// 256-KiB presentation envelope. This applies equally when a JSON CLI caller
 /// leaves stderr visible.
 struct ScanDiagnosticCapture {
-    policy_capture: Option<crate::policy::PolicyDiagnosticCapture>,
-    active: bool,
+    policy_capture: PolicyDiagnosticCapture,
 }
 
 impl ScanDiagnosticCapture {
-    fn start(path: Option<&Path>) -> Self {
-        let policy_capture = crate::policy::PolicyDiagnosticCapture::start();
+    fn start(path: Option<&Path>) -> (Policy, Self) {
+        Self::start_with(path, crate::policy_snapshot::resolve_runtime_policy)
+    }
+
+    fn start_with(path: Option<&Path>, resolve: fn(Option<&str>) -> Policy) -> (Policy, Self) {
+        let policy_capture = PolicyDiagnosticCapture::start();
         let policy_dir = path.and_then(|path| {
             if path.is_dir() {
                 Some(path)
@@ -920,46 +1189,52 @@ impl ScanDiagnosticCapture {
                 path.parent()
             }
         });
-        let policy_dir = policy_dir
-            .map(|path| path.to_string_lossy().into_owned())
-            .filter(|path| !path.is_empty());
-        let policy = crate::policy::Policy::discover(policy_dir.as_deref());
-        crate::policy::freeze_captured_policy_dlp_patterns(&policy.dlp_custom_patterns);
+        let policy = resolve_in_directory(policy_dir, resolve);
+        let diagnostics = Self::new(policy_capture, &policy);
+        (policy, diagnostics)
+    }
+
+    fn new(policy_capture: PolicyDiagnosticCapture, policy: &Policy) -> Self {
+        let withheld;
+        let patterns = if policy.effective_unavailable() {
+            withheld = ["(?s).+".to_string()];
+            withheld.as_slice()
+        } else {
+            &policy.dlp_custom_patterns
+        };
+        crate::policy::freeze_captured_policy_dlp_patterns(patterns);
         SCAN_DIAGNOSTIC_CONTEXTS.with(|contexts| {
             contexts.borrow_mut().push(ScanDiagnosticState {
-                compiled: crate::redact::CompiledCustomPatterns::new_silent(
-                    &policy.dlp_custom_patterns,
-                ),
+                compiled: crate::redact::CompiledCustomPatterns::new_silent(patterns),
                 output: crate::verdict::BoundedTextBuilder::new(),
             });
         });
-        for diagnostic in policy_capture.drain() {
+        let capture = Self { policy_capture };
+        capture.drain_policy_diagnostics();
+        capture
+    }
+
+    // A candidate's parse diagnostic can contain its path. The root policy
+    // alone cannot safely project that text after a child authority refused.
+    fn drain_refused_policy_diagnostics(&self) {
+        for _ in self.policy_capture.drain() {
             emit_scan_diagnostic(format_args!(
-                "tirith: scan: policy diagnostic: {diagnostic}"
+                "tirith: scan: policy diagnostic: [REDACTED:custom]"
             ));
-        }
-        Self {
-            policy_capture: Some(policy_capture),
-            active: true,
         }
     }
 
     fn drain_policy_diagnostics(&self) {
-        if let Some(capture) = self.policy_capture.as_ref() {
-            for diagnostic in capture.drain() {
-                emit_scan_diagnostic(format_args!(
-                    "tirith: scan: policy diagnostic: {diagnostic}"
-                ));
-            }
+        for diagnostic in self.policy_capture.drain() {
+            emit_scan_diagnostic(format_args!(
+                "tirith: scan: policy diagnostic: {diagnostic}"
+            ));
         }
     }
 }
 
 impl Drop for ScanDiagnosticCapture {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         self.drain_policy_diagnostics();
         let output = SCAN_DIAGNOSTIC_CONTEXTS.with(|contexts| {
             contexts
@@ -973,8 +1248,6 @@ impl Drop for ScanDiagnosticCapture {
             let _ = stderr.write_all(output.as_bytes());
             let _ = stderr.flush();
         }
-        self.policy_capture.take();
-        self.active = false;
     }
 }
 
@@ -1014,22 +1287,33 @@ fn emit_scan_diagnostic(arguments: std::fmt::Arguments<'_>) {
 /// `HashBudgetExceeded`, `Unreadable`, `Unsupported`) rather than a silent skip,
 /// so a skip can never be read as "clean".
 pub fn scan_single_file(file_path: &Path) -> ScanFileOutcome {
-    let _diagnostics = ScanDiagnosticCapture::start(Some(file_path));
-    // No rebinding: the read path IS the caller's path, so there is no earlier
-    // validation for a later open to drift away from.
-    scan_single_file_at(file_path, file_path, None)
+    let (policy, _diagnostics) = ScanDiagnosticCapture::start(Some(file_path));
+    scan_single_file_at(file_path, file_path, None, &policy).result
 }
 
 fn scan_single_file_at(
     read_path: &Path,
     logical_path: &Path,
     expected_identity: Option<FileIdentity>,
-) -> ScanFileOutcome {
-    // Step budget 0: a single-file scan has no repository post-pass, so no
-    // cross-workflow model is built and `WorkflowArtifactPoisoning` can never be
-    // emitted here. One workflow file cannot prove a producer-to-consumer chain.
-    let mut candidate =
-        scan_candidate_at(read_path, logical_path, expected_identity, None, false, 0);
+    policy: &Policy,
+) -> ScanReport<ScanFileOutcome> {
+    // A single-file scan has no repository post-pass or artifact inspection.
+    let candidate = scan_candidate_at(
+        read_path,
+        logical_path,
+        expected_identity,
+        None,
+        false,
+        0,
+        policy,
+    );
+    if matches!(candidate.disposition, CandidateDisposition::PolicyRefused) {
+        return ScanReport::refused_file().map(ScanFileOutcome::Scanned);
+    }
+    ScanReport::admitted(single_file_outcome(logical_path, candidate))
+}
+
+fn single_file_outcome(logical_path: &Path, mut candidate: CandidateScanResult) -> ScanFileOutcome {
     let trailing_result = candidate.file_results.pop();
     if trailing_result
         .as_ref()
@@ -1060,7 +1344,7 @@ impl CandidateScanResult {
         Self {
             file_results: vec![result],
             coverage_gaps,
-            intentionally_ignored: false,
+            disposition: CandidateDisposition::Analyzed,
             workflow: None,
         }
     }
@@ -1069,16 +1353,16 @@ impl CandidateScanResult {
         Self {
             file_results: Vec::new(),
             coverage_gaps: vec![gap],
-            intentionally_ignored: false,
+            disposition: CandidateDisposition::Analyzed,
             workflow: None,
         }
     }
 
-    fn ignored() -> Self {
+    fn not_analyzed(disposition: CandidateDisposition) -> Self {
         Self {
             file_results: Vec::new(),
             coverage_gaps: Vec::new(),
-            intentionally_ignored: true,
+            disposition,
             workflow: None,
         }
     }
@@ -1101,7 +1385,12 @@ fn scan_candidate_at(
     threat_db: Option<&crate::threatdb::ThreatDb>,
     inspect_artifacts: bool,
     workflow_step_budget: usize,
+    policy: &Policy,
 ) -> CandidateScanResult {
+    // No path diagnostic, digest, analyzer or skip can precede admission.
+    if policy.effective_unavailable() {
+        return CandidateScanResult::not_analyzed(CandidateDisposition::PolicyRefused);
+    }
     let location = SubjectLocation::from_path(logical_path.to_path_buf());
 
     // Open no-follow with NO byte cap so we get the handle even for an oversized
@@ -1213,14 +1502,13 @@ fn scan_candidate_at(
             )
             && size <= crate::artifact::inspect::ARTIFACT_MAX_FILE_SIZE
         {
-            let (file_results, coverage_gaps) =
-                inspect_artifact_candidate_from_handle(logical_path, file, None, threat_db);
-            return CandidateScanResult {
-                file_results,
-                coverage_gaps,
-                intentionally_ignored: false,
-                workflow: None,
-            };
+            return inspect_artifact_candidate_from_handle(
+                logical_path,
+                file,
+                None,
+                threat_db,
+                policy,
+            );
         }
 
         // Too large for text/PDF analysis (or for the available artifact
@@ -1327,7 +1615,7 @@ fn scan_candidate_at(
         crate::content_kind::ContentKind::Text | crate::content_kind::ContentKind::Pdf => {}
         crate::content_kind::ContentKind::UnknownBinary => {
             if classify_collected_path(logical_path) == CollectedFileKind::BinaryIgnored {
-                return CandidateScanResult::ignored();
+                return CandidateScanResult::not_analyzed(CandidateDisposition::Ignored);
             }
             return CandidateScanResult::skipped(CoverageGap {
                 location,
@@ -1353,18 +1641,13 @@ fn scan_candidate_at(
                     });
                 }
                 let fallback_sha256 = Some(sha256_bytes(&raw_bytes));
-                let (file_results, coverage_gaps) = inspect_artifact_candidate_from_handle(
+                return inspect_artifact_candidate_from_handle(
                     logical_path,
                     file,
                     fallback_sha256,
                     threat_db,
+                    policy,
                 );
-                return CandidateScanResult {
-                    file_results,
-                    coverage_gaps,
-                    intentionally_ignored: false,
-                    workflow: None,
-                };
             }
             return CandidateScanResult::skipped(CoverageGap {
                 location,
@@ -1390,7 +1673,7 @@ fn scan_candidate_at(
         scan_context: ScanContext::FileScan,
         raw_bytes: Some(raw_bytes),
         interactive: false,
-        cwd: cwd.clone(),
+        cwd,
         file_path: Some(logical_path.to_path_buf()),
         repo_root: None,
         is_config_override: false,
@@ -1405,16 +1688,15 @@ fn scan_candidate_at(
         interactive_comments: true,
     };
 
-    let (verdict, pdf_coverage) = engine::analyze_file_with_pdf_coverage(&ctx);
+    let (verdict, pdf_coverage) = engine::analyze_file_with_pdf_coverage(&ctx, policy);
     let coverage_gaps = pdf_analyzer_coverage_gap(
-        SubjectLocation::from_path(logical_path.to_path_buf()),
+        location,
         ctx.raw_bytes.as_deref().unwrap_or_default(),
         &pdf_coverage,
     )
     .into_iter()
     .collect();
 
-    let policy = crate::policy::Policy::discover(cwd.as_deref());
     let mut findings = verdict.findings;
     engine::filter_findings_by_paranoia_vec(&mut findings, policy.paranoia);
 
@@ -1497,8 +1779,31 @@ pub struct RulePanic;
 /// directly; the directory walk routes through here so a per-file panic becomes a
 /// recorded gap rather than a process crash.
 pub fn scan_single_file_guarded(file_path: &Path) -> GuardedScanOutcome {
-    let _diagnostics = ScanDiagnosticCapture::start(Some(file_path));
-    scan_single_file_guarded_at(file_path, file_path, None)
+    scan_single_file_guarded_with_policy_status(file_path).result
+}
+
+/// As [`scan_single_file_guarded`], retaining the authority decision for CI.
+pub fn scan_single_file_guarded_with_policy_status(
+    file_path: &Path,
+) -> ScanReport<GuardedScanOutcome> {
+    let (policy, _diagnostics) = ScanDiagnosticCapture::start(Some(file_path));
+    scan_single_file_guarded_at(file_path, &policy)
+}
+
+fn scan_single_file_guarded_at(
+    file_path: &Path,
+    policy: &Policy,
+) -> ScanReport<GuardedScanOutcome> {
+    match catch_panic_scanning(file_path, || {
+        scan_single_file_at(file_path, file_path, None, policy)
+    }) {
+        Some(report) => report.map(GuardedScanOutcome::Completed),
+        None => ScanReport::admitted(GuardedScanOutcome::RulePanic(CoverageGap {
+            location: SubjectLocation::from_path(file_path.to_path_buf()),
+            kind: CoverageGapKind::Panicked,
+            sha256: None,
+        })),
+    }
 }
 
 fn scan_candidate_guarded_at(
@@ -1507,6 +1812,7 @@ fn scan_candidate_guarded_at(
     expected_identity: Option<FileIdentity>,
     threat_db: Option<&crate::threatdb::ThreatDb>,
     workflow_step_budget: usize,
+    policy: &Policy,
 ) -> GuardedCandidateOutcome {
     match catch_panic_scanning(logical_path, || {
         scan_candidate_at(
@@ -1516,6 +1822,7 @@ fn scan_candidate_guarded_at(
             threat_db,
             true,
             workflow_step_budget,
+            policy,
         )
     }) {
         Some(outcome) => GuardedCandidateOutcome::Completed(outcome),
@@ -1527,35 +1834,34 @@ fn scan_candidate_guarded_at(
     }
 }
 
-fn scan_single_file_guarded_at(
-    read_path: &Path,
-    logical_path: &Path,
-    expected_identity: Option<FileIdentity>,
-) -> GuardedScanOutcome {
-    match catch_panic_scanning(logical_path, || {
-        scan_single_file_at(read_path, logical_path, expected_identity)
-    }) {
-        Some(outcome) => GuardedScanOutcome::Completed(outcome),
-        None => GuardedScanOutcome::RulePanic(CoverageGap {
-            location: SubjectLocation::from_path(logical_path.to_path_buf()),
-            kind: CoverageGapKind::Panicked,
-            sha256: None,
-        }),
-    }
-}
-
 /// Scan content from stdin (no file path).
 pub fn scan_stdin(content: &str, raw_bytes: &[u8]) -> FileScanResult {
-    let current_dir = std::env::current_dir().ok();
-    let _diagnostics = ScanDiagnosticCapture::start(current_dir.as_deref());
-    let cwd = current_dir.map(|p| p.display().to_string());
+    scan_stdin_with_policy_status(content, raw_bytes).result
+}
+
+/// As [`scan_stdin`], retaining the authority decision for CI.
+pub fn scan_stdin_with_policy_status(
+    content: &str,
+    raw_bytes: &[u8],
+) -> ScanReport<FileScanResult> {
+    let (policy, _diagnostics) = ScanDiagnosticCapture::start(None);
+    scan_stdin_at(content, raw_bytes, &policy)
+}
+
+fn scan_stdin_at(content: &str, raw_bytes: &[u8], policy: &Policy) -> ScanReport<FileScanResult> {
+    if policy.effective_unavailable() {
+        return ScanReport::refused_file();
+    }
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
     let ctx = AnalysisContext {
         input: content.to_string(),
         shell: ShellType::Posix,
         scan_context: ScanContext::FileScan,
         raw_bytes: Some(raw_bytes.to_vec()),
         interactive: false,
-        cwd: cwd.clone(),
+        cwd,
         file_path: None,
         repo_root: None,
         is_config_override: false,
@@ -1570,7 +1876,7 @@ pub fn scan_stdin(content: &str, raw_bytes: &[u8]) -> FileScanResult {
         interactive_comments: true,
     };
 
-    let (verdict, pdf_coverage) = engine::analyze_file_with_pdf_coverage(&ctx);
+    let (verdict, pdf_coverage) = engine::analyze_file_with_pdf_coverage(&ctx, policy);
     let coverage_gaps = pdf_analyzer_coverage_gap(
         SubjectLocation::from_path(PathBuf::from("<stdin>")),
         raw_bytes,
@@ -1579,16 +1885,15 @@ pub fn scan_stdin(content: &str, raw_bytes: &[u8]) -> FileScanResult {
     .into_iter()
     .collect();
 
-    let policy = crate::policy::Policy::discover(cwd.as_deref());
     let mut findings = verdict.findings;
     engine::filter_findings_by_paranoia_vec(&mut findings, policy.paranoia);
 
-    FileScanResult {
+    ScanReport::admitted(FileScanResult {
         path: PathBuf::from("<stdin>"),
         findings,
         is_config_file: false,
         coverage_gaps,
-    }
+    })
 }
 
 /// Priority if the basename is AI-specific, or the file sits in a known config dir.
@@ -2024,7 +2329,9 @@ fn collect_files_with_limits(
 /// A single file `root` that is itself an AI-config file yields just that file.
 /// AI-config files are always text, including safe linked text candidates.
 pub fn collect_ai_config_files(root: &Path) -> Vec<PathBuf> {
-    let _diagnostics = ScanDiagnosticCapture::start(Some(root));
+    // This is an inventory walk, not engine dispatch. Only load the existing
+    // diagnostic policy; no trust/list overlays are needed for enumeration.
+    let _diagnostics = ScanDiagnosticCapture::start_with(Some(root), Policy::discover);
     let collected = collect_files(root, true, &[], &[], &[]);
     let mut files = collected.text_candidates;
     files.extend(
@@ -2269,7 +2576,10 @@ fn collect_one_entry(
     }
 
     if file_type.is_dir() {
-        if should_skip_dir(name) && !is_known_config_dir(name) {
+        // A skill can ship its own `node_modules` or `dist`, and that is where
+        // malicious ones keep their code. Git's own store is never executed.
+        let skipped = should_skip_dir(name) && !is_known_config_dir(name);
+        if skipped && (name == ".git" || crate::skills::root_of(&path).is_none()) {
             return;
         }
         if recursive || is_known_config_dir(name) {
@@ -2386,9 +2696,10 @@ fn collect_config_symlink(
     let resolved = match std::fs::canonicalize(logical_path) {
         Ok(path) => path,
         Err(e) => {
+            // The gap supplies the path after its logical policy has admitted it.
             emit_scan_diagnostic(format_args!(
-                "tirith: scan: cannot resolve config symlink {}: {e}",
-                logical_path.display()
+                "tirith: scan: cannot resolve config symlink: {}",
+                e.kind()
             ));
             collected.coverage_gaps.push(unreadable_gap(logical_path));
             return;
@@ -2499,6 +2810,8 @@ fn is_known_config_dir(name: &str) -> bool {
             | ".github"
             | ".devcontainer"
             | ".roo"
+            | ".agents"
+            | ".codex"
     )
 }
 
@@ -2609,6 +2922,19 @@ pub fn matches_ignore_pattern(name: &str, pattern: &str) -> bool {
 }
 
 impl ScanResult {
+    /// A whole-scan refusal occurs before enumeration, even for an empty tree.
+    pub fn policy_refusal() -> Self {
+        Self {
+            file_results: vec![FileScanResult::policy_refusal()],
+            scanned_count: 0,
+            skipped_count: 0,
+            truncated: false,
+            truncation_reason: None,
+            panic_files: Vec::new(),
+            coverage_gaps: Vec::new(),
+        }
+    }
+
     /// Check if any finding meets or exceeds the given severity threshold.
     pub fn has_findings_at_or_above(&self, threshold: Severity) -> bool {
         self.file_results
@@ -2695,9 +3021,8 @@ pub fn build_analysis_incomplete_findings(
     gaps: &[CoverageGap],
     policy: &crate::policy::Policy,
 ) -> Vec<Finding> {
-    build_analysis_incomplete_findings_located(gaps, policy)
-        .into_iter()
-        .map(|(_loc, finding)| finding)
+    gaps.iter()
+        .filter_map(|gap| build_analysis_incomplete_finding(gap, policy))
         .collect()
 }
 
@@ -2722,98 +3047,73 @@ pub fn build_analysis_incomplete_findings_located(
     gaps: &[CoverageGap],
     policy: &crate::policy::Policy,
 ) -> Vec<(SubjectLocation, Finding)> {
-    let mut out = Vec::new();
-    for gap in gaps {
-        // Cross-cutting invariant 5: route each gap's assembled finding(s) through
-        // the shared static-verdict finalizer so a policy `severity_overrides` /
-        // `action_overrides` on `analysis_incomplete` is honored here, exactly as
-        // on every other static-verdict site (ecosystem scan, artifact
-        // evaluation). AnalysisIncomplete is Medium/High, kept at the default
-        // paranoia, so the paranoia pass is a no-op unless the operator raised it.
-        let raw = assemble_analysis_incomplete_findings(std::slice::from_ref(gap), policy);
-        if raw.is_empty() {
-            continue;
-        }
-        let verdict = crate::escalation::finalize_static_verdict(
-            raw,
-            policy,
-            3,
-            crate::verdict::Timings::default(),
-        );
-        for finding in verdict.findings {
-            out.push((gap.location.clone(), finding));
-        }
-    }
-    out
+    gaps.iter()
+        .filter_map(|gap| {
+            build_analysis_incomplete_finding(gap, policy)
+                .map(|finding| (gap.location.clone(), finding))
+        })
+        .collect()
 }
 
-/// Assemble the raw `AnalysisIncomplete` findings (one per security-relevant,
-/// non-ignored gap) BEFORE policy override finalization. Split out so
-/// [`build_analysis_incomplete_findings`] can route them through
-/// `finalize_static_verdict`.
-fn assemble_analysis_incomplete_findings(
-    gaps: &[CoverageGap],
-    policy: &crate::policy::Policy,
-) -> Vec<Finding> {
+/// Finalize one gap while its effective policy is available. The static
+/// finalizer applies overrides and paranoia; it can retain or drop this row.
+pub fn build_analysis_incomplete_finding(gap: &CoverageGap, policy: &Policy) -> Option<Finding> {
     use crate::policy::GapAction;
-    use crate::verdict::{Evidence, RuleId};
+    use crate::verdict::Evidence;
 
-    let mut findings = Vec::new();
-    for gap in gaps {
-        if !gap_is_security_relevant(gap) {
-            continue;
-        }
-        let configured_action = policy.scan.action_for_gap_kind(gap.kind);
-        // Enumeration failure hides paths before their kinds can be known. It
-        // therefore cannot be made to read as clean through an ordinary
-        // unreadable-file Ignore policy; floor this intrinsically relevant gap
-        // at Warn while retaining Fail when configured.
-        let action = if gap.kind == CoverageGapKind::EnumerationFailed {
-            configured_action.max(GapAction::Warn)
-        } else {
-            configured_action
-        };
-        if action == GapAction::Ignore {
-            continue;
-        }
-        let severity = if action == GapAction::Fail {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
-        let location = gap.location.to_string();
-        let detail = match gap.sha256.as_deref() {
-            Some(hash) => format!("{} ({}); sha256={hash}", location, gap.kind.as_str()),
-            None => format!("{} ({})", location, gap.kind.as_str()),
-        };
-        let description = if gap.kind == CoverageGapKind::EnumerationFailed {
-            format!(
-                "The selected directory tree could not be completely enumerated at: {}. \
-                 Unknown paths may be hidden below this location, so the result is not \
-                 provably clean.",
-                location
-            )
-        } else {
-            format!(
-                "A security-relevant file was not fully analyzed ({}): {}. \
-                 The result is not provably clean for this file.",
-                gap.kind.as_str(),
-                location
-            )
-        };
-        findings.push(Finding {
-            rule_id: RuleId::AnalysisIncomplete,
-            severity,
-            title: "Scan coverage incomplete".to_string(),
-            description,
-            evidence: vec![Evidence::Text { detail }],
-            human_view: None,
-            agent_view: None,
-            mitre_id: None,
-            custom_rule_id: None,
-        });
+    if !gap_is_security_relevant(gap) {
+        return None;
     }
-    findings
+    let mut action = policy.scan.action_for_gap_kind(gap.kind);
+    // Failed enumeration hides unknown paths. It cannot be silenced by an
+    // ordinary unreadable-file Ignore policy.
+    if gap.kind == CoverageGapKind::EnumerationFailed {
+        action = action.max(GapAction::Warn);
+    }
+    let severity = match action {
+        GapAction::Ignore => return None,
+        GapAction::Warn => Severity::Medium,
+        GapAction::Fail => Severity::High,
+    };
+    let location = gap.location.to_string();
+    let detail = match gap.sha256.as_deref() {
+        Some(hash) => format!("{} ({}); sha256={hash}", location, gap.kind.as_str()),
+        None => format!("{} ({})", location, gap.kind.as_str()),
+    };
+    let description = if gap.kind == CoverageGapKind::EnumerationFailed {
+        format!(
+            "The selected directory tree could not be completely enumerated at: {}. \
+             Unknown paths may be hidden below this location, so the result is not \
+             provably clean.",
+            location
+        )
+    } else {
+        format!(
+            "A security-relevant file was not fully analyzed ({}): {}. \
+             The result is not provably clean for this file.",
+            gap.kind.as_str(),
+            location
+        )
+    };
+    let finding = Finding {
+        rule_id: RuleId::AnalysisIncomplete,
+        severity,
+        title: "Scan coverage incomplete".to_string(),
+        description,
+        evidence: vec![Evidence::Text { detail }],
+        human_view: None,
+        agent_view: None,
+        mitre_id: None,
+        custom_rule_id: None,
+    };
+    crate::escalation::finalize_static_verdict(
+        vec![finding],
+        policy,
+        3,
+        crate::verdict::Timings::default(),
+    )
+    .findings
+    .pop()
 }
 
 /// Whether a single coverage gap is SECURITY-relevant: a priority/config file, a
@@ -3140,6 +3440,131 @@ mod tests {
     }
 
     #[test]
+    fn policy_refusals_reach_existing_scan_readers_without_subject_data() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH_SERVER_URL");
+        state.remove_env("TIRITH_API_KEY");
+        state.set_env("TIRITH_OFFLINE", "1");
+        let root = &state.roots().cwd;
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join(".tirith")).unwrap();
+        std::fs::write(
+            root.join(".tirith/policy.yaml"),
+            "schema_version: 1\ninternal_package_names: broken\n",
+        )
+        .unwrap();
+        let file = root.join("private-subject.txt");
+        std::fs::write(&file, "private-content").unwrap();
+
+        let directory = scan_tree(root, None);
+        assert!(directory.analysis_incomplete());
+        assert!(directory.has_analysis_incomplete_finding());
+        assert_eq!(directory.scanned_count, 0);
+        assert_eq!(directory.skipped_count, 0);
+
+        let ScanFileOutcome::Scanned(direct) = scan_single_file(&file) else {
+            panic!("a policy refusal must not become a suppressible file gap");
+        };
+        let GuardedScanOutcome::Completed(ScanFileOutcome::Scanned(guarded)) =
+            scan_single_file_guarded(&file)
+        else {
+            panic!("the guarded reader must retain the policy refusal");
+        };
+        let stdin = scan_stdin("private-content", b"private-content");
+        let projected = ScanPolicy::discover(Some(root)).scan_file(&file);
+        assert!(projected.policy_unavailable);
+        for result in [
+            &directory.file_results[0],
+            &direct,
+            &guarded,
+            &stdin,
+            &projected.result,
+        ] {
+            assert!(result.has_analysis_incomplete_finding());
+            assert!(result.path.as_os_str().is_empty());
+            assert!(result.findings.iter().all(|f| f.evidence.is_empty()));
+        }
+    }
+
+    #[test]
+    fn prepared_authority_survives_policy_replacement_for_every_scan_input() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH");
+        state.remove_env("TIRITH_SERVER_URL");
+        state.remove_env("TIRITH_API_KEY");
+        state.set_env("TIRITH_OFFLINE", "1");
+        let root = &state.roots().cwd;
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join(".tirith")).unwrap();
+        let source = root.join(".tirith/policy.yaml");
+        std::fs::write(
+            &source,
+            "scan: {unsupported_artifact_action: fail}\n\
+             custom_rules:\n  - id: scan-snapshot\n    context: [file]\n    \
+             pattern: snapshot-control\n    title: Snapshot rule\n    severity: high\n",
+        )
+        .unwrap();
+        let text = root.join("control.sh");
+        let bytes = b"snapshot-control";
+        std::fs::write(&text, bytes).unwrap();
+        let unknown = root.join("unknown.sh");
+        std::fs::write(&unknown, b"\0\xff\0").unwrap();
+        let authority = ScanPolicy::discover(Some(root));
+        std::fs::write(&source, "[").unwrap();
+
+        let config = ScanConfig {
+            path: root.clone(),
+            recursive: true,
+            fail_on: Severity::Critical,
+            ignore_patterns: Vec::new(),
+            include_patterns: vec!["*.sh".into()],
+            exclude_patterns: Vec::new(),
+            max_files: None,
+        };
+        let mut gaps = Vec::new();
+        let report = authority.scan(&config, |gap, policy| {
+            gaps.extend(build_analysis_incomplete_finding(gap, policy));
+        });
+        assert!(!report.policy_unavailable);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].severity, Severity::High);
+        let skipped = authority.scan_single_file_guarded(&unknown);
+        assert!(!skipped.policy_unavailable);
+        let GuardedScanOutcome::Completed(ScanFileOutcome::Skipped(gap)) = skipped.result else {
+            panic!("a retained policy must keep the ordinary unsupported-file gap");
+        };
+        assert_eq!(gap.kind, CoverageGapKind::Unsupported);
+        assert_eq!(
+            build_analysis_incomplete_finding(&gap, authority.policy())
+                .unwrap()
+                .severity,
+            Severity::High
+        );
+
+        // A High AnalysisIncomplete from an ordinary gap is not a refusal.
+        let projected = authority.scan_file(&unknown);
+        assert!(!projected.policy_unavailable);
+        assert_eq!(projected.result.path, unknown);
+        assert_eq!(projected.result.coverage_gaps, [gap]);
+        assert!(projected.result.has_analysis_incomplete_finding());
+        assert_eq!(projected.result.findings[0].severity, Severity::High);
+
+        let file = authority.scan_single_file_guarded(&text);
+        let GuardedScanOutcome::Completed(ScanFileOutcome::Scanned(file)) = file.result else {
+            panic!("the admitted file should still be analyzed");
+        };
+        let stdin = authority.scan_stdin("snapshot-control", bytes);
+        for result in [&report.result.file_results[0], &file, &stdin.result] {
+            assert!(result
+                .findings
+                .iter()
+                .any(|finding| { finding.custom_rule_id.as_deref() == Some("scan-snapshot") }));
+        }
+        assert!(scan_with_policy_status(&config).policy_unavailable);
+        assert!(scan_single_file_guarded_with_policy_status(&text).policy_unavailable);
+    }
+
+    #[test]
     fn readable_subtree_remains_a_complete_legitimate_control() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let root = tempfile::tempdir().expect("create scan root");
@@ -3184,12 +3609,14 @@ mod tests {
         std::fs::write(&attacker, "swapped instructions").unwrap();
         std::fs::rename(&attacker, &validated).unwrap();
 
+        let (policy, _diagnostics) = ScanDiagnosticCapture::start(Some(&candidate.logical_path));
         let outcome = scan_single_file_at(
             &candidate.read_path,
             &candidate.logical_path,
             candidate.identity,
+            &policy,
         );
-        match outcome {
+        match outcome.result {
             ScanFileOutcome::Skipped(gap) => {
                 assert_eq!(gap.kind, CoverageGapKind::Unreadable);
             }
@@ -3203,9 +3630,10 @@ mod tests {
             FileIdentity::of(
                 &crate::util::open_read_no_follow_capped(&candidate.read_path, u64::MAX).unwrap(),
             ),
+            &policy,
         );
         assert!(
-            matches!(outcome, ScanFileOutcome::Scanned(_)),
+            matches!(outcome.result, ScanFileOutcome::Scanned(_)),
             "the validated file must still scan"
         );
     }

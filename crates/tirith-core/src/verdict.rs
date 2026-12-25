@@ -195,6 +195,23 @@ pub enum RuleId {
     /// `threatdb_api` after the engine, so it has no PATTERN_TABLE entry.
     PackageLookupIncomplete,
 
+    // Agent skills (`crate::skills`): folders of instructions and scripts that
+    // a coding agent installs and follows. Install and run checks attach via
+    // `agent_skill_install` in PATTERN_TABLE or the engine's own gate trigger.
+    /// The policy switch `block_skill_installs` refused an install or update.
+    SkillInstallBlocked,
+    /// A skill could not be downloaded or read before its install. Asks.
+    SkillUnverified,
+    /// An exact host, repository or file hash from a malware campaign.
+    SkillKnownMalicious,
+    /// A skill's script unpacks encoded text and runs it. High when the script
+    /// carries the text itself, Medium when it comes from somewhere else.
+    SkillHiddenCode,
+    /// A skill ships its own `node_modules`, which no registry check sees.
+    SkillBundledModules,
+    /// A skill's instructions ask for a command to run on installation.
+    SkillRunsOnInstall,
+
     // Package reputation rules (M6 ch6) — emitted by package_risk /
     // install_txn / ecosystem_scan from the registry-API path. Tier-1 attaches
     // via the existing `install_command` / package extractor; no new entry.
@@ -2092,6 +2109,10 @@ impl std::str::FromStr for Action {
     }
 }
 
+/// Classify a complete slice at its supplied severities, without policy or I/O.
+/// Each step consumes one finding and retains the greatest severity so far.
+/// Empty or Info-only means Allow, Low/Medium means Warn, High/Critical means
+/// Block. This does not establish completeness, approval or acknowledgement.
 pub fn action_from_findings(findings: &[Finding]) -> Action {
     if findings.is_empty() {
         return Action::Allow;
@@ -2110,6 +2131,10 @@ pub fn action_from_findings(findings: &[Finding]) -> Action {
     }
 }
 
+/// Combine evidence with an existing decision, not an authorized override.
+/// Only a strictly stronger result may replace `current`: a warning cannot
+/// discharge WarnAck, and even empty evidence cannot reopen Block. No effects
+/// beyond returning the action; the caller still owns any pending approval.
 pub fn upgraded_action_from_findings(findings: &[Finding], current: Action) -> Action {
     let derived = action_from_findings(findings);
     if derived.rank() > current.rank() {
@@ -2292,7 +2317,9 @@ pub fn retained_finding_indices_for_output(findings: &[Finding]) -> Vec<usize> {
                     finding.severity == Severity::High
                         || matches!(
                             finding.rule_id,
-                            RuleId::AnalysisIncomplete | RuleId::PackageLookupIncomplete
+                            RuleId::AnalysisIncomplete
+                                | RuleId::PackageLookupIncomplete
+                                | RuleId::SkillUnverified
                         )
                 }
             };
@@ -3725,6 +3752,44 @@ mod tests {
             &serde_json::to_string(&restored).expect("safe verdict wire"),
             &secret,
         );
+    }
+
+    #[test]
+    fn approval_wire_fields_reject_wrong_types_and_timeout_overflow() {
+        use serde_json::json;
+
+        let mut pending = Verdict::allow_fast(3, Timings::default());
+        pending.action = Action::WarnAck;
+        pending.requires_approval = Some(true);
+        pending.approval_timeout_secs = Some(u64::MAX);
+        let wire = serde_json::to_value(&pending).unwrap();
+        let decoded: Verdict = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            (
+                decoded.action,
+                decoded.requires_approval,
+                decoded.approval_timeout_secs
+            ),
+            (Action::WarnAck, Some(true), Some(u64::MAX))
+        );
+
+        for (field, invalid) in [
+            ("requires_approval", json!("true")),
+            ("approval_fallback", json!(false)),
+            ("approval_timeout_secs", json!(-1)),
+            ("approval_timeout_secs", json!("1")),
+            (
+                "approval_timeout_secs",
+                serde_json::from_str("18446744073709551616").unwrap(),
+            ),
+        ] {
+            let mut malformed = wire.clone();
+            malformed[field] = invalid;
+            assert!(
+                serde_json::from_value::<Verdict>(malformed).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

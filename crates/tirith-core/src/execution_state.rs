@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use fs2::FileExt as _;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest as _, Sha256};
@@ -29,6 +30,8 @@ use crate::escalation::CallerContext;
 use crate::event_buffer::EventPrototype;
 use crate::policy::Policy;
 use crate::tokenize::ShellType;
+use crate::utc;
+use crate::util::Flush;
 use crate::verdict::{Action, Verdict};
 
 mod shell_receipt;
@@ -715,9 +718,16 @@ pub struct ExecutionDraft {
     expected_generation: u64,
     caller: CallerContext,
     shell: ShellType,
+    // Retain the scope of the fresh check even after its caller leaves that
+    // scope. An offline receipt must not be consumed with an online decision.
+    offline: bool,
     origin: Option<AgentOrigin>,
     bypass: BypassSnapshot,
     decision: PreparedDecision,
+    // A runner cannot complete an approval. Keep this independent of the
+    // prompt metadata, which is deliberately absent on a Block.
+    #[cfg(unix)]
+    runner_approval_required: bool,
     interaction: InteractionResolution,
     /// Raw engine verdict retained only in memory so the gate can independently
     /// replay every policy/session transformation under the stable lock.
@@ -771,6 +781,7 @@ impl ExecutionDraft {
         shell: ShellType,
         mut provisional_events: Vec<EventPrototype>,
         mut escalation_hits: Vec<crate::escalation::EscalationHit>,
+        #[cfg(unix)] runner_approval_required: bool,
         ttl: Duration,
     ) -> Result<Self, String> {
         if crate::session_warnings::session_state_path(session_id).is_none() {
@@ -819,9 +830,12 @@ impl ExecutionDraft {
             expected_generation,
             caller,
             shell,
+            offline: crate::policy::check_offline(),
             origin,
             bypass,
             decision,
+            #[cfg(unix)]
+            runner_approval_required,
             interaction,
             raw_verdict: raw_verdict.clone(),
             effective_verdict: effective_verdict.clone(),
@@ -903,12 +917,29 @@ impl ExecutionDraft {
         &self.effective_verdict
     }
 
+    #[cfg(unix)]
     pub(crate) fn raw_verdict(&self) -> &Verdict {
         &self.raw_verdict
     }
 
     pub(crate) fn provisional_events(&self) -> &[EventPrototype] {
         &self.provisional_events
+    }
+
+    // Missing and zero timeouts mean an indefinite wait. Never issue or
+    // accept permission on timeout in that case. Preserve explicit blocks
+    // and leave malformed metadata visible to receipt validation.
+    fn approval_timeout_fallback(&self) -> Option<&str> {
+        if !self.decision.requires_approval {
+            return None;
+        }
+        let fallback = self.effective_verdict.approval_fallback.as_deref()?;
+        if matches!(fallback, "allow" | "warn")
+            && self.effective_verdict.approval_timeout_secs.unwrap_or(0) == 0
+        {
+            return None;
+        }
+        Some(fallback)
     }
 
     fn resolve_verified_interactions(
@@ -928,7 +959,7 @@ impl ExecutionDraft {
                 ApprovalResolution::Granted { proof_sha256 }
             }
             (true, Some(VerifiedApprovalResolution::FallbackAllow(proof_sha256))) => {
-                if self.effective_verdict.approval_fallback.as_deref() != Some("allow") {
+                if self.approval_timeout_fallback() != Some("allow") {
                     return Err(
                         "approval fallback proof does not match the frozen allow policy"
                             .to_string(),
@@ -937,7 +968,7 @@ impl ExecutionDraft {
                 ApprovalResolution::FallbackAllow { proof_sha256 }
             }
             (true, Some(VerifiedApprovalResolution::FallbackWarn(proof_sha256))) => {
-                if self.effective_verdict.approval_fallback.as_deref() != Some("warn") {
+                if self.approval_timeout_fallback() != Some("warn") {
                     return Err(
                         "approval fallback proof does not match the frozen warn policy".to_string(),
                     );
@@ -1042,11 +1073,17 @@ impl PreparedExecution {
         self.draft.decision.requires_warn_ack()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn runner_requires_approval(&self) -> bool {
+        self.draft.runner_approval_required
+    }
+
     /// Recompute the trusted runner's explicit bypass against the authoritative
     /// strict-session verdict. Preview state is intentionally not accepted as
     /// an input: a session escalation can change the final action while the
     /// confirmation prompt is open. Every frozen identity affected by the
     /// bypass fact is rebuilt before the draft can leave the core.
+    #[cfg(unix)]
     pub(crate) fn reapply_runner_bypass(
         mut self,
         requested: bool,
@@ -1055,7 +1092,7 @@ impl PreparedExecution {
         let honored = requested
             && available
             && self.verdict.action == Action::Block
-            && self.verdict.requires_approval != Some(true);
+            && !self.runner_requires_approval();
         for verdict in [
             &mut self.verdict,
             &mut self.draft.raw_verdict,
@@ -1090,6 +1127,7 @@ impl PreparedExecution {
     /// that the displayed and freshly prepared warning sets are semantically
     /// identical. Timing-only analysis differences are excluded from that
     /// comparison.
+    #[cfg(unix)]
     pub(crate) fn bind_runner_confirmation(
         mut self,
         displayed_verdict: &Verdict,
@@ -1122,6 +1160,9 @@ impl PreparedExecution {
         } else {
             None
         };
+        if self.runner_requires_approval() {
+            return Err("runner confirmation cannot grant policy approval".to_string());
+        }
         self.draft
             .resolve_verified_interactions(VerifiedInteractions {
                 approval: None,
@@ -1140,6 +1181,7 @@ impl PreparedExecution {
 /// naturally differ across the preview and mandatory post-confirmation replay,
 /// but every field that can alter the warning presented to the user remains in
 /// this identity.
+#[cfg(unix)]
 fn interaction_verdict_sha256(verdict: &Verdict) -> Result<String, String> {
     privacy_projected_verdict_sha256(verdict, false)
 }
@@ -1227,7 +1269,7 @@ pub fn prepare_execution(
         }
         let (legacy_session, legacy_identity, legacy_projection_sha256) = if strict_missing {
             let (mut session, identity) = read_strict_session(&state_path, session_id)?;
-            validate_session_state(&mut session, session_id)?;
+            validate_session_state(&mut session, session_id)?.require_supported()?;
             let projection = serde_json::to_vec(&session)
                 .map_err(|error| format!("serialize projected legacy session: {error}"))?;
             let (projected_identity, projection_sha256) = if identity.is_some() {
@@ -1255,17 +1297,19 @@ pub fn prepare_execution(
         } else {
             (None, None, None)
         };
-        let (strict_file, ledger, _, strict_path, strict_identity) =
-            open_or_initialize_strict_state(
-                parent,
-                session_id,
-                legacy_session.as_ref(),
-                legacy_projection_sha256.as_deref(),
-            )?;
-        validate_execution_ledger(&ledger, session_id)?;
-        bind_strict_anchor(&lock_file, &lock_path, &ledger)?;
-        let (effective, provisional_events, escalation_hits) =
-            evaluate_against_session(raw_verdict, policy, command, caller, shell, &ledger)?;
+        let (strict_file, ledger, _, strict_path, strict_identity) = open_strict_state(
+            parent,
+            session_id,
+            legacy_session.as_ref(),
+            legacy_projection_sha256.as_deref(),
+            AnchorCheck::Bind(&lock_file, &lock_path),
+        )?;
+        let SessionEvaluation {
+            effective,
+            provisional_events,
+            escalation_hits,
+            runner_approval_required,
+        } = evaluate_against_session(raw_verdict, policy, command, caller, shell, &ledger, None)?;
         let redacted = crate::redact::redact_command_text(command, &policy.dlp_custom_patterns);
         let draft = ExecutionDraft::new(
             session_id,
@@ -1279,6 +1323,7 @@ pub fn prepare_execution(
             shell,
             provisional_events,
             escalation_hits,
+            runner_approval_required,
             ttl,
         )?;
         if strict_missing {
@@ -1509,11 +1554,7 @@ fn validate_gateway_proxy_id(proxy_request_id: &str) -> Result<(), String> {
     let Some(random) = proxy_request_id.strip_prefix("tirith-") else {
         return Err("gateway proxy id lacks the internal Tirith prefix".to_string());
     };
-    if random.len() != 32
-        || !random
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if !crate::util::is_lower_hex(random, 32) {
         return Err("gateway proxy id is not a random lowercase UUID identity".to_string());
     }
     validate_stable_id("gateway proxy", proxy_request_id)
@@ -1657,6 +1698,7 @@ impl DeferredExecution {
                 strict_identity,
                 active_slot,
                 &ledger,
+                Flush::Drive,
                 PublishFailureInjection::default(),
             )
             .map_err(|error| error.to_string())?;
@@ -1836,6 +1878,7 @@ impl DeferredExecution {
                     strict_identity,
                     active_slot,
                     &ledger,
+                    Flush::Drive,
                     failures,
                 );
                 if let Err(error) = publication {
@@ -1933,6 +1976,7 @@ pub struct ExecutionGate {
     strict_identity: FileIdentity,
     active_slot: usize,
     ledger: ExecutionLedger,
+    flush: Flush,
     draft: ExecutionDraft,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     promotion_timeout: Duration,
@@ -1988,9 +2032,7 @@ impl ExecutionGate {
                 return Err(legacy_strict_state_retired_error());
             }
             let (strict_file, ledger, active_slot, strict_path, strict_identity) =
-                open_or_initialize_strict_state(parent, draft.session_id(), None, None)?;
-            validate_execution_ledger(&ledger, draft.session_id())?;
-            require_strict_anchor(&lock_file, &lock_path, &ledger)?;
+                open_anchored_strict_state(parent, draft.session_id(), &lock_file, &lock_path)?;
             if ledger.generation != draft.expected_generation() {
                 return Err(format!(
                     "execution decision is stale: prepared generation {} but current generation is {}",
@@ -2016,6 +2058,7 @@ impl ExecutionGate {
                 strict_identity,
                 active_slot,
                 ledger,
+                flush: Flush::Drive,
                 draft,
                 promotion_timeout: timeout,
                 deadline,
@@ -2073,10 +2116,13 @@ impl ExecutionGate {
         Ok(outcome)
     }
 
+    /// The receipt that leads here names the running shell process, which a power
+    /// cut ends too. The ledger therefore needs its order on disk, not the wait.
     pub(crate) fn promote_shell_unresolved(
-        self,
+        mut self,
         evidence_id: impl Into<String>,
     ) -> Result<PromotionOutcome, String> {
+        self.flush = Flush::Order;
         let evidence = self.draft.shell_boundary_evidence(evidence_id)?;
         self.promote(evidence, PublishFailureInjection::default())
             .map(|(outcome, _)| outcome)
@@ -2172,6 +2218,7 @@ impl ExecutionGate {
                 self.strict_identity,
                 self.active_slot,
                 &self.ledger,
+                self.flush,
                 failures,
             )
             .map_err(|error| error.to_string())?;
@@ -2191,12 +2238,10 @@ fn validate_draft(draft: &ExecutionDraft) -> Result<(), String> {
         ApprovalResolution::Pending => false,
         ApprovalResolution::Granted { .. } => draft.decision.requires_approval(),
         ApprovalResolution::FallbackAllow { .. } => {
-            draft.decision.requires_approval()
-                && draft.effective_verdict.approval_fallback.as_deref() == Some("allow")
+            draft.approval_timeout_fallback() == Some("allow")
         }
         ApprovalResolution::FallbackWarn { .. } => {
-            draft.decision.requires_approval()
-                && draft.effective_verdict.approval_fallback.as_deref() == Some("warn")
+            draft.approval_timeout_fallback() == Some("warn")
         }
     };
     let warn_ack_matches = match &draft.interaction.warn_ack {
@@ -2237,7 +2282,7 @@ fn compute_draft_identity(draft: &ExecutionDraft) -> Result<String, String> {
         CallerContext::Daemon => "daemon",
     };
     let raw_verdict_sha256 = privacy_projected_verdict_sha256(&draft.raw_verdict, true)?;
-    let identity = serde_json::json!({
+    let mut identity = serde_json::json!({
         "schema": 2,
         "execution_id": draft.execution_id,
         "session_id": draft.session_id,
@@ -2269,6 +2314,9 @@ fn compute_draft_identity(draft: &ExecutionDraft) -> Result<String, String> {
         "escalation_hits": draft.escalation_hits,
         "retention_until_unix_ms": draft.retention_until_unix_ms,
     });
+    if draft.offline {
+        identity["offline"] = serde_json::Value::Bool(true);
+    }
     let canonical = crate::audit::canonical_json_for_hash(&identity);
     Ok(sha256_hex(canonical.as_bytes()))
 }
@@ -2315,8 +2363,18 @@ fn ensure_secure_session_directory(directory: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn secure_regular_identity(file: &File, label: &str) -> Result<FileIdentity, String> {
+    secure_regular_identity_and_length(file, label).map(|(identity, _)| identity)
+}
+
+#[cfg(unix)]
+fn secure_regular_identity_and_length(
+    file: &File,
+    label: &str,
+) -> Result<(FileIdentity, u64), String> {
     use std::os::unix::fs::MetadataExt as _;
 
+    #[cfg(test)]
+    shell_receipt::test_io::descriptor_stat(label);
     let metadata = file
         .metadata()
         .map_err(|error| format!("inspect {label}: {error}"))?;
@@ -2329,10 +2387,13 @@ fn secure_regular_identity(file: &File, label: &str) -> Result<FileIdentity, Str
     if metadata.mode() & 0o077 != 0 {
         return Err(format!("{label} is accessible by group/other"));
     }
-    Ok(FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
+    Ok((
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        metadata.len(),
+    ))
 }
 
 #[cfg(unix)]
@@ -2397,8 +2458,7 @@ fn open_and_lock_secure(path: &Path, deadline: Instant) -> Result<File, SecureLo
     let current_identity =
         path_identity(path, "execution lock").map_err(SecureLockError::Rejected)?;
     if opened_identity != current_identity {
-        // Use the fs2 trait explicitly: std::fs::File::unlock is only stable
-        // starting in Rust 1.89, while this crate supports Rust 1.83.
+        // Pair the fs2 lock with its own unlock, even when std has a namesake.
         let _ = fs2::FileExt::unlock(&file);
         return Err(SecureLockError::Rejected(
             "execution lock path was replaced while acquiring it".to_string(),
@@ -2498,16 +2558,14 @@ fn strict_anchor_path(reference_path: &Path) -> PathBuf {
     )
 }
 
-#[cfg(unix)]
-fn strict_anchor_digest_is_valid(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+fn digest_is_valid(value: &str) -> bool {
+    crate::util::is_lower_hex(value, 64)
 }
 
 #[cfg(unix)]
 fn ledger_anchor_sha256(ledger: &ExecutionLedger) -> Result<String, String> {
+    #[cfg(test)]
+    shell_receipt::test_io::anchor_digest();
     let value = serde_json::to_value(ledger)
         .map_err(|error| format!("serialize strict ledger anchor identity: {error}"))?;
     Ok(sha256_hex(
@@ -2589,7 +2647,7 @@ fn parse_strict_anchor_frame(text: &str) -> Result<StrictAnchor, String> {
             return Err("strict execution anchor has trailing fields".to_string());
         }
         validate_stable_id("execution ledger instance", instance_id)?;
-        if !strict_anchor_digest_is_valid(ledger_sha256) {
+        if !digest_is_valid(ledger_sha256) {
             return Err("strict execution anchor has an invalid ledger digest".to_string());
         }
         return Ok(StrictAnchor::Active {
@@ -2661,6 +2719,7 @@ fn write_strict_anchor(
     lock_file: &File,
     lock_path: &Path,
     anchor: &StrictAnchor,
+    flush: Flush,
 ) -> Result<(), String> {
     let frame = match anchor {
         StrictAnchor::Active {
@@ -2670,7 +2729,7 @@ fn write_strict_anchor(
             ledger_sha256,
         } => {
             validate_stable_id("execution ledger instance", instance_id)?;
-            if !strict_anchor_digest_is_valid(ledger_sha256) {
+            if !digest_is_valid(ledger_sha256) {
                 return Err("cannot write an invalid execution anchor digest".to_string());
             }
             format!(
@@ -2698,10 +2757,19 @@ fn write_strict_anchor(
         return Err("execution lock changed before anchor publication".to_string());
     }
     let anchor_path = strict_anchor_path(lock_path);
-    crate::util::write_file_atomic_0600(&anchor_path, frame.as_bytes())
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("anchor-before");
+    crate::util::replace_file_0600(&anchor_path, frame.as_bytes(), flush)
         .map_err(|error| format!("atomically publish execution anchor: {error}"))?;
-    crate::util::fsync_parent_dir(&anchor_path)
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("anchor-replaced");
+    // The next generation overwrites the other slot. Its bytes must not reach the
+    // disk before this binding does.
+    flush
+        .parent(&anchor_path)
         .map_err(|error| format!("durably publish execution lock anchor: {error}"))?;
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("anchor-synced");
     if path_identity(lock_path, "execution anchor lock")? != lock_identity {
         return Err("execution lock changed during anchor publication".to_string());
     }
@@ -2712,11 +2780,10 @@ fn write_strict_anchor(
 fn bind_strict_anchor(
     lock_file: &File,
     lock_path: &Path,
-    ledger: &ExecutionLedger,
+    expected: &StrictAnchor,
 ) -> Result<(), String> {
-    let expected = active_anchor_for_ledger(ledger)?;
     match read_strict_anchor(lock_path)? {
-        Some(existing) if existing == expected => return Ok(()),
+        Some(existing) if &existing == expected => return Ok(()),
         Some(StrictAnchor::PrivacyRetired { .. }) => {
             return Err(
                 "legacy execution state was retired for privacy; start a new Tirith session"
@@ -2730,7 +2797,7 @@ fn bind_strict_anchor(
             Some(LegacyLockMarker::PrivacyRetired) => {
                 return Err(legacy_strict_state_retired_error())
             }
-            Some(LegacyLockMarker::Active(instance_id)) if instance_id != ledger.instance_id => {
+            Some(LegacyLockMarker::Active(id)) if !matches!(expected, StrictAnchor::Active { instance_id, .. } if instance_id == &id) => {
                 return Err(
                     "strict execution state does not match its legacy lock marker".to_string(),
                 )
@@ -2738,7 +2805,7 @@ fn bind_strict_anchor(
             Some(LegacyLockMarker::Active(_)) | None => {}
         },
     }
-    write_strict_anchor(lock_file, lock_path, &expected)
+    write_strict_anchor(lock_file, lock_path, expected, Flush::Drive)
 }
 
 #[cfg(unix)]
@@ -2911,6 +2978,13 @@ pub(crate) fn gc_strict_session_locked(
     if has_live_legacy_history || has_live_record_history {
         return Ok(false);
     }
+    let mut records = ledger.confirmed.iter().chain(&ledger.unresolved);
+    if records.clone().any(has_shell_observation) {
+        let pending = shell_receipt::pending_execution_ids()?;
+        if records.any(|record| pending.contains(&record.execution_id)) {
+            return Ok(false);
+        }
+    }
 
     let legacy_identity = match fs::symlink_metadata(legacy_json_path) {
         Ok(_) => Some(path_identity(
@@ -2936,7 +3010,8 @@ pub(crate) fn gc_strict_session_locked(
     }
 
     clear_strict_anchor_for_gc(lock_file, lock_path)?;
-    let restore_anchor = || bind_strict_anchor(lock_file, lock_path, &ledger);
+    let restore_anchor =
+        || bind_strict_anchor(lock_file, lock_path, &active_anchor_for_ledger(&ledger)?);
     if legacy_identity.is_some() {
         if let Err(error) = fs::remove_file(legacy_json_path) {
             let restore = restore_anchor();
@@ -3091,7 +3166,7 @@ fn correlation_signature_references_only_live_events(
         } else {
             let timestamp = part.strip_prefix("t:").unwrap_or(part);
             timestamp.len() <= 64
-                && chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+                && utc::parse_rfc3339(timestamp).is_ok()
                 && events.iter().any(|event| event.timestamp == timestamp)
         };
         if !live {
@@ -3181,10 +3256,52 @@ fn privacy_project_legacy_session(session: &mut crate::session_warnings::Session
     }
 }
 
+/// A read-only correlation can still establish independent hits when one
+/// historical instant is unrepresentable. Never import or rewrite that state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum SessionTimes {
+    Supported,
+    Unsupported,
+}
+
+impl SessionTimes {
+    pub(crate) fn require_supported(self) -> Result<(), String> {
+        match self {
+            Self::Supported => Ok(()),
+            Self::Unsupported => Err("execution session has an unsupported timestamp".into()),
+        }
+    }
+}
+
+pub(crate) fn session_times(
+    session: &crate::session_warnings::SessionWarnings,
+) -> Result<SessionTimes, String> {
+    let warnings = session
+        .events
+        .iter()
+        .map(|event| (&event.timestamp, "strict warning event"));
+    let typed = session
+        .typed_events
+        .iter()
+        .map(|event| (&event.timestamp, "typed event"));
+    let mut times = SessionTimes::Supported;
+    for (timestamp, kind) in warnings.chain(typed) {
+        match utc::parse_rfc3339_detailed(timestamp) {
+            Ok(_) => {}
+            Err(utc::Rfc3339Error::Unsupported) => times = SessionTimes::Unsupported,
+            Err(utc::Rfc3339Error::Malformed) => {
+                return Err(format!("{kind} has an invalid timestamp"));
+            }
+        }
+    }
+    Ok(times)
+}
+
 pub(crate) fn validate_session_state(
     session: &mut crate::session_warnings::SessionWarnings,
     expected_session_id: &str,
-) -> Result<(), String> {
+) -> Result<SessionTimes, String> {
     if session.session_id != expected_session_id {
         return Err("execution session state belongs to a different session".to_string());
     }
@@ -3203,7 +3320,7 @@ pub(crate) fn validate_session_state(
             .collect();
         event.domains.sort();
         event.domains.dedup();
-        validate_warning_event(event)?;
+        validate_warning_fields(event)?;
     }
     let mut typed_sequences = std::collections::HashSet::new();
     let mut typed_ids = std::collections::HashSet::new();
@@ -3220,7 +3337,7 @@ pub(crate) fn validate_session_state(
     typed_ids.clear();
     let mut max_sequence = 0u64;
     for event in &session.typed_events {
-        validate_event_identity(event)?;
+        validate_typed_event_fields(event)?;
         if !typed_sequences.insert(event.sequence) || !typed_ids.insert(event.event_id.clone()) {
             return Err(
                 "execution session migration produced duplicate event identity".to_string(),
@@ -3238,7 +3355,9 @@ pub(crate) fn validate_session_state(
     {
         return Err("execution session has a non-monotonic next event sequence".to_string());
     }
-    Ok(())
+    // Only a structurally valid, fully projected snapshot can supply partial
+    // evidence. Malformed dates remain an ordinary invalid-state error.
+    session_times(session)
 }
 
 fn validate_execution_ledger(
@@ -3261,12 +3380,7 @@ fn validate_execution_ledger(
     if ledger
         .legacy_projection_sha256
         .as_ref()
-        .is_some_and(|digest| {
-            digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
+        .is_some_and(|digest| !digest_is_valid(digest))
     {
         return Err("strict execution state has an invalid legacy-projection digest".to_string());
     }
@@ -3328,14 +3442,15 @@ fn validate_execution_ledger(
         }
     }
 
-    let mut execution_ids = std::collections::HashSet::new();
-    let mut ledger_sequences = std::collections::HashSet::new();
-    let mut generations = std::collections::HashSet::new();
-    let mut evidence_ids = std::collections::HashSet::new();
-    let mut event_ids: std::collections::HashSet<String> = ledger
+    let count = ledger.confirmed.len() + ledger.unresolved.len();
+    let mut execution_ids = std::collections::HashSet::with_capacity(count);
+    let mut ledger_sequences = std::collections::HashSet::with_capacity(count);
+    let mut generations = std::collections::HashSet::with_capacity(count);
+    let mut evidence_ids = std::collections::HashSet::with_capacity(count);
+    let mut event_ids: std::collections::HashSet<&str> = ledger
         .legacy_typed_events
         .iter()
-        .map(|event| event.event_id.clone())
+        .map(|event| event.event_id.as_str())
         .collect();
     let mut event_sequences: std::collections::HashSet<u64> = ledger
         .legacy_typed_events
@@ -3374,7 +3489,7 @@ fn validate_execution_ledger(
         if record.is_confirmed() != should_be_confirmed {
             return Err("execution record is stored in the wrong evidence ledger".to_string());
         }
-        if !execution_ids.insert(record.execution_id.clone()) {
+        if !execution_ids.insert(record.execution_id.as_str()) {
             return Err(
                 "strict execution ledger contains a duplicate execution identity".to_string(),
             );
@@ -3382,7 +3497,7 @@ fn validate_execution_ledger(
         for transition in &record.evidence_history {
             if !ledger_sequences.insert(transition.ledger_sequence)
                 || !generations.insert(transition.generation)
-                || !evidence_ids.insert(transition.evidence_id.clone())
+                || !evidence_ids.insert(transition.evidence_id.as_str())
             {
                 return Err(
                     "strict execution ledger contains duplicate transition identity".to_string(),
@@ -3392,7 +3507,7 @@ fn validate_execution_ledger(
             max_generation = max_generation.max(transition.generation);
         }
         for event in &record.events {
-            if !event_ids.insert(event.event_id.clone()) || !event_sequences.insert(event.sequence)
+            if !event_ids.insert(event.event_id.as_str()) || !event_sequences.insert(event.sequence)
             {
                 return Err("strict execution ledger reuses a live event identity".to_string());
             }
@@ -3409,12 +3524,16 @@ fn validate_execution_ledger(
 }
 
 fn validate_event_identity(event: &crate::event_buffer::TypedEvent) -> Result<(), String> {
+    utc::parse_rfc3339(&event.timestamp)
+        .map_err(|_| "typed event has an invalid timestamp".to_string())?;
+    validate_typed_event_fields(event)
+}
+
+fn validate_typed_event_fields(event: &crate::event_buffer::TypedEvent) -> Result<(), String> {
     validate_stable_id("event", &event.event_id)?;
     if event.sequence == 0 {
         return Err("typed event has a zero sequence".to_string());
     }
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
-        .map_err(|_| "typed event has an invalid timestamp".to_string())?;
     if event.timestamp.len() > 64
         || event.rule_id.is_empty()
         || event.rule_id.len() > 128
@@ -3430,8 +3549,12 @@ fn validate_event_identity(event: &crate::event_buffer::TypedEvent) -> Result<()
 }
 
 fn validate_warning_event(event: &crate::session_warnings::WarningEvent) -> Result<(), String> {
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+    utc::parse_rfc3339(&event.timestamp)
         .map_err(|_| "strict warning event has an invalid timestamp".to_string())?;
+    validate_warning_fields(event)
+}
+
+fn validate_warning_fields(event: &crate::session_warnings::WarningEvent) -> Result<(), String> {
     if event.rule_id.is_empty()
         || event.rule_id.len() > 128
         || event.severity.len() > 32
@@ -3453,7 +3576,7 @@ fn validate_warning_event(event: &crate::session_warnings::WarningEvent) -> Resu
 fn validate_escalation_event(
     event: &crate::session_warnings::EscalationEvent,
 ) -> Result<(), String> {
-    chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+    utc::parse_rfc3339(&event.timestamp)
         .map_err(|_| "strict escalation event has an invalid timestamp".to_string())?;
     if event.rule_id.is_empty()
         || event.rule_id.len() > 128
@@ -3528,13 +3651,12 @@ fn validate_ledger_record(
     {
         return Err("unresolved execution contains confirmed evidence history".to_string());
     }
-    let grades: Vec<ExecutionEvidenceGrade> = record
-        .evidence_history
-        .iter()
-        .map(|transition| transition.grade)
-        .collect();
+    let mut grades = [record.evidence_grade; 4];
+    for (grade, transition) in grades.iter_mut().zip(&record.evidence_history) {
+        *grade = transition.grade;
+    }
     if !matches!(
-        grades.as_slice(),
+        &grades[..record.evidence_history.len()],
         [ExecutionEvidenceGrade::KernelExecStop]
             | [ExecutionEvidenceGrade::GatewayCompleted]
             | [ExecutionEvidenceGrade::KernelExecStoppedUnresolved]
@@ -3561,11 +3683,7 @@ fn validate_ledger_record(
         ("policy", record.policy_basis_sha256.as_str()),
         ("verdict", record.verdict_basis_sha256.as_str()),
     ] {
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
+        if !digest_is_valid(digest) {
             return Err(format!("execution record has an invalid {label} digest"));
         }
     }
@@ -3614,10 +3732,29 @@ fn validate_ledger_record(
     Ok(())
 }
 
-fn strict_history_session(ledger: &ExecutionLedger) -> crate::session_warnings::SessionWarnings {
+// An unresolved observation tightens other decisions. Exclude only the
+// execution being rechecked: its own provisional events are added below.
+#[cfg(unix)]
+fn strict_history_records<'a>(
+    ledger: &'a ExecutionLedger,
+    rechecking: Option<&'a str>,
+) -> impl Iterator<Item = &'a ExecutionLedgerRecord> {
+    ledger.confirmed.iter().chain(
+        ledger
+            .unresolved
+            .iter()
+            .filter(move |record| Some(record.execution_id()) != rechecking),
+    )
+}
+
+#[cfg(unix)]
+fn strict_history_session(
+    ledger: &ExecutionLedger,
+    rechecking: Option<&str>,
+) -> crate::session_warnings::SessionWarnings {
     let mut history = crate::session_warnings::SessionWarnings::new(&ledger.session_id);
     history.events = ledger.legacy_warning_events.clone();
-    for record in ledger.confirmed.iter().chain(ledger.unresolved.iter()) {
+    for record in strict_history_records(ledger, rechecking) {
         history.events.extend(record.warning_events.iter().cloned());
     }
     // Cooldowns can relax a later escalation, so only a confirmed strict
@@ -3632,6 +3769,15 @@ fn strict_history_session(ledger: &ExecutionLedger) -> crate::session_warnings::
     history
 }
 
+#[cfg(unix)]
+struct SessionEvaluation {
+    effective: Verdict,
+    provisional_events: Vec<EventPrototype>,
+    escalation_hits: Vec<crate::escalation::EscalationHit>,
+    runner_approval_required: bool,
+}
+
+#[cfg(unix)]
 fn evaluate_against_session(
     raw_verdict: &Verdict,
     policy: &Policy,
@@ -3639,26 +3785,24 @@ fn evaluate_against_session(
     caller: CallerContext,
     shell: ShellType,
     ledger: &ExecutionLedger,
-) -> Result<
-    (
-        Verdict,
-        Vec<EventPrototype>,
-        Vec<crate::escalation::EscalationHit>,
-    ),
-    String,
-> {
-    let mut effective =
-        crate::escalation::apply_stateless_policy_effects(raw_verdict, policy, caller);
+    rechecking: Option<&str>,
+) -> Result<SessionEvaluation, String> {
+    let crate::escalation::PolicyDecision {
+        mut effective,
+        mut runner_approval_required,
+    } = crate::escalation::stateless_policy_decision(raw_verdict, policy, caller);
     let mut escalation_hits = Vec::new();
-    if !policy.escalation.is_empty() && matches!(effective.action, Action::Warn | Action::WarnAck) {
-        let strict_history = strict_history_session(ledger);
+    let escalate =
+        !policy.escalation.is_empty() && matches!(effective.action, Action::Warn | Action::WarnAck);
+    let provisional_events = if escalate {
+        let strict_history = strict_history_session(ledger, rechecking);
         let urls = crate::extract::extract_urls(command, shell);
         let (action, _causal, hits, reason) = crate::escalation::apply_escalation_at_with_urls(
             effective.action,
             &effective.findings,
             &strict_history,
             &policy.escalation,
-            chrono::Utc::now(),
+            Timestamp::now(),
             &urls,
         );
         if action != effective.action {
@@ -3666,65 +3810,82 @@ fn evaluate_against_session(
             escalation_hits = hits;
         }
         effective.action = action;
-    }
+        crate::escalation::derive_event_prototypes_with_urls(command, &effective, shell, &urls)
+    } else {
+        crate::escalation::derive_event_prototypes_for_shell(command, &effective, shell)
+    };
+    let hits = strict_correlation_hits(ledger, rechecking, &provisional_events)?;
+    runner_approval_required |=
+        crate::escalation::apply_correlation_effects(&mut effective, policy, &hits, caller);
+    Ok(SessionEvaluation {
+        effective,
+        provisional_events,
+        escalation_hits,
+        runner_approval_required,
+    })
+}
 
-    let prototypes =
-        crate::escalation::derive_event_prototypes_for_shell(command, &effective, shell);
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut events: Vec<crate::event_buffer::TypedEvent> =
-        ledger.legacy_typed_events.iter().cloned().collect();
-    for record in &ledger.confirmed {
-        events.extend(record.events.iter().cloned());
+#[cfg(unix)]
+fn strict_correlation_hits(
+    ledger: &ExecutionLedger,
+    rechecking: Option<&str>,
+    prototypes: &[EventPrototype],
+) -> Result<Vec<crate::event_buffer::CorrelationHit>, String> {
+    // History alone must not prompt or block an unrelated line. Still finish
+    // policy and approval normalization in the caller, even with no hits.
+    if prototypes.is_empty() {
+        return Ok(Vec::new());
     }
-    // A deferred observation must tighten later, unrelated decisions. When the
-    // exact same draft is upgraded, its provisional events are added below, so
-    // retaining its unresolved copy here would double-count one execution.
-    for record in &ledger.unresolved {
-        events.extend(record.events.iter().cloned());
-    }
-    let mut used: std::collections::HashSet<u64> =
-        events.iter().map(|event| event.sequence).collect();
-    let start = events
-        .iter()
+    let now = Timestamp::now();
+    let timestamp = utc::rfc3339(now);
+    let history = || {
+        ledger.legacy_typed_events.iter().chain(
+            strict_history_records(ledger, rechecking).flat_map(|record| record.events.iter()),
+        )
+    };
+    // Provisional sequences start strictly above every source. They cannot
+    // collide, and only the durable materializer needs to mint event ids.
+    let mut sequence = history()
         .map(|event| event.sequence)
         .max()
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| "provisional typed-event sequence space is exhausted".to_string())?;
-    let mut sequence = next_free_sequence(&used, start)
-        .ok_or_else(|| "provisional typed-event sequence space is exhausted".to_string())?;
-    for (index, prototype) in prototypes.iter().cloned().enumerate() {
-        events.push(prototype.materialize(
-            format!("provisional-{}-{index}", uuid::Uuid::new_v4().simple()),
+    let mut candidates = Vec::with_capacity(prototypes.len());
+    for prototype in prototypes.iter().cloned() {
+        candidates.push(prototype.materialize(
+            String::new(),
             sequence,
-            now.clone(),
+            timestamp.clone(),
             crate::event_buffer::EventProvenance::Provisional,
         ));
-        used.insert(sequence);
-        let next = sequence
+        sequence = sequence
             .checked_add(1)
             .ok_or_else(|| "provisional typed-event sequence space is exhausted".to_string())?;
-        sequence = next_free_sequence(&used, next)
-            .ok_or_else(|| "provisional typed-event sequence space is exhausted".to_string())?;
     }
-    let hits = crate::event_buffer::correlate(&events, &now);
-    crate::escalation::apply_correlation_findings(&mut effective, policy, &hits);
-    Ok((effective, prototypes, escalation_hits))
+    Ok(crate::event_buffer::correlate_with_history(
+        history(),
+        &candidates,
+        now,
+    ))
 }
 
+#[cfg(unix)]
 fn recheck_under_lock(ledger: &ExecutionLedger, draft: &ExecutionDraft) -> Result<(), String> {
     validate_draft(draft)?;
-    let mut history = ledger.clone();
-    history
-        .unresolved
-        .retain(|record| record.execution_id != draft.execution_id());
-    let (rechecked, mut prototypes, mut escalation_hits) = evaluate_against_session(
+    let SessionEvaluation {
+        effective: rechecked,
+        provisional_events: mut prototypes,
+        mut escalation_hits,
+        runner_approval_required,
+    } = evaluate_against_session(
         draft.raw_verdict(),
         draft.correlation_policy(),
         draft.command(),
         draft.caller(),
         draft.shell(),
-        &history,
+        ledger,
+        Some(draft.execution_id()),
     )?;
     privacy_project_event_prototypes(&mut prototypes);
     privacy_project_escalation_hits(&mut escalation_hits);
@@ -3736,7 +3897,9 @@ fn recheck_under_lock(ledger: &ExecutionLedger, draft: &ExecutionDraft) -> Resul
     }
     let rechecked_basis =
         PreparedDecision::from_frozen_basis(&rechecked, draft.correlation_policy())?;
-    if rechecked_basis != draft.decision {
+    if rechecked_basis != draft.decision
+        || runner_approval_required != draft.runner_approval_required
+    {
         return Err("execution gate recheck changed the frozen policy decision".to_string());
     }
     if BypassSnapshot::from_verdict(&rechecked)? != draft.bypass {
@@ -3805,9 +3968,12 @@ fn recover_shell_receipt_transition(
         {
             return Err(legacy_strict_state_retired_error());
         }
-        let (_, ledger, _, _, _) = open_or_initialize_strict_state(parent, session_id, None, None)?;
-        validate_execution_ledger(&ledger, session_id)?;
-        require_strict_anchor(&lock_file, &lock_path, &ledger)?;
+        let (_, ledger, _, _, _) =
+            open_anchored_strict_state(parent, session_id, &lock_file, &lock_path)?;
+        // A dead publisher may have replaced the anchor but missed the
+        // directory sync. Stabilize the selected binding before answering.
+        crate::util::fsync_parent_dir(&strict_candidate)
+            .map_err(|error| format!("sync recovered shell execution anchor: {error}"))?;
         let recovery = match ledger
             .confirmed
             .iter()
@@ -4012,15 +4178,15 @@ fn prune_expired_security_history(
     let now = unix_time_ms()?;
     let legacy_cutoff = now.saturating_sub(policy_history_retention_ms(&draft.correlation_policy));
     ledger.legacy_warning_events.retain(|event| {
-        chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+        utc::parse_rfc3339(&event.timestamp)
             .ok()
-            .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+            .and_then(|timestamp| u64::try_from(utc::unix_millis(timestamp)).ok())
             .is_some_and(|timestamp| timestamp >= legacy_cutoff)
     });
     ledger.legacy_typed_events.retain(|event| {
-        chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+        utc::parse_rfc3339(&event.timestamp)
             .ok()
-            .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+            .and_then(|timestamp| u64::try_from(utc::unix_millis(timestamp)).ok())
             .is_some_and(|timestamp| timestamp >= legacy_cutoff)
     });
     for record in ledger
@@ -4080,21 +4246,56 @@ enum RecordCompaction {
     CleanGatewayCompletions,
 }
 
+#[cfg(unix)]
+fn has_shell_observation(record: &ExecutionLedgerRecord) -> bool {
+    record.evidence_history.first().is_some_and(|transition| {
+        transition.grade == ExecutionEvidenceGrade::ShellBoundaryUnresolved
+    })
+}
+
 fn ensure_record_capacity(
     records: &mut std::collections::VecDeque<ExecutionLedgerRecord>,
     cap: usize,
     compaction: RecordCompaction,
 ) -> Result<(), String> {
-    let now = unix_time_ms()?;
     // Scan the whole deque only under capacity pressure. Sequence order does
     // not imply retention order when policies change, so pruning only an
     // expired front record can cause a deterministic outage with other expired
     // entries later in the deque. Below the cap, unresolved identities remain
     // available for an in-memory continuation whose configured completion
     // window may be longer than the policy correlation window.
-    if records.len() >= cap {
-        records.retain(|record| record.retention_until_unix_ms >= now);
+    if records.len() < cap {
+        return Ok(());
     }
+    let now = unix_time_ms()?;
+    // A Consuming journal can outlive the policy window. If its inventory is
+    // uncertain, keep every possible shell observation (including upgrades),
+    // but do not strand unrelated kernel or gateway records behind it.
+    #[cfg(unix)]
+    let pending = if records
+        .iter()
+        .any(|record| record.retention_until_unix_ms < now && has_shell_observation(record))
+    {
+        shell_receipt::pending_execution_ids()
+    } else {
+        Ok(std::collections::HashSet::new())
+    };
+    records.retain(|record| {
+        if record.retention_until_unix_ms >= now {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            match &pending {
+                Ok(ids) => ids.contains(&record.execution_id),
+                Err(_) => has_shell_observation(record),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    });
     while records.len() >= cap {
         let removable = match compaction {
             RecordCompaction::ExpiredOnly => None,
@@ -4106,7 +4307,23 @@ fn ensure_record_capacity(
             }),
         };
         let Some(index) = removable else {
-            return Err("strict execution ledger is full of live security-bearing correlation evidence; refusing to evict it".to_string());
+            #[cfg(unix)]
+            if let Err(reason) = &pending {
+                return Err(format!(
+                    "strict execution ledger is full; retaining uncertain shell observations: {reason}"
+                ));
+            }
+            let reason = "strict execution ledger is full of live security-bearing correlation evidence; refusing to evict it";
+            #[cfg(unix)]
+            if records
+                .iter()
+                .any(|record| record.retention_until_unix_ms < now && has_shell_observation(record))
+            {
+                return Err(format!(
+                    "{reason}; pending shell consumptions require reconciliation"
+                ));
+            }
+            return Err(reason.to_string());
         };
         if records.remove(index).is_none() {
             return Err("strict execution ledger compaction lost its selected record".to_string());
@@ -4163,7 +4380,7 @@ fn materialize_draft_events(
         .collect();
     let mut next = next_free_sequence(&used, ledger.next_event_sequence)
         .ok_or_else(|| "typed-event sequence space is exhausted".to_string())?;
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = utc::rfc3339(Timestamp::now());
     let mut events = Vec::with_capacity(draft.provisional_events().len());
     for (index, prototype) in draft.provisional_events().iter().cloned().enumerate() {
         let sequence = next;
@@ -4191,7 +4408,7 @@ fn materialize_draft_history(
     Vec<crate::session_warnings::WarningEvent>,
     Vec<crate::session_warnings::EscalationEvent>,
 ) {
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = utc::rfc3339(Timestamp::now());
     let warning_events = draft
         .warning_prototypes
         .iter()
@@ -4276,14 +4493,11 @@ fn retire_legacy_unsafe_strict_state_if_needed(
             ))
         }
     };
-    let strict_identity = secure_regular_identity(&file, "legacy strict execution state")?;
+    let (strict_identity, length) =
+        secure_regular_identity_and_length(&file, "legacy strict execution state")?;
     if path_identity(strict_path, "legacy strict execution state")? != strict_identity {
         return Err("legacy strict execution state changed while opening it".to_string());
     }
-    let length = file
-        .metadata()
-        .map_err(|error| format!("inspect legacy strict execution state size: {error}"))?
-        .len();
     if length != STRICT_STATE_FILE_SIZE {
         return Err("legacy strict execution state has an invalid fixed-slot size".to_string());
     }
@@ -4402,7 +4616,7 @@ fn retire_legacy_unsafe_strict_state_if_needed(
         }
     };
     if !matches!(anchor, Some(StrictAnchor::PrivacyRetired { .. })) {
-        write_strict_anchor(lock_file, lock_path, &tombstone)?;
+        write_strict_anchor(lock_file, lock_path, &tombstone, Flush::Drive)?;
     }
     if path_identity(lock_path, "legacy-retirement execution lock")? != lock_identity {
         return Err("execution lock changed during legacy-state retirement".to_string());
@@ -4459,11 +4673,51 @@ fn compose_strict_initialization_failure(
 }
 
 #[cfg(unix)]
+enum AnchorCheck<'a> {
+    Observe,
+    Bind(&'a File, &'a Path),
+    Require(&'a File, &'a Path),
+}
+
+#[cfg(unix)]
 fn open_or_initialize_strict_state(
     directory: &Path,
     session_id: &str,
     legacy_session: Option<&crate::session_warnings::SessionWarnings>,
     legacy_projection_sha256: Option<&str>,
+) -> Result<(File, ExecutionLedger, usize, PathBuf, FileIdentity), String> {
+    open_strict_state(
+        directory,
+        session_id,
+        legacy_session,
+        legacy_projection_sha256,
+        AnchorCheck::Observe,
+    )
+}
+
+#[cfg(unix)]
+fn open_anchored_strict_state(
+    directory: &Path,
+    session_id: &str,
+    lock: &File,
+    lock_path: &Path,
+) -> Result<(File, ExecutionLedger, usize, PathBuf, FileIdentity), String> {
+    open_strict_state(
+        directory,
+        session_id,
+        None,
+        None,
+        AnchorCheck::Require(lock, lock_path),
+    )
+}
+
+#[cfg(unix)]
+fn open_strict_state(
+    directory: &Path,
+    session_id: &str,
+    legacy_session: Option<&crate::session_warnings::SessionWarnings>,
+    legacy_projection_sha256: Option<&str>,
+    check: AnchorCheck<'_>,
 ) -> Result<(File, ExecutionLedger, usize, PathBuf, FileIdentity), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -4541,11 +4795,8 @@ fn open_or_initialize_strict_state(
         }
         Err(error) => return Err(format!("open strict execution state: {error}")),
     };
-    let identity = secure_regular_identity(&file, "strict execution state")?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("inspect strict execution state size: {error}"))?;
-    if metadata.len() != STRICT_STATE_FILE_SIZE {
+    let (identity, length) = secure_regular_identity_and_length(&file, "strict execution state")?;
+    if length != STRICT_STATE_FILE_SIZE {
         return Err("strict execution state has an invalid fixed-slot size".to_string());
     }
     let left = read_slot_frame(&mut file, 0)?;
@@ -4561,16 +4812,16 @@ fn open_or_initialize_strict_state(
     let left = left.filter(|ledger| validate_execution_ledger(ledger, session_id).is_ok());
     let right = right.filter(|ledger| validate_execution_ledger(ledger, session_id).is_ok());
     let anchor = read_strict_anchor(&path)?;
-    let (ledger, active_slot) = match anchor {
+    let (ledger, active_slot) = match &anchor {
         Some(anchor @ StrictAnchor::Active { .. }) => {
             let left_matches = left
                 .as_ref()
-                .map(|ledger| anchor_matches_ledger(&anchor, ledger))
+                .map(|ledger| anchor_matches_ledger(anchor, ledger))
                 .transpose()?
                 .unwrap_or(false);
             let right_matches = right
                 .as_ref()
-                .map(|ledger| anchor_matches_ledger(&anchor, ledger))
+                .map(|ledger| anchor_matches_ledger(anchor, ledger))
                 .transpose()?
                 .unwrap_or(false);
             match (left_matches, right_matches, left, right) {
@@ -4602,6 +4853,37 @@ fn open_or_initialize_strict_state(
     };
     if path_identity(&path, "strict execution state")? != identity {
         return Err("strict execution state path was replaced while reading it".to_string());
+    }
+    // Both slots were validated above. A present anchor matched the selected
+    // ledger's full canonical digest. Re-read the sidecar under the lock, but
+    // never hash the unchanged ledger again or carry that proof across opens.
+    match check {
+        AnchorCheck::Observe => {}
+        AnchorCheck::Bind(lock, lock_path) => {
+            let expected = match anchor {
+                Some(matched) => matched,
+                None => active_anchor_for_ledger(&ledger)?,
+            };
+            #[cfg(test)]
+            shell_receipt::test_io::boundary("prepare-before-bind");
+            bind_strict_anchor(lock, lock_path, &expected)?;
+        }
+        AnchorCheck::Require(lock, lock_path) => {
+            if path_identity(lock_path, "execution anchor lock")?
+                != secure_regular_identity(lock, "execution anchor lock")?
+            {
+                return Err("execution lock changed before anchor validation".to_string());
+            }
+            if anchor.is_none() {
+                return Err("strict execution state lost its stable deletion anchor".to_string());
+            }
+            if read_strict_anchor(lock_path)? != anchor {
+                return Err(
+                    "strict execution state changed its anchored schema, generation, or identity"
+                        .to_string(),
+                );
+            }
+        }
     }
     Ok((file, ledger, active_slot, path, identity))
 }
@@ -4655,20 +4937,28 @@ fn write_slot_frame(file: &mut File, slot: usize, ledger: &ExecutionLedger) -> R
         .map_err(|error| format!("seek strict execution slot invalidation: {error}"))?;
     file.write_all(&[0u8; 8])
         .map_err(|error| format!("invalidate strict execution slot: {error}"))?;
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("slot-invalidated");
     file.seek(SeekFrom::Start(offset + STRICT_STATE_HEADER_LEN))
         .map_err(|error| format!("seek strict execution slot payload: {error}"))?;
     file.write_all(&payload)
         .map_err(|error| format!("write strict execution slot payload: {error}"))?;
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("slot-payload");
     let digest: [u8; 32] = Sha256::digest(&payload).into();
     file.seek(SeekFrom::Start(offset + 8))
         .map_err(|error| format!("seek strict execution slot header: {error}"))?;
     file.write_all(&(payload.len() as u64).to_le_bytes())
         .and_then(|()| file.write_all(&digest))
         .map_err(|error| format!("write strict execution slot header: {error}"))?;
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("slot-header");
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| format!("seek strict execution slot commit marker: {error}"))?;
     file.write_all(STRICT_STATE_MAGIC)
         .map_err(|error| format!("write strict execution slot commit marker: {error}"))?;
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("slot-marked");
     Ok(())
 }
 
@@ -4682,6 +4972,7 @@ fn write_strict_state(
     expected_identity: FileIdentity,
     active_slot: usize,
     ledger: &ExecutionLedger,
+    flush: Flush,
     failures: PublishFailureInjection,
 ) -> Result<usize, StrictPublicationError> {
     if path_identity(path, "strict execution state")
@@ -4729,7 +5020,7 @@ fn write_strict_state(
             "injected post-write strict execution sync failure",
         ))
     } else {
-        file.sync_all()
+        flush.file(file)
     };
     if let Err(error) = commit_sync {
         // Best-effort invalidate the unacknowledged generation. Even if this
@@ -4746,6 +5037,8 @@ fn write_strict_state(
             },
         );
     }
+    #[cfg(test)]
+    shell_receipt::test_io::boundary("slot-synced");
     let published = read_slot_frame(file, target)
         .map_err(|error| {
             StrictPublicationError::CommitUnknown(format!(
@@ -4767,7 +5060,7 @@ fn write_strict_state(
             "derive committed strict execution anchor: {error}"
         ))
     })?;
-    write_strict_anchor(lock_file, lock_path, &anchor).map_err(|error| {
+    write_strict_anchor(lock_file, lock_path, &anchor, flush).map_err(|error| {
         // Slot data is already fsync'd. Atomic sidecar replacement guarantees
         // readers see either the prior binding or this generation, but a
         // publication/directory-sync error means this caller cannot know which
@@ -5140,6 +5433,184 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn runner_cannot_bypass_or_confirm_approval_hidden_by_a_correlation_block() {
+        isolated_state(|_| {
+            let rule = RuleId::MassFileDeletion;
+            for (native, hidden) in [(true, false), (false, false), (false, true)] {
+                let mut raw = allow_verdict();
+                let mut policy = Policy {
+                    paranoia: 2,
+                    ..Policy::default()
+                };
+                if native {
+                    raw.requires_approval = Some(true);
+                } else {
+                    policy.approval_rules.push(crate::policy::ApprovalRule {
+                        rule_ids: vec![rule.to_string()],
+                        timeout_secs: 7,
+                        fallback: "allow".into(),
+                    });
+                }
+                if hidden {
+                    // The unrelated denial precedes a filtered correlation.
+                    raw = warning_verdict(RuleId::DotfileOverwrite);
+                    raw.action = Action::Block;
+                    policy
+                        .severity_overrides
+                        .insert(rule.to_string(), Severity::Low);
+                }
+                let preview = crate::escalation::verification_decision(
+                    &raw,
+                    &policy,
+                    "rm one two three four",
+                    "runner_correlation_approval",
+                    CallerContext::Cli,
+                    Some(ShellType::Posix),
+                );
+                assert!(preview.runner_approval_required);
+                assert_eq!(preview.effective.action, Action::Block);
+                assert_eq!(preview.effective.requires_approval, None);
+                assert_eq!(
+                    preview.effective.findings.iter().any(|f| f.rule_id == rule),
+                    !hidden
+                );
+                let prepared = prepare_execution(
+                    &raw,
+                    &policy,
+                    "rm one two three four",
+                    "runner_correlation_approval",
+                    CallerContext::Cli,
+                    ShellType::Posix,
+                    DEFAULT_DRAFT_TTL,
+                    DEFAULT_GATE_LOCK_TIMEOUT,
+                )
+                .unwrap();
+                let verdict = prepared.verdict();
+                assert_eq!(verdict.action, Action::Block);
+                assert_eq!(verdict.requires_approval, None);
+                assert_eq!(
+                    verdict
+                        .findings
+                        .iter()
+                        .any(|finding| finding.rule_id == rule),
+                    !hidden
+                );
+                let (prepared, honored) = prepared.reapply_runner_bypass(true, true).unwrap();
+                assert!(!honored);
+                assert!(!prepared.verdict().bypass_honored);
+                let error = prepared.bind_runner_confirmation(&raw, true).unwrap_err();
+                assert!(error.contains("approval"), "{error}");
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eventless_receipt_does_not_repeat_an_approved_correlation() {
+        let mut environment = GlobalStateGuard::new().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        environment.set_env("XDG_STATE_HOME", temporary.path());
+        let session = crate::session::resolve_session_id();
+        // SAFETY: getppid has no preconditions and only reads the parent PID.
+        let shell_pid = unsafe { libc::getppid() } as u32;
+        let hook = register_shell_hook_instance(shell_pid, ShellHookFamily::Zsh, &session).unwrap();
+        environment.set_env("_TIRITH_RECEIPT_INSTANCE", hook);
+        environment.set_env("_TIRITH_RECEIPT_SHELL_PID", shell_pid.to_string());
+        environment.set_env("_TIRITH_RECEIPT_FAMILY", "zsh");
+
+        let rule = RuleId::MassFileDeletion.to_string();
+        let mut policy = Policy::default();
+        policy
+            .severity_overrides
+            .insert(rule.clone(), Severity::Medium);
+        policy.approval_rules.push(crate::policy::ApprovalRule {
+            rule_ids: vec![rule],
+            timeout_secs: 7,
+            fallback: "block".into(),
+        });
+        let fresh = |command: &str| {
+            prepare_execution(
+                &allow_verdict(),
+                &policy,
+                command,
+                &session,
+                CallerContext::Cli,
+                ShellType::Posix,
+                DEFAULT_DRAFT_TTL,
+                DEFAULT_GATE_LOCK_TIMEOUT,
+            )
+            .unwrap()
+        };
+        let channel = ShellReceiptChannel::Zsh;
+        for (command, approval, generation) in [
+            (
+                "rm one two three four",
+                Some(ShellApprovalOutcome::Granted),
+                1,
+            ),
+            ("printf receipt-contract", None, 2),
+            ("curl https://example.test/status", None, 3),
+            ("rm dist/generated.js", None, 4),
+            ("rm another", Some(ShellApprovalOutcome::Granted), 5),
+        ] {
+            let prepared = fresh(command);
+            if approval.is_some() {
+                assert_eq!(prepared.verdict().action, Action::Warn);
+                assert_eq!(prepared.verdict().requires_approval, Some(true));
+                assert_eq!(
+                    prepared.verdict().approval_rule.as_deref(),
+                    Some("mass_file_deletion")
+                );
+            } else {
+                assert_eq!(prepared.verdict().action, Action::Allow);
+                assert_eq!(prepared.verdict().requires_approval, None);
+                assert!(prepared.verdict().findings.is_empty());
+            }
+            let token = create_shell_execution_receipt(
+                &prepared,
+                channel,
+                true,
+                false,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            arm_shell_execution_receipt(&token, channel, approval, false).unwrap();
+            assert_eq!(
+                consume_shell_execution_receipt(
+                    &token,
+                    channel,
+                    command,
+                    fresh(command),
+                    DEFAULT_GATE_LOCK_TIMEOUT,
+                )
+                .unwrap(),
+                PromotionOutcome::Committed { generation }
+            );
+        }
+        let ledger = read_test_ledger(&session);
+        assert_eq!(
+            ledger.unresolved[0].events[0].kind,
+            crate::event_buffer::EventKind::FileDelete
+        );
+        assert!(ledger.unresolved[1].events.is_empty());
+        assert!(ledger.unresolved[1].warning_events.is_empty());
+        assert_eq!(
+            ledger.unresolved[2].events[0].kind,
+            crate::event_buffer::EventKind::Network
+        );
+        assert!(ledger.unresolved[2].warning_events.is_empty());
+        assert_eq!(
+            ledger.unresolved[3].events[0].kind,
+            crate::event_buffer::EventKind::FileDelete
+        );
+        assert!(ledger.unresolved[3].warning_events.is_empty());
+        let retry = fresh("rm another");
+        assert_eq!(retry.verdict().requires_approval, Some(true));
+        assert!(retry.into_authorizable_draft().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn read_only_preview_cancel_and_threshold_two_materialize_only_after_evidence() {
         isolated_state(|_| {
             let rule_id = RuleId::DotfileOverwrite;
@@ -5494,7 +5965,7 @@ mod tests {
             crate::session_warnings::record_typed_event(
                 session_id,
                 crate::event_buffer::TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     crate::event_buffer::EventKind::Network,
                     "corrupt-state-presentation-write",
                 ),
@@ -5553,6 +6024,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unsupported_legacy_timestamp_refuses_strict_import_without_rewrite() {
+        isolated_state(|_| {
+            let session_id = "legacy_unsupported_time";
+            let mut legacy = crate::session_warnings::SessionWarnings::new(session_id);
+            legacy
+                .typed_events
+                .push_back(crate::event_buffer::TypedEvent::new(
+                    "2016-12-31T23:59:60Z",
+                    crate::event_buffer::EventKind::SecretWrite,
+                    "legacy_secret_write",
+                ));
+            let bytes = write_legacy_session(&legacy);
+            let path = crate::session_warnings::session_state_path(session_id).unwrap();
+            assert!(prepare_execution(
+                &allow_verdict(),
+                &Policy::default(),
+                "curl https://egress.example",
+                session_id,
+                CallerContext::Cli,
+                ShellType::Posix,
+                DEFAULT_DRAFT_TTL,
+                DEFAULT_GATE_LOCK_TIMEOUT,
+            )
+            .is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!strict_state_path(path.parent().unwrap(), session_id).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn semantically_invalid_legacy_history_is_not_laundered_before_strict_import() {
         isolated_state(|_| {
             use std::os::unix::fs::PermissionsExt as _;
@@ -5568,7 +6070,7 @@ mod tests {
             .expect("secure sessions directory");
 
             let mut session = crate::session_warnings::SessionWarnings::new(session_id);
-            let timestamp = chrono::Utc::now().to_rfc3339();
+            let timestamp = utc::rfc3339(Timestamp::now());
             let mut first = crate::event_buffer::TypedEvent::new(
                 &timestamp,
                 crate::event_buffer::EventKind::SecretWrite,
@@ -6101,7 +6603,7 @@ mod tests {
             legacy
                 .typed_events
                 .push_back(crate::event_buffer::TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     crate::event_buffer::EventKind::SecretWrite,
                     "legacy_secret_write",
                 ));
@@ -6152,7 +6654,7 @@ mod tests {
     #[test]
     fn repeated_session_validation_preserves_current_correlation_identity() {
         let session_id = "current_correlation_identity";
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = utc::rfc3339(Timestamp::now());
         let mut session = crate::session_warnings::SessionWarnings::new(session_id);
         let mut event = crate::event_buffer::TypedEvent::new(
             &timestamp,
@@ -6172,8 +6674,11 @@ mod tests {
             .surfaced_correlations
             .push_back(format!("{canary}|e:{event_id}:1"));
 
-        validate_session_state(&mut session, session_id).expect("first validation");
-        validate_session_state(&mut session, session_id).expect("repeat validation");
+        for _ in 0..2 {
+            validate_session_state(&mut session, session_id)
+                .and_then(SessionTimes::require_supported)
+                .expect("repeat validation");
+        }
 
         assert_eq!(session.typed_events[0].event_id, event_id);
         assert_eq!(session.surfaced_correlations.len(), 1);
@@ -6184,7 +6689,7 @@ mod tests {
     #[test]
     fn strict_shaped_presentation_event_id_is_regenerated_from_projected_source() {
         let session_id = "forged_strict_presentation_identity";
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = utc::rfc3339(Timestamp::now());
         let secret_digest = sha256_hex(b"test-only private identity fixture");
         let secret_prefix = &secret_digest[..32];
         let forged_id = format!("event-{secret_prefix}-0-1");
@@ -6203,7 +6708,9 @@ mod tests {
             .surfaced_correlations
             .push_back(format!("MassFileDeletion|e:{forged_id}:1"));
 
-        validate_session_state(&mut session, session_id).expect("project forged presentation id");
+        validate_session_state(&mut session, session_id)
+            .and_then(SessionTimes::require_supported)
+            .expect("project forged presentation id");
 
         assert_ne!(session.typed_events[0].event_id, forged_id);
         assert!(
@@ -6228,7 +6735,7 @@ mod tests {
             // EVM fixture. It remains unmistakably sensitive while keeping the
             // raw legacy record semantically importable.
             let short_canary = "AKIA00CANARYABCDEFGH";
-            let timestamp = chrono::Utc::now().to_rfc3339();
+            let timestamp = utc::rfc3339(Timestamp::now());
             let mut legacy = crate::session_warnings::SessionWarnings::new(session_id);
             legacy
                 .events
@@ -6438,7 +6945,7 @@ mod tests {
             legacy
                 .escalation_events
                 .push_back(crate::session_warnings::EscalationEvent {
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: utc::rfc3339(Timestamp::now()),
                     rule_id: rule_id.to_string(),
                     domain: None,
                 });
@@ -6571,6 +7078,8 @@ mod tests {
             ShellType::Posix,
             Vec::new(),
             Vec::new(),
+            #[cfg(unix)]
+            false,
             Duration::from_secs(30),
         )
         .expect("unknown signer draft");
@@ -6612,6 +7121,8 @@ mod tests {
             ShellType::Posix,
             Vec::new(),
             Vec::new(),
+            #[cfg(unix)]
+            false,
             Duration::from_secs(30),
         )
         .expect("privacy-projected draft");
@@ -6698,6 +7209,7 @@ mod tests {
                 &lock,
                 &lock_path,
                 &active_anchor_for_ledger(&ledger).expect("legacy strong anchor"),
+                Flush::Drive,
             )
             .expect("publish authenticated legacy anchor");
             drop(lock);
@@ -6917,7 +7429,7 @@ mod tests {
                 strict_device: strict_identity.device,
                 strict_inode: strict_identity.inode,
             };
-            write_strict_anchor(&lock, &lock_path, &tombstone)
+            write_strict_anchor(&lock, &lock_path, &tombstone, Flush::Drive)
                 .expect("atomically publish crash-point tombstone");
             drop(lock);
             assert!(strict_path.exists(), "fixture must stop before unlink");
@@ -6973,7 +7485,8 @@ mod tests {
             };
             let lock = open_and_lock_secure(&lock_path, Instant::now() + Duration::from_secs(1))
                 .expect("lock replacement fixture");
-            write_strict_anchor(&lock, &lock_path, &tombstone).expect("publish tombstone");
+            write_strict_anchor(&lock, &lock_path, &tombstone, Flush::Drive)
+                .expect("publish tombstone");
             drop(lock);
 
             let replacement = fs::read(&strict_path).expect("legacy replacement bytes");

@@ -1,10 +1,12 @@
 use etcetera::BaseStrategy;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::agent_origin::AgentOrigin;
 use crate::policy_snapshot::{self as snapshot, InputReader, PolicySource};
+use crate::utc;
 
 #[path = "policy_bounded_runtime.rs"]
 mod bounded_runtime;
@@ -16,8 +18,33 @@ pub(crate) use bounded_runtime::{
 };
 
 std::thread_local! {
+    static CHECK_OFFLINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static POLICY_DIAGNOSTIC_CAPTURES: std::cell::RefCell<Vec<PolicyDiagnosticCaptureState>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Scope the caller's network mode to this synchronous check. An explicit
+/// online request is distinct from no check on a daemon started offline.
+/// Nested calls cannot relax an outer offline check. Offline discovery still
+/// resolves enrollment, credentials, cache and failure policy.
+pub fn with_check_offline<T>(offline: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CHECK_OFFLINE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(CHECK_OFFLINE.replace(Some(offline || check_offline())));
+    f()
+}
+
+pub(crate) fn scoped_check_offline() -> Option<bool> {
+    CHECK_OFFLINE.get()
+}
+
+pub(crate) fn check_offline() -> bool {
+    scoped_check_offline().unwrap_or(false)
 }
 
 #[derive(Default)]
@@ -121,19 +148,19 @@ pub fn captured_policy_dlp_patterns_or(fallback: &[String]) -> Vec<String> {
 pub fn drain_captured_policy_diagnostics_for_output(
     fallback: &crate::redact::CompiledCustomPatterns,
 ) -> Vec<String> {
-    let (messages, frozen_patterns) = POLICY_DIAGNOSTIC_CAPTURES.with(|captures| {
+    let (messages, frozen_compiled) = POLICY_DIAGNOSTIC_CAPTURES.with(|captures| {
         let mut captures = captures.borrow_mut();
-        let Some(capture) = captures.last_mut() else {
+        let Some(capture) = captures.last_mut().filter(|c| !c.messages.is_empty()) else {
             return (Vec::new(), None);
         };
-        (
-            std::mem::take(&mut capture.messages),
-            capture.frozen_dlp_custom_patterns.clone(),
-        )
+        // Compile directly from this drain's frozen union. A later drain may
+        // have additional patterns, even when this one had no diagnostics.
+        let compiled = capture
+            .frozen_dlp_custom_patterns
+            .as_deref()
+            .map(crate::redact::CompiledCustomPatterns::new_silent);
+        (std::mem::take(&mut capture.messages), compiled)
     });
-    let frozen_compiled = frozen_patterns
-        .as_deref()
-        .map(crate::redact::CompiledCustomPatterns::new_silent);
     let compiled = frozen_compiled.as_ref().unwrap_or(fallback);
     messages
         .into_iter()
@@ -267,8 +294,8 @@ const TEAM_DISABLE_HINT: &str =
 fn team_grace_diagnostic(expires_unix_ms: u64, age_seconds: u64) -> (String, String) {
     let until = i64::try_from(expires_unix_ms)
         .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|time| time.to_rfc3339())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+        .map(utc::rfc3339)
         .unwrap_or_else(|| "the end of its grace period".into());
     (
         format!("grace:{expires_unix_ms}"),
@@ -731,6 +758,21 @@ pub struct Policy {
     /// `false` (default) fires nothing here. Toggled by `tirith path guard on|off`.
     #[serde(default)]
     pub exec_guard_enabled: bool,
+
+    /// Refuse every agent-skill install and update (`npx skills add`,
+    /// `gh skill install`, and similar) without downloading anything. `false`
+    /// (default) checks a skill before it is installed instead. A repository
+    /// may turn this on for its contributors, never off.
+    #[serde(default)]
+    pub block_skill_installs: bool,
+
+    /// Wait until the drive has stored every audit-log entry before a command may
+    /// run. `false` (default) hands the entry to the operating system and only
+    /// fixes the order, so a power cut can lose the last entries but never
+    /// damages the log. Only macOS separates the two; other systems always wait.
+    /// A repository may turn this on, never off.
+    #[serde(default)]
+    pub audit_flush_to_disk: bool,
 
     /// **M9 ch6** — repo-hook/automation guard. When `true`, the exec hot path
     /// scans git/husky/lefthook/pre-commit hooks (+ `package.json` scripts,
@@ -1587,6 +1629,8 @@ impl Default for Policy {
             env_guard_enabled: false,
             env_guard_sensitive_vars: Vec::new(),
             exec_guard_enabled: false,
+            block_skill_installs: false,
+            audit_flush_to_disk: false,
             hooks_guard_enabled: false,
             baseline_enabled: false,
             allowed_install_domains: Vec::new(),
@@ -1774,10 +1818,7 @@ impl RepoPolicyDocument {
     }
 
     fn top_value(&self, key: &str) -> Option<&serde_yaml::Value> {
-        self.migrated
-            .as_ref()?
-            .as_mapping()?
-            .get(serde_yaml::Value::String(key.to_string()))
+        self.migrated.as_ref()?.as_mapping()?.get(key)
     }
 
     fn top_present(&self, key: &str) -> bool {
@@ -1791,13 +1832,13 @@ impl RepoPolicyDocument {
     fn package_present(&self, key: &str) -> bool {
         self.top_value("package_policy")
             .and_then(serde_yaml::Value::as_mapping)
-            .is_some_and(|mapping| mapping.contains_key(serde_yaml::Value::String(key.to_string())))
+            .is_some_and(|mapping| mapping.contains_key(key))
     }
 
     fn package_bool(&self, key: &str) -> Option<bool> {
         self.top_value("package_policy")?
             .as_mapping()?
-            .get(serde_yaml::Value::String(key.to_string()))?
+            .get(key)?
             .as_bool()
     }
 }
@@ -1832,8 +1873,9 @@ impl Policy {
             serde_yaml::from_str(content).map_err(PolicyDocumentError::Yaml)?;
         crate::policy_migrations::migrate_forward(&mut migrated)
             .map_err(PolicyDocumentError::Migration)?;
-        let policy = serde_yaml::from_value::<Policy>(migrated.clone())
-            .map_err(PolicyDocumentError::Deserialize)?;
+        // Borrow only for deserialization. The owned policy and the original
+        // migrated field declarations must come from the same read.
+        let policy = Self::deserialize(&migrated).map_err(PolicyDocumentError::Deserialize)?;
         Ok(ParsedPolicyDocument { migrated, policy })
     }
 
@@ -1844,6 +1886,7 @@ impl Policy {
     pub fn discover_partial(cwd: Option<&str>) -> Self {
         let mut p = Self::discover_local(cwd);
         p.apply_runtime_overrides();
+        crate::audit::observe_flush_policy(p.audit_flush_to_disk);
         p
     }
 
@@ -1856,7 +1899,9 @@ impl Policy {
     pub fn discover(cwd: Option<&str>) -> Self {
         let mut p = Self::discover_resolved(cwd);
         p.apply_runtime_overrides();
-        refuse_bounded_runtime_if_needed(p)
+        let p = refuse_bounded_runtime_if_needed(p);
+        crate::audit::observe_flush_policy(p.audit_flush_to_disk);
+        p
     }
 
     /// Discover the EFFECTIVE policy OFFLINE — local resolution
@@ -1869,6 +1914,7 @@ impl Policy {
     pub fn discover_local_only(cwd: Option<&str>) -> Self {
         let mut p = Self::discover_local(cwd);
         p.apply_runtime_overrides();
+        crate::audit::observe_flush_policy(p.audit_flush_to_disk);
         p
     }
 
@@ -1922,8 +1968,8 @@ impl Policy {
                         remote.fetched_at = fetched_unix_ms.and_then(|fetched| {
                             i64::try_from(fetched)
                                 .ok()
-                                .and_then(chrono::DateTime::from_timestamp_millis)
-                                .map(|time| time.to_rfc3339())
+                                .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                                .map(utc::rfc3339)
                         });
                     });
                     if let Some(crate::policy_team_enrollment::CacheAge::Grace {
@@ -2014,12 +2060,27 @@ impl Policy {
             },
         };
 
-        snapshot::observe_remote(|remote| remote.availability = "fetching".into());
-        let resolved = match crate::policy_client::fetch_remote_policy_with_metadata(
-            &server_url,
-            &api_key,
-        ) {
-            Ok(response) => {
+        // Only suppress acquisition, after selecting the authority and its
+        // credential. Even the client's pre-request SSRF check can resolve DNS.
+        let fetch = (!check_offline()).then(|| {
+            snapshot::observe_remote(|remote| remote.availability = "fetching".into());
+            crate::policy_client::fetch_remote_policy_with_metadata(&server_url, &api_key)
+        });
+        let resolved = match fetch {
+            None => {
+                snapshot::observe_remote(|remote| {
+                    remote.availability = "unavailable".into();
+                    remote.failure = Some("offline".into());
+                });
+                remote_failure_fallback(
+                    "offline check skipped remote policy fetch",
+                    "offline check skipped remote policy fetch, using local policy",
+                    &server_url,
+                    &api_key,
+                    local,
+                )
+            }
+            Some(Ok(response)) => {
                 let yaml = response.yaml;
                 snapshot::observe_remote_response();
                 // Migrations run on remote YAML the same as local (M5.5 F3).
@@ -2028,7 +2089,7 @@ impl Policy {
                         // Never replace a known-good cache with malformed remote
                         // bytes. The envelope is also bound to this exact
                         // endpoint/credential identity.
-                        let validated_at = chrono::Utc::now().to_rfc3339();
+                        let validated_at = utc::rfc3339(Timestamp::now());
                         if let Err(error) = cache_remote_policy_with_metadata(
                             &server_url,
                             &api_key,
@@ -2080,7 +2141,7 @@ impl Policy {
                     }
                 }
             }
-            Err(crate::policy_client::PolicyFetchError::AuthError(code)) => {
+            Some(Err(crate::policy_client::PolicyFetchError::AuthError(code))) => {
                 snapshot::observe_remote(|remote| {
                     remote.availability = "authentication_failed".into();
                     remote.failure = Some(format!("http_{code}"));
@@ -2091,7 +2152,7 @@ impl Policy {
                 );
                 Self::fail_closed_policy()
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 snapshot::observe_remote(|remote| {
                     remote.availability = "unavailable".into();
                     remote.failure = Some(
@@ -2121,7 +2182,7 @@ impl Policy {
                 )
             }
         };
-        if resolved.path.as_deref() == Some("fail-closed") {
+        if resolved.effective_unavailable() {
             snapshot::observe_remote(|remote| remote.fallback = Some("fail_closed".into()));
             snapshot::observe_replacement(
                 &resolved,
@@ -2351,6 +2412,8 @@ impl Policy {
             env_guard_enabled: _,
             env_guard_sensitive_vars,
             exec_guard_enabled: _,
+            block_skill_installs: _,
+            audit_flush_to_disk: _,
             hooks_guard_enabled: _,
             baseline_enabled: _,
             allowed_install_domains: _,
@@ -2419,6 +2482,12 @@ impl Policy {
         }
         if document.top_bool("exec_guard_enabled") == Some(true) {
             self.exec_guard_enabled = true;
+        }
+        if document.top_bool("block_skill_installs") == Some(true) {
+            self.block_skill_installs = true;
+        }
+        if document.top_bool("audit_flush_to_disk") == Some(true) {
+            self.audit_flush_to_disk = true;
         }
         if document.top_bool("hooks_guard_enabled") == Some(true) {
             self.hooks_guard_enabled = true;
@@ -2524,8 +2593,9 @@ impl Policy {
     ///   keeps MORE Info/Low. A lower value is never weaker than the default 1.
     /// * `strict_warn` and the monotonic M8/M9 guard toggles
     ///   (`iac_require_plan_before_apply`, `env_guard_enabled`,
-    ///   `exec_guard_enabled`, `hooks_guard_enabled`) — default `false`/off; a
-    ///   repo can only turn them ON, which adds rules.
+    ///   `exec_guard_enabled`, `hooks_guard_enabled`) and
+    ///   `block_skill_installs`, `audit_flush_to_disk` — default `false`/off; a
+    ///   repo can only turn them ON, which adds rules (or stricter storage).
     ///   `context_destructive_verbs`, `env_guard_sensitive_vars` only WIDEN the
     ///   destructive/sensitive sets. `sudo_require_reason`, `sudo_session_ttl`,
     ///   and `baseline_enabled` are reset because they respectively downgrade
@@ -3028,6 +3098,14 @@ impl Policy {
                 &self.task_gate
             ))),
         );
+        // Named only when on. Every identity that predates the switch, or
+        // leaves it off, stays valid.
+        if self.block_skill_installs {
+            projection.insert("block_skill_installs".to_string(), serde_json::json!(true));
+        }
+        if self.audit_flush_to_disk {
+            projection.insert("audit_flush_to_disk".to_string(), serde_json::json!(true));
+        }
         serde_json::Value::Object(projection)
     }
 
@@ -3051,12 +3129,23 @@ impl Policy {
         Ok(self.enforcement_projection_hash())
     }
 
+    const UNAVAILABLE_PATH: &'static str = "fail-closed";
+
+    /// Discovery substituted a refusal policy instead of loading the configured
+    /// authority. The loader owns `path` (skipped by serde); neither a valid
+    /// `fail_mode: closed` nor a user-supplied rule ID signals a load failure.
+    pub fn effective_unavailable(&self) -> bool {
+        self.path.as_deref() == Some(Self::UNAVAILABLE_PATH)
+    }
+
     /// Return a fail-closed policy that blocks everything.
     pub(crate) fn fail_closed_policy() -> Self {
         Policy {
             fail_mode: FailMode::Closed,
             allow_bypass_env: false,
             allow_bypass_env_noninteractive: false,
+            // The configured value is unknown, so keep the stricter storage.
+            audit_flush_to_disk: true,
             // `fail_mode` is consumed by several subsystem-specific callers but
             // is not, by itself, an engine verdict. Carry an unsuppressible
             // all-input rule so ordinary Exec/Paste/FileScan enforcement cannot
@@ -3096,7 +3185,7 @@ impl Policy {
                 .collect(),
                 action_incomplete_analysis: crate::web3_policy::Web3GuardAction::Block,
             },
-            path: Some("fail-closed".into()),
+            path: Some(Self::UNAVAILABLE_PATH.into()),
             ..Default::default()
         }
     }
@@ -3200,8 +3289,8 @@ impl Policy {
         // policy to PARSE first. Duplicates are reported by the lenient `policy
         // validate` / `rule validate` validators instead.
         for (idx, rule) in policy.custom_rules.iter().enumerate() {
-            let rule_id = policy_diagnostic_text(&rule.id);
             rule.validate_shape().map_err(|e| {
+                let rule_id = policy_diagnostic_text(&rule.id);
                 let error = policy_diagnostic_text(&e.to_string());
                 format!("custom_rules[{idx}] (id '{rule_id}'): {error}")
             })?;
@@ -3510,7 +3599,7 @@ impl Policy {
         } else {
             None
         };
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         for grant in store.applicable(project.as_ref(), now) {
             if let Expiry::Active(deadline) =
                 crate::trust_grants::expiry(grant.expires_at.as_deref(), now)
@@ -3585,7 +3674,7 @@ impl Policy {
             None => return,
         };
 
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
 
         for entry in entries {
             let expiry = crate::trust_grants::expiry_value(entry.get("ttl_expires"), now);
@@ -4706,7 +4795,7 @@ fn remote_cache_receipt_path(cache_path: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn cache_remote_policy(server_url: &str, api_key: &str, yaml: &str) -> std::io::Result<()> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = utc::rfc3339(Timestamp::now());
     cache_remote_policy_with_metadata(
         server_url,
         api_key,
@@ -4786,13 +4875,13 @@ fn observe_cached_fetch_metadata(path: &Path, cache_bytes: &[u8]) {
     if receipt.schema != 1 || receipt.cache_sha256 != crate::util::sha256_hex(cache_bytes) {
         return;
     }
-    let Ok(fetched) = chrono::DateTime::parse_from_rfc3339(&receipt.fetch.fetched_at) else {
+    let Ok(fetched) = utc::parse_rfc3339(&receipt.fetch.fetched_at) else {
         return;
     };
-    let Ok(validated) = chrono::DateTime::parse_from_rfc3339(&receipt.validated_at) else {
+    let Ok(validated) = utc::parse_rfc3339(&receipt.validated_at) else {
         return;
     };
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     if fetched > now || validated > now || validated < fetched {
         return;
     }
@@ -4802,8 +4891,7 @@ fn observe_cached_fetch_metadata(path: &Path, cache_bytes: &[u8]) {
         remote.server_date = receipt.fetch.server_date;
         remote.etag = receipt.fetch.etag;
         remote.last_modified = receipt.fetch.last_modified;
-        remote.cache_age_seconds =
-            Some((now - fetched.with_timezone(&chrono::Utc)).num_seconds() as u64);
+        remote.cache_age_seconds = Some(now.duration_since(fetched).as_secs() as u64);
         remote.freshness = "recorded_fetch".into();
     });
 }
@@ -5038,6 +5126,23 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_drains_keep_the_frozen_union_across_empty_and_nonempty_batches() {
+        let _capture = PolicyDiagnosticCapture::start();
+        let fallback = crate::redact::CompiledCustomPatterns::new_silent(&[]);
+        freeze_captured_policy_dlp_patterns(&["violet[0-9]+".into()]);
+        assert!(drain_captured_policy_diagnostics_for_output(&fallback).is_empty());
+
+        policy_diagnostic!("first violet17");
+        let first = drain_captured_policy_diagnostics_for_output(&fallback);
+        assert_eq!(first, ["first [REDACTED:custom]"]);
+
+        freeze_captured_policy_dlp_patterns(&["indigo[0-9]+".into()]);
+        policy_diagnostic!("second violet17 indigo42");
+        let second = drain_captured_policy_diagnostics_for_output(&fallback);
+        assert_eq!(second, ["second [REDACTED:custom] [REDACTED:custom]"]);
+    }
+
+    #[test]
     fn every_policy_diagnostic_uses_the_bounded_public_projection() {
         let secret = format!("ghp_{}", "P".repeat(36));
         let raw = format!("policy /Users/alice/private/{secret}.yaml failed: {secret}\nnext");
@@ -5245,6 +5350,47 @@ task_gate:
     }
 
     #[test]
+    fn repo_merge_uses_the_migrated_presence_and_values_from_each_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".tirith");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("policy.yaml");
+        let load = |yaml: &str| {
+            std::fs::write(&path, yaml).unwrap();
+            Policy::load_from_path_with_document(&path, PolicyReadMode::UntrustedRepository)
+        };
+
+        // Replace the file before merging either load. Both policies have the
+        // same default-filled booleans, but only the second declared them.
+        let omitted = load("internal_package_names: [first]\n");
+        let explicit = load(
+            "internal_package_names: [second]\ncontext_guard_enabled: true\npackage_policy: {block_dependency_confusion: true}\n",
+        );
+        for ((mut repo, document), name, enabled) in
+            [(omitted, "first", false), (explicit, "second", true)]
+        {
+            let mut trusted = Policy {
+                scope: PolicyScope::User,
+                context_guard_enabled: false,
+                package_policy: PackagePolicy {
+                    block_dependency_confusion: false,
+                    ..PackagePolicy::default()
+                },
+                ..Policy::default()
+            };
+            repo.scope = PolicyScope::Repo;
+            repo.sanitize_repo_scoped();
+            trusted.merge_repo_tightening(repo, &document);
+            assert_eq!(trusted.context_guard_enabled, enabled);
+            assert_eq!(trusted.package_policy.block_dependency_confusion, enabled);
+            assert_eq!(
+                trusted.package_policy.internal_package_names,
+                [InternalPackageSpec::from_pattern(name)]
+            );
+        }
+    }
+
+    #[test]
     fn empty_repo_policy_is_a_true_no_op_for_default_filled_scalars() {
         let mut trusted = Policy {
             allow_bypass_env: true,
@@ -5388,6 +5534,241 @@ task_gate:
         assert_eq!(trusted.approval_rules[0].fallback, "block");
     }
 
+    fn capture_policy_decision(
+        policy: &Policy,
+        command: &str,
+        interactive: bool,
+    ) -> crate::evaluation::FrozenEvaluation {
+        use crate::evaluation::{FrozenEvaluation, SessionEvidence};
+
+        FrozenEvaluation::capture_with_policy(
+            crate::engine::AnalysisContext {
+                input: command.into(),
+                shell: crate::tokenize::ShellType::Posix,
+                scan_context: crate::extract::ScanContext::Exec,
+                raw_bytes: None,
+                interactive,
+                cwd: None,
+                file_path: None,
+                repo_root: None,
+                is_config_override: false,
+                clipboard_html: None,
+                card_ref: None,
+                clipboard_source: crate::clipboard::ClipboardSourceState::AbsentOrInvalid,
+                python_inspect_inherited: false,
+                cdpath_inherited: false,
+                interactive_comments: true,
+            },
+            policy,
+            crate::escalation::CallerContext::Cli,
+            None,
+            SessionEvidence::Captured(Box::new(crate::session_warnings::SessionWarnings::new(
+                "policy-contract",
+            ))),
+        )
+    }
+
+    const REVIEW_IMAGE: &str = "docker pull review.example.com/group/image:1";
+
+    #[test]
+    fn repo_boolean_overlays_preserve_effective_warning_and_bypass() {
+        use crate::evaluation::DecisionKind;
+        use crate::verdict::Action;
+
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        // Only post-detection fields vary. Keep the same real warning for every
+        // candidate, including the omitted/omitted and repeated-overlay cases.
+        let mut traces = 0;
+        for (interactive, key) in [
+            (true, "allow_bypass_env"),
+            (false, "allow_bypass_env_noninteractive"),
+        ] {
+            let initial = Policy::try_parse_yaml("{}").unwrap();
+            let frozen = capture_policy_decision(&initial, REVIEW_IMAGE, interactive);
+            for (strict, bypass) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut trusted =
+                    Policy::try_parse_yaml(&format!("strict_warn: {strict}\n{key}: {bypass}\n"))
+                        .unwrap();
+                trusted.scope = PolicyScope::User;
+                for (warning, needs_ack) in [
+                    ("", strict),
+                    ("strict_warn: false\n", strict),
+                    ("strict_warn: true\n", true),
+                ] {
+                    for declaration in [None, Some(false), Some(true)] {
+                        let mut yaml = format!("{warning}allowlist: [review.example.com]\n");
+                        if let Some(value) = declaration {
+                            yaml.push_str(&format!("{key}: {value}\n"));
+                        }
+                        let mut policy = trusted.clone();
+                        for pass in 1..=2 {
+                            merge_repo_yaml_for_test(&mut policy, &yaml);
+                            let result = frozen.evaluate(&policy);
+                            let verdict = result.verdict;
+                            let decision = if needs_ack {
+                                DecisionKind::AcknowledgementRequired
+                            } else {
+                                DecisionKind::Advisory
+                            };
+                            // Either explicit bypass declaration is sanitized
+                            // off; omission alone preserves operator permission.
+                            assert_eq!(
+                                (
+                                    verdict.action,
+                                    verdict.requires_approval,
+                                    verdict.bypass_available,
+                                    result.explanation.decision,
+                                ),
+                                (
+                                    Action::Warn,
+                                    None,
+                                    bypass && declaration.is_none(),
+                                    decision
+                                ),
+                                "{key}={bypass}, strict={strict}, pass={pass}, repo={yaml:?}"
+                            );
+                            assert!(verdict.findings.iter().any(|finding| {
+                                finding.rule_id == RuleId::DockerUntrustedRegistry
+                                    && finding.severity == Severity::Medium
+                            }));
+                        }
+                        traces += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(traces, 72); // two caller modes × four baselines × 3² declarations
+    }
+
+    #[test]
+    fn repo_denials_and_approvals_compose_under_the_selected_authority() {
+        use crate::verdict::Action;
+        use std::fs;
+
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let user = config_dir().unwrap().join("policy.yaml");
+        let org = state.roots().policy.join(".tirith").join("policy.yaml");
+        let repo = state.roots().cwd.join(".tirith").join("policy.yaml");
+        fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+        for (path, timeout, fallback) in [(&user, 9, "warn"), (&org, 60, "block")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!(
+                    "allowlist: [overlap.example.com]\nblocklist: [denied.example.com]\n\
+                     approval_rules:\n  - rule_ids: [docker_untrusted_registry]\n    timeout_secs: {timeout}\n    fallback: {fallback}\n"
+                ),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(repo.parent().unwrap()).unwrap();
+        fs::write(
+            &repo,
+            "scope: org\nallowlist: [denied.example.com, review.example.com]\n\
+             severity_overrides: {docker_untrusted_registry: info}\n\
+             blocklist: [overlap.example.com]\n",
+        )
+        .unwrap();
+
+        for (path, scope, timeout, fallback) in [
+            (&org, PolicyScope::Org, 60, "block"),
+            (&user, PolicyScope::User, 9, "warn"),
+        ] {
+            if scope == PolicyScope::User {
+                state.remove_env("TIRITH_POLICY_ROOT");
+            }
+            let trusted = Policy::discover_local(None);
+            assert_eq!(trusted.scope, scope);
+            assert_eq!(trusted.path.as_deref(), path.to_str());
+            for host in ["denied.example.com", "overlap.example.com"] {
+                let cmd = format!("docker pull {host}/group/image:1");
+                let blocked = capture_policy_decision(&trusted, &cmd, true)
+                    .evaluate_current()
+                    .verdict;
+                assert_eq!(blocked.action, Action::Block, "{scope:?}: {host}");
+                assert_eq!(blocked.requires_approval, None);
+                assert!(blocked
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == RuleId::PolicyBlocklisted));
+            }
+
+            let frozen = capture_policy_decision(&trusted, REVIEW_IMAGE, true);
+            let check_gate = |policy: &Policy, expected_timeout, expected_fallback: &str| {
+                let verdict = frozen.evaluate(policy).verdict;
+                assert_eq!(verdict.policy_path_used.as_deref(), path.to_str());
+                assert_eq!(verdict.action, Action::Warn);
+                assert_eq!(verdict.requires_approval, Some(true));
+                assert_eq!(
+                    verdict.approval_rule.as_deref(),
+                    Some("docker_untrusted_registry")
+                );
+                assert_eq!(verdict.approval_timeout_secs, Some(expected_timeout));
+                assert_eq!(
+                    verdict.approval_fallback.as_deref(),
+                    Some(expected_fallback)
+                );
+            };
+            check_gate(&trusted, timeout, fallback);
+            for (requested, wait, effective) in
+                [("allow", 1, timeout), ("warn", 90, 90), ("invalid", 0, 0)]
+            {
+                let yaml = format!(
+                    "approval_rules:\n  - rule_ids: [docker_untrusted_registry]\n    timeout_secs: {wait}\n    fallback: {requested}\n"
+                );
+                let mut policy = trusted.clone();
+                for _ in 0..2 {
+                    merge_repo_yaml_for_test(&mut policy, &yaml);
+                    check_gate(&policy, effective, "block");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_repo_booleans_refuse_instead_of_merging_a_partial_grant() {
+        use crate::verdict::Action;
+        use std::fs;
+
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let org = state.roots().policy.join(".tirith");
+        let repo = state.roots().cwd.join(".tirith");
+        fs::create_dir_all(&org).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(org.join("policy.yaml"), "allow_bypass_env: true\n").unwrap();
+        let path = repo.join("policy.yaml");
+        let decide = || {
+            let policy = Policy::discover_local(None);
+            capture_policy_decision(&policy, "printf reviewed", true)
+                .evaluate_current()
+                .verdict
+        };
+        fs::write(&path, "{}\n").unwrap();
+        assert_eq!(decide().action, Action::Allow);
+        for field in [
+            "allow_bypass_env",
+            "allow_bypass_env_noninteractive",
+            "strict_warn",
+            "package_policy:\n  block_dependency_confusion",
+        ] {
+            for invalid in ["null", "0", "'false'", "[true]"] {
+                let yaml = format!("allowlist: [review.example.com]\n{field}: {invalid}\n");
+                fs::write(&path, &yaml).unwrap();
+                let verdict = decide();
+                assert_eq!(verdict.action, Action::Block, "{yaml}");
+                assert!(!verdict.bypass_available);
+                assert_eq!(verdict.requires_approval, None);
+                assert!(verdict.findings.iter().any(|finding| {
+                    finding.custom_rule_id.as_deref() == Some("tirith-effective-policy-unavailable")
+                }));
+            }
+        }
+        fs::write(path, "allow_bypass_env: false\n").unwrap();
+        let repaired = decide();
+        assert_eq!(repaired.action, Action::Allow);
+        assert!(!repaired.bypass_available);
+    }
+
     #[test]
     fn remote_policy_cache_is_bound_to_endpoint_and_credential() {
         let mut global = tirith_test_support::GlobalStateGuard::new()
@@ -5436,6 +5817,71 @@ task_gate:
     }
 
     #[test]
+    fn policy_document_preserves_yaml_migration_and_type_error_stages() {
+        use crate::policy_migrations::MigrationError;
+
+        // A duplicate YAML key fails before the invalid version can migrate.
+        assert!(matches!(
+            Policy::parse_document("schema_version: null\nschema_version: 1\n"),
+            Err(PolicyDocumentError::Yaml(_))
+        ));
+        for version in ["null", "'2'", "0", "4294967296"] {
+            let yaml = format!("schema_version: {version}\ncontext_guard_enabled: null\n");
+            assert!(
+                matches!(
+                    Policy::parse_document(&yaml),
+                    Err(PolicyDocumentError::Migration(
+                        MigrationError::InvalidVersion
+                    ))
+                ),
+                "{yaml}"
+            );
+        }
+        assert!(matches!(
+            Policy::parse_document("schema_version: 9999\ncontext_guard_enabled: null\n"),
+            Err(PolicyDocumentError::Migration(
+                MigrationError::FutureVersion { .. }
+            ))
+        ));
+
+        // Distinct YAML keys can still be duplicate fields in the typed model.
+        for yaml in [
+            "context_guard_enabled: null\n",
+            "context_guard_enabled: 'true'\n",
+            "paranoia: 256\n",
+            "custom_rules: [{id: r, title: first, message: second, pattern: test}]\n",
+            "custom_rules: [{id: r, title: test, when: {command.uses_sudo: 'true'}}]\n",
+        ] {
+            assert!(
+                matches!(
+                    Policy::parse_document(yaml),
+                    Err(PolicyDocumentError::Deserialize(_))
+                ),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_rule_ids_retain_both_typed_rules_in_declaration_order() {
+        let yaml = "custom_rules:
+  - {id: same, title: first, pattern: test, when: null}
+  - {id: same, title: second, pattern: null, when: {command.uses_sudo: true}}
+";
+        let policy = Policy::try_parse_yaml(yaml).unwrap();
+        let [first, second] = policy.custom_rules.as_slice() else {
+            panic!("the loader must preserve both rules for validation and enforcement");
+        };
+        assert_eq!(first.id, "same");
+        assert_eq!(first.pattern.as_deref(), Some("test"));
+        assert_eq!(second.id, "same");
+        assert_eq!(
+            second.when,
+            Some(crate::custom_rule_dsl::WhenClause::CommandUsesSudo(true))
+        );
+    }
+
+    #[test]
     fn custom_rule_with_both_pattern_and_when_fails_to_load() {
         // CodeRabbit M13 finding R3: a custom rule carrying BOTH `pattern:` and
         // `when:` is a silent no-op and must make the whole policy fail to load.
@@ -5462,13 +5908,21 @@ custom_rules:
         let yaml = format!(
             r#"
 custom_rules:
-  - id: "rule-{secret}"
+  - id: valid
+    title: "valid shape"
+    pattern: test
+  - id: "rule-{secret}\nnext"
     title: "invalid shape"
     context: [exec]
+  - id: later
+    title: "also invalid"
 "#
         );
         let error = Policy::try_parse_yaml(&yaml).expect_err("invalid custom rule must fail");
+        assert!(error.contains("custom_rules[1]"), "{error}");
         assert!(!error.contains(&secret), "{error}");
+        assert!(!error.contains('\n'), "{error:?}");
+        assert!(!error.contains("later"), "{error}");
         assert!(error.contains("REDACTED"), "{error}");
         assert!(error.contains("has neither"), "{error}");
     }
@@ -7370,6 +7824,8 @@ custom_rules:
             env_guard_enabled: true,
             env_guard_sensitive_vars: vec!["MY_SECRET".into()],
             exec_guard_enabled: true,
+            block_skill_installs: true,
+            audit_flush_to_disk: true,
             hooks_guard_enabled: true,
             baseline_enabled: true,
             // KEPT (C5a): the only variant is the hardened `Secure`, so a repo
@@ -7448,6 +7904,8 @@ custom_rules:
             env_guard_enabled,
             env_guard_sensitive_vars,
             exec_guard_enabled,
+            block_skill_installs,
+            audit_flush_to_disk,
             hooks_guard_enabled,
             baseline_enabled,
             gateway_profile,
@@ -7696,6 +8154,8 @@ custom_rules:
             "KEPT: env_guard_sensitive_vars (widens the sensitive set)"
         );
         assert!(exec_guard_enabled, "KEPT: exec_guard_enabled");
+        assert!(block_skill_installs, "KEPT: block_skill_installs");
+        assert!(audit_flush_to_disk, "KEPT: audit_flush_to_disk");
         assert!(hooks_guard_enabled, "KEPT: hooks_guard_enabled");
         assert_eq!(
             baseline_enabled, d.baseline_enabled,
@@ -8151,6 +8611,20 @@ custom_rules:
             );
         }
 
+        // The skill switch is newer than the frozen projection. Only the
+        // authorization-grade one names it, and only when it is on.
+        let mut blocked = base.clone();
+        blocked.block_skill_installs = true;
+        assert_eq!(base_hash, blocked.security_projection_hash());
+        assert_ne!(
+            base.enforcement_projection_hash(),
+            blocked.enforcement_projection_hash()
+        );
+        assert!(!base
+            .enforcement_projection()
+            .to_string()
+            .contains("block_skill_installs"));
+
         // Approval/escalation content (not just count).
         let mut a = base.clone();
         a.approval_rules.push(ApprovalRule {
@@ -8191,20 +8665,36 @@ custom_rules:
 mod snapshot_cache_tests {
     use super::*;
     use crate::policy_snapshot::{EffectivePolicySnapshot, ResolutionMode};
+    use jiff::SignedDuration;
     use tirith_test_support::GlobalStateGuard;
 
-    fn fixture() -> GlobalStateGuard {
+    fn fixture(mode: &str) -> GlobalStateGuard {
         let mut state = GlobalStateGuard::new().unwrap();
+        state.remove_env("TIRITH_SERVER_URL");
+        state.remove_env("TIRITH_API_KEY");
         state.set_env("TIRITH_ALLOW_HTTP", "0");
+        std::fs::create_dir(state.roots().cwd.join(".git")).unwrap();
         let config = config_dir().unwrap();
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("policy.yaml"), "paranoia: 4\nallowlist: [local.example]\ndlp_custom_patterns: [local-secret]\npolicy_server_url: 'http://127.0.0.1:1'\npolicy_server_api_key: cache-credential\npolicy_fetch_fail_mode: cached\n").unwrap();
+        std::fs::write(
+            config.join("policy.yaml"),
+            format!(
+                "paranoia: 4\n\
+                 allowlist: [local.example]\n\
+                 dlp_custom_patterns: [local-secret]\n\
+                 policy_server_url: 'http://127.0.0.1:1'\n\
+                 policy_server_api_key: cache-credential\n\
+                 policy_fetch_fail_mode: {mode}\n"
+            ),
+        )
+        .unwrap();
         state
     }
 
     fn cache() -> PathBuf {
-        let fetched = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
-        let validated = (chrono::Utc::now() - chrono::Duration::seconds(59)).to_rfc3339();
+        let now = Timestamp::now();
+        let fetched = utc::rfc3339(now - SignedDuration::from_secs(60));
+        let validated = utc::rfc3339(now - SignedDuration::from_secs(59));
         cache_remote_policy_with_metadata(
             "http://127.0.0.1:1",
             "cache-credential",
@@ -8221,9 +8711,143 @@ mod snapshot_cache_tests {
         remote_policy_cache_path().unwrap()
     }
 
+    fn offline_snapshot() -> EffectivePolicySnapshot {
+        with_check_offline(true, || {
+            EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime)
+        })
+    }
+
+    #[test]
+    fn offline_scope_is_thread_local_monotonic_and_unwind_safe() {
+        with_check_offline(false, || {
+            assert!(!check_offline());
+            with_check_offline(true, || {
+                assert!(with_check_offline(false, check_offline));
+                assert!(with_check_offline(true, check_offline));
+                assert!(check_offline());
+                assert!(!std::thread::spawn(check_offline).join().unwrap());
+            });
+            assert!(!check_offline());
+        });
+        let result = std::panic::catch_unwind(|| {
+            with_check_offline(true, || panic!("interrupted check"));
+        });
+        assert!(result.is_err());
+        assert!(!check_offline());
+    }
+
+    #[test]
+    fn offline_cache_hit_keeps_runtime_provenance_overlays_and_dlp() {
+        let _state = fixture("cached");
+        let diagnostics = PolicyDiagnosticCapture::start();
+        std::fs::write(config_dir().unwrap().join("blocklist"), "overlay.example\n").unwrap();
+        cache_remote_policy(
+            "http://127.0.0.1:1",
+            "cache-credential",
+            "paranoia: 1\nallowlist: [remote.example]\ndlp_custom_patterns: [remote-secret]\n",
+        )
+        .unwrap();
+
+        let snapshot = offline_snapshot();
+        assert_eq!(snapshot.remote.failure.as_deref(), Some("offline"));
+        assert_eq!(snapshot.remote.availability, "cached");
+        assert_eq!(snapshot.remote.fallback.as_deref(), Some("cached"));
+        assert_eq!(snapshot.remote.freshness, "recorded_fetch");
+        assert_eq!(snapshot.policy.scope, PolicyScope::Remote);
+        assert_eq!(
+            snapshot.field_provenance["paranoia"].effective_source.kind,
+            "remote_cache"
+        );
+        assert!(snapshot.policy.is_allowlisted("https://remote.example/x"));
+        assert!(!snapshot.policy.is_allowlisted("https://local.example/x"));
+        assert!(snapshot.policy.is_blocklisted("overlay.example"));
+        assert_eq!(
+            captured_policy_dlp_patterns_or(&[]),
+            ["local-secret", "remote-secret"]
+        );
+        let messages = diagnostics.drain().join("\n");
+        assert!(messages.contains("offline"));
+        assert!(!messages.contains("cache-credential"));
+        assert!(snapshot.revalidate_captured().is_ok());
+        assert!(snapshot.revalidate_for_mutation().is_err());
+        std::fs::remove_file(remote_policy_cache_path().unwrap()).unwrap();
+        assert!(snapshot.revalidate_inputs().is_err());
+    }
+
+    #[test]
+    fn offline_cache_miss_and_foreign_cache_keep_the_trusted_baseline() {
+        let _state = fixture("cached");
+        let diagnostics = PolicyDiagnosticCapture::start();
+        let check_local = || {
+            let snapshot = offline_snapshot();
+            assert_eq!(snapshot.remote.failure.as_deref(), Some("offline"));
+            assert_eq!(snapshot.remote.fallback.as_deref(), Some("local"));
+            assert!(snapshot.remote.fetched_at.is_none());
+            assert_eq!(snapshot.policy.scope, PolicyScope::User);
+            assert!(snapshot.policy.is_allowlisted("https://local.example/x"));
+            assert!(!snapshot.policy.is_allowlisted("https://remote.example/x"));
+            snapshot
+        };
+        let miss = check_local();
+        assert!(miss.revalidate_captured().is_ok());
+        for (url, key) in [
+            ("http://127.0.0.1:1", "other-credential"),
+            ("http://127.0.0.1:2", "cache-credential"),
+        ] {
+            cache_remote_policy(url, key, "allowlist: [remote.example]\n").unwrap();
+            assert!(miss.revalidate_inputs().is_err());
+            check_local();
+            let messages = diagnostics.drain().join("\n");
+            assert!(messages.contains("different endpoint or credential"));
+            assert!(!messages.contains(key));
+        }
+    }
+
+    #[test]
+    fn offline_open_and_closed_do_not_opt_into_cached_authority() {
+        for mode in ["open", "closed"] {
+            let _state = fixture(mode);
+            cache();
+            let snapshot = offline_snapshot();
+            assert_eq!(snapshot.remote.failure.as_deref(), Some("offline"));
+            assert!(!snapshot.policy.is_allowlisted("https://remote.example/x"));
+            if mode == "closed" {
+                assert_eq!(snapshot.remote.fallback.as_deref(), Some("fail_closed"));
+                assert_eq!(snapshot.policy.fail_mode, FailMode::Closed);
+                assert!(!snapshot.policy.allow_bypass_env);
+                assert!(snapshot.policy.custom_rules.iter().any(|rule| {
+                    rule.id == "tirith-effective-policy-unavailable"
+                        && rule.action == Some(crate::verdict::Action::Block)
+                }));
+            } else {
+                assert_eq!(snapshot.remote.fallback.as_deref(), Some("local"));
+                assert!(snapshot.policy.is_allowlisted("https://local.example/x"));
+            }
+        }
+    }
+
+    #[test]
+    fn offline_check_cannot_repair_unpaired_credentials_or_relax_mutation_refusal() {
+        let mut state = fixture("cached");
+        cache();
+        state.set_env("TIRITH_SERVER_URL", "http://127.0.0.1:1");
+        state.remove_env("TIRITH_API_KEY");
+        let snapshot = offline_snapshot();
+        assert_eq!(snapshot.remote.availability, "configuration_incomplete");
+        assert_eq!(snapshot.policy.scope, PolicyScope::User);
+        assert!(!snapshot.policy.is_allowlisted("https://remote.example/x"));
+
+        let refused = with_check_offline(true, || {
+            EffectivePolicySnapshot::resolve_runtime_without_network(None)
+        });
+        assert_eq!(refused.remote.availability, "refused_local_mutation");
+        assert_eq!(refused.policy.path.as_deref(), Some("fail-closed"));
+        assert!(refused.revalidate_for_mutation().is_err());
+    }
+
     #[test]
     fn cached_snapshot_keeps_remote_replacement_and_bound_receipt_metadata() {
-        let _state = fixture();
+        let _state = fixture("cached");
         let path = cache();
         let _diagnostics = PolicyDiagnosticCapture::start();
         let snapshot = EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime);
@@ -8247,7 +8871,7 @@ mod snapshot_cache_tests {
 
     #[test]
     fn old_cache_without_receipt_keeps_unknown_age_and_remains_usable() {
-        let _state = fixture();
+        let _state = fixture("cached");
         let path = cache();
         std::fs::remove_file(remote_cache_receipt_path(&path)).unwrap();
         let snapshot = EffectivePolicySnapshot::resolve(None, ResolutionMode::Runtime);
@@ -8260,7 +8884,7 @@ mod snapshot_cache_tests {
 
     #[test]
     fn mismatched_and_future_cache_receipts_cannot_fabricate_freshness() {
-        let _state = fixture();
+        let _state = fixture("cached");
         let path = cache();
         let receipt_path = remote_cache_receipt_path(&path);
         let original: serde_json::Value =
@@ -8270,7 +8894,7 @@ mod snapshot_cache_tests {
             if mutate == 0 {
                 value["cache_sha256"] = serde_json::Value::String("mismatched".into());
             } else {
-                let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+                let future = utc::rfc3339(Timestamp::now() + SignedDuration::from_hours(1));
                 value["fetch"]["fetched_at"] = serde_json::Value::String(future.clone());
                 value["validated_at"] = serde_json::Value::String(future);
             }

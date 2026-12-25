@@ -2,15 +2,15 @@
 
 ## How it works
 
-GitHub Copilot CLI loads JSON hook configs from `.github/hooks/*.json` in
-its current working directory. Tirith installs a `preToolUse` hook that
+GitHub Copilot CLI loads JSON hook configs from `~/.copilot/hooks/` and from
+a repository's `.github/hooks/`. Tirith installs a `preToolUse` hook that
 intercepts `bash` and `powershell` tool calls, and the text that `write_bash`
 and `write_powershell` send to a shell that is already running. It runs
 `tirith check --json` and returns a deny decision if a finding fires.
 
-**Hook file:** `.github/hooks/copilot-cli-hook.py`
+**Hook file:** `copilot-cli-hook.py`
 
-**Hook config:** `.github/hooks/tirith-security.json`
+**Hook config:** `tirith-security.json`, in the same directory
 
 **Output contract:**
 - Allow: silent exit 0
@@ -25,33 +25,39 @@ and `write_powershell` send to a shell that is already running. It runs
   without this check, so a moved or removed interpreter is not answered with
   a deny there.
 
-## IMPORTANT: launch from repo root
+## User or project
 
-Per [GitHub's docs](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-hooks),
-Copilot CLI loads hooks from the **current working directory only** — there
-is no walk-up. If you start `copilot` in a subdirectory, the hook will not
-load and tirith will not protect your session.
+Use `--scope user`. Copilot runs the hooks in its own directory
+(`$COPILOT_HOME`, otherwise `~/.copilot`) in every folder.
 
-**Always launch `copilot` from the repository root.**
+**Copilot skips a project's hooks until you trust the folder.** An interactive
+session asks about trust. `copilot -p` does not: it prints "Skipped repository
+hooks" and, with `--allow-all-tools` or `--allow-all`, runs the agent's
+commands without Tirith. We saw this in Copilot CLI 1.0.129. A project hook is
+still useful to share the setup with a team. To use one with `copilot -p`, add
+the folder to `trustedFolders` in `~/.copilot/config.json`.
 
-`tirith setup copilot-cli` writes the hook config to the repository root
-(found via `.git/`) regardless of the directory you ran setup from. It will
-hard-error if you're not inside a git repository — a stable repo root is
-required so doctor can find the hook config.
+`tirith setup copilot-cli` without `--scope` writes the project hook to the
+repository root (found via `.git/`), whichever subdirectory you run it from.
+Outside a git repository it stops with an error. Copilot CLI 1.0.129 also loads
+it when you start `copilot` in a subdirectory. Older versions looked only in the
+current directory.
 
 ## Quick Setup (Recommended)
 
 ```bash
-# Project scope only (Copilot CLI hooks are repo-committed)
+# Every folder
+tirith setup copilot-cli --scope user
+
+# One repository, to commit and share
 tirith setup copilot-cli
 
 # Preview what would be written
-tirith setup copilot-cli --dry-run
+tirith setup copilot-cli --scope user --dry-run
 ```
 
-This creates the hook script and the `tirith-security.json` hook config in
-`.github/hooks/`. Re-run is safe (idempotent). Use `--force` to update
-existing entries.
+This creates the hook script and the `tirith-security.json` hook config.
+Re-run is safe (idempotent). Use `--force` to update existing entries.
 
 ## Manual Setup
 
@@ -100,8 +106,6 @@ If you prefer to configure manually:
    Windows. Run `tirith setup copilot-cli --force` again there.
 
 ## Verification
-
-From the repository root:
 
 ```bash
 copilot
@@ -170,7 +174,8 @@ including blocks, `approval_rules` and `strict_warn`. Enable
 
 ## Upgrading
 
-After upgrading the tirith binary, re-run `tirith setup copilot-cli --force`
+After upgrading the tirith binary, re-run
+`tirith setup copilot-cli --scope <user|project> --force`
 so the installed hook picks up the new checks. `tirith doctor` flags an
 installed hook that differs from the current embedded adapter.
 
@@ -180,8 +185,9 @@ installed hook that differs from the current embedded adapter.
   shell nothing to run and pass through silently.
 - Copilot CLI does not document a stderr surface for `preToolUse`; deny
   decisions go through stdout JSON only.
-- Automated setup validates Python once and records its absolute path while
-  keeping the hook script repo-relative. Re-run setup if that interpreter
+- Automated setup validates Python once and records its absolute path. The
+  project config names the hook script relative to the repository, the user
+  config by its full path. Re-run setup if that interpreter
   moves; Copilot does not resolve `python3` from its runtime PATH.
 - Telemetry events are logged via `tirith hook-event`. The hook waits at most
   0.25 seconds for that child, then stops it. Telemetry never changes the

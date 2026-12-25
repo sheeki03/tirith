@@ -57,6 +57,9 @@ const LOCKFILES: &[(&str, &str)] = &[
 /// Schema version of the `onboard --json` envelope. Stable; bump on breaking changes.
 const ONBOARD_SCHEMA_VERSION: u32 = 1;
 
+/// Turns the optional switch on. Also shown in the dashboard's Protection page.
+const BLOCK_SKILLS_COMMAND: &str = "tirith policy setting block_skill_installs true";
+
 /// The detection report `onboard` builds and (optionally) serializes to JSON.
 /// Naming/casing mirror the other `--json` surfaces. `recommended_template`
 /// remains an accepted legacy template for schema-1 consumers. When present,
@@ -97,6 +100,9 @@ struct TirithState {
     policy_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_path: Option<String>,
+    /// Whether the policy refuses every agent-skill install. Optional, off by
+    /// default; skills are checked before they are installed either way.
+    skill_installs_blocked: bool,
 }
 
 /// `tirith onboard` entry point.
@@ -398,6 +404,8 @@ fn detect_tirith_state(cwd: &Path, detected_shell: &str) -> TirithState {
         hook_installed,
         policy_present: policy_path.is_some(),
         policy_path: policy_path.map(|p| p.display().to_string()),
+        skill_installs_blocked: tirith_core::policy::Policy::discover_local_only(Some(&cwd_str))
+            .block_skill_installs,
     }
 }
 
@@ -487,6 +495,14 @@ fn print_human(report: &OnboardReport) {
         Some(p) => println!("  policy:      {p}"),
         None => println!("  policy:      none"),
     }
+    println!(
+        "  skills:      {}",
+        if report.tirith.skill_installs_blocked {
+            "every install blocked"
+        } else {
+            "checked before install"
+        }
+    );
     println!();
 
     if let Some(profile) = &report.recommended_profile {
@@ -505,6 +521,10 @@ fn print_human(report: &OnboardReport) {
     println!("Next steps:");
     for (i, action) in report.next_actions.iter().enumerate() {
         println!("  {}. {action}", i + 1);
+    }
+    if !report.tirith.skill_installs_blocked {
+        println!();
+        println!("Optional: to block every agent skill install, run `{BLOCK_SKILLS_COMMAND}`.");
     }
 }
 
@@ -537,7 +557,10 @@ fn apply_actions_with_interactivity(report: &OnboardReport, interactive: bool) -
     // exit 1 and masquerade as failure, R12-6).
     let needs_hook = !report.tirith.hook_installed;
     let needs_policy = !report.tirith.policy_present;
-    if !needs_hook && !needs_policy {
+    // An optional choice is not work left to do: it only keeps an interactive
+    // run open, so that a configured user can still find it.
+    let offers_choice = interactive && !report.tirith.skill_installs_blocked;
+    if !needs_hook && !needs_policy && !offers_choice {
         println!("tirith onboard: no actions applied.");
         return 0;
     }
@@ -599,6 +622,28 @@ fn apply_actions_with_interactivity(report: &OnboardReport, interactive: bool) -
         } else {
             eprintln!("  Policy setup failed (exit code {rc}).");
             failed = true;
+        }
+    }
+
+    // 3. Optional and off by default: refuse every agent-skill install.
+    if offers_choice && !failed {
+        eprintln!(
+            "  Tirith checks an agent skill before it is installed. You can also block them all."
+        );
+        if confirm_stdin("Block every agent skill install and update?") {
+            let rc = crate::cli::profile_service::setting_cli(
+                "block_skill_installs",
+                "true",
+                None,
+                false,
+                false,
+            );
+            if rc == 0 {
+                performed += 1;
+            } else {
+                eprintln!("  Changing the setting failed (exit code {rc}).");
+                failed = true;
+            }
         }
     }
 
@@ -728,6 +773,7 @@ mod tests {
                 hook_installed: false,
                 policy_present: false,
                 policy_path: None,
+                skill_installs_blocked: false,
             },
             "balanced",
         );
@@ -742,6 +788,7 @@ mod tests {
                 hook_installed: true,
                 policy_present: true,
                 policy_path: Some("/repo/.tirith/policy.yaml".to_string()),
+                skill_installs_blocked: false,
             },
             "ci-strict",
         );
@@ -768,6 +815,7 @@ mod tests {
                 hook_installed,
                 policy_present,
                 policy_path: policy_present.then(|| "/repo/.tirith/policy.yaml".to_string()),
+                skill_installs_blocked: false,
             },
             recommended_template: "individual".to_string(),
             recommended_profile: Some("balanced".into()),

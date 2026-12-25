@@ -18,9 +18,10 @@ A hook that gets delivery wrong is both a correctness bug and a safety bug:
   unprotected while you believe you are protected.
 
 This document defines the **conformance contract**: the invariants every
-tirith shell hook must satisfy. The contract is enforced by the Rust-native
-PTY harness in `crates/tirith/tests/shell_conformance.rs` (driver:
-`crates/tirith/tests/pty_support/mod.rs`).
+tirith shell hook must satisfy. The Rust-native PTY harness in
+`crates/tirith/tests/shell_conformance.rs` (driver:
+`crates/tirith/tests/pty_support/mod.rs`) covers the modes listed below.
+[PowerShell has separate console checks](#powershell-activation-and-editing).
 
 ## The contract
 
@@ -34,7 +35,7 @@ interception do not claim command-delivery coverage:
 | b | **Not swallowed** | An *allowed* command is delivered to the shell; its output reaches the terminal. Pressing Enter always does something. |
 | c | **No history duplication** | An executed command appears in shell history exactly once. |
 | d | **A blocked command does not execute** | When the hook (in a blocking mode) blocks a command, the command's side effects never happen. |
-| e | **A warned command executes once** | A *warn* verdict is advisory: the command still runs, exactly once. |
+| e | **A warned command executes once** | An advisory warning still delivers the command exactly once. Any required approval or warning acknowledgement must first succeed. |
 | f | **Degradation is visible, not silent** | If the hook cannot deliver on its protection guarantee, it must say so — and (where applicable) persist a safe-mode flag — never quietly drop to a weaker mode. |
 | g | **Non-interactive shells claim no protection or execution evidence** | A non-interactive shell (a script, `bash -c`, `BASH_ENV`, `fish -c`) must not arm or consume a receipt, install active command interception, or expose a protected `TIRITH_STATUS`. An explicitly sourced file may define inert helpers and session variables, but a process with no active interception must never appear protected or write execution evidence. |
 
@@ -58,11 +59,37 @@ Each receipt is one-shot and follows
 ledger lock and generation check precede Consuming publication; a failed
 pre-promotion acquisition remains discardable. Explicit reconciliation of a
 Consuming receipt either recovers its exact durable commit or abandons a proven
-missing transition. It never authorizes execution. Replay,
-command drift, expiry, a different family/session/process, an executable
-replacement, or a durable identity mismatch refuses. Zsh and fish consume at
-the line-acceptance boundary before native handoff; notification-only preexec
-events are never authorization gates. An acceptance-boundary or Bash line-start
+missing transition. **Failed consumption stops delivery in blocking modes**,
+even when reconciliation recovers a committed receipt. Recovery records
+evidence, not permission. A new submission requires a fresh check. Warn-only
+Bash preexec has no delivery gate.
+
+Tirith refuses replay, command drift, expiry, a different shell family,
+session or process, an executable replacement, or a durable identity mismatch.
+Zsh and fish consume the receipt at the line-acceptance boundary before native
+handoff; notification-only preexec events are never authorization gates.
+
+For an allowed command, zsh and fish ask the check to consume its own receipt,
+so that Tirith starts once instead of twice. The check does this only when it
+wrote no message and nobody had to approve or acknowledge anything. It makes the
+same fresh decision, with the current threat database and cloud contexts, and the
+same durable transitions as a separate consumption, then answers `TIRITH_COMMITTED_RECEIPT=` instead of `TIRITH_EXECUTION_RECEIPT=`.
+The hook runs the command only for that exact answer with exit code 0, after it
+removed its capture files, and only if the line is still the checked one. In
+every other case, including a failed consumption, the check returns the armed
+receipt and the hook consumes it in a second start. Ctrl-C and a closing
+terminal take effect only after the durable writes, so they leave no unfinished
+receipt. A check that is killed outright gives no answer, and the hook runs
+nothing. An older hook does not ask,
+and an older binary ignores the request.
+
+Bash delivers the command from `PROMPT_COMMAND`, after the check has ended. It
+therefore asks for one start only while Tirith's entry comes first there. When
+another entry runs before it, that entry could change the directory or the
+policy, so the hook makes the decision again at delivery. Load Tirith last in the
+startup file to keep its entry first.
+
+An acceptance-boundary or Bash line-start
 observation is still recorded as conservative
 `ShellBoundaryUnresolved` evidence: it improves provenance but does not claim
 that every component of a compound line executed. PowerShell deliberately has
@@ -75,7 +102,7 @@ sets `TIRITH_STATUS` to `degraded`, and runs its legacy check flow. Legacy
 checks still stop a blocked command, but the hook, not Tirith, runs the
 approval and acknowledgement prompts. A checker exit code other than 0 to 3
 is reported as `unexpected exit code ... running unprotected`, and the command
-runs. The PowerShell Enter handler does the same on an unexpected exit code.
+runs. PowerShell has its own exit and failure handling, described below.
 Under protocol v3 a malformed response blocks the command instead, and bash
 enter mode degrades to preexec.
 
@@ -84,6 +111,71 @@ varied and hostile environments exist — but it is never allowed to fail
 *silently*. If blocking protection is lost, the user has to be told so they can
 make an informed decision (restart the shell, switch modes, or accept
 warn-only).
+
+### PowerShell activation and editing
+
+[Managed setup](user-journeys.md#protect-a-powershell-console) saves the
+bundled hook in one console profile. Startup checks that the stable selection
+(such as Scoop's `current`) resolves to the approved physical executable,
+not merely another copy with identical bytes. It checks the SHA-256 of the
+executable and the decoded hook. Only then does it load those same UTF-8
+hook bytes with the physical executable as checker. If any check fails,
+the block refuses activation without a `PATH` fallback. It neither starts
+an `init` child nor evaluates process output. These checks do not monitor
+a running shell or protect a profile that someone else can rewrite.
+
+Direct `init --shell pwsh` or `init --shell powershell` is a separate manual
+interface. It prints one script that supplies the absolute checker path via
+`-TirithExecutable` and uses the embedded hook or an installed script whose
+bytes match it at generation time. A legacy bare dot-source of the current
+hook supplies no checker: a fresh interactive load stays `off` and installs
+neither key handler. Re-sourcing an already loaded hook does not switch
+checkers.
+
+The published 0.5.0 managed block instead invoked `init` without authenticating
+a replacement. [Review and repair that block](user-journeys.md#refresh-a-managed-powershell-profile)
+before loading it against a changed installation, including after an
+[undo](user-journeys.md#undo-a-powershell-profile-change).
+
+An interactive terminal and a loaded PSReadLine module are required. The
+handlers cover **Enter** and **Ctrl+V**, not every way a host can submit or
+paste text. These are preflight checks, not execution evidence:
+
+- A blocked command or rejected approval clears the line without executing
+  it. After a diagnostic redraw the handler must not accept text that changed
+  during the prompt. Unavailable checks, invalid approval metadata or failed
+  prompts do not grant permission. An unexpected Enter exit with no metadata
+  retains the legacy exception: it reports `degraded`, warns and runs
+  unprotected. Exit 4 is a refusal, not that exception.
+- An allowed or advisory paste inserts the raw text at the cursor or replaces
+  the selection; it does not submit the line. A blocked paste, a clipboard or
+  checker failure, or an unexpected exit must leave the buffer, cursor and
+  selection intact. A redraw must leave the prompt and insertion point usable
+  even when a diagnostic scrolls the old input off screen.
+
+For issue #294, `scripts/certify-powershell-console.py` targets PowerShell 7
+ConsoleHost in a narrow native Windows ConPTY. It shares editor cases with
+`scripts/certify-powershell-hook.py` on Unix. They compare PSReadLine's
+buffer, cursor and selection with the visible terminal rows and cursor for
+wrapped and multiline edits, wide and combining characters, paste, refusal,
+cancellation and subsequent edits. File effects distinguish a delivered line
+from an echo. The clipboard input is private fixture text, not the desktop
+clipboard. Before either Windows editor runs, measure ASCII, wide and
+combining text at the native cursor. Both hosts must agree. Use that one
+measurement for the entire session, including wrapped repaints. Never
+select a different width to make a particular edit pass. A Unix pass, a
+noninteractive script test or a profile setup test does **not** qualify
+Windows editing. A native result applies only to its measured host,
+versions and cases, not other hosts or PowerShell 5.1.
+
+For the three unanswered approval cases, the disposable Windows fixture
+pauses after the shipped hook writes the prompt and before its stopwatch
+starts. The observer releases it only after seeing the complete pending
+prompt. Require a full second without early output after release and a
+separate one-second stopwatch observation at the unanswered timeout branch.
+The synchronization wait counts toward neither interval. A short, missing
+or mismatched observation fails the check. This tests approval and
+acknowledgement behavior, not uninstrumented terminal latency.
 
 ## How the harness checks the contract
 
@@ -133,8 +225,8 @@ cleanly** — never fails — when a prerequisite is missing:
   on `PATH`: `PATH=/opt/homebrew/bin:$PATH cargo test`.
 - Fish tests **skip** when fish is not installed.
 - zsh tests **skip** when zsh is not installed.
-- PowerShell / nushell coverage is a documented **follow-up** (see below);
-  those tests are `#[ignore]`d stubs today.
+- PowerShell and nushell remain `#[ignore]`d in this Rust harness. Its
+  results do not include the separate PowerShell console checks.
 
 ## Current coverage
 
@@ -218,9 +310,9 @@ enter-vs-preexec by a version gate. The gate is **capability-based**:
   not of the tirith release. The cache `schema` number is
   the cross-tirith-version invalidator (any change to the probe semantics or
   cache format bumps it); the recorded `tirith_version` is diagnostic only.
-- `tirith init` is unchanged — it must stay fast because it is `eval`'d on
-  every interactive shell startup, and the self-test is far too heavy to run
-  there. The bash hook itself reads the cache file at startup (a single
+- `tirith init --shell bash` must stay fast because Bash evaluates it on
+  interactive startup, and the self-test is far too heavy to run there.
+  The bash hook itself reads the cache file at startup (a single
   small-file read, which *is* init-safe): it selects enter mode only when the
   cache proves enter delivery works for the running bash, and otherwise falls
   back to the safe default, preexec. Two conditions select preexec before the
@@ -297,12 +389,10 @@ and a modern Bash PTY.
 
 ## Follow-up
 
-- **PowerShell / nushell PTY conformance.** The harness is
-  shell-agnostic; each shell needs a spawn helper and its delivery quirks
-  encoded (PowerShell PSReadLine handler, nushell hook
-  model). Tracked as M0.1 follow-up; placeholder `#[ignore]`d tests mark the
-  gap. PowerShell PTY coverage can validate preflight delivery, but cannot turn
-  the intentionally unsupported strict receipt into an execution-proof claim.
+- **PowerShell / nushell in the Rust PTY harness.** The M0.1 follow-up
+  concerns this harness, not the separate console checks above. PowerShell
+  PTY coverage can validate preflight delivery, but cannot turn the
+  intentionally unsupported strict receipt into an execution-proof claim.
 - **Offline isolation.** The bash enter-mode hook shells out to `tirith check`.
   Setting `TIRITH_OFFLINE=1` in a harness session disables its background
   refresh and every runtime HTTP/DNS enrichment path; cached results remain

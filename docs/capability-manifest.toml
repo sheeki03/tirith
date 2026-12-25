@@ -35,7 +35,7 @@ manifest_version = 1
 name = "check"
 group = "Scan & analyze"
 inspected = "full"
-coverage = "Tokenizes the command and inspects every extracted URL, path, and Docker ref through the full rule pipeline."
+coverage = "Tokenizes the command and inspects every extracted URL, path, and Docker ref through the full rule pipeline. Reads an agent skill as data before a recognized installer or one of its own scripts runs, and asks when it cannot read all of it."
 policy_complete = true
 
 [[command]]
@@ -56,7 +56,7 @@ policy_complete = true
 name = "scan"
 group = "Scan & analyze"
 inspected = "full"
-coverage = "Walks files, directories, and configs; inspects bytes, embedded URLs, and wheel/native artifact members."
+coverage = "Walks files, directories, and configs; inspects bytes, embedded URLs, wheel/native artifact members, and whole agent-skill folders including their node_modules."
 policy_complete = true
 
 [[command]]
@@ -253,7 +253,7 @@ policy_complete = true
 name = "onboard"
 group = "Setup & onboarding"
 inspected = "none"
-coverage = "Guided first-run wizard: detects the environment, lists the integrations it found and recommends the personal Balanced protection profile (a legacy policy template only with --team or --ai-agent-heavy). Configuration surface."
+coverage = "Guided first-run wizard: detects the environment, lists the integrations it found and recommends the personal Balanced protection profile (a legacy policy template only with --team or --ai-agent-heavy). Offers the optional block on every agent-skill install, off by default. Configuration surface."
 policy_complete = true
 
 [[command]]

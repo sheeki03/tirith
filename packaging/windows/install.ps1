@@ -21,12 +21,31 @@ function Get-TirithReleaseCertificateIdentity {
     return "https://github.com/sheeki03/tirith/.github/workflows/release.yml@refs/tags/$Tag"
 }
 
+# Return commands for the operator to review, never execute setup as part of
+# installation. Bind each command to the extracted image, not an earlier shim.
+function Get-TirithPowerShellCommands {
+    param([string]$Executable)
+    if (![IO.Path]::IsPathRooted($Executable) -or
+        [IO.Path]::GetFullPath($Executable) -cne $Executable -or
+        $Executable -match '[\x00-\x1f\x7f]' -or
+        ![IO.File]::Exists($Executable) -or
+        ([IO.File]::GetAttributes($Executable) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Cannot identify the installed Tirith executable by its absolute path'
+    }
+    # PowerShell also recognizes typographic apostrophes as quote delimiters.
+    $quoted = $Executable -replace '[\x27\u2018-\u201b]', '$0$0'
+    $hostShell = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell' } else { 'pwsh' }
+    [pscustomobject]@{
+        Setup = "& '$quoted' setup shell --shell $hostShell"
+        Doctor = "& '$quoted' doctor"
+    }
+}
+
 if ($env:TIRITH_INSTALL_PS_LIB -eq '1') {
     return
 }
 
 $installDir = "$env:LOCALAPPDATA\tirith\bin"
-$profileLine = "Invoke-Expression (& `"$installDir\tirith.exe`" init --shell powershell)"
 
 Write-Host "Installing tirith to $installDir..."
 
@@ -151,9 +170,10 @@ if ($userPath -notlike "*$installDir*") {
 Write-Host ""
 Write-Host "tirith installed successfully!"
 Write-Host ""
-Write-Host "Activate tirith by adding to your PowerShell profile (`$PROFILE):"
-Write-Host "  $profileLine"
-Write-Host ""
-Write-Host "Then restart your terminal."
-Write-Host ""
-Write-Host "Verify: tirith doctor"
+$commands = Get-TirithPowerShellCommands ([IO.Path]::Combine($installDir, 'tirith.exe'))
+Write-Host "No profile was changed. Review and remove any old manual Tirith init line first."
+Write-Host "To activate in this PowerShell edition, run:"
+Write-Host "  $($commands.Setup)"
+Write-Host "After a verified upgrade, add --force to approve the new image. To remove the managed activation, add --remove."
+Write-Host "Open a fresh PowerShell session and verify with:"
+Write-Host "  $($commands.Doctor)"

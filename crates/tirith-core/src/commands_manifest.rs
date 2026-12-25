@@ -31,7 +31,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
 
@@ -227,6 +227,10 @@ impl CommandsManifest {
     /// non-regular/oversized/non-UTF-8 file maps to a fail-SAFE
     /// [`ManifestError::Parse`] (the caller treats any error as "no manifest").
     pub fn load_from_path(path: &Path) -> Result<Self, ManifestError> {
+        Self::from_yaml(&Self::read_source(path)?)
+    }
+
+    fn read_source(path: &Path) -> Result<String, ManifestError> {
         let bytes = match crate::util::read_regular_capped(path, MANIFEST_READ_CAP) {
             Ok(b) => b,
             Err(crate::util::OpenRegularError::NotFound) => {
@@ -249,9 +253,8 @@ impl CommandsManifest {
                 )))
             }
         };
-        let text = String::from_utf8(bytes)
-            .map_err(|e| ManifestError::Parse(format!("manifest is not valid UTF-8: {e}")))?;
-        Self::from_yaml(&text)
+        String::from_utf8(bytes)
+            .map_err(|e| ManifestError::Parse(format!("manifest is not valid UTF-8: {e}")))
     }
 
     /// Cheap existence probe for the tier-1 force-past gate: a single
@@ -268,11 +271,8 @@ impl CommandsManifest {
     /// `.git` boundary. `Ok(None)` when no manifest exists; `Err` only when a
     /// present file fails to read or parse.
     ///
-    /// HOT PATH (every `engine::analyze`): the parse is backed by a per-process
-    /// cache keyed on `(resolved_path, mtime)` with a 5s TTL, so a repeated check
-    /// re-parses at most once per 5s (and immediately on mtime change). Path
-    /// resolution still runs each call (cheap, cwd-dependent, intentionally
-    /// uncached).
+    /// Resolve and read the current file on every call. Only the YAML parse
+    /// can be reused, for up to five seconds at the same path and content.
     pub fn discover(cwd: Option<&str>) -> Result<Option<Self>, ManifestError> {
         match discover_manifest_path(cwd) {
             Some(path) => cached_load(&path).map(Some),
@@ -443,61 +443,52 @@ fn dangerous_finding(pattern: &str, command: &str, action: DangerousAction) -> F
 
 // ---- Hot-path parse cache -------------------------------------------------
 
-/// Per-process cache of a parsed manifest, keyed on the resolved PATH (not
-/// `cwd`): load once, 5s TTL, re-parse on mtime change.
+/// Keep only the parse and its private content identity, not the source
+/// (which may also contain comments unrelated to the command catalogue).
 struct CacheState {
     path: PathBuf,
     manifest: CommandsManifest,
     loaded_at: Instant,
-    mtime_nanos: u128,
+    source_digest: [u8; 32],
 }
 
 static CACHE: Mutex<Option<CacheState>> = Mutex::new(None);
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
-fn manifest_mtime_nanos(path: &Path) -> u128 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
-/// Load + parse the manifest at `path` through the cache. Reloads on path
-/// change, TTL expiry, or mtime change. A parse/IO error is NOT cached so a
-/// transient error does not stick.
+/// A checkout can replace a dangerous pattern without changing size or
+/// mtime. Bind the parse to the same bounded read used for the lookup;
+/// neither a read failure nor a parse failure may serve an older catalogue.
 fn cached_load(path: &Path) -> Result<CommandsManifest, ManifestError> {
-    let cur_mtime = manifest_mtime_nanos(path);
+    use sha2::Digest;
+
+    let source = CommandsManifest::read_source(path)?;
+    let source_digest: [u8; 32] = sha2::Sha256::digest(source.as_bytes()).into();
     let now = Instant::now();
     {
         let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.as_ref() {
             let fresh = state.path == path
                 && now.duration_since(state.loaded_at) < CACHE_TTL
-                && state.mtime_nanos == cur_mtime;
+                && state.source_digest == source_digest;
             if fresh {
                 return Ok(state.manifest.clone());
             }
         }
     }
 
-    // Miss / stale: read + parse outside the lock, then store.
-    let manifest = CommandsManifest::load_from_path(path)?;
+    let manifest = CommandsManifest::from_yaml(&source)?;
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(CacheState {
         path: path.to_path_buf(),
         manifest: manifest.clone(),
         loaded_at: now,
-        mtime_nanos: cur_mtime,
+        source_digest,
     });
     Ok(manifest)
 }
 
-/// Drop the per-process manifest cache. Tests that write/edit a manifest then
-/// assert via [`CommandsManifest::discover`] call this so a stale earlier load
-/// is not reused.
+/// Drop the per-process parse cache. Editing a manifest does not require this.
 pub fn invalidate_cache() {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
@@ -1058,17 +1049,22 @@ allowed:
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use std::io::Write as _;
 
-        // P2: cached_load caches by (path, mtime) with a 5s TTL. Prove (a) a second
-        // load of an unchanged file returns the cached parse, and (b) an mtime bump
-        // forces a re-read of the new content.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("commands.yaml");
+        let replace = |name: &str, seconds| {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(
+                file,
+                "allowed:\n  - name: {name}\n    command: cmd-{name}\ndangerous: []"
+            )
+            .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+            drop(file);
+            std::fs::metadata(&path).unwrap().modified().unwrap()
+        };
 
-        std::fs::write(
-            &path,
-            "allowed:\n  - name: a\n    command: cmd-a\ndangerous: []\n",
-        )
-        .unwrap();
+        let first_stamp = replace("a", 1_700_000_000);
 
         // Isolate from any sibling test that touched the global cache.
         invalidate_cache();
@@ -1076,38 +1072,20 @@ allowed:
         let first = cached_load(&path).unwrap();
         assert_eq!(first.allowed.len(), 1);
         assert_eq!(first.allowed[0].name, "a");
-        let mtime_before = manifest_mtime_nanos(&path);
+        assert_eq!(cached_load(&path).unwrap(), first);
 
-        // A second load of the unchanged file returns the cached parse (the perf
-        // win we are pinning).
-        let cached = cached_load(&path).unwrap();
-        assert_eq!(cached.allowed[0].command, "cmd-a");
-
-        // Change content, then spin (bounded) until the OS-reported mtime actually
-        // advances — robust to coarse mtime granularity, no fixed sleep.
-        let mut tries = 0;
-        loop {
-            let mut f = std::fs::File::create(&path).unwrap();
-            f.write_all(b"allowed:\n  - name: b\n    command: cmd-b\ndangerous: []\n")
-                .unwrap();
-            f.sync_all().unwrap();
-            drop(f);
-            if manifest_mtime_nanos(&path) != mtime_before {
-                break;
-            }
-            tries += 1;
-            assert!(tries < 1000, "mtime never advanced after rewrite");
-            std::thread::yield_now();
-        }
-
-        // The mtime changed, so the cache entry is stale: cached_load re-reads
-        // and reflects the new content (NOT the cached `a`).
+        let next_stamp = replace("b", 1_700_000_060);
+        assert_ne!(next_stamp, first_stamp);
         let after = cached_load(&path).unwrap();
-        assert_eq!(
-            after.allowed[0].name, "b",
-            "an mtime bump must invalidate the cache and re-read the manifest"
-        );
+        assert_eq!(after.allowed[0].name, "b");
         assert_eq!(after.allowed[0].command, "cmd-b");
+
+        assert_eq!(replace("c", 1_700_000_060), next_stamp);
+        assert_eq!(cached_load(&path).unwrap().allowed[0].command, "cmd-c");
+        std::fs::write(&path, "allowed: [").unwrap();
+        assert!(matches!(cached_load(&path), Err(ManifestError::Parse(_))));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(cached_load(&path), Err(ManifestError::Io(_))));
 
         invalidate_cache();
     }

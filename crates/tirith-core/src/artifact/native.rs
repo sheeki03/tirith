@@ -46,16 +46,12 @@
 //! ```text
 //! execution_entry : PyInit_* OR ELF constructor OR Mach-O mod-init OR PE TLS/DllMain
 //! AND danger_capability : process spawn OR runtime loader OR downloader/network OR dynamic code loading
-//! AND corroboration : external runtime name OR sibling script/payload reference OR sensitive path OR known malicious indicator
+//! AND corroboration : command OR spawn with argv OR loader with native path OR sensitive path OR independent indicator
 //! ```
 //!
-//! The relationships are GENERIC ("references ANY sibling executable/script",
-//! "launches ANY unrelated runtime"); known names like `_index.js`/`bun` only raise
-//! confidence, they do not define the rule, so renaming a payload does not evade.
-//! Mere [`NativeModulePresent`] yields at most an informational signal, never
-//! Critical.
-//!
-//! [`NativeModulePresent`]: NativeFactKind::NativeModulePresent
+//! Imports establish capabilities, not calls. A command string is stronger than
+//! separate argument strings; neither proves execution. A loader can reference
+//! a native payload without being able to start a separate process.
 //!
 //! # Out of single-artifact triage (deferred elsewhere)
 //!
@@ -207,6 +203,8 @@ pub enum NativePartialReason {
     ImportNameLengthLimit,
     /// The object import table itself could not be read.
     ImportTableUnreadable,
+    /// PE initialization metadata could not be resolved to a file-backed entry.
+    PeEntryUnreadable,
     /// An import name was not valid UTF-8 and could not be classified.
     InvalidImportName,
     /// More ordinary symbols existed than the symbol traversal cap permits.
@@ -261,6 +259,7 @@ impl NativePartialReason {
             Self::ImportDescriptorLimit => "import_descriptor_limit",
             Self::ImportNameLengthLimit => "import_name_length_limit",
             Self::ImportTableUnreadable => "import_table_unreadable",
+            Self::PeEntryUnreadable => "pe_entry_unreadable",
             Self::InvalidImportName => "invalid_import_name",
             Self::SymbolTableLimit => "symbol_table_limit",
             Self::InvalidSymbolName => "invalid_symbol_name",
@@ -331,14 +330,14 @@ pub struct NativeFacts {
     pub partial_reasons: BTreeSet<NativePartialReason>,
     /// Dynamic imports (capped, deduplicated, lowercased).
     pub imports: BTreeSet<String>,
-    /// Exported `PyInit_*` symbol names (a CPython extension's init entry, which
-    /// runs arbitrary module code on import).
+    /// Defined `PyInit_*` names, or inferred init markers when no definition was
+    /// recovered. The entry signal distinguishes the two sources.
     pub py_init_exports: BTreeSet<String>,
     /// An ELF `.init_array`/`.init`/`.ctors` (or `DT_INIT`) constructor is present.
     pub has_elf_constructor: bool,
     /// A Mach-O `__mod_init_func` (or `__init_func`) module-init section is present.
     pub has_macho_mod_init: bool,
-    /// A PE TLS directory (callback table) or a `DllMain` export is present.
+    /// A PE TLS callback or DLL entry RVA maps to a file-backed executable section.
     pub has_pe_tls_or_dllmain: bool,
     /// Embedded URLs (capped, deduplicated). Includes benign homepage/license URLs,
     /// so this set ALONE is not a danger capability; only a SUSPICIOUS-shaped URL
@@ -348,29 +347,31 @@ pub struct NativeFacts {
     /// non-standard port, or a raw-content host), the only URL form that counts as a
     /// danger capability. A plain `https://docs.example/` does not set this.
     pub has_suspicious_url: bool,
-    /// External-runtime names referenced as whole tokens (bun/node/deno/sh/bash/
-    /// cmd.exe/...), capped. A bare mention is NOT a danger capability on its own
-    /// (the name can appear in help text); see [`has_runtime_launch`].
+    /// External-runtime names in argument position, including path basenames.
+    /// A bare name is not a launch; see [`Self::has_runtime_launch`].
     pub runtime_names: BTreeSet<String>,
     /// Sensitive filesystem paths referenced (`~/.aws`, `.ssh`, keychain, ...).
     pub sensitive_paths: BTreeSet<String>,
     /// Process-spawn API tokens found as IMPORTED/UNDEFINED symbols (`execve`,
-    /// `posix_spawn`, `system`, `fork`, `CreateProcess`, ...). An IMPORT is a strong
-    /// signal the module actually calls the API; distinct from a `.rodata` STRING
-    /// mention, which is weak (libc symbol strings are ubiquitous).
+    /// `posix_spawn`, `system`, `fork`, `CreateProcess`, ...). An import is a
+    /// structured reference to an API, not evidence that it was called.
     pub spawn_imports: BTreeSet<String>,
     /// Dynamic-code-loading API tokens found as IMPORTED symbols (`dlopen`, `dlsym`,
     /// `LoadLibrary`, `GetProcAddress`, ...). Strong, like [`Self::spawn_imports`].
     pub dlopen_imports: BTreeSet<String>,
-    /// A single embedded string contains BOTH a spawn/exec verb AND an external
-    /// runtime name (e.g. `posix_spawn ... bun` or `system("node ...")`): the
-    /// campaign's actual pattern, a native module LAUNCHING a foreign runtime. This
-    /// is the strongest danger+corroboration signal and is filename-independent.
+    /// A single embedded invocation contains BOTH a spawn/exec verb AND an external
+    /// runtime argument (e.g. `posix_spawn ... bun` or `system("node ...")`).
+    /// This is static command evidence, not an observed process start.
     pub has_runtime_launch: bool,
-    /// A single embedded string contains BOTH a spawn/exec verb AND a sibling
-    /// script/executable reference (`system("./loader/x.js")`): a native module
-    /// spawning a bundled sibling payload.
+    /// A single embedded invocation contains BOTH a spawn/exec verb AND a sibling
+    /// script/executable argument (`system("./loader/x.js")`).
     pub has_spawn_with_sibling: bool,
+    /// A runtime and a distinct payload outside any API call. The display
+    /// sets also include operands bound to calls, which are not loose argv.
+    pub has_loose_argv: bool,
+    /// A path- or loader-qualified native addon, independent of whether its
+    /// basename fit in the bounded display set.
+    pub has_native_payload_path: bool,
     /// Sibling executable/script references (`_index.js`, `*.node`, `*.sh`,
     /// `*.py`), capped. GENERIC: any sibling script/executable, not a known name.
     /// A bare `.py` reference ALONE does not corroborate; it must co-occur with a
@@ -403,8 +404,7 @@ impl NativeFacts {
     /// capability is one of:
     /// * a process-spawn / dynamic-loader API used as an actual IMPORTED symbol
     ///   (`spawn_imports`/`dlopen_imports` non-empty), OR
-    /// * a string that LAUNCHES a foreign runtime (`has_runtime_launch`) or spawns a
-    ///   sibling payload (`has_spawn_with_sibling`), OR
+    /// * a spawn verb with a runtime or payload in the same string, OR
     /// * a SUSPICIOUS-shaped embedded URL (IP literal / odd port / raw host).
     ///
     /// A bare network API import (`connect`/`socket`/`getaddrinfo`) is deliberately
@@ -413,41 +413,36 @@ impl NativeFacts {
     /// runtime launch or a suspicious URL (both of which already qualify above), so
     /// network imports are not collected as their own signal.
     pub fn has_danger_capability(&self) -> bool {
-        !self.spawn_imports.is_empty()
-            || !self.dlopen_imports.is_empty()
+        self.has_spawn_or_loader_import()
             || self.has_runtime_launch
             || self.has_spawn_with_sibling
             || self.has_suspicious_url
     }
 
-    /// Whether the member actually IMPORTS a process-spawn or dynamic-loader API
-    /// (an undefined symbol it calls), the strong "this binary really executes
-    /// other code" proof.
+    /// Whether a structured import references a spawn or loader API.
     pub fn has_spawn_or_loader_import(&self) -> bool {
         !self.spawn_imports.is_empty() || !self.dlopen_imports.is_empty()
     }
 
-    /// Whether the member carries CORROBORATION for an execution chain. STRICT, for
-    /// the same reason as [`Self::has_danger_capability`]: a single `.py` sibling
-    /// reference or a bare runtime NAME is NOT enough on its own (both are common in
-    /// benign extensions). Corroboration is one of:
-    /// * a runtime LAUNCH (a spawn verb co-located with a runtime name), OR
-    /// * a spawn co-located with a sibling script/payload, OR
-    /// * a sensitive credential path (`~/.aws`, `.ssh`, keychain), OR
-    /// * a real spawn/loader IMPORT together with a runtime name OR a sibling
-    ///   reference anywhere in the binary. This closes the evasion where a malicious
-    ///   `.so` imports `posix_spawn`/`execvp` (so the spawn verb is NOT a string) and
-    ///   carries the runtime name and payload path as SEPARATE argv rodata strings:
-    ///   the import is the proof it spawns, and the name/ref says what it launches. A
-    ///   benign numerical extension imports neither, so its bare `.py` references stay
-    ///   non-corroborating.
-    /// * a known-malicious indicator (folded in by [`correlate_native`], not here).
+    /// A process API can take a runtime and a separate payload argument. The
+    /// scanner classifies an argument as one or the other, never both.
+    fn has_spawn_argv(&self) -> bool {
+        !self.spawn_imports.is_empty() && self.has_loose_argv
+    }
+
+    /// A dynamic loader can reference a native addon, not an arbitrary script.
+    fn has_loader_payload(&self) -> bool {
+        !self.dlopen_imports.is_empty() && self.has_native_payload_path
+    }
+
+    /// Local corroboration, independent of any hash or ownership evidence
+    /// supplied by the caller. Neither import class suffices on its own.
     pub fn has_corroboration(&self) -> bool {
         self.has_runtime_launch
             || self.has_spawn_with_sibling
             || !self.sensitive_paths.is_empty()
-            || (self.has_spawn_or_loader_import()
-                && (!self.runtime_names.is_empty() || !self.sibling_refs.is_empty()))
+            || self.has_spawn_argv()
+            || self.has_loader_payload()
     }
 }
 
@@ -482,19 +477,55 @@ pub fn triage_native(
     known_malicious_indicator: bool,
     unowned: bool,
 ) -> NativeTriage {
-    let facts = extract_facts(handoff);
+    let (facts, context) = extract_facts(handoff);
     correlate_native(
         facts,
+        &context,
         handoff.location(),
         known_malicious_indicator,
         unowned,
     )
 }
 
+/// Retain the source of the inference until signals and edges are built. The
+/// public fact sets are unordered with respect to the input: their first item
+/// need not be the argument of a command we actually saw. Paths borrow bounded
+/// slices of the handoff, not a second copy of the member's strings.
+#[derive(Default)]
+struct NativeContext<'a> {
+    defined_py_init: bool,
+    command: Option<(&'a str, Arguments<'a>)>,
+    argv: Arguments<'a>,
+    native_path: Option<&'a str>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Arguments<'a> {
+    runtime: Option<&'static str>,
+    payload: Option<Payload<'a>>,
+}
+
+/// An oversized operand still occupies its argument slot. Its basename may
+/// fit in the display set, but is not the literal target of this invocation.
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    Literal(&'a str),
+    OverLimit,
+}
+
+impl<'a> Payload<'a> {
+    fn path(self) -> Option<&'a str> {
+        match self {
+            Self::Literal(path) => Some(path),
+            Self::OverLimit => None,
+        }
+    }
+}
+
 /// Extract the deterministic facts from a handoff. A buffered member is parsed in
 /// full (falling back to the magic classifier on any parse failure); a streaming
 /// member is magic/arch + printable-string scan only.
-fn extract_facts(handoff: &NativeMemberHandoff) -> NativeFacts {
+fn extract_facts(handoff: &NativeMemberHandoff) -> (NativeFacts, NativeContext<'_>) {
     match handoff {
         NativeMemberHandoff::Buffered { bytes, .. } => extract_from_buffer(bytes),
         NativeMemberHandoff::Streaming {
@@ -507,7 +538,7 @@ fn extract_facts(handoff: &NativeMemberHandoff) -> NativeFacts {
 
 /// Full extraction from a buffered member. Parses with `object`; on ANY parse
 /// failure falls back to the magic classifier and records [`NativeCoverage::Partial`].
-fn extract_from_buffer(bytes: &[u8]) -> NativeFacts {
+fn extract_from_buffer(bytes: &[u8]) -> (NativeFacts, NativeContext<'_>) {
     let mut facts = NativeFacts {
         coverage: NativeCoverage::Full,
         ..NativeFacts::default()
@@ -527,8 +558,8 @@ fn extract_from_buffer(bytes: &[u8]) -> NativeFacts {
         // The string scan over the WHOLE buffer still runs below regardless of slice
         // parse success (strings live in the slices but a whole-buffer scan is a safe
         // superset for the bounded capability/URL/path detection).
-        scan_buffer_strings(bytes, &mut facts, &mut budget);
-        return facts;
+        let context = scan_bytes_strings(bytes, &mut facts, &mut budget);
+        return (facts, context);
     }
 
     // Single-object parse (ELF / Mach-O / PE).
@@ -549,15 +580,18 @@ fn extract_from_buffer(bytes: &[u8]) -> NativeFacts {
     // Bounded string scan over the whole buffer for capability / URL / path /
     // runtime / sibling evidence (a superset of symbol/import names; cheap and
     // format-independent). Runs whether or not the structured parse succeeded.
-    scan_buffer_strings(bytes, &mut facts, &mut budget);
-    facts
+    let context = scan_bytes_strings(bytes, &mut facts, &mut budget);
+    (facts, context)
 }
 
 /// Partial extraction for an above-cap streaming member: magic/arch from the
 /// header window, plus the capability/URL/path/runtime/sibling scan over the
 /// PRINTABLE STRINGS A4 already collected while streaming (we never buffered the
 /// whole body). Always [`NativeCoverage::Partial`].
-fn extract_from_streaming(header_window: &[u8], printable_strings: &[String]) -> NativeFacts {
+fn extract_from_streaming<'a>(
+    header_window: &[u8],
+    printable_strings: &'a [String],
+) -> (NativeFacts, NativeContext<'a>) {
     let mut facts = NativeFacts {
         coverage: NativeCoverage::Partial,
         format: Some(classify_magic(header_window)),
@@ -575,12 +609,12 @@ fn extract_from_streaming(header_window: &[u8], printable_strings: &[String]) ->
     // execution-entry can only be inferred from a `PyInit_*` STRING in the
     // printable scan (a weaker signal than an actual export, but correlation treats
     // it as Partial anyway). The capability scan runs over the collected strings.
-    scan_strings(
+    let context = scan_strings(
         printable_strings.iter().map(|s| s.as_str()),
         &mut facts,
         &mut budget,
     );
-    facts
+    (facts, context)
 }
 
 /// Map an `object` parsed file to our coarse [`NativeFormat`].
@@ -699,6 +733,91 @@ fn extract_pe_imports<Pe>(
     }
 }
 
+/// Check the DLL entry RVA and the first TLS callback independently. A `.tls`
+/// section can contain just thread-local data, and a COFF symbol named `DllMain`
+/// does not establish that the loader invokes it. TLS pointers are VAs, unlike
+/// the optional header's entry RVA. A null first slot terminates the array.
+fn extract_pe_entries<Pe>(file: &object::read::pe::PeFile<'_, Pe>, facts: &mut NativeFacts)
+where
+    Pe: object::read::pe::ImageNtHeaders,
+{
+    use object::endian::{LittleEndian as LE, U32, U64};
+    use object::pe;
+    use object::pod::from_bytes;
+    use object::read::pe::ImageOptionalHeader as _;
+
+    let headers = file.nt_headers();
+    let optional = headers.optional_header();
+    let sections = file.section_table();
+    let executable = |rva: u32| {
+        rva != 0
+            && rva < optional.size_of_image()
+            && sections.section_containing(rva).is_some_and(|section| {
+                section.characteristics.get(LE) & pe::IMAGE_SCN_MEM_EXECUTE != 0
+                    && section.pe_data_at(file.data(), rva).is_some()
+            })
+    };
+    let entry = optional.address_of_entry_point();
+    if headers.file_header().characteristics.get(LE) & pe::IMAGE_FILE_DLL != 0 && entry != 0 {
+        if executable(entry) {
+            facts.has_pe_tls_or_dllmain = true;
+        } else {
+            facts.mark_partial(NativePartialReason::PeEntryUnreadable);
+        }
+    }
+
+    let Some(directory) = file
+        .data_directories()
+        .iter()
+        .nth(pe::IMAGE_DIRECTORY_ENTRY_TLS)
+    else {
+        return;
+    };
+    let (rva, size) = directory.address_range();
+    if (rva, size) == (0, 0) {
+        return;
+    }
+    if rva == 0
+        || rva
+            .checked_add(size)
+            .is_none_or(|end| end > optional.size_of_image())
+    {
+        facts.mark_partial(NativePartialReason::PeEntryUnreadable);
+        return;
+    }
+    let to_rva = |va: u64| {
+        u32::try_from(va.checked_sub(optional.image_base())?)
+            .ok()
+            .filter(|&rva| rva < optional.size_of_image())
+    };
+    // Only presence is needed. Read one typed directory and at most one pointer;
+    // never traverse or materialize an attacker-sized callback table.
+    let first_callback = || -> Option<u64> {
+        let data = directory.data(file.data(), &sections).ok()?;
+        let table = if headers.is_type_64() {
+            let (tls, _) = from_bytes::<pe::ImageTlsDirectory64>(data).ok()?;
+            tls.address_of_call_backs.get(LE)
+        } else {
+            let (tls, _) = from_bytes::<pe::ImageTlsDirectory32>(data).ok()?;
+            u64::from(tls.address_of_call_backs.get(LE))
+        };
+        if table == 0 {
+            return Some(0);
+        }
+        let pointers = sections.pe_data_at(file.data(), to_rva(table)?)?;
+        if headers.is_type_64() {
+            Some(from_bytes::<U64<LE>>(pointers).ok()?.0.get(LE))
+        } else {
+            Some(u64::from(from_bytes::<U32<LE>>(pointers).ok()?.0.get(LE)))
+        }
+    };
+    match first_callback() {
+        Some(0) => {}
+        Some(va) if to_rva(va).is_some_and(executable) => facts.has_pe_tls_or_dllmain = true,
+        _ => facts.mark_partial(NativePartialReason::PeEntryUnreadable),
+    }
+}
+
 /// Extract format-specific facts from a parsed single-object file: imports,
 /// `PyInit_*` exports, constructor/init-section presence, and TLS/DllMain. Every
 /// iteration is bounded before attacker-derived allocation.
@@ -721,13 +840,22 @@ fn extract_from_object(
     // folded into their already-bounded symbol loops below. Avoid Object::imports()
     // entirely: it eagerly materializes an unbounded Vec before the caller sees it.
     match obj {
-        object::read::File::Pe32(file) => extract_pe_imports(file, facts, budget),
-        object::read::File::Pe64(file) => extract_pe_imports(file, facts, budget),
+        object::read::File::Pe32(file) => {
+            extract_pe_entries(file, facts);
+            extract_pe_imports(file, facts, budget);
+        }
+        object::read::File::Pe64(file) => {
+            extract_pe_entries(file, facts);
+            extract_pe_imports(file, facts, budget);
+        }
+        // A COFF object has no PE optional header to verify an initializer.
+        _ if format == NativeFormat::Pe => {
+            facts.mark_partial(NativePartialReason::PeEntryUnreadable)
+        }
         _ => {}
     }
 
-    // Exported symbols: collect `PyInit_*` and detect a `DllMain` export (PE) /
-    // constructor-shaped names. Bounded by MAX_SYMBOLS.
+    // Exported symbols: collect `PyInit_*`. Bounded by MAX_SYMBOLS.
     for sym in obj.symbols() {
         if !take_budget_slot(&mut budget.symbols_remaining) {
             facts.mark_partial(NativePartialReason::SymbolTableLimit);
@@ -742,7 +870,7 @@ fn extract_from_object(
             facts.mark_partial(NativePartialReason::ImportTableLimit);
             break;
         }
-        if name.starts_with("PyInit_") || name.starts_with("_PyInit_") {
+        if !sym.is_undefined() && (name.starts_with("PyInit_") || name.starts_with("_PyInit_")) {
             if name.len() > caps::MAX_PYINIT_NAME_LENGTH {
                 facts.mark_partial(NativePartialReason::PyInitNameLengthLimit);
             } else {
@@ -751,9 +879,6 @@ fn extract_from_object(
         }
         if is_import {
             record_structured_import_name(name, facts);
-        }
-        if format == NativeFormat::Pe && name.eq_ignore_ascii_case("DllMain") {
-            facts.has_pe_tls_or_dllmain = true;
         }
     }
     // Also scan dynamic symbols (ELF puts exported `PyInit_*` in `.dynsym`, and its
@@ -773,21 +898,20 @@ fn extract_from_object(
             facts.mark_partial(NativePartialReason::ImportTableLimit);
             break;
         }
-        if name.starts_with("PyInit_") || name.starts_with("_PyInit_") {
+        if !sym.is_undefined() && (name.starts_with("PyInit_") || name.starts_with("_PyInit_")) {
             if name.len() > caps::MAX_PYINIT_NAME_LENGTH {
                 facts.mark_partial(NativePartialReason::PyInitNameLengthLimit);
             } else {
                 record_py_init_export(facts, name.to_string(), caps::MAX_SYMBOLS);
             }
         }
-        // An UNDEFINED symbol is an import: the module calls it but does not define
-        // it. This is the strong spawn/loader/network signal for ELF.
+        // An undefined dynamic symbol references an API provided elsewhere.
         if is_import {
             record_structured_import_name(name, facts);
         }
     }
 
-    // Section-presence checks for constructors / module-init / TLS, format-aware.
+    // Section-presence checks for constructors / module-init, format-aware.
     for sec in obj.sections() {
         if !take_budget_slot(&mut budget.sections_remaining) {
             facts.mark_partial(NativePartialReason::SectionTableLimit);
@@ -800,15 +924,13 @@ fn extract_from_object(
                 continue;
             }
         };
-        // A constructor/init/TLS section only RUNS code when it is non-empty: an
+        // A constructor/init section can only run code when it is non-empty: an
         // empty `.init_array` (which honest toolchains do emit) holds zero function
         // pointers and triggers nothing, so an empty section is not an execution
         // entry. `.init` (code, not a pointer array) is treated the same: an empty
         // section is inert. Mach-O module-init sections live in `__DATA`/
         // `__DATA_CONST` as `__mod_init_func` (and the legacy `__init_func`);
-        // `object` reports the section name without the segment. A PE `.tls` section
-        // indicates a TLS directory whose callbacks run on load/thread start (a
-        // `DllMain` export is caught above).
+        // `object` reports the section name without the segment.
         if sec.size() == 0 {
             continue;
         }
@@ -820,9 +942,6 @@ fn extract_from_object(
             }
             NativeFormat::MachO if matches!(name, "__mod_init_func" | "__init_func") => {
                 facts.has_macho_mod_init = true;
-            }
-            NativeFormat::Pe if name == ".tls" => {
-                facts.has_pe_tls_or_dllmain = true;
             }
             _ => {}
         }
@@ -944,8 +1063,7 @@ fn classify_magic(bytes: &[u8]) -> NativeFormat {
 // String / capability scanning
 // ----------------------------------------------------------------------------
 
-/// Process-spawn API names, matched as IMPORTED symbols (an import means the module
-/// calls the API; a `.rodata` string mention does not). Cross-platform: POSIX
+/// Process-spawn API names, matched as imported symbols. Cross-platform: POSIX
 /// `exec*`/`system`/`fork`/`posix_spawn` and Windows `CreateProcess`/`ShellExecute`/
 /// `WinExec`. Also used as the spawn-VERB set when detecting a spawn co-located with
 /// a runtime/sibling in a single string (the campaign's launch pattern).
@@ -960,33 +1078,6 @@ const SPAWN_TOKENS: &[&str] = &[
     "system",
     "popen",
     "fork",
-    "vfork",
-    "createprocessa",
-    "createprocessw",
-    "createprocess",
-    "shellexecutea",
-    "shellexecutew",
-    "shellexecute",
-    "winexec",
-];
-
-/// Spawn tokens safe to match as a co-occurring WORD inside a rodata string. This
-/// excludes the plain English words "system" and "fork" from [`SPAWN_TOKENS`]: as
-/// bare words they appear in benign error strings ("system error: cannot find x.py",
-/// "fork the repo"), so matching them that way co-located with a `.py` sibling
-/// produced false-positive Critical findings. The caller still matches `system(` /
-/// `fork(` (the CALL form) separately, so a real `system("bun run x")` fires; and
-/// both remain in [`SPAWN_TOKENS`] for IMPORT classification, where an imported
-/// `system`/`fork` symbol is a real signal.
-const SPAWN_VERB_TOKENS: &[&str] = &[
-    "execve",
-    "execl",
-    "execlp",
-    "execvp",
-    "execvpe",
-    "posix_spawn",
-    "posix_spawnp",
-    "popen",
     "vfork",
     "createprocessa",
     "createprocessw",
@@ -1012,13 +1103,8 @@ const DLOPEN_TOKENS: &[&str] = &[
     "getprocaddress",
 ];
 
-/// External-runtime names (whole-word). GENERIC: any of these LAUNCHED from the
-/// native module (co-located with a spawn verb in one string) is the runtime-loader
-/// signal. A known name only raises confidence; renaming a payload script cannot
-/// evade because the rule keys on the RUNTIME name, not the script. The 2-char `sh`
-/// is excluded from the bare-name set (too many false hits inside paths) but its
-/// longer shells are kept; a real `sh` launch is still caught via `bash`/`/bin/sh`
-/// shaped strings co-located with a spawn verb.
+/// External runtime basenames. Two-character `sh` requires an explicit shell
+/// path; the basename alone is too ambiguous.
 const RUNTIME_TOKENS: &[&str] = &[
     "bun",
     "node",
@@ -1034,8 +1120,7 @@ const RUNTIME_TOKENS: &[&str] = &[
     "cscript",
 ];
 
-/// Sensitive filesystem-path needles (substring; these are path FRAGMENTS, matched
-/// as substrings rather than whole tokens because they appear inside longer paths).
+/// Sensitive filesystem paths or whole path components, not symbol substrings.
 const SENSITIVE_PATH_NEEDLES: &[&str] = &[
     ".aws/credentials",
     ".aws/config",
@@ -1045,6 +1130,7 @@ const SENSITIVE_PATH_NEEDLES: &[&str] = &[
     "id_ed25519",
     ".ssh/authorized_keys",
     "login.keychain",
+    "login.keychain-db",
     "/library/keychains",
     ".config/gcloud",
     ".docker/config.json",
@@ -1061,72 +1147,55 @@ const SIBLING_EXTENSIONS: &[&str] = &[
     ".js", ".mjs", ".cjs", ".node", ".py", ".sh", ".bash", ".ps1", ".bat", ".cmd", ".rb", ".pl",
 ];
 
-/// Scan a buffer for printable-ASCII strings (runs >= 4) and feed each to the
-/// capability scanner. Bounded by the number of strings examined.
-fn scan_buffer_strings(bytes: &[u8], facts: &mut NativeFacts, budget: &mut ExtractionBudget) {
-    scan_bytes_strings(bytes, facts, budget);
+/// Scan printable runs in place. Include short runtime arguments such as `bun`
+/// without charging unrelated three-byte noise against the string budget.
+fn scan_bytes_strings<'a>(
+    bytes: &'a [u8],
+    facts: &mut NativeFacts,
+    budget: &mut ExtractionBudget,
+) -> NativeContext<'a> {
+    let strings = bytes
+        .split(|b| !(0x20..0x7f).contains(b))
+        .filter(|run| {
+            run.len() >= 4
+                || (run.len() == 3
+                    && RUNTIME_TOKENS
+                        .iter()
+                        .any(|name| run.eq_ignore_ascii_case(name.as_bytes())))
+        })
+        .filter_map(|run| std::str::from_utf8(run).ok());
+    scan_strings(strings, facts, budget)
 }
 
-/// Extract printable-ASCII runs (>= 4 chars) from raw bytes and scan them. Bounded
-/// by [`caps::MAX_STRINGS_SCANNED`] (count) AND by capping each accumulated run at
-/// [`caps::MAX_PRINTABLE_RUN_BYTES`] (so one giant all-printable run cannot force a
-/// multi-gigabyte `to_ascii_lowercase` + token sweep — the run is truncated and
-/// records [`NativePartialReason::PrintableRunByteLimit`]).
-fn scan_bytes_strings(bytes: &[u8], facts: &mut NativeFacts, budget: &mut ExtractionBudget) {
-    let mut current: Vec<u8> = Vec::new();
-    let mut run_truncated = false;
-    for &b in bytes {
-        if (0x20..0x7f).contains(&b) {
-            // Cap the run length: once at the cap, stop appending (the prefix is
-            // enough for token detection; an unbounded run is a DoS lever).
-            if current.len() < caps::MAX_PRINTABLE_RUN_BYTES {
-                current.push(b);
-            } else if !run_truncated {
-                // Prefix-only treatment of a giant run can hide tokens after the
-                // cap. Keep memory bounded but make the result explicitly Partial.
-                facts.mark_partial(NativePartialReason::PrintableRunByteLimit);
-                run_truncated = true;
-            }
-        } else {
-            if current.len() >= 4 {
-                if let Ok(s) = std::str::from_utf8(&current) {
-                    if !take_budget_slot(&mut budget.strings_remaining) {
-                        facts.mark_partial(NativePartialReason::PrintableStringCountLimit);
-                        return;
-                    }
-                    scan_one_string(s, facts, budget);
-                }
-            }
-            current.clear();
-            run_truncated = false;
-        }
-    }
-    if current.len() >= 4 {
-        if let Ok(s) = std::str::from_utf8(&current) {
-            if !take_budget_slot(&mut budget.strings_remaining) {
-                facts.mark_partial(NativePartialReason::PrintableStringCountLimit);
-            } else {
-                scan_one_string(s, facts, budget);
-            }
-        }
-    }
-}
-
-/// Scan an iterator of already-extracted strings (the streaming-view path).
+/// The same bounded scan handles borrowed object bytes and the streaming view.
 fn scan_strings<'a, I: Iterator<Item = &'a str>>(
     strings: I,
     facts: &mut NativeFacts,
     budget: &mut ExtractionBudget,
-) {
+) -> NativeContext<'a> {
+    let mut context = NativeContext {
+        defined_py_init: !facts.py_init_exports.is_empty(),
+        ..NativeContext::default()
+    };
     for s in strings {
-        // The loop only reaches this branch after observing an actual next item.
-        // Thus exactly-at-cap input stays complete, while cap + 1 is explicit.
         if !take_budget_slot(&mut budget.strings_remaining) {
             facts.mark_partial(NativePartialReason::PrintableStringCountLimit);
             break;
         }
-        scan_one_string(s, facts, budget);
+        let s = if s.len() > caps::MAX_PRINTABLE_RUN_BYTES {
+            facts.mark_partial(NativePartialReason::PrintableRunByteLimit);
+            let mut end = caps::MAX_PRINTABLE_RUN_BYTES;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        } else {
+            s
+        };
+        scan_one_string(s, facts, budget, &mut context);
     }
+    facts.has_loose_argv |= context.argv.runtime.is_some() && context.argv.payload.is_some();
+    context
 }
 
 /// Insert one attacker-derived string into a bounded fact set. An at-cap duplicate
@@ -1173,79 +1242,29 @@ fn collect_chars_capped<I: Iterator<Item = char>>(mut chars: I, limit: usize) ->
 /// (unlike a `.rodata` string mention, which is libc-ubiquitous). Bounded by the
 /// tiny token lists.
 fn classify_capability_import(name: &str, facts: &mut NativeFacts) {
-    // Imported symbol names are exact (a relocation target), so an exact / word
-    // match against the token list is right; we still use `contains_word` so a
-    // decorated name (`_execve`, `execve@GLIBC_2.2.5`) matches.
-    for t in SPAWN_TOKENS {
-        if contains_word(name, t) {
-            facts.spawn_imports.insert((*t).to_string());
-        }
+    // Accept platform decoration (`_execve`, `execve@GLIBC_2.2.5`) but not
+    // another symbol that happens to contain one of the API names.
+    let symbol = name
+        .split('@')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('_');
+    if SPAWN_TOKENS.contains(&symbol) {
+        facts.spawn_imports.insert(symbol.to_string());
     }
-    for t in DLOPEN_TOKENS {
-        if contains_word(name, t) {
-            facts.dlopen_imports.insert((*t).to_string());
-        }
+    if DLOPEN_TOKENS.contains(&symbol) {
+        facts.dlopen_imports.insert(symbol.to_string());
     }
 }
 
-/// Scan one extracted string for the co-occurrence tells (a spawn verb with a
-/// runtime / a sibling), the runtime names, the suspicious-URL shape, the sensitive
-/// paths, the sibling references, and a `PyInit_*` string (the streaming-view path).
-/// Case-insensitive. The co-occurrence checks are what keep ordinary extensions
-/// (which embed libc symbol strings and homepage URLs) from satisfying a Critical
-/// leg: a danger/corroboration leg needs the spawn verb and the runtime/sibling in
-/// the SAME string, not merely both present somewhere in the binary.
-fn scan_one_string(s: &str, facts: &mut NativeFacts, budget: &mut ExtractionBudget) {
-    let lower = s.to_ascii_lowercase();
-
-    // Does THIS string contain a spawn/exec verb? (used for the co-occurrence legs.)
-    // Distinctive spawn tokens match as a word; the plain English words "system" and
-    // "fork" match ONLY as a call (`system(`/`fork(`), so a real `system("bun run x")`
-    // fires but benign prose ("system error: cannot find x.py") does not.
-    let has_spawn_verb = SPAWN_VERB_TOKENS.iter().any(|t| contains_word(&lower, t))
-        || lower.contains("system(")
-        || lower.contains("fork(");
-
-    // Runtime names present in this string.
-    let mut runtimes_here: Vec<&str> = Vec::new();
-    for t in RUNTIME_TOKENS {
-        if contains_word(&lower, t) {
-            runtimes_here.push(t);
-        }
-    }
-    // A `/bin/sh`- or `/bin/bash`-shaped shell path also counts as a runtime here
-    // (covers the 2-char `sh` we excluded from the bare-name set).
-    let shell_path_here =
-        lower.contains("/bin/sh") || lower.contains("/bin/bash") || lower.contains("/system32/cmd");
-    for r in &runtimes_here {
-        // This set's universe is the fixed `RUNTIME_TOKENS` table, so it is
-        // inherently bounded without a second, silently truncating storage cap.
-        facts.runtime_names.insert((*r).to_string());
-    }
-
-    // Sibling script/executable references in this string. `sibling_here` is computed
-    // UNCONDITIONALLY (mirroring `runtimes_here` above) so the spawn+sibling
-    // co-occurrence check still fires after the storage cap is hit; only the STORAGE is
-    // capped. Otherwise a crafted binary could pad 256 benign sibling names early to
-    // silently disable the spawn+sibling leg for every later string (e.g. a later
-    // `execvp("./payload.js", ...)`).
-    let mut sibling_here = false;
-    for ext in SIBLING_EXTENSIONS {
-        if collect_sibling_references(s, &lower, ext, facts, budget) {
-            sibling_here = true;
-        }
-    }
-
-    // The campaign's launch pattern: a spawn verb AND a runtime (or a shell path) in
-    // ONE string -> a native module launching a foreign runtime. The strongest
-    // danger+corroboration signal, filename-independent.
-    if has_spawn_verb && (!runtimes_here.is_empty() || shell_path_here) {
-        facts.has_runtime_launch = true;
-    }
-    // A spawn verb co-located with a sibling script/payload reference.
-    if has_spawn_verb && sibling_here {
-        facts.has_spawn_with_sibling = true;
-    }
+fn scan_one_string<'a>(
+    s: &'a str,
+    facts: &mut NativeFacts,
+    budget: &mut ExtractionBudget,
+    context: &mut NativeContext<'a>,
+) {
+    let mut lower = s.to_ascii_lowercase();
+    scan_arguments(s, &lower, facts, budget, context);
 
     // Embedded URL. A benign homepage/license URL does NOT count as danger; only a
     // SUSPICIOUS shape (IP literal host / non-standard port / raw-content host) sets
@@ -1280,8 +1299,8 @@ fn scan_one_string(s: &str, facts: &mut NativeFacts, budget: &mut ExtractionBudg
         }
     }
 
-    // A `PyInit_*` substring (the streaming-view path has no symbol table; harmless
-    // on the buffered path where the real export is already recorded).
+    // A printable marker can support a weaker inference, never upgrade itself
+    // or an unrelated defined symbol to a proven export.
     for (pos, _) in s.match_indices("PyInit_") {
         if !take_budget_slot(&mut budget.string_token_occurrences_remaining) {
             facts.mark_partial(NativePartialReason::PrintableTokenOccurrenceLimit);
@@ -1296,17 +1315,30 @@ fn scan_one_string(s: &str, facts: &mut NativeFacts, budget: &mut ExtractionBudg
         if name_truncated {
             facts.mark_partial(NativePartialReason::PyInitNameLengthLimit);
         }
-        if name.len() > "PyInit_".len() {
+        if !context.defined_py_init
+            && name.len() > "PyInit_".len()
+            && !facts.imports.contains(&lower[pos..pos + name.len()])
+            && !facts.imports.contains(lower.as_str())
+        {
             record_py_init_export(facts, name, caps::MAX_SYMBOLS);
         }
     }
 
-    // Sensitive-path substrings (a credential path is a corroborator on its own).
-    // Like runtime names, this set's universe is a fixed table and needs no second
-    // attacker-reachable storage cap.
-    for needle in SENSITIVE_PATH_NEEDLES {
-        if lower.contains(needle) {
-            facts.sensitive_paths.insert((*needle).to_string());
+    // Match whole components on both platforms. In particular, the tail of an
+    // algorithm identifier is not a filename, even if it ends in `id_ed25519`.
+    if lower.contains('\\') {
+        lower = lower.replace('\\', "/");
+    }
+    for &needle in SENSITIVE_PATH_NEEDLES {
+        if lower.match_indices(needle).any(|(pos, _)| {
+            let boundary = |c| c == '/' || argument_separator(c);
+            (needle.starts_with('/') || lower[..pos].chars().next_back().is_none_or(boundary))
+                && lower[pos + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(boundary)
+        }) {
+            facts.sensitive_paths.insert(needle.to_string());
         }
     }
 }
@@ -1360,98 +1392,303 @@ fn is_suspicious_url(url: &str) -> bool {
         .any(|h| host_l == *h || host_l.ends_with(&format!(".{h}")))
 }
 
-/// Retain every filename-like token in `s` ending in `ext`, and return whether at
-/// least one valid reference existed. `lower` is `s` lowercased for the
-/// case-insensitive extension match. Collection stays globally bounded through
-/// [`record_sibling_reference`], while enumeration continues so a full set cannot
-/// hide the co-located spawn signal.
-fn collect_sibling_references(
-    s: &str,
-    lower: &str,
-    ext: &str,
-    facts: &mut NativeFacts,
-    budget: &mut ExtractionBudget,
-) -> bool {
-    // `.js` is a PREFIX of `.json` (likewise `.py`/`.pyc`, `.sh`/`.sha256`,
-    // `.bash`/`.bashrc`), so the FIRST occurrence of `ext` may sit inside a longer
-    // extension whose boundary check fails - yet a LATER occurrence can be a real sibling.
-    // Iterate EVERY occurrence; stopping after the first silently loses later
-    // same-extension references in the same string.
-    let mut found = false;
-    for (pos, _) in lower.match_indices(ext) {
-        if !take_budget_slot(&mut budget.string_token_occurrences_remaining) {
-            facts.mark_partial(NativePartialReason::PrintableTokenOccurrenceLimit);
-            break;
-        }
-        let end = pos + ext.len();
-        // The character after the extension must be a path/word boundary (not another
-        // identifier char), so `.js` does not fire inside `.jsonp`. `_` counts as a
-        // continuation too: `addon.node_v8` is a `.node_v8` token, NOT a `.node` reference.
-        let after_ok = end >= s.len()
-            || !s
-                .as_bytes()
-                .get(end)
-                .map(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .unwrap_or(false);
-        if !after_ok {
-            continue;
-        }
-        // Walk backwards from `pos` to the start of the basename (a separator or quote).
-        let bytes = s.as_bytes();
-        let mut start = pos;
-        while start > 0 {
-            let b = bytes[start - 1];
-            if b == b'/'
-                || b == b'\\'
-                || b == b'"'
-                || b == b'\''
-                || b == b'`'
-                || b == b' '
-                || b == b'='
-            {
-                break;
-            }
-            start -= 1;
-        }
-        let candidate = &s[start..end];
-        // A bare extension with no stem (`.js`) is not a sibling reference.
-        if candidate.len() <= ext.len() {
-            continue;
-        }
-        found = true;
-        if candidate.len() > caps::MAX_SIBLING_REF_LENGTH {
-            facts.mark_partial(NativePartialReason::SiblingReferenceLengthLimit);
-            continue;
-        }
-        record_sibling_reference(facts, candidate.to_string(), caps::MAX_SIBLING_REFS);
-    }
-    found
+/// Keep dots and path separators inside an argument. Splitting on punctuation
+/// indiscriminately turns attributes, suffixes and even a directory called
+/// `node` into an independent runtime token.
+fn argument_separator(c: char) -> bool {
+    c.is_ascii_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '|' | '&'
+        )
 }
 
-/// `true` if `haystack` contains `word` bounded on both sides by a non-identifier
-/// character (mirrors `pth::contains_word`). `word` must be lowercase; `haystack`
-/// is already lowercase. A `word` containing a `.` (e.g. `cmd.exe`) treats the `.`
-/// as part of the token, with identifier-boundary checks at the ends only.
-fn contains_word(haystack: &str, word: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let wbytes = word.as_bytes();
-    if wbytes.is_empty() || wbytes.len() > bytes.len() {
-        return false;
+fn runtime_argument(arg: &str) -> Option<&'static str> {
+    if arg.ends_with("/bin/sh") {
+        return Some("/bin/sh");
     }
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i + wbytes.len() <= bytes.len() {
-        if &bytes[i..i + wbytes.len()] == wbytes {
-            let before_ok = i == 0 || !is_ident(bytes[i - 1]);
-            let after_idx = i + wbytes.len();
-            let after_ok = after_idx >= bytes.len() || !is_ident(bytes[after_idx]);
-            if before_ok && after_ok {
-                return true;
-            }
+    if arg.ends_with("/system32/cmd") || arg.ends_with("\\system32\\cmd") {
+        return Some("cmd.exe");
+    }
+    let name = arg.rsplit(['/', '\\']).next()?;
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    RUNTIME_TOKENS
+        .iter()
+        .copied()
+        .find(|&runtime| name == runtime || stem == runtime)
+}
+
+fn is_native_addon(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("node"))
+}
+
+/// Count even rejected prefix matches (`.json` for `.js`) against the existing
+/// member-wide token budget. Only a complete filename suffix is evidence.
+fn sibling_argument(arg: &str, facts: &mut NativeFacts, budget: &mut ExtractionBudget) -> bool {
+    for (offset, _) in arg.match_indices('.') {
+        let suffix = &arg[offset..];
+        let Some(&ext) = SIBLING_EXTENSIONS
+            .iter()
+            .find(|&&ext| suffix.starts_with(ext))
+        else {
+            continue;
+        };
+        if !take_budget_slot(&mut budget.string_token_occurrences_remaining) {
+            facts.mark_partial(NativePartialReason::PrintableTokenOccurrenceLimit);
+            return false;
         }
-        i += 1;
+        if suffix == ext {
+            return true;
+        }
     }
     false
+}
+
+/// Without a calling convention, preserve a multiword filename only with
+/// quotes or a path-qualified first component. Do not join a program to a
+/// second path, or swallow the delimiters of a call or another statement.
+fn single_operand(text: &str, quoted: bool) -> bool {
+    let Some((first, rest)) = text.split_once(argument_separator) else {
+        return true;
+    };
+    if !quoted
+        && (!first.contains(['/', '\\']) || text.contains(|c| c != ' ' && argument_separator(c)))
+    {
+        return false;
+    }
+    let filename = |word: &str| SIBLING_EXTENSIONS.iter().any(|&ext| word.ends_with(ext));
+    (filename(text) || runtime_argument(text).is_some())
+        && !filename(first)
+        && runtime_argument(first).is_none()
+        && !SPAWN_TOKENS.contains(&first)
+        && !rest.split_ascii_whitespace().any(|word| {
+            word.trim_start_matches('.').starts_with(['/', '\\'])
+                || word.as_bytes().get(1) == Some(&b':')
+        })
+}
+
+/// Finish the current invocation before another verb or statement can lend
+/// it arguments. Only loose arguments may contribute to the split-argv inference.
+#[derive(Default)]
+struct Invocation<'a> {
+    verb: Option<&'a str>,
+    args: Arguments<'a>,
+    loader_call: bool,
+    /// Parenthesis depth immediately before this API call.
+    enclosing_depth: usize,
+    /// Number of top-level commas before a command-string operand, if any.
+    command_in: Option<usize>,
+}
+
+impl<'a> Invocation<'a> {
+    fn finish(
+        &mut self,
+        facts: &mut NativeFacts,
+        context: &mut NativeContext<'a>,
+        standalone: bool,
+    ) {
+        let verb = self.verb;
+        let args = std::mem::take(&mut self.args);
+        if args.payload.is_none() && (args.runtime.is_none() || (verb.is_none() && !standalone)) {
+            // A sentence beginning with a runtime name is not an argv element.
+            return;
+        }
+        if let Some(runtime) = args.runtime {
+            if !facts.runtime_names.contains(runtime) {
+                facts.runtime_names.insert(runtime.to_string());
+            }
+        }
+        if let Some(verb) = verb {
+            facts.has_runtime_launch |= args.runtime.is_some();
+            facts.has_spawn_with_sibling |= args.payload.is_some();
+            if context.command.is_none() || (args.runtime.is_some() && args.payload.is_some()) {
+                context.command = Some((verb, args));
+            }
+        } else if args.runtime.is_some() && args.payload.is_some() {
+            context.argv = args;
+        } else {
+            context.argv.runtime = context.argv.runtime.or(args.runtime);
+            context.argv.payload = context.argv.payload.or(args.payload);
+        }
+    }
+}
+
+/// Classify complete arguments, preserving a command's own runtime and target
+/// together. Separate strings can support an argv inference only via an actual
+/// spawn import. A loader with a native path is a different relationship.
+fn scan_arguments<'a>(
+    s: &'a str,
+    lower: &str,
+    facts: &mut NativeFacts,
+    budget: &mut ExtractionBudget,
+    context: &mut NativeContext<'a>,
+) {
+    let mut invocation = Invocation::default();
+    // Depth belongs to the whole string, not the most recently seen API.
+    // Closing a nested loader must return to its caller, not to loose argv.
+    let mut depth = 0usize;
+    let mut first = true;
+    let single = lower.trim_matches(argument_separator);
+    let multiword = single.contains(argument_separator);
+    let raw_path = multiword && single_operand(lower, false);
+    let standalone = !multiword || raw_path;
+    let mut cursor = 0;
+    let mut command_quote_end = None;
+    while cursor < lower.len() {
+        let c = char::from(lower.as_bytes()[cursor]);
+        let (start, end, quoted) = if raw_path {
+            cursor = lower.len();
+            (0, cursor, true)
+        } else if matches!(c, '\'' | '"' | '`') {
+            cursor += 1;
+            if command_quote_end == Some(cursor - 1) {
+                command_quote_end = None;
+                continue;
+            }
+            let limit = command_quote_end.unwrap_or(lower.len());
+            let Some(len) = lower[cursor..limit].find(c) else {
+                invocation.loader_call = false;
+                continue;
+            };
+            let mut end = cursor + len;
+            // Only the API's command string is a line to tokenize. Its inner
+            // quotes, exec argv and loader operands all delimit literal words.
+            if command_quote_end.is_none()
+                && ((invocation.command_in == Some(0) && depth == invocation.enclosing_depth + 1)
+                    || (invocation.verb.is_none()
+                        && depth == 0
+                        && !single_operand(&lower[cursor..end], true)))
+            {
+                while lower[..end].ends_with('\\') {
+                    let Some(next) = lower[end + 1..].find(c) else {
+                        break;
+                    };
+                    end += next + 1;
+                }
+                command_quote_end = Some(end);
+                continue;
+            }
+            let start = cursor;
+            cursor = end + 1;
+            if command_quote_end.is_some()
+                && lower[..start - 1].ends_with('\\')
+                && lower[start..end].ends_with('\\')
+            {
+                end -= 1;
+            }
+            (start, end, true)
+        } else if argument_separator(c) {
+            let in_command = command_quote_end.is_some();
+            if matches!(c, ';' | '|' | '&') && (in_command || depth == 0) {
+                invocation.finish(facts, context, standalone);
+                if !in_command {
+                    invocation = Invocation::default();
+                }
+            } else if !in_command {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth <= invocation.enclosing_depth {
+                            invocation.finish(facts, context, standalone);
+                            invocation = Invocation::default();
+                        }
+                    }
+                    ',' if depth == invocation.enclosing_depth + 1 => {
+                        invocation.command_in =
+                            invocation.command_in.and_then(|n| n.checked_sub(1));
+                        invocation.loader_call = false;
+                    }
+                    _ if !c.is_ascii_whitespace() => invocation.loader_call = false,
+                    _ => {}
+                }
+            }
+            cursor += 1;
+            continue;
+        } else {
+            let start = cursor;
+            cursor += lower[cursor..]
+                .find(argument_separator)
+                .unwrap_or(lower.len() - cursor);
+            (start, cursor, false)
+        };
+        let arg = &lower[start..end];
+        let original = &s[start..end];
+        let loader_argument = std::mem::take(&mut invocation.loader_call) && quoted;
+        let is_first = first;
+        first = false;
+        let call = !quoted && lower[end..].trim_ascii_start().starts_with('(');
+        // Plain English "system" and "fork" require call syntax, not prose.
+        let spawn = !quoted
+            && SPAWN_TOKENS.contains(&arg)
+            && (call || (depth == 0 && !matches!(arg, "system" | "fork")));
+        let loader = call && DLOPEN_TOKENS.contains(&arg);
+        if spawn || loader {
+            if invocation.verb.is_none() || depth == 0 {
+                invocation.finish(facts, context, standalone);
+                invocation = Invocation {
+                    enclosing_depth: depth,
+                    verb: spawn.then_some(original),
+                    command_in: match arg {
+                        "system" | "popen" | "winexec" => Some(0),
+                        "createprocess" | "createprocessa" | "createprocessw" => Some(1),
+                        "shellexecute" | "shellexecutea" | "shellexecutew" => Some(3),
+                        _ => None,
+                    },
+                    ..Invocation::default()
+                };
+            }
+            invocation.loader_call = loader;
+            continue;
+        }
+        if arg.contains("://") {
+            continue;
+        }
+        // Only direct arguments belong to the spawn. Loader and nested call
+        // operands remain visible as file references, never as loose argv.
+        let spawn = invocation.verb.is_some() && depth <= invocation.enclosing_depth + 1;
+        let loose = invocation.verb.is_none() && depth == 0;
+        let args = &mut invocation.args;
+        if spawn || (loose && is_first) {
+            if let Some(runtime) = runtime_argument(arg) {
+                args.runtime.get_or_insert(runtime);
+                continue;
+            }
+        }
+        if !sibling_argument(arg, facts, budget) {
+            continue;
+        }
+        let name = original.rsplit(['/', '\\']).next().unwrap_or(original);
+        let path = name.len() != original.len();
+        let native = is_native_addon(name);
+        // A bare dotted property is not a native module path. A separator
+        // or a quoted loader argument supplies the missing filename context.
+        if (name.starts_with('.') && !name[1..].contains('.'))
+            || (native && !path && !loader_argument)
+            || (!path && !spawn && !loader_argument && args.runtime.is_none() && arg != single)
+        {
+            continue;
+        }
+        facts.has_native_payload_path |= native;
+        if name.len() <= caps::MAX_SIBLING_REF_LENGTH {
+            record_sibling_reference(facts, name.to_string(), caps::MAX_SIBLING_REFS);
+        }
+        let target = if original.len() <= caps::MAX_SIBLING_REF_LENGTH {
+            if native {
+                context.native_path.get_or_insert(original);
+            }
+            Payload::Literal(original)
+        } else {
+            facts.mark_partial(NativePartialReason::SiblingReferenceLengthLimit);
+            Payload::OverLimit
+        };
+        if spawn || loose {
+            args.payload.get_or_insert(target);
+        }
+    }
+
+    invocation.finish(facts, context, standalone);
 }
 
 // ----------------------------------------------------------------------------
@@ -1467,6 +1704,7 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 /// satisfies the corroboration leg directly (the fourth corroborator).
 fn correlate_native(
     facts: NativeFacts,
+    context: &NativeContext<'_>,
     location: &SubjectLocation,
     known_malicious: bool,
     unowned: bool,
@@ -1477,19 +1715,23 @@ fn correlate_native(
     let has_entry = facts.has_execution_entry();
     let has_capability = facts.has_danger_capability();
     let has_corroboration = facts.has_corroboration() || known_malicious || unowned;
+    let structured_entry = context.defined_py_init
+        || facts.has_elf_constructor
+        || facts.has_macho_mod_init
+        || facts.has_pe_tls_or_dllmain;
 
     // Execution-entry signal (PyInit_* / constructor / mod-init / TLS-DllMain).
-    // When there IS a real entry we emit the High-confidence entry signal; when
-    // there is not, we still record a Low-confidence presence marker so a consumer
-    // sees that a native module was inspected (mere presence is informational and
-    // never, on its own, a finding). The two are mutually exclusive so the same
-    // kind is never double-counted.
+    // A string alone is weaker than an entry recovered from an object table.
     if has_entry {
         signals.push(ArtifactSignal {
             kind: ArtifactSignalKind::NativeExecutionEntry,
             location: location.clone(),
-            evidence: execution_entry_evidence(&facts),
-            confidence: EdgeConfidence::High,
+            evidence: execution_entry_evidence(&facts, context.defined_py_init),
+            confidence: if structured_entry {
+                EdgeConfidence::High
+            } else {
+                EdgeConfidence::Medium
+            },
         });
     } else {
         let fmt_label = facts.format.map(|f| f.label()).unwrap_or("unknown");
@@ -1502,7 +1744,7 @@ fn correlate_native(
             kind: ArtifactSignalKind::NativeExecutionEntry,
             location: location.clone(),
             evidence: format!(
-                "native module present, no execution entry ({}{}{})",
+                "native module present, no execution entry identified ({}{}{})",
                 fmt_label,
                 facts
                     .arch
@@ -1526,36 +1768,48 @@ fn correlate_native(
         });
     }
 
-    // Corroboration signal.
+    let mut finding = None;
     if has_corroboration {
+        let evidence = corroboration_evidence(&facts, context, known_malicious, unowned);
+        if has_entry && has_capability {
+            // Hash, ownership and sensitive-path evidence cannot identify a
+            // payload. Only point outside the member for a supported target.
+            let target = if let Some((_, command)) = context.command {
+                command.payload.and_then(Payload::path)
+            } else if facts.has_spawn_argv() {
+                context.argv.payload.and_then(Payload::path)
+            } else if facts.has_loader_payload() {
+                context.native_path
+            } else {
+                None
+            };
+            edges.push(ExecutionEdge {
+                from: location.clone(),
+                trigger: ExecutionTrigger::NativeModuleInit,
+                to: target
+                    .map(|path| SubjectLocation::from_path(path.to_owned()))
+                    .unwrap_or_else(|| location.clone()),
+                mechanism: format!("possible native initialization chain (static): {evidence}"),
+                confidence: if structured_entry
+                    && facts.coverage == NativeCoverage::Full
+                    && context.command.is_some()
+                {
+                    EdgeConfidence::High
+                } else {
+                    EdgeConfidence::Medium
+                },
+            });
+        }
         signals.push(ArtifactSignal {
             kind: ArtifactSignalKind::NativeCorroboration,
             location: location.clone(),
-            evidence: corroboration_evidence(&facts, known_malicious, unowned),
+            evidence,
             confidence: EdgeConfidence::Medium,
         });
+        if has_entry && has_capability {
+            finding = Some(build_finding(location, &signals));
+        }
     }
-
-    // The full conjunction trips the Critical finding plus an execution edge.
-    let finding = if has_entry && has_capability && has_corroboration {
-        edges.push(ExecutionEdge {
-            from: location.clone(),
-            trigger: ExecutionTrigger::NativeModuleInit,
-            // The payload site: a named sibling reference when we have one, else the
-            // module itself (the chain is internal: init -> capability).
-            to: facts
-                .sibling_refs
-                .iter()
-                .next()
-                .map(|r| SubjectLocation::from_path(r.clone()))
-                .unwrap_or_else(|| location.clone()),
-            mechanism: edge_mechanism(&facts),
-            confidence: EdgeConfidence::High,
-        });
-        Some(build_finding(&facts, location, known_malicious, unowned))
-    } else {
-        None
-    };
 
     NativeTriage {
         facts,
@@ -1566,13 +1820,15 @@ fn correlate_native(
 }
 
 /// Evidence text for the execution-entry signal.
-fn execution_entry_evidence(facts: &NativeFacts) -> String {
+fn execution_entry_evidence(facts: &NativeFacts, defined_py_init: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !facts.py_init_exports.is_empty() {
-        parts.push(format!(
-            "Python init export(s): {}",
-            joined(&facts.py_init_exports, 4)
-        ));
+        let source = if defined_py_init {
+            "defined Python init symbol(s)"
+        } else {
+            "possible Python init (printable string only)"
+        };
+        parts.push(format!("{source}: {}", joined(&facts.py_init_exports, 4)));
     }
     if facts.has_elf_constructor {
         parts.push("ELF constructor (.init_array/.ctors)".to_string());
@@ -1581,25 +1837,22 @@ fn execution_entry_evidence(facts: &NativeFacts) -> String {
         parts.push("Mach-O __mod_init_func".to_string());
     }
     if facts.has_pe_tls_or_dllmain {
-        parts.push("PE TLS callback / DllMain".to_string());
+        parts.push("PE TLS callback or DLL entry point".to_string());
     }
-    format!("native execution entry: {}", parts.join("; "))
+    if facts.coverage == NativeCoverage::Partial {
+        parts.push(format!(
+            "triage was PARTIAL ({})",
+            partial_reason_summary(facts)
+        ));
+    }
+    format!("native execution entry evidence: {}", parts.join("; "))
 }
 
 /// Evidence text for the danger-capability signal.
 fn danger_capability_evidence(facts: &NativeFacts) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if facts.has_runtime_launch {
-        parts.push(format!(
-            "launches an external runtime ({})",
-            joined(&facts.runtime_names, 4)
-        ));
-    }
-    if facts.has_spawn_with_sibling {
-        parts.push(format!(
-            "spawns a sibling script/payload ({})",
-            joined(&facts.sibling_refs, 4)
-        ));
+    if facts.has_runtime_launch || facts.has_spawn_with_sibling {
+        parts.push("embedded command with a spawn verb".to_string());
     }
     if !facts.spawn_imports.is_empty() {
         parts.push(format!(
@@ -1622,10 +1875,14 @@ fn danger_capability_evidence(facts: &NativeFacts) -> String {
     format!("native danger capability: {}", parts.join("; "))
 }
 
-/// Evidence text for the corroboration signal. Lists only the corroborators that
-/// actually fired (a co-located runtime launch, a co-located sibling spawn, a
-/// sensitive path, or a known-malicious indicator), not bare mentions.
-fn corroboration_evidence(facts: &NativeFacts, known_malicious: bool, unowned: bool) -> String {
+/// Report the static relationship, not an observed execution. In particular,
+/// a loader path, a spawn command and split arguments have distinct provenance.
+fn corroboration_evidence(
+    facts: &NativeFacts,
+    context: &NativeContext<'_>,
+    known_malicious: bool,
+    unowned: bool,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if known_malicious {
         parts.push("known malicious indicator (hash match)".to_string());
@@ -1635,17 +1892,34 @@ fn corroboration_evidence(facts: &NativeFacts, known_malicious: bool, unowned: b
     if unowned {
         parts.push("native module not listed in any installed RECORD".to_string());
     }
-    if facts.has_runtime_launch {
-        parts.push(format!(
-            "launches an external runtime ({})",
-            joined(&facts.runtime_names, 4)
-        ));
+    if let Some((verb, command)) = context.command {
+        if let Some(runtime) = command.runtime {
+            parts.push(format!("'{verb}' with runtime argument '{runtime}'"));
+        }
+        if let Some(payload) = command.payload {
+            parts.push(match payload {
+                Payload::Literal(path) => format!("'{verb}' with payload argument '{path}'"),
+                Payload::OverLimit => format!("'{verb}' with an over-limit payload argument"),
+            });
+        }
+    } else if facts.has_spawn_argv() {
+        if let (Some(runtime), Some(payload)) = (context.argv.runtime, context.argv.payload) {
+            parts.push(match payload {
+                Payload::Literal(path) => format!(
+                    "spawn import with possible argv: runtime '{runtime}', payload '{path}'"
+                ),
+                Payload::OverLimit => format!(
+                    "spawn import with possible argv: runtime '{runtime}', over-limit payload"
+                ),
+            });
+        }
     }
-    if facts.has_spawn_with_sibling {
-        parts.push(format!(
-            "spawns a sibling script/payload ({})",
-            joined(&facts.sibling_refs, 4)
-        ));
+    if facts.has_loader_payload() {
+        if let Some(path) = context.native_path {
+            parts.push(format!("loader import with native payload path '{path}'"));
+        } else {
+            parts.push("loader import with an over-limit native payload path".to_string());
+        }
     }
     if !facts.sensitive_paths.is_empty() {
         parts.push(format!(
@@ -1653,103 +1927,29 @@ fn corroboration_evidence(facts: &NativeFacts, known_malicious: bool, unowned: b
             joined(&facts.sensitive_paths, 4)
         ));
     }
-    // The fourth has_corroboration path: a spawn/loader-import symbol alongside a runtime
-    // name or sibling-payload reference carried as SEPARATE rodata strings (paths 1-2 cover
-    // the co-located-in-one-string case). Without this branch that path yields an empty
-    // evidence body, leaving a responder (or triage tooling) with "native chain
-    // corroboration: " and nothing after the colon.
-    if facts.has_spawn_or_loader_import()
-        && !facts.has_runtime_launch
-        && !facts.has_spawn_with_sibling
-        && (!facts.runtime_names.is_empty() || !facts.sibling_refs.is_empty())
-    {
-        let mut bits: Vec<String> = Vec::new();
-        if !facts.runtime_names.is_empty() {
-            bits.push(format!("runtime {}", joined(&facts.runtime_names, 4)));
-        }
-        if !facts.sibling_refs.is_empty() {
-            bits.push(format!(
-                "sibling/payload {}",
-                joined(&facts.sibling_refs, 4)
-            ));
-        }
-        parts.push(format!(
-            "spawn/loader import co-occurs with a {} string",
-            bits.join(" and a ")
-        ));
-    }
     format!("native chain corroboration: {}", parts.join("; "))
 }
 
-/// The execution-edge mechanism description.
-fn edge_mechanism(facts: &NativeFacts) -> String {
-    let runtime = facts
-        .runtime_names
-        .iter()
-        .next()
-        .map(|r| format!("launches runtime '{r}'"))
-        .unwrap_or_else(|| "executes capability".to_string());
-    format!(
-        "native module init {} on load (entry: {})",
-        runtime,
-        if !facts.py_init_exports.is_empty() {
-            "PyInit_*"
-        } else if facts.has_elf_constructor {
-            ".init_array"
-        } else if facts.has_macho_mod_init {
-            "__mod_init_func"
-        } else {
-            "TLS/DllMain"
-        }
-    )
-}
-
-/// Build the Critical [`RuleId::NativeImportExecutionChain`] finding from the full
-/// conjunction of facts.
-fn build_finding(
-    facts: &NativeFacts,
-    location: &SubjectLocation,
-    known_malicious: bool,
-    unowned: bool,
-) -> Finding {
-    let mut evidence: Vec<Evidence> = Vec::new();
+/// Reuse the per-member signals so the finding cannot make stronger claims
+/// than the observations exposed to inspection consumers.
+fn build_finding(location: &SubjectLocation, signals: &[ArtifactSignal]) -> Finding {
+    let mut evidence = Vec::with_capacity(signals.len() + 1);
     evidence.push(Evidence::Text {
         detail: format!("native member: {location}"),
     });
-    evidence.push(Evidence::Text {
-        detail: execution_entry_evidence(facts),
-    });
-    evidence.push(Evidence::Text {
-        detail: danger_capability_evidence(facts),
-    });
-    evidence.push(Evidence::Text {
-        detail: corroboration_evidence(facts, known_malicious, unowned),
-    });
-    if facts.coverage == NativeCoverage::Partial {
-        evidence.push(Evidence::Text {
-            detail: format!(
-                "triage was PARTIAL ({}); the chain was established from the available evidence",
-                partial_reason_summary(facts)
-            ),
-        });
-    }
+    evidence.extend(signals.iter().map(|signal| Evidence::Text {
+        detail: signal.evidence.clone(),
+    }));
 
     Finding {
         rule_id: RuleId::NativeImportExecutionChain,
         severity: Severity::Critical,
-        title: "Native module import-execution chain".to_string(),
-        description:
-            "A bundled native module exposes a direct execution entry (a PyInit_* export, an \
-             ELF constructor, a Mach-O module-init section, or a PE TLS callback / DllMain) AND a \
-             danger capability (a process spawn, an external-runtime loader, a downloader/network \
-             call, or dynamic code loading) AND corroboration (an external runtime name, a sibling \
-             script/payload reference, a sensitive credential path, or a known-malicious \
-             indicator). This is the native-import trigger the live supply-chain campaign uses to \
-             hand execution from a compiled extension to a bundled payload at import time. The \
-             rule keys on GENERIC relationships (any sibling script, any unrelated runtime), so \
-             renaming the payload does not evade it. Inspect the module and reinstall the \
-             distribution from a trusted source."
-                .to_string(),
+        title: "Possible native module import-execution chain".to_string(),
+        description: "Static inspection found an initialization entry or marker, a dangerous \
+             capability and corroborating evidence in the same native module. This suggests \
+             a risk when the module is loaded, not proof of execution. Review the evidence \
+             and verify the module's origin before installing or importing it."
+            .to_string(),
         evidence,
         human_view: None,
         agent_view: None,
@@ -1807,7 +2007,7 @@ mod tests {
     /// exercise cross-string exhaustion use `scan_strings` directly with a shared
     /// budget instead.
     fn scan_test_string(s: &str, facts: &mut NativeFacts) {
-        scan_one_string(s, facts, &mut ExtractionBudget::default());
+        scan_strings(std::iter::once(s), facts, &mut ExtractionBudget::default());
     }
 
     // ------------------------------------------------------------------
@@ -2025,27 +2225,22 @@ mod tests {
     // extraction sees the `__DATA,__mod_init_func` module-init section.
     // ------------------------------------------------------------------
 
-    /// A minimal little-endian 64-bit `MH_DYLIB` Mach-O carrying ONE
-    /// `LC_SEGMENT_64` with a single non-empty `__DATA,__mod_init_func` section
-    /// (the module-init pointer table). No symbol table and no `PyInit_*`, so the
-    /// ONLY execution entry is the Mach-O module-init. Layout: the 32-byte header,
-    /// one segment load command (72 bytes) + one section_64 (80 bytes), then the
-    /// section's data appended after the load commands.
-    fn build_macho_mod_init() -> Vec<u8> {
+    /// Data-only `MH_DYLIB` with an optional init slot and, independently,
+    /// an optional undefined symbol. No `PyInit_*` or executable section.
+    fn build_macho_mod_init(with_init: bool, import: Option<&str>) -> Vec<u8> {
         const MH_MAGIC_64: u32 = 0xFEED_FACF;
         const CPU_TYPE_X86_64: u32 = 0x0100_0007;
         const CPU_SUBTYPE_X86_64_ALL: u32 = 0x0000_0003;
         const MH_DYLIB: u32 = 0x6; // filetype
         const LC_SEGMENT_64: u32 = 0x19;
 
-        // The init-pointer table data (one 8-byte pointer slot, non-empty so the
-        // section RUNS code and counts as a constructor).
-        let initdata: Vec<u8> = 0x1234u64.to_le_bytes().to_vec();
-
+        let slot = 0x1234u64.to_le_bytes();
+        let initdata = if with_init { slot.as_slice() } else { &[] };
         let header_size = 32u32;
         let seg_cmd_size = 72u32; // segment_command_64 sans sections
         let sect_size = 80u32; // one section_64
-        let sizeofcmds = seg_cmd_size + sect_size;
+        let segment = seg_cmd_size + sect_size;
+        let sizeofcmds = segment + if import.is_some() { 24 } else { 0 };
         // The section data lives immediately after the load commands.
         let data_off = header_size + sizeofcmds;
 
@@ -2055,14 +2250,14 @@ mod tests {
         buf.extend_from_slice(&CPU_TYPE_X86_64.to_le_bytes());
         buf.extend_from_slice(&CPU_SUBTYPE_X86_64_ALL.to_le_bytes());
         buf.extend_from_slice(&MH_DYLIB.to_le_bytes());
-        buf.extend_from_slice(&1u32.to_le_bytes()); // ncmds
+        buf.extend_from_slice(&(1 + u32::from(import.is_some())).to_le_bytes()); // ncmds
         buf.extend_from_slice(&sizeofcmds.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes()); // flags
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
 
         // ---- LC_SEGMENT_64 ("__DATA") ----
         buf.extend_from_slice(&LC_SEGMENT_64.to_le_bytes()); // cmd
-        buf.extend_from_slice(&sizeofcmds.to_le_bytes()); // cmdsize (seg + its sections)
+        buf.extend_from_slice(&segment.to_le_bytes()); // cmdsize (seg + its sections)
         let mut segname = [0u8; 16];
         segname[.."__DATA".len()].copy_from_slice(b"__DATA");
         buf.extend_from_slice(&segname);
@@ -2092,9 +2287,22 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved2
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved3
 
+        if let Some(name) = import {
+            let symoff = data_off + initdata.len() as u32;
+            // LC_SYMTAB: one nlist_64, then a NUL-prefixed string table.
+            for field in [2, 24, symoff, 1, symoff + 16, name.len() as u32 + 2] {
+                buf.extend_from_slice(&field.to_le_bytes());
+            }
+        }
         debug_assert_eq!(buf.len() as u32, data_off);
-        // ---- section data ----
-        buf.extend_from_slice(&initdata);
+        buf.extend_from_slice(initdata);
+        if let Some(name) = import {
+            buf.extend_from_slice(&1u32.to_le_bytes()); // n_strx
+            buf.push(1); // N_EXT | N_UNDF
+            buf.extend_from_slice(&[0; 12]); // remaining fields + initial NUL
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+        }
         buf
     }
 
@@ -2148,7 +2356,7 @@ mod tests {
     fn elf_parses_and_extracts_pyinit_and_constructor() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let elf = build_elf(&["PyInit__core"], true, b"just some benign rodata\0");
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         assert_eq!(
             facts.format,
             Some(NativeFormat::Elf),
@@ -2183,7 +2391,7 @@ mod tests {
             .map(|name| (name.as_str(), false))
             .collect::<Vec<_>>();
         let elf = build_elf_symbols(&symbols, false, b"benign\0");
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
 
         assert_eq!(facts.imports.len(), caps::MAX_IMPORTS);
         assert_eq!(facts.coverage, NativeCoverage::Partial);
@@ -2205,7 +2413,7 @@ mod tests {
             (oversized_pyinit.as_str(), true),
         ];
         let elf = build_elf_symbols(&symbols, false, b"benign\0");
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
 
         assert!(facts.imports.is_empty());
         assert!(facts
@@ -2226,7 +2434,7 @@ mod tests {
     fn elf_without_init_array_has_no_constructor() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let elf = build_elf(&["PyInit__core"], false, b"\0");
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         // .init_array section present but EMPTY -> not a constructor.
         assert!(
             !facts.has_elf_constructor,
@@ -2246,7 +2454,7 @@ mod tests {
         // danger/corroboration legs fire; bare separate tokens would not.
         let rodata = b"system(\"bun run ./payload/_index.js\")\0http://203.0.113.5:8080/c2\0/root/.aws/credentials\0";
         let elf = build_elf(&["PyInit_mod"], true, rodata);
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         assert!(
             facts.runtime_names.contains("bun"),
             "runtime token extracted"
@@ -2285,7 +2493,7 @@ mod tests {
         let rodata =
             b"socket\0connect\0dlopen\0https://numpy.org/doc\0from . import _core  # _core.py\0";
         let elf = build_elf(&["PyInit__core"], true, rodata);
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         assert!(
             !facts.has_danger_capability(),
             "bare libc strings + a homepage URL are not a danger capability; got {facts:?}"
@@ -2302,7 +2510,7 @@ mod tests {
     #[test]
     fn spawn_and_dlopen_imports_are_danger() {
         // When the spawn/loader APIs are real IMPORTS (undefined symbols), that IS a
-        // danger capability (the module actually calls them), distinct from a string.
+        // danger capability, distinct from a string mention.
         let mut facts = NativeFacts::default();
         classify_capability_import("posix_spawn", &mut facts);
         classify_capability_import("dlopen", &mut facts);
@@ -2322,7 +2530,7 @@ mod tests {
         // EVASION CLOSURE: a malicious .so that IMPORTS posix_spawn (so the spawn
         // verb is NOT a rodata string) and carries the runtime name and payload path
         // as SEPARATE argv strings (`"bun"`, `"run"`, `"./_x.js"`) must still
-        // correlate: the import is the proof it spawns, the bare name/ref says what.
+        // correlate as a possible command, not proof of runtime execution.
         let mut facts = NativeFacts {
             format: Some(NativeFormat::Elf),
             coverage: NativeCoverage::Full,
@@ -2330,9 +2538,13 @@ mod tests {
         };
         facts.py_init_exports.insert("PyInit_evil".to_string());
         classify_capability_import("posix_spawn", &mut facts); // a real import
-        facts.runtime_names.insert("bun".to_string()); // a SEPARATE rodata string
-        facts.sibling_refs.insert("_x.js".to_string()); // another separate string
-                                                        // No co-located runtime-launch string, no sensitive path.
+        let context = scan_strings(
+            ["bun", "run", "_x.js"].into_iter(),
+            &mut facts,
+            &mut ExtractionBudget::default(),
+        );
+        assert!(facts.runtime_names.contains("bun"));
+        assert!(facts.sibling_refs.contains("_x.js"));
         assert!(!facts.has_runtime_launch);
         assert!(!facts.has_spawn_with_sibling);
         assert!(facts.has_spawn_or_loader_import());
@@ -2342,13 +2554,14 @@ mod tests {
         );
         // The corroboration evidence must NOT be empty for this 4th-path-only scenario
         // (regression: it produced "native chain corroboration: " with nothing after).
-        let evidence = corroboration_evidence(&facts, false, false);
+        let evidence = corroboration_evidence(&facts, &context, false, false);
         assert!(
             evidence.len() > "native chain corroboration: ".len(),
             "the spawn-import + separate-string path must produce non-empty evidence, got {evidence:?}"
         );
         let triage = correlate_native(
             facts,
+            &context,
             &SubjectLocation::member("a.whl", "m.so"),
             false,
             false,
@@ -2357,6 +2570,999 @@ mod tests {
             triage.finding.is_some(),
             "the import-based chain must trip Critical"
         );
+    }
+
+    // INV-15: run the object reader, not just the conjunction over hand-set facts.
+    // The ELF has no program headers. Nothing here loads the object or runs a payload.
+    mod inv15 {
+        use super::*;
+
+        fn extension(import: &str, strings: &[u8]) -> NativeMemberHandoff {
+            buffered(build_elf_symbols(
+                &[("PyInit__core", true), (import, false)],
+                false,
+                strings,
+            ))
+        }
+
+        fn inspect(import: &str, strings: &[u8]) -> NativeTriage {
+            let t = triage_native(&extension(import, strings), false, false);
+            assert_eq!(t.facts.coverage, NativeCoverage::Full);
+            assert!(t.facts.py_init_exports.contains("PyInit__core"));
+            assert!(t.facts.imports.contains(import));
+            let capability = t
+                .signals
+                .iter()
+                .find(|s| s.kind == ArtifactSignalKind::NativeDangerCapability)
+                .expect("a structured import remains visible");
+            assert_eq!(capability.confidence, EdgeConfidence::Medium);
+            assert!(capability.evidence.contains(import));
+            assert!(capability.evidence.contains("import"));
+            t
+        }
+
+        fn capability_only(t: &NativeTriage) {
+            assert!(!t.facts.has_runtime_launch);
+            assert!(!t.facts.has_spawn_with_sibling);
+            assert!(!t.facts.has_corroboration(), "{:?}", t.facts);
+            assert!(!t.signals.iter().any(|s| {
+                s.kind == ArtifactSignalKind::NativeCorroboration
+                    || s.evidence.contains("launches")
+                    || s.evidence.contains("spawns")
+            }));
+            assert!(t.edges.is_empty());
+            assert!(t.finding.is_none());
+        }
+
+        fn critical(t: &NativeTriage) -> &Finding {
+            let finding = t.finding.as_ref().expect("corroborated native risk");
+            assert_eq!(finding.rule_id, RuleId::NativeImportExecutionChain);
+            assert_eq!(finding.severity, Severity::Critical);
+            finding
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Sample {
+            NoEntry,
+            Loader,
+            Ambiguous,
+            Path,
+            QuotedPath,
+            RawPath,
+            Split,
+            Known,
+            // Positive control for the string-only view: unlike split argv,
+            // the whole relationship survives without an import table.
+            Command,
+            CommandLine,
+            MultipleCalls,
+        }
+
+        fn sample_bytes(format: NativeFormat, sample: Sample) -> Vec<u8> {
+            use Sample::*;
+            let entry = sample != NoEntry;
+            let spawn = sample == Split;
+            let mut bytes = match format {
+                NativeFormat::Elf => {
+                    let api = if spawn { "posix_spawn" } else { "dlopen" };
+                    build_elf_symbols(&[(api, false)], entry, &[])
+                }
+                NativeFormat::Pe => {
+                    let api = if spawn {
+                        "CreateProcessW"
+                    } else {
+                        "LoadLibraryW"
+                    };
+                    pe_fixture(entry, Some(api))
+                }
+                NativeFormat::MachO | NativeFormat::MachOFat => {
+                    let api = if spawn { "_posix_spawn" } else { "_dlopen" };
+                    let thin = build_macho_mod_init(entry, Some(api));
+                    if format == NativeFormat::MachOFat {
+                        build_fat_macho(&[thin])
+                    } else {
+                        thin
+                    }
+                }
+                NativeFormat::Unknown => unreachable!(),
+            };
+            // Inert printable runs, independent of the object tables.
+            bytes.extend_from_slice(match sample {
+                NoEntry | Path => b"\0./plugins/self.node\0",
+                QuotedPath if format == NativeFormat::Pe => {
+                    b"\0LoadLibraryW(\"./plugins/my addon.node\")\0"
+                }
+                QuotedPath => b"\0dlopen('./plugins/my addon.node')\0",
+                RawPath => b"\0./plugins/my addon.node\0",
+                Ambiguous => b"\0self.node\0OID_RSA_ENCRYPTION\0",
+                Split => b"\0node\0./tasks/rotate.mjs\0",
+                Loader | Known => b"\0extension metadata\0",
+                Command => b"\0PyInit_x\0execve node ./tasks/run.js\0",
+                CommandLine => b"\0PyInit_x\0system(\"/usr/bin/env node ./tasks/run.js\")\0",
+                MultipleCalls => {
+                    b"\0PyInit_x\0system(\"bash\"); execve(\"node\", \"./tasks/my report.mjs\")\0"
+                }
+            });
+            bytes
+        }
+
+        // The expected words are independent of the production renderers.
+        // Neither the stream's complete header nor printable API names confer
+        // structured evidence. A hash hit is supplied separately by the caller.
+        fn check_sample(
+            t: &NativeTriage,
+            location: &SubjectLocation,
+            sample: Sample,
+            stream: bool,
+        ) {
+            use ArtifactSignalKind::*;
+            use EdgeConfidence::*;
+            use NativeFormat::*;
+            use Sample::*;
+
+            let (label, entry, loader, spawn) = match t.facts.format.unwrap() {
+                Elf => (
+                    "ELF",
+                    "ELF constructor (.init_array/.ctors)",
+                    "dlopen",
+                    "posix_spawn",
+                ),
+                MachO => ("Mach-O", "Mach-O __mod_init_func", "dlopen", "posix_spawn"),
+                MachOFat => (
+                    "Mach-O (fat/universal)",
+                    "Mach-O __mod_init_func",
+                    "dlopen",
+                    "posix_spawn",
+                ),
+                Pe => (
+                    "PE/COFF",
+                    "PE TLS callback or DLL entry point",
+                    "loadlibraryw",
+                    "createprocessw",
+                ),
+                Unknown => unreachable!(),
+            };
+            let mut signals = t.signals.iter();
+            let mut signal = |kind, confidence, evidence: &str| {
+                let s = signals.next().expect("missing native signal");
+                assert_eq!(&s.location, location);
+                assert_eq!((s.kind, s.confidence), (kind, confidence));
+                assert_eq!(s.evidence, evidence);
+            };
+            let marker = "possible Python init (printable string only): PyInit_x";
+            let command = matches!(sample, Command | CommandLine | MultipleCalls);
+            if stream {
+                assert_eq!(t.facts.coverage, NativeCoverage::Partial);
+                assert_eq!(
+                    t.facts.partial_reasons,
+                    BTreeSet::from([NativePartialReason::StreamingView])
+                );
+                assert!(t.facts.imports.is_empty());
+                if command {
+                    signal(
+                        NativeExecutionEntry,
+                        Medium,
+                        &format!(
+                            "native execution entry evidence: {marker}; \
+                             triage was PARTIAL (streaming_view)"
+                        ),
+                    );
+                } else {
+                    let arch = if t.facts.format == Some(MachOFat) {
+                        ""
+                    } else {
+                        ", x86-64"
+                    };
+                    signal(
+                        NativeExecutionEntry,
+                        Low,
+                        &format!(
+                            "native module present, no execution entry identified \
+                             ({label}{arch}, partial triage: streaming_view)"
+                        ),
+                    );
+                }
+            } else {
+                assert_eq!(t.facts.coverage, NativeCoverage::Full);
+                assert!(t.facts.partial_reasons.is_empty());
+                assert_eq!(t.facts.imports.len(), 1);
+                if sample == NoEntry {
+                    signal(
+                        NativeExecutionEntry,
+                        Low,
+                        &format!(
+                            "native module present, no execution entry identified ({label}, x86-64)"
+                        ),
+                    );
+                } else {
+                    let prefix = if command {
+                        format!("{marker}; ")
+                    } else {
+                        String::new()
+                    };
+                    signal(
+                        NativeExecutionEntry,
+                        High,
+                        &format!("native execution entry evidence: {prefix}{entry}"),
+                    );
+                }
+            }
+
+            const VERB: &str = "native danger capability: embedded command with a spawn verb";
+            let capability = match (sample, stream) {
+                (_, true) if command => Some(VERB.to_string()),
+                (_, true) => None,
+                (_, false) if command => {
+                    Some(format!("{VERB}; dynamic-loader import(s) ({loader})"))
+                }
+                (Split, false) => Some(format!(
+                    "native danger capability: process-spawn import(s) ({spawn})"
+                )),
+                _ => Some(format!(
+                    "native danger capability: dynamic-loader import(s) ({loader})"
+                )),
+            };
+            if let Some(text) = capability {
+                signal(NativeDangerCapability, Medium, &text);
+            }
+            let corroboration = match (sample, stream) {
+                (Known, _) => Some("known malicious indicator (hash match)"),
+                (NoEntry | Path, false) => {
+                    Some("loader import with native payload path './plugins/self.node'")
+                }
+                (QuotedPath | RawPath, false) => {
+                    Some("loader import with native payload path './plugins/my addon.node'")
+                }
+                (Split, false) => Some(
+                    "spawn import with possible argv: runtime 'node', payload './tasks/rotate.mjs'",
+                ),
+                (Command, _) => Some(
+                    "'execve' with runtime argument 'node'; \
+                     'execve' with payload argument './tasks/run.js'",
+                ),
+                (CommandLine, _) => Some(
+                    "'system' with runtime argument 'node'; \
+                     'system' with payload argument './tasks/run.js'",
+                ),
+                (MultipleCalls, _) => Some(
+                    "'execve' with runtime argument 'node'; \
+                     'execve' with payload argument './tasks/my report.mjs'",
+                ),
+                _ => None,
+            };
+            if let Some(text) = corroboration {
+                signal(
+                    NativeCorroboration,
+                    Medium,
+                    &format!("native chain corroboration: {text}"),
+                );
+            }
+            assert!(signals.next().is_none());
+            assert_eq!(
+                t.facts.has_execution_entry(),
+                command || (!stream && sample != NoEntry)
+            );
+            assert_eq!(t.facts.has_spawn_or_loader_import(), !stream);
+            assert_eq!(t.facts.has_danger_capability(), !stream || command);
+            assert_eq!(t.facts.has_runtime_launch, command);
+            assert_eq!(t.facts.has_spawn_with_sibling, command);
+            assert_eq!(t.facts.has_loose_argv, sample == Split);
+            assert_eq!(t.facts.has_spawn_argv(), sample == Split && !stream);
+            // An independently supplied hash hint does not change local facts.
+            assert_eq!(
+                t.facts.has_corroboration(),
+                command
+                    || (!stream && matches!(sample, NoEntry | Path | QuotedPath | RawPath | Split))
+            );
+            assert_eq!(
+                t.facts.has_native_payload_path,
+                matches!(sample, Path | NoEntry | QuotedPath | RawPath)
+            );
+            let sibling = match sample {
+                Path | NoEntry => Some("self.node"),
+                QuotedPath | RawPath => Some("my addon.node"),
+                Split => Some("rotate.mjs"),
+                Command | CommandLine => Some("run.js"),
+                MultipleCalls => Some("my report.mjs"),
+                _ => None,
+            };
+            assert!(t.facts.sibling_refs.iter().map(String::as_str).eq(sibling));
+            let runtimes: &[&str] = match sample {
+                Split | Command | CommandLine => &["node"],
+                MultipleCalls => &["bash", "node"],
+                _ => &[],
+            };
+            assert!(t
+                .facts
+                .runtime_names
+                .iter()
+                .map(String::as_str)
+                .eq(runtimes.iter().copied()));
+            assert!(t.facts.sensitive_paths.is_empty());
+
+            let target = match (sample, stream) {
+                (Path, false) => SubjectLocation::from_path("./plugins/self.node"),
+                (QuotedPath | RawPath, false) => {
+                    SubjectLocation::from_path("./plugins/my addon.node")
+                }
+                (MultipleCalls, _) => SubjectLocation::from_path("./tasks/my report.mjs"),
+                (Split, false) => SubjectLocation::from_path("./tasks/rotate.mjs"),
+                (Known, false) => location.clone(),
+                (Command | CommandLine, _) => SubjectLocation::from_path("./tasks/run.js"),
+                _ => {
+                    assert!(t.edges.is_empty() && t.finding.is_none());
+                    return;
+                }
+            };
+            let [edge] = t.edges.as_slice() else {
+                panic!("expected exactly one static inference");
+            };
+            assert_eq!(&edge.from, location);
+            assert_eq!(edge.trigger, ExecutionTrigger::NativeModuleInit);
+            assert_eq!(edge.to, target);
+            let confidence = if command && !stream { High } else { Medium };
+            assert_eq!(edge.confidence, confidence);
+            assert_eq!(
+                edge.mechanism,
+                format!(
+                    "possible native initialization chain (static): native chain corroboration: {}",
+                    corroboration.unwrap()
+                )
+            );
+            let finding = critical(t);
+            assert_eq!(
+                finding.title,
+                "Possible native module import-execution chain"
+            );
+            assert!(finding.description.contains("not proof of execution"));
+            let [Evidence::Text { detail }, rest @ ..] = finding.evidence.as_slice() else {
+                panic!("missing native member identity");
+            };
+            assert_eq!(detail, &format!("native member: {location}"));
+            assert_eq!(rest.len(), t.signals.len());
+            for (item, s) in rest.iter().zip(&t.signals) {
+                assert!(matches!(item, Evidence::Text { detail } if detail == &s.evidence));
+            }
+        }
+
+        #[test]
+        fn native_formats_preserve_evidence_across_the_buffer_limit() {
+            use crate::artifact::archive::{
+                read_wheel, ArchiveLimits, ArchiveOutcome, CollectingVisitor,
+            };
+            use crate::artifact::evaluate_inspected_artifact;
+            use crate::policy::Policy;
+            use crate::scan::CoverageGapKind;
+            use crate::verdict::Action;
+            use sha2::{Digest, Sha256};
+            use std::io::Cursor;
+            use Sample::*;
+
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let policy = Policy::default();
+            let mut counts = [0; 3]; // allow, incomplete-only warn, chain block
+            let formats = [
+                (NativeFormat::Elf, "evil/_ext.so", "elf"),
+                (NativeFormat::MachO, "evil/_ext.dylib", "macho"),
+                (NativeFormat::MachOFat, "evil/_ext.dylib", "fat_macho"),
+                (NativeFormat::Pe, "evil/_ext.pyd", "pe"),
+            ];
+            let mut observations = [[[0usize; 5]; 2]; 4];
+            for ((format, member, _), modes) in formats.into_iter().zip(&mut observations) {
+                let outer = "evil-1.0-py3-none-any.whl";
+                let location = SubjectLocation::member(outer, member);
+                for sample in [
+                    NoEntry,
+                    Loader,
+                    Ambiguous,
+                    Path,
+                    QuotedPath,
+                    RawPath,
+                    Split,
+                    Known,
+                    Command,
+                    CommandLine,
+                    MultipleCalls,
+                ] {
+                    let bytes = sample_bytes(format, sample);
+                    let wheel = native_wheel(member, &bytes);
+                    let digest = hex::encode(Sha256::digest(&bytes));
+                    let wheel_digest = hex::encode(Sha256::digest(&wheel));
+                    for stream in [false, true] {
+                        let limits = ArchiveLimits {
+                            max_member_uncompressed: bytes.len() as u64 - u64::from(stream),
+                            ..ArchiveLimits::default()
+                        };
+                        let mut visitor = CollectingVisitor::default();
+                        let ArchiveOutcome::Accepted(mut inspection) = read_wheel(
+                            Cursor::new(&wheel),
+                            outer,
+                            &wheel_digest,
+                            &limits,
+                            &mut visitor,
+                        ) else {
+                            panic!("unexpected archive rejection: {format:?} {sample:?}");
+                        };
+                        let [handoff] = visitor.native.as_slice() else {
+                            panic!("expected exactly one native handoff");
+                        };
+                        assert_eq!(handoff.location(), &location);
+                        match handoff {
+                            NativeMemberHandoff::Buffered { sha256, .. } => {
+                                assert!(!stream);
+                                assert_eq!(sha256, &digest);
+                                assert!(inspection.coverage.is_complete());
+                            }
+                            NativeMemberHandoff::Streaming { sha256, size, .. } => {
+                                assert!(stream);
+                                assert_eq!(sha256, &digest);
+                                assert_eq!(*size, bytes.len() as u64);
+                                assert_eq!(inspection.coverage.members_inspected, 1);
+                                let gaps = &inspection.coverage.gaps;
+                                assert_eq!(gaps.len(), 2);
+                                for kind in [
+                                    CoverageGapKind::NativeTruncated,
+                                    CoverageGapKind::MemberTooLarge,
+                                ] {
+                                    assert!(gaps
+                                        .iter()
+                                        .any(|g| g.location == location && g.kind == kind));
+                                }
+                            }
+                        }
+                        assert_eq!(inspection.coverage.members_total, 2);
+                        assert_eq!(inspection.coverage.members_enumerated, 2);
+                        assert_eq!(inspection.files.len(), 2);
+                        let file = inspection
+                            .files
+                            .iter()
+                            .find(|f| f.location == location)
+                            .unwrap();
+                        assert_eq!(file.kind, crate::artifact::ArtifactFileKind::NativeModule);
+                        assert_eq!(file.sha256, digest);
+                        assert_eq!(file.size, bytes.len() as u64);
+                        let t = triage_native(handoff, sample == Known, false);
+                        assert_eq!(t.facts.format, Some(format));
+                        check_sample(&t, &location, sample, stream);
+
+                        // Keep the six INV-15 samples separate from additional
+                        // quoting and explicit-command controls in this test.
+                        if matches!(sample, NoEntry | Loader | Ambiguous | Path | Split | Known) {
+                            let [total, capability, ambiguous, context, known] =
+                                &mut modes[usize::from(stream)];
+                            *total += 1;
+                            if sample == Loader
+                                && t.facts.has_danger_capability()
+                                && t.edges.is_empty()
+                            {
+                                *capability += 1;
+                            }
+                            if sample == Ambiguous
+                                && !t.facts.has_runtime_launch
+                                && t.edges.is_empty()
+                            {
+                                *ambiguous += 1;
+                            }
+                            if matches!(sample, Path | Split)
+                                && t.facts.has_corroboration()
+                                && t.finding.is_some()
+                            {
+                                *context += 1;
+                            }
+                            if sample == Known
+                                && t.signals
+                                    .iter()
+                                    .any(|s| s.kind == ArtifactSignalKind::NativeCorroboration)
+                            {
+                                *known += 1;
+                            }
+                        }
+                        inspection.signals = t.signals;
+                        inspection.execution_edges = t.edges;
+                        let verdict = evaluate_inspected_artifact(
+                            &inspection,
+                            t.finding.as_slice(),
+                            &policy,
+                            None,
+                        );
+                        let (action, chains) = match (sample, stream) {
+                            (Command | CommandLine | MultipleCalls, _)
+                            | (Path | QuotedPath | RawPath | Split | Known, false) => {
+                                (Action::Block, 1)
+                            }
+                            (_, true) => (Action::Warn, 0),
+                            _ => (Action::Allow, 0),
+                        };
+                        assert_eq!(
+                            verdict.action, action,
+                            "{format:?} {sample:?} stream={stream}"
+                        );
+                        let gaps = if stream { 2 } else { 0 };
+                        assert_eq!(verdict.findings.len(), chains + gaps);
+                        assert_eq!(
+                            verdict
+                                .findings
+                                .iter()
+                                .filter(|f| f.rule_id == RuleId::NativeImportExecutionChain
+                                    && f.severity == Severity::Critical)
+                                .count(),
+                            chains
+                        );
+                        if stream {
+                            for reason in ["native_truncated", "member_too_large"] {
+                                let expected = format!("{location} ({reason})");
+                                assert!(verdict.findings.iter().any(|f| {
+                                    f.rule_id == RuleId::AnalysisIncomplete
+                                        && f.severity == Severity::Medium
+                                        && matches!(f.evidence.as_slice(),
+                                            [Evidence::Text { detail }] if detail == &expected)
+                                }));
+                            }
+                        }
+                        counts[match verdict.action {
+                            Action::Allow => 0,
+                            Action::Warn => 1,
+                            Action::Block => 2,
+                            Action::WarnAck => unreachable!(),
+                        }] += 1;
+                    }
+                }
+            }
+            assert_eq!(counts, [12, 32, 44]);
+            for modes in observations {
+                assert_eq!(modes, [[6, 1, 1, 2, 1], [6, 0, 1, 0, 1]]);
+            }
+            for ((_, _, format), modes) in formats.into_iter().zip(observations) {
+                for (mode, [total, capability, ambiguous, context, known]) in
+                    ["buffered", "streaming"].into_iter().zip(modes)
+                {
+                    println!(
+                        "TIRITH_OBS native_corroboration {format}_{mode} {total} {capability} {ambiguous} {context} {known}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn imports_alone_are_capabilities() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for import in ["dlopen", "dlsym", "posix_spawn", "execve"] {
+                capability_only(&inspect(import, b"extension metadata\0"));
+            }
+        }
+
+        #[test]
+        fn contextual_paths_keep_their_own_corroboration() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            // No parent directory that could satisfy a second path needle.
+            for (path, key) in [
+                ("/vault/id_rsa\0", "id_rsa"),
+                ("C:\\vault\\id_ed25519\0", "id_ed25519"),
+                ("login.keychain-db\0", "login.keychain-db"),
+            ] {
+                let t = inspect("dlopen", path.as_bytes());
+                assert!(t.facts.sensitive_paths.contains(key));
+                assert!(!t.facts.has_runtime_launch);
+                critical(&t);
+            }
+            capability_only(&inspect(
+                "dlopen",
+                b"prelogin.keychain-db\0login.keychain-db-backup\0",
+            ));
+
+            let t = inspect("dlopen", b"./plugins/self.node\0");
+            assert!(t.facts.sibling_refs.contains("self.node"));
+            assert!(!t.facts.has_runtime_launch);
+            critical(&t);
+        }
+
+        #[test]
+        fn spawn_with_split_argv_and_explicit_launch_both_survive() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let split = inspect("posix_spawn", b"/opt/tools/node\0./tasks/rotate.mjs\0");
+            assert!(split.facts.spawn_imports.contains("posix_spawn"));
+            assert!(split.facts.runtime_names.contains("node"));
+            assert!(split.facts.sibling_refs.contains("rotate.mjs"));
+            assert!(!split.facts.has_runtime_launch);
+            assert!(!split.facts.has_spawn_with_sibling);
+            critical(&split);
+
+            let explicit = triage_native(
+                &buffered(build_elf(
+                    &["PyInit__core"],
+                    false,
+                    b"execve /opt/tools/node ./tasks/rotate.mjs\0",
+                )),
+                false,
+                false,
+            );
+            assert!(explicit.facts.has_runtime_launch);
+            assert!(explicit.facts.has_spawn_with_sibling);
+            critical(&explicit);
+            let [edge] = explicit.edges.as_slice() else {
+                panic!("expected a single explicit launch edge");
+            };
+            assert_eq!(edge.confidence, EdgeConfidence::High);
+            assert!(edge.mechanism.contains("node"));
+        }
+
+        #[test]
+        fn hash_and_ownership_are_distinct_independent_corroborators() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let member = extension("dlopen", b"extension metadata\0");
+            capability_only(&triage_native(&member, false, false));
+            for (known, unowned) in [(true, false), (false, true), (true, true)] {
+                let t = triage_native(&member, known, unowned);
+                let finding = critical(&t);
+                let has_detail = |needle: &str| {
+                    finding
+                        .evidence
+                        .iter()
+                        .any(|e| matches!(e, Evidence::Text { detail } if detail.contains(needle)))
+                };
+                assert_eq!(has_detail("hash match"), known);
+                assert_eq!(has_detail("RECORD"), unowned);
+                assert!(!has_detail("launches"));
+                assert!(!has_detail("spawns"));
+            }
+        }
+
+        #[test]
+        fn split_argv_requires_distinct_arguments() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for arg in [
+                "node",
+                "node.js",
+                "./node/run.js",
+                "node information",
+                "init.py",
+            ] {
+                capability_only(&inspect("posix_spawn", arg.as_bytes()));
+            }
+
+            let t = inspect("posix_spawn", b"bun\0run\0./tasks/rebuild.js\0");
+            critical(&t);
+            let [edge] = t.edges.as_slice() else {
+                panic!("expected a split argv inference");
+            };
+            assert_eq!(edge.confidence, EdgeConfidence::Medium);
+            assert!(edge.mechanism.contains("bun"));
+            assert!(edge.to.to_string().ends_with("tasks/rebuild.js"));
+        }
+
+        #[test]
+        fn loader_operands_are_not_spawn_argv_in_either_order() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for text in [
+                "node\0dlopen(\"addon.node\")",
+                "LoadLibraryW('./plugins/my addon.node')\0node",
+                "node\0log(dlopen(\"addon.node\"), \"./notes.js\")",
+                "log(wrap(LoadLibraryW('addon.node')), './notes.js')\0node",
+                "node\0log(dlopen('addon.node', lazy | local), './notes.js')",
+            ] {
+                let t = inspect("posix_spawn", text.as_bytes());
+                assert!(t.facts.has_native_payload_path);
+                assert!(t.facts.runtime_names.contains("node"));
+                capability_only(&t);
+
+                for with_script in [
+                    format!("{text}\0./tasks/my task.js"),
+                    format!("./tasks/my task.js\0{text}"),
+                ] {
+                    let t = inspect("posix_spawn", with_script.as_bytes());
+                    critical(&t);
+                    let [edge] = t.edges.as_slice() else {
+                        panic!("expected a single inferred spawn target");
+                    };
+                    assert_eq!(edge.confidence, EdgeConfidence::Medium);
+                    assert_eq!(edge.to, SubjectLocation::from_path("./tasks/my task.js"));
+                    assert_eq!(
+                        edge.mechanism,
+                        "possible native initialization chain (static): native chain corroboration: \
+                         spawn import with possible argv: runtime 'node', payload './tasks/my task.js'"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn command_lines_and_literal_arguments_keep_distinct_boundaries() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for (text, target, runtime) in [
+                (r#"system("echo ./tasks/run.js")"#, "./tasks/run.js", false),
+                (r#"system ("node ./tasks/run.js")"#, "./tasks/run.js", true),
+                (
+                    r#"log(system("node ./tasks/run.js"), "./notes.js")"#,
+                    "./tasks/run.js",
+                    true,
+                ),
+                (
+                    r#"log(execl(dlopen("addon.node"), "node", "./tasks/run.js"), "./notes.js")"#,
+                    "./tasks/run.js",
+                    true,
+                ),
+                (r#"fork  ("./tasks/worker.js")"#, "./tasks/worker.js", false),
+                (
+                    r#"popen('echo "./tasks/my report.js"', 'r')"#,
+                    "./tasks/my report.js",
+                    false,
+                ),
+                (
+                    r#"system("node './tasks/my report.js'")"#,
+                    "./tasks/my report.js",
+                    true,
+                ),
+                (
+                    r#"system("node \"./tasks/my report.js\"")"#,
+                    "./tasks/my report.js",
+                    true,
+                ),
+                (
+                    r#"CreateProcessW(NULL, "echo ./tasks/run.js")"#,
+                    "./tasks/run.js",
+                    false,
+                ),
+                (r#"execve("node report.js")"#, "node report.js", false),
+                (
+                    r#"execve("first.js second.js")"#,
+                    "first.js second.js",
+                    false,
+                ),
+                (
+                    r#"execl(get_path(), "node", "./tasks/run.js", NULL); log("./other.js")"#,
+                    "./tasks/run.js",
+                    true,
+                ),
+            ] {
+                let t = inspect("posix_spawn", text.as_bytes());
+                critical(&t);
+                let [edge] = t.edges.as_slice() else {
+                    panic!("expected one command edge for {text}");
+                };
+                assert_eq!(edge.to, SubjectLocation::from_path(target), "{text}");
+                assert_eq!(edge.confidence, EdgeConfidence::High, "{text}");
+                assert_eq!(t.facts.has_runtime_launch, runtime, "{text}");
+                assert!(!t.facts.has_loose_argv);
+            }
+            capability_only(&inspect(
+                "posix_spawn",
+                br#"execl(get_path()); log("./other.js")"#,
+            ));
+        }
+
+        #[test]
+        fn explicit_command_uses_its_own_target_not_the_first_sorted_name() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let t = inspect(
+                "dlopen",
+                b"bash\0./assets/a.py\0execve /tools/node ./tasks/z.mjs\0",
+            );
+            critical(&t);
+            let [edge] = t.edges.as_slice() else {
+                panic!("expected one native command edge");
+            };
+            assert_eq!(edge.confidence, EdgeConfidence::High);
+            assert!(edge.to.to_string().ends_with("tasks/z.mjs"));
+            assert!(edge.mechanism.contains("execve"));
+            assert!(edge.mechanism.contains("node"));
+            assert!(!edge.mechanism.contains("bash"));
+            assert!(!edge.mechanism.contains("a.py"));
+
+            for text in [
+                r#"system("bash") execve("node", "./tasks/z.mjs")"#,
+                r#"system("bash"); execve /tools/node ./tasks/z.mjs"#,
+                r#"system("bash") execve("node", "./tasks/z.mjs"); system("deno")"#,
+                "system('bash') | execve node ./tasks/z.mjs",
+                "execve bash execve node ./tasks/z.mjs",
+            ] {
+                let t = inspect("dlopen", text.as_bytes());
+                critical(&t);
+                let [edge] = t.edges.as_slice() else {
+                    panic!("expected one command edge for {text}");
+                };
+                assert_eq!(edge.confidence, EdgeConfidence::High);
+                assert_eq!(edge.to, SubjectLocation::from_path("./tasks/z.mjs"));
+                assert_eq!(
+                    edge.mechanism,
+                    "possible native initialization chain (static): native chain corroboration: \
+                     'execve' with runtime argument 'node'; 'execve' with payload argument './tasks/z.mjs'"
+                );
+            }
+            for text in [
+                r#"system("message"); log("./tasks/unrelated.js")"#,
+                "execve(); ./tasks/unrelated.js",
+                "execve | ./tasks/unrelated.js",
+            ] {
+                capability_only(&inspect("dlopen", text.as_bytes()));
+            }
+        }
+
+        #[test]
+        fn a_loader_argument_needs_filename_context() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for text in [
+                "dlopen(graph.node)",
+                "dlopen (graph.node)",
+                "self.dlopen (\"addon.node\")",
+            ] {
+                capability_only(&inspect("dlopen", text.as_bytes()));
+            }
+            for (arg, target) in [
+                ("dlopen(\"addon.node\")", "addon.node"),
+                ("dlopen  (\"addon.node\")", "addon.node"),
+                ("LoadLibraryW ('addon.node')", "addon.node"),
+                ("C:\\plugins\\addon.node", "C:\\plugins\\addon.node"),
+                (
+                    r"C:\Program Files\My Addon.NODE",
+                    r"C:\Program Files\My Addon.NODE",
+                ),
+                ("./plugins/my addon.node", "./plugins/my addon.node"),
+                (
+                    "dlopen('./plugins/my addon.node')",
+                    "./plugins/my addon.node",
+                ),
+                ("dlopen(\"my addon.node\")", "my addon.node"),
+            ] {
+                let t = inspect("dlopen", arg.as_bytes());
+                critical(&t);
+                let [edge] = t.edges.as_slice() else {
+                    panic!("expected one inferred native payload");
+                };
+                assert_eq!(edge.confidence, EdgeConfidence::Medium);
+                assert_eq!(edge.to, SubjectLocation::from_path(target));
+                assert!(edge
+                    .mechanism
+                    .contains(&format!("native payload path '{target}'")));
+                assert!(!edge.mechanism.contains("runtime"));
+            }
+        }
+
+        #[test]
+        fn operand_limit_preserves_provenance_without_substituting_a_basename() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for (import, prefix, name, suffix, command, split) in [
+                ("dlopen", "dlopen(\"", "addon.node", "\")", false, false),
+                ("posix_spawn", "node\0", "rotate.mjs", "\0", false, true),
+                (
+                    "posix_spawn",
+                    "execve(\"node\", \"",
+                    "run.js",
+                    "\", \"./other.js\")",
+                    true,
+                    false,
+                ),
+            ] {
+                for len in [1024, 1025] {
+                    let path = format!("./{}/{name}", "x".repeat(len - name.len() - 3));
+                    let text = format!("{prefix}{path}{suffix}");
+                    let member = extension(import, text.as_bytes());
+                    let t = triage_native(&member, false, false);
+                    let finding = critical(&t);
+                    assert!(finding.description.contains("not proof of execution"));
+                    assert!(t.facts.sibling_refs.contains(name));
+                    assert_eq!(t.facts.has_runtime_launch, command);
+                    assert_eq!(t.facts.has_spawn_with_sibling, command);
+                    assert_eq!(t.facts.has_spawn_argv(), split);
+                    assert_eq!(t.facts.has_loader_payload(), import == "dlopen");
+                    let [edge] = t.edges.as_slice() else {
+                        panic!("expected one static relationship");
+                    };
+                    assert_eq!(&edge.from, member.location());
+                    assert_eq!(edge.trigger, ExecutionTrigger::NativeModuleInit);
+                    let [entry, capability, context] = t.signals.as_slice() else {
+                        panic!("missing native evidence");
+                    };
+                    assert_eq!(entry.confidence, EdgeConfidence::High);
+                    assert_eq!(capability.confidence, EdgeConfidence::Medium);
+                    assert_eq!(context.confidence, EdgeConfidence::Medium);
+                    assert!(edge.mechanism.ends_with(&context.evidence));
+                    if len == 1024 {
+                        assert_eq!(t.facts.coverage, NativeCoverage::Full);
+                        assert!(t.facts.partial_reasons.is_empty());
+                        assert_eq!(edge.to, SubjectLocation::from_path(path.as_str()));
+                        assert!(context.evidence.contains(&path));
+                        assert_eq!(
+                            edge.confidence,
+                            if command {
+                                EdgeConfidence::High
+                            } else {
+                                EdgeConfidence::Medium
+                            }
+                        );
+                    } else {
+                        assert_eq!(t.facts.coverage, NativeCoverage::Partial);
+                        assert_eq!(
+                            t.facts.partial_reasons,
+                            BTreeSet::from([NativePartialReason::SiblingReferenceLengthLimit])
+                        );
+                        assert!(entry.evidence.contains("sibling_reference_length_limit"));
+                        assert_eq!(edge.confidence, EdgeConfidence::Medium);
+                        assert_eq!(&edge.to, member.location());
+                        assert!(context.evidence.contains("over-limit"));
+                        assert!(!context.evidence.contains(name));
+                        assert!(!context.evidence.contains("other.js"));
+                        assert_eq!(context.evidence.contains("'execve'"), command);
+                        assert_eq!(context.evidence.contains("possible argv"), split);
+                        assert_eq!(context.evidence.contains("'node'"), command || split);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn regression_oid_identifiers_are_not_credential_paths() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for ident in ["OID_RSA_ENCRYPTION", "OID_ED25519", "NID_rsaEncryption"] {
+                let t = inspect("dlopen", ident.as_bytes());
+                assert!(t.facts.sensitive_paths.is_empty(), "{ident}: {:?}", t.facts);
+                capability_only(&t);
+            }
+        }
+
+        #[test]
+        fn regression_attribute_access_is_neither_runtime_nor_payload() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            for import in ["dlopen", "posix_spawn"] {
+                for ident in ["self.node", "graph.node", "return cursor.node.value"] {
+                    let t = inspect(import, ident.as_bytes());
+                    assert!(!t.facts.runtime_names.contains("node"), "{ident}");
+                    capability_only(&t);
+                }
+            }
+        }
+
+        #[test]
+        fn regression_loader_cannot_substitute_for_spawn_with_split_argv() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            capability_only(&inspect("dlopen", b"node\0./tasks/rotate.mjs\0"));
+        }
+
+        #[test]
+        fn regression_independent_block_does_not_invent_a_payload_target() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let member = extension("dlopen", b"self.node\0OID_RSA_ENCRYPTION\0");
+            for (known, unowned) in [(true, false), (false, true)] {
+                let t = triage_native(&member, known, unowned);
+                let finding = critical(&t);
+                assert!(!finding.evidence.iter().any(|e| {
+                    matches!(e, Evidence::Text { detail }
+                        if detail.contains("self.node") || detail.contains("id_rsa"))
+                }));
+                for edge in &t.edges {
+                    assert_eq!(&edge.to, member.location());
+                    assert!(edge.confidence < EdgeConfidence::High);
+                    assert!(!edge.mechanism.contains("launches runtime"));
+                    assert!(!edge.mechanism.contains("executes capability"));
+                }
+            }
+        }
+
+        #[test]
+        fn regression_partial_strings_do_not_prove_an_export_or_execution() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let member = buffered(b"\x7fELF\0PyInit__core\0execve node ./tasks/run.js\0".to_vec());
+            let t = triage_native(&member, false, false);
+            assert_eq!(t.facts.coverage, NativeCoverage::Partial);
+            assert!(t
+                .facts
+                .partial_reasons
+                .contains(&NativePartialReason::ObjectParseFailed));
+            assert!(critical(&t).evidence.iter().any(|e| {
+                matches!(e, Evidence::Text { detail } if detail.contains("object_parse_failed"))
+            }));
+            let entry = t
+                .signals
+                .iter()
+                .find(|s| s.kind == ArtifactSignalKind::NativeExecutionEntry)
+                .expect("partial init string");
+            assert!(entry.evidence.contains("PyInit__core"));
+            assert!(entry.confidence < EdgeConfidence::High);
+            assert!(!entry.evidence.contains("init export(s)"));
+            let [edge] = t.edges.as_slice() else {
+                panic!("the partial launch evidence must remain visible");
+            };
+            assert!(edge.confidence < EdgeConfidence::High);
+        }
     }
 
     #[test]
@@ -2380,6 +3586,7 @@ mod tests {
         assert!(!facts.has_danger_capability());
         let triage = correlate_native(
             facts,
+            &NativeContext::default(),
             &SubjectLocation::member("a.whl", "m.so"),
             false,
             false,
@@ -2441,13 +3648,116 @@ mod tests {
         assert!(!is_suspicious_url("http://docs.python.org/3/"));
     }
 
-    #[test]
-    fn magic_classifier_recognizes_each_format() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+    // Keep the magic-only fixture for the fallback classifier. The extended
+    // version always has nonempty TLS data. Only the optional DLL entry RVA
+    // points at a zero-filled slot with executable section metadata. No code.
+    const PE_BASE: u64 = 0x0001_8000_0000;
+    fn pe_fixture(with_entry: bool, import: Option<&str>) -> Vec<u8> {
         let mut pe = vec![0u8; 0x58];
         pe[..2].copy_from_slice(b"MZ");
         pe[0x3c..0x40].copy_from_slice(&(0x40u32).to_le_bytes());
         pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let Some(name) = import else {
+            return pe;
+        };
+        pe.resize(0x2c0, 0);
+        pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x46] = 3; // sections
+        pe[0x54] = 0xf0; // optional header size
+        pe[0x56..0x58].copy_from_slice(&0x2002u16.to_le_bytes()); // DLL image
+        let optional = &mut pe[0x58..0x148];
+        optional[..2].copy_from_slice(&0x20bu16.to_le_bytes());
+        if with_entry {
+            optional[16..20].copy_from_slice(&0x3000u32.to_le_bytes());
+        }
+        optional[24..32].copy_from_slice(&PE_BASE.to_le_bytes());
+        optional[56..60].copy_from_slice(&0x4000u32.to_le_bytes());
+        optional[108] = 16; // data directories
+        optional[120..124].copy_from_slice(&0x1000u32.to_le_bytes()); // import directory
+        optional[124] = 40; // one descriptor and its null terminator
+
+        for (i, section, rva, offset, size) in [
+            (0, b".idata".as_slice(), 0x1000u32, 0x200u32, 0x80),
+            (1, b".tls".as_slice(), 0x2000, 0x280, 0x38),
+            (2, b".text".as_slice(), 0x3000, 0x2b8, 8),
+        ] {
+            let header = &mut pe[0x148 + i * 40..][..40];
+            header[..section.len()].copy_from_slice(section);
+            header[8] = size; // virtual size
+            header[12..16].copy_from_slice(&rva.to_le_bytes());
+            header[16] = size; // raw size
+            header[20..24].copy_from_slice(&offset.to_le_bytes());
+            if section == b".text" {
+                header[36..40].copy_from_slice(&object::pe::IMAGE_SCN_MEM_EXECUTE.to_le_bytes());
+            }
+        }
+        let imports = &mut pe[0x200..0x280];
+        imports[..4].copy_from_slice(&0x1028u32.to_le_bytes()); // first lookup thunk
+        imports[12..16].copy_from_slice(&0x1050u32.to_le_bytes()); // library name
+        imports[16..20].copy_from_slice(&0x1028u32.to_le_bytes());
+        imports[40..48].copy_from_slice(&0x1038u64.to_le_bytes()); // hint/name RVA
+        imports[58..58 + name.len()].copy_from_slice(name.as_bytes());
+        imports[80..91].copy_from_slice(b"fixture.dll");
+        pe
+    }
+
+    #[test]
+    fn pe_entry_requires_a_mapped_dll_entry_or_tls_callback() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let inspect = |mut bytes: Vec<u8>, entry: bool, coverage: NativeCoverage| {
+            bytes.extend_from_slice(b"\0./plugins/self.node\0");
+            let t = triage_native(&buffered(bytes), false, false);
+            assert_eq!(t.facts.coverage, coverage);
+            assert_eq!(t.facts.has_pe_tls_or_dllmain, entry);
+            assert_eq!(t.finding.is_some(), entry);
+            assert_eq!(t.edges.is_empty(), !entry);
+            let signal = &t.signals[0];
+            assert_eq!(signal.kind, ArtifactSignalKind::NativeExecutionEntry);
+            if entry {
+                assert_eq!(signal.confidence, EdgeConfidence::High);
+                assert!(signal
+                    .evidence
+                    .contains("PE TLS callback or DLL entry point"));
+            } else {
+                assert_eq!(signal.confidence, EdgeConfidence::Low);
+                assert!(signal.evidence.contains("no execution entry identified"));
+            }
+            assert_eq!(
+                signal.evidence.contains("pe_entry_unreadable"),
+                coverage == NativeCoverage::Partial
+            );
+        };
+        let fixture = || pe_fixture(false, Some("LoadLibraryW"));
+        inspect(fixture(), false, NativeCoverage::Full); // TLS data alone
+        inspect(
+            pe_fixture(true, Some("LoadLibraryW")),
+            true,
+            NativeCoverage::Full,
+        );
+        let mut data_entry = fixture();
+        data_entry[0x68..0x6c].copy_from_slice(&0x2000u32.to_le_bytes());
+        inspect(data_entry, false, NativeCoverage::Partial);
+
+        let mut tls = fixture();
+        tls[0x110..0x114].copy_from_slice(&0x2000u32.to_le_bytes()); // TLS directory
+        tls[0x114] = 32;
+        inspect(tls.clone(), false, NativeCoverage::Partial); // truncated directory
+        tls[0x114] = 40;
+        inspect(tls.clone(), false, NativeCoverage::Full); // no callback array
+        tls[0x298..0x2a0].copy_from_slice(&(PE_BASE + 0x2028).to_le_bytes());
+        inspect(tls.clone(), false, NativeCoverage::Full); // null first slot
+        tls[0x2a8..0x2b0].copy_from_slice(&(PE_BASE + 0x3000).to_le_bytes());
+        inspect(tls.clone(), true, NativeCoverage::Full);
+        tls[0x2a8..0x2b0].copy_from_slice(&(PE_BASE + 0x2000).to_le_bytes());
+        inspect(tls.clone(), false, NativeCoverage::Partial); // TLS data, not an entry
+        tls[0x298..0x2a0].copy_from_slice(&0x2028u64.to_le_bytes());
+        inspect(tls, false, NativeCoverage::Partial); // invalid VA, not an RVA
+    }
+
+    #[test]
+    fn magic_classifier_recognizes_each_format() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let pe = pe_fixture(false, None);
 
         assert_eq!(classify_magic(b"\x7fELFrest"), NativeFormat::Elf);
         assert_eq!(
@@ -2616,7 +3926,7 @@ mod tests {
         // corroboration) and nothing else. MUST NOT trip Critical.
         let rodata = b"https://203.0.113.9:9000/beacon\0";
         let elf = build_elf(&["PyInit_mod"], true, rodata);
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         assert!(facts.has_danger_capability(), "a suspicious URL is danger");
         assert!(!facts.has_corroboration(), "but it is not corroboration");
         let triage = triage_native(&buffered(elf), false, false);
@@ -2743,7 +4053,7 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // `node` must not fire inside `nodeenv`; `bun` must not fire inside `bunny`.
         let elf = build_elf(&["PyInit_x"], true, b"posix_spawn\0nodeenv\0bunny_data\0");
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         assert!(
             !facts.runtime_names.contains("node"),
             "'node' must not match inside 'nodeenv'"
@@ -2801,7 +4111,7 @@ mod tests {
             coverage: NativeCoverage::Full,
             ..NativeFacts::default()
         };
-        scan_test_string("execve(\"first.js second.js\")", &mut facts);
+        scan_test_string("system(\"first.js second.js\")", &mut facts);
 
         assert_eq!(
             facts.sibling_refs,
@@ -2816,35 +4126,37 @@ mod tests {
     // A4 -> B7 wheel native-handoff contract
     // ------------------------------------------------------------------
 
-    #[test]
-    fn wheel_native_handoff_triages_to_chain() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        // The full A4 -> B7 contract: a wheel carries a malicious native member;
-        // the archive reader streams it into a Buffered handoff; B7 triages that
-        // handoff and the chain fires. This exercises the contract B8 will drive
-        // from the CLI without B7 owning the wheel-open path.
-        use crate::artifact::archive::{read_wheel, ArchiveLimits, CollectingVisitor};
+    fn native_wheel(member: &str, bytes: &[u8]) -> Vec<u8> {
         use std::io::{Cursor, Write};
         use zip::write::SimpleFileOptions;
         use zip::ZipWriter;
 
-        // A malicious .so (PyInit + constructor + a co-located runtime-launch string).
+        let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+        // Fat Mach-O alignment padding must not hit the compression-ratio
+        // guard before the deliberately selected member-size boundary.
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zw.start_file(member, stored).unwrap();
+        zw.write_all(bytes).unwrap();
+        zw.start_file("evil-1.0.dist-info/METADATA", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"Metadata-Version: 2.1\nName: evil\nVersion: 1.0\n\n")
+            .unwrap();
+        zw.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn wheel_native_handoff_triages_to_chain() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        use crate::artifact::archive::{read_wheel, ArchiveLimits, CollectingVisitor};
+        use std::io::Cursor;
+
         let so = build_elf(
             &["PyInit_evil"],
             true,
             b"system(\"bun run ./loader/_index.js\")\0",
         );
-
-        // Pack it into a minimal wheel.
-        let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
-        zw.start_file("evil/_ext.so", SimpleFileOptions::default())
-            .unwrap();
-        zw.write_all(&so).unwrap();
-        zw.start_file("evil-1.0.dist-info/METADATA", SimpleFileOptions::default())
-            .unwrap();
-        zw.write_all(b"Metadata-Version: 2.1\nName: evil\nVersion: 1.0\n\n")
-            .unwrap();
-        let wheel = zw.finish().unwrap().into_inner();
+        let wheel = native_wheel("evil/_ext.so", &so);
 
         // Read the wheel, collecting native handoffs.
         let sha: String = {
@@ -2903,8 +4215,8 @@ mod tests {
         // A single thin Mach-O whose only constructor is `__mod_init_func` (no
         // PyInit_*) sets has_macho_mod_init: the per-object format keys the section
         // match, so the Mach-O arm fires.
-        let macho = build_macho_mod_init();
-        let facts = extract_from_buffer(&macho);
+        let macho = build_macho_mod_init(true, None);
+        let (facts, _) = extract_from_buffer(&macho);
         assert_eq!(
             facts.format,
             Some(NativeFormat::MachO),
@@ -2925,14 +4237,14 @@ mod tests {
         // `facts.format` (which is MachOFat for the container), so the MachO arm
         // never matched a slice and has_execution_entry stayed false. Deriving the
         // format from each parsed SLICE fixes it.
-        let slice = build_macho_mod_init();
+        let slice = build_macho_mod_init(true, None);
         let fat = build_fat_macho(&[slice.clone(), slice]);
         assert_eq!(
             classify_magic(&fat),
             NativeFormat::MachOFat,
             "fat magic recognized"
         );
-        let facts = extract_from_buffer(&fat);
+        let (facts, _) = extract_from_buffer(&fat);
         assert_eq!(
             facts.format,
             Some(NativeFormat::MachOFat),
@@ -2950,7 +4262,7 @@ mod tests {
 
     #[test]
     fn fat_macho_stops_when_member_wide_structured_budgets_are_exhausted() {
-        let slice = build_macho_mod_init();
+        let slice = build_macho_mod_init(true, None);
         let fat = build_fat_macho(&[slice.clone(), slice]);
         let mut facts = NativeFacts {
             coverage: NativeCoverage::Full,
@@ -3152,6 +4464,45 @@ mod tests {
             .partial_reasons
             .contains(&NativePartialReason::SiblingReferenceLimit));
         assert!(facts.has_spawn_with_sibling);
+
+        // The display set is full of scripts. A later loader path must still
+        // survive as independent corroboration, not as a 257th retained name.
+        let mut scripts = String::new();
+        for i in 0..caps::MAX_SIBLING_REFS {
+            use std::fmt::Write as _;
+            write!(scripts, "script{i}.js\0").unwrap();
+        }
+        let path = "./plugins/self.node";
+        for late in [false, true] {
+            let strings = if late {
+                format!("{scripts}{path}\0")
+            } else {
+                format!("{path}\0{scripts}")
+            };
+            let elf = build_elf_symbols(
+                &[("PyInit__core", true), ("dlopen", false)],
+                false,
+                strings.as_bytes(),
+            );
+            let t = triage_native(&buffered(elf), false, false);
+            assert_eq!(t.facts.coverage, NativeCoverage::Partial);
+            assert_eq!(
+                t.facts.partial_reasons,
+                BTreeSet::from([NativePartialReason::SiblingReferenceLimit])
+            );
+            assert_eq!(t.facts.sibling_refs.len(), caps::MAX_SIBLING_REFS);
+            assert_eq!(t.facts.sibling_refs.contains("self.node"), !late);
+            assert!(t.facts.has_corroboration());
+            let [edge] = t.edges.as_slice() else {
+                panic!("expected one inferred native loader path");
+            };
+            assert_eq!(edge.to, SubjectLocation::from_path(path));
+            assert_eq!(edge.confidence, EdgeConfidence::Medium);
+            assert_eq!(
+                t.finding.unwrap().rule_id,
+                RuleId::NativeImportExecutionChain
+            );
+        }
     }
 
     #[test]
@@ -3361,7 +4712,7 @@ mod tests {
             "printable_string_count_limit, embedded_url_limit"
         );
         assert!(
-            execution_entry_evidence(&facts).contains('…'),
+            execution_entry_evidence(&facts, true).contains('…'),
             "five exports must be distinguishable from four in evidence"
         );
     }
@@ -3373,7 +4724,7 @@ mod tests {
         // now makes one member-wide pass instead of resetting its string budget for
         // every section and fat slice; ordinary section evidence remains visible.
         let elf = build_elf(&["PyInit_x"], true, b"./loader/run.js\0");
-        let facts = extract_from_buffer(&elf);
+        let (facts, _) = extract_from_buffer(&elf);
         assert!(
             facts.sibling_refs.iter().any(|r| r.ends_with("run.js")),
             "an in-cap .rodata sibling ref is still found via the whole-buffer scan"

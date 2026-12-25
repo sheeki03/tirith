@@ -15,10 +15,11 @@ def build_report(steps, previous, provenance, run_id, run_attempt=1, job_status=
     failed = [name for name, result in steps.items() if result.get("outcome") in {"failure", "cancelled"}]
     if job_status in {"failure", "cancelled"} and not failed:
         failed.append("workflow")
-    # A release action can upload a subset before failing or being cancelled.
-    # Only skipped/not-started publication supports the retained-generation claim.
-    published = any(steps.get(name, {}).get("outcome") in {"success", "failure", "cancelled"}
-                    for name in PUBLICATION_PHASES)
+    # Capture may have found a prior interrupted exchange even if this attempt
+    # never wrote anything. A failed upload can also leave a partial generation.
+    reconcile = "snapshot" in failed or any(
+        steps.get(name, {}).get("outcome") in {"success", "failure", "cancelled"}
+        for name in PUBLICATION_PHASES)
     verified = steps.get("cold_verify", {}).get("outcome") == "success"
     status = "failed" if failed else ("verified" if verified else "incomplete")
     incident = hashlib.sha256(("threatdb:" + ",".join(sorted(failed or [status]))).encode()).hexdigest()[:16] if status != "verified" else None
@@ -38,12 +39,12 @@ def build_report(steps, previous, provenance, run_id, run_attempt=1, job_status=
     return {"schema_version": 1, "run_id": str(run_id), "run_attempt": run_attempt, "status": status,
         "incident_key": incident, "failed_phases": failed, "recovery": recovery,
         "previous_run_conclusion": old,
-        "publication_state": "verified" if verified else ("partial_or_unverified" if published else "previous_generation_retained"),
+        "publication_state": "verified" if verified else ("partial_or_unverified" if reconcile else "previous_generation_retained"),
         "next_action": "No publication recovery required." if status == "verified" else (
             "Discovery and cold-client verification passed; inspect the failed later phases before declaring recovery."
             if verified else
-            "Inspect the failed phases and verify both discovery surfaces before retrying publication or pruning."
-            if published else "Inspect the failed phases; retain current signed pointers and retry after the cause is fixed."),
+            "Inspect the failed phases and any transaction readback. Reconcile both discovery surfaces before retrying publication or pruning."
+            if reconcile else "Inspect the failed phases; retain current signed pointers and retry after the cause is fixed."),
         "sources": sources,
         "upstream_observations": provenance.get("compiler_parse", {}).get("upstream_observations"),
         "anomaly_policy": {"source_section_drop_percent": 50,

@@ -132,10 +132,12 @@ The Rust binary is invoked per-command, so it has no persistent memory between i
 
 ### Installation
 
-```bash
-# One line in .zshrc / .bashrc
-source ~/.tirith/tirith.sh
-```
+The original proposal sourced a script from `~/.tirith` at startup. That is
+not a current installation instruction. See [shell activation](README.md#activate)
+and [managed PowerShell setup](docs/user-journeys.md#protect-a-powershell-console)
+for the working tree. Managed PowerShell setup saves the bundled hook in the
+profile and checks the selected physical executable and hook bytes at startup.
+It does not run the separate manual `init` command or search `PATH`.
 
 ### Performance contract
 

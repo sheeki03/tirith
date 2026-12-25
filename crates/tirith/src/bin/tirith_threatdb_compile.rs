@@ -13,8 +13,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 
+use tirith_core::skills::known::{repository_url, SkillSources};
+use tirith_core::threatdb::go_review::{
+    compare_versions as compare_go_versions, EndKind as RangeEndKind, Interval as OsvInterval,
+};
 use tirith_core::threatdb::{
     canonical_package_name, canonical_threat_hostname, Confidence, Ecosystem, SourceRecordCounts,
     ThreatDb, ThreatDbFormat, ThreatDbWriter, ThreatSource,
@@ -22,8 +27,13 @@ use tirith_core::threatdb::{
 use tirith_core::threatdb_feeds::{
     parse_curated_file_hashes, parse_digitalside_csv, parse_domain_blocklist,
     parse_exfil_endpoint_list, parse_phishtank_csv, parse_threatfox_zip, parse_tor_exit_list,
-    parse_urlhaus_csv, CuratedFileHashes, FileHashProvenance,
+    parse_urlhaus_csv, CuratedFileHash, CuratedFileHashes, FileHashProvenance,
 };
+use tirith_core::utc;
+use tirith_core::version_intent::VersionIntent;
+
+#[path = "tirith_threatdb_compile/go_review.rs"]
+mod go_review;
 
 #[derive(Parser)]
 #[command(
@@ -113,6 +123,14 @@ struct Cli {
     /// ThreatSource::ExfilEndpoint. Optional — skipped if not supplied.
     #[arg(long)]
     exfil_endpoints: Option<PathBuf>,
+
+    /// Reviewed malicious agent-skill sources: `host NAME`, `repo OWNER/NAME`
+    /// (GitHub) or `sha256 HEX`, one per line, as in the list the client ships.
+    /// Hosts and repositories carry ThreatSource::ExfilEndpoint, the label for
+    /// Tirith's own reviewed entries, because clients ignore labels they do not
+    /// know. Repositories and hashes need the v2 format. Optional.
+    #[arg(long)]
+    skill_sources: Option<PathBuf>,
 
     /// Curated malicious file-hash companion feed. One record per line:
     /// `<sha256-hex>  tags=process_spawn,...  campaign=<id>  source=ossf|registry-yank`.
@@ -212,6 +230,7 @@ const MAX_BOUNDED_PACKAGE_REQUESTS: usize = 2_000;
 // sequentially, against the 420 s registry ceiling in
 // fetch-threatdb-sources.sh.
 const REGISTRY_FETCH_CONCURRENCY: usize = 8;
+const REGISTRY_REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 // npm's abbreviated metadata keeps every `versions` key while dropping READMEs
 // and per-version manifests (@solana/web3.js: 11,975,695 -> 4,688,592 bytes).
 // PyPI has no abbreviated representation. The served media type is recorded
@@ -254,6 +273,23 @@ fn feed_error<T>(feed: &str, path: &Path, result: FeedResult<T>) -> T {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Build a standalone, test-key-only Go range review from explicit local records.
+    BuildGoReview(go_review::Build),
+
+    /// Verify and query a local Go review. Does not consult or update the live database.
+    #[command(disable_version_flag = true)]
+    QueryGoReview(go_review::Query),
+
+    /// Inventory a pinned local OpenSSF snapshot and exercise Go ranges in memory.
+    /// No network, signing credentials, database assets or publication. An incomplete
+    /// trial reports its stage and reason on stdout and exits nonzero.
+    #[command(disable_version_flag = true)]
+    InventoryGoReview(go_review::Inventory),
+
+    /// Fetch only npm/PyPI metadata required by a pinned Go review. Writes a new
+    /// local snapshot, never a database, source approval or publication.
+    FetchGoReviewRegistry(go_review::FetchRegistry),
+
     /// Sign a payload string and output base64 signature
     SignPayload {
         /// Payload string to sign
@@ -373,23 +409,27 @@ fn normalize_name(eco: Ecosystem, name: &str) -> String {
 /// `affected[].database_specific`. The affected-level `database_specific`
 /// carries provenance (`source` URL) and `cwes`.
 #[derive(Debug, serde::Deserialize)]
-struct OsvEntry {
+struct OsvEntry<
+    Withdrawal = Option<String>,
+    Metadata = Option<OsvDatabaseSpecific>,
+    Affected = OsvAffected,
+> {
     #[serde(default)]
     id: String,
     #[serde(default)]
-    withdrawn: Option<String>,
+    withdrawn: Withdrawal,
     #[serde(default)]
-    affected: Vec<OsvAffected>,
+    affected: Vec<Affected>,
     #[serde(default)]
-    database_specific: Option<OsvDatabaseSpecific>,
+    database_specific: Metadata,
     #[serde(default)]
     references: Vec<OsvReference>,
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct OsvAffected {
+#[derive(Debug, Default, serde::Deserialize)]
+struct OsvAffected<Package = Option<OsvPackage>> {
     #[serde(default)]
-    package: Option<OsvPackage>,
+    package: Package,
     #[serde(default)]
     versions: Vec<String>,
     #[serde(default)]
@@ -419,27 +459,28 @@ struct OsvRange {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-struct OsvEvent {
-    #[serde(default)]
-    introduced: Option<String>,
-    #[serde(default)]
-    fixed: Option<String>,
-    #[serde(default)]
-    last_affected: Option<String>,
-    #[serde(default)]
-    limit: Option<String>,
-    #[serde(default, flatten)]
-    extra: BTreeMap<String, serde_json::Value>,
+// An event is exactly one tagged string. In particular a null second key
+// must not turn a malformed closure into an unbounded `introduced: "0"`.
+// Reject unsupported shapes at projection time, after filtering withdrawn
+// records and unsupported ecosystems, without echoing feed-controlled keys.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OsvEvent {
+    Introduced(String),
+    Fixed(String),
+    LastAffected(String),
+    Limit(String),
+    #[serde(untagged)]
+    Unsupported(serde::de::IgnoredAny),
 }
 
 /// Entry-level `database_specific`. Legacy OSV exports carried a `type`
 /// (MALWARE/POTENTIALLY_UNWANTED); current OpenSSF malicious-packages records
 /// instead carry `iocs` and `malicious-packages-origins`.
-#[derive(Debug, serde::Deserialize)]
-struct OsvDatabaseSpecific {
+#[derive(Debug, Default, serde::Deserialize)]
+struct OsvDatabaseSpecific<Kind = Option<String>> {
     #[serde(default, rename = "type")]
-    entry_type: Option<String>,
+    entry_type: Kind,
     #[serde(default)]
     iocs: Option<OsvIocs>,
     #[serde(default, rename = "malicious-packages-origins")]
@@ -554,6 +595,42 @@ impl OssfIndicators {
         self.len() == 0
     }
 
+    /// Remove addresses of shared services and return them. A report names what
+    /// malware contacted, and that is often GitHub, Discord or the machine itself.
+    fn withhold_shared_services(&mut self) -> BTreeSet<String> {
+        let services = shared_services();
+        let mut withheld = BTreeSet::new();
+        self.domains.retain(|host| {
+            let shared = services.cover(host);
+            if shared {
+                withheld.insert(host.clone());
+            }
+            !shared
+        });
+        self.ips.retain(|raw| {
+            // An unreadable address stays: the build stops on it later.
+            let shared = services.cover(raw) || is_local_address(raw);
+            if shared {
+                withheld.insert(raw.clone());
+            }
+            !shared
+        });
+        self.urls.retain(|raw| {
+            let shared = url::Url::parse(raw.trim()).is_ok_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    services.is_utility(host)
+                        || is_local_address(host)
+                        || (url.path() == "/" && services.cover(host))
+                })
+            });
+            if shared {
+                withheld.insert(raw.clone());
+            }
+            !shared
+        });
+        withheld
+    }
+
     /// Fold another record's indicators into this aggregate for the shared
     /// network indexes and the v2-only indicator sections.
     fn extend(&mut self, other: OssfIndicators) {
@@ -562,6 +639,18 @@ impl OssfIndicators {
         self.domains.extend(other.domains);
         self.urls.extend(other.urls);
     }
+}
+
+/// An address that names no machine on the internet.
+fn is_local_address(raw: &str) -> bool {
+    raw.parse::<Ipv4Addr>().is_ok_and(|ip| {
+        ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+    })
 }
 
 /// Decode a 64-char hex SHA-256 string into 32 bytes; `None` for anything that
@@ -625,6 +714,7 @@ struct OssfStats {
     registry_absent_whole_claims: usize,
     exact_versions_emitted: usize,
     unsupported_confirmed_shapes: usize,
+    reviewed_partial_records: usize,
     snapshot_failures: usize,
     skipped_withdrawn: usize,
     skipped_non_malicious: usize,
@@ -641,19 +731,6 @@ struct RegistryPackageKey {
     name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeEndKind {
-    Fixed,
-    LastAffected,
-    Limit,
-}
-
-#[derive(Debug, Clone)]
-struct OsvInterval {
-    introduced: String,
-    end: Option<(RangeEndKind, String)>,
-}
-
 #[derive(Debug, Clone)]
 enum RangeProjection {
     None,
@@ -661,6 +738,11 @@ enum RangeProjection {
     /// Closed intervals and non-zero open tails (`introduced: X`, no close),
     /// every one of which is materialized against the registry snapshot.
     Bounded(Vec<OsvInterval>),
+    /// Valid Go intervals. Neither signed format can store them in full.
+    GoIntervals {
+        whole_package: bool,
+        intervals: Vec<OsvInterval>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -689,6 +771,7 @@ struct RegistrySnapshotDocument {
     schema_version: u32,
     ossf_commit: String,
     retrieved_at: String,
+    #[serde(deserialize_with = "bounded_snapshot_array::<_, _, MAX_BOUNDED_PACKAGE_REQUESTS>")]
     packages: Vec<RegistrySnapshotPackage>,
 }
 
@@ -705,7 +788,43 @@ struct RegistrySnapshotPackage {
     resolution: RegistrySnapshotResolution,
     response_sha256: String,
     response_bytes: usize,
+    #[serde(
+        deserialize_with = "bounded_snapshot_array::<_, _, MAX_REGISTRY_VERSIONS_PER_PACKAGE>"
+    )]
     versions: Vec<String>,
+}
+
+// Reject the first excess element while decoding, before a small JSON array of
+// many tiny strings can expand into an unbounded vector of String headers.
+fn bounded_snapshot_array<'de, D, T, const LIMIT: usize>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Items<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de>
+        for Items<T, LIMIT>
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {LIMIT} snapshot entries")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if items.len() == LIMIT {
+                    return Err(serde::de::Error::custom(
+                        "registry snapshot array outside caps",
+                    ));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+    de.deserialize_seq(Items::<T, LIMIT>(std::marker::PhantomData))
 }
 
 fn registry_http_ok() -> u16 {
@@ -855,19 +974,15 @@ fn validate_commit(value: &str, label: &str) -> FeedResult<()> {
     validate_lower_hex(value, 20, label)
 }
 
-fn validate_utc_timestamp(value: &str, label: &str) -> FeedResult<()> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
-        .map_err(|error| format!("{label} is not RFC3339: {error}"))?;
-    if parsed
-        .with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        != value
-    {
+fn validate_utc_timestamp(value: &str, label: &str) -> FeedResult<Timestamp> {
+    let parsed =
+        utc::parse_rfc3339(value).map_err(|error| format!("{label} is not RFC3339: {error}"))?;
+    if utc::seconds(parsed) != value {
         return Err(format!(
             "{label} must be canonical UTC whole-second RFC3339"
         ));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 fn validate_pin_timestamps(
@@ -885,15 +1000,11 @@ fn validate_pin_timestamps(
             "{label} commit_timestamp and pin_selected_at must appear together"
         ));
     };
-    validate_utc_timestamp(
+    let committed = validate_utc_timestamp(
         commit_timestamp,
         &format!("{label} source commit timestamp"),
     )?;
-    validate_utc_timestamp(pin_selected_at, &format!("{label} pin selection time"))?;
-    let committed =
-        chrono::DateTime::parse_from_rfc3339(commit_timestamp).expect("timestamp validated above");
-    let selected =
-        chrono::DateTime::parse_from_rfc3339(pin_selected_at).expect("timestamp validated above");
+    let selected = validate_utc_timestamp(pin_selected_at, &format!("{label} pin selection time"))?;
     if committed > selected {
         return Err(format!(
             "{label} pin was selected before its commit existed"
@@ -927,6 +1038,15 @@ fn validate_git_source(
         &format!("{label} content SHA-256"),
     )?;
     Ok(())
+}
+
+// Each sorted source name and its content digest are NUL-terminated. Hash the
+// bytes actually parsed, not a second read of a possibly replaced file.
+fn hash_source_file(digest: &mut Sha256, name: &str, bytes: &[u8]) {
+    digest.update(name.as_bytes());
+    digest.update([0]);
+    digest.update(sha256_hex(bytes).as_bytes());
+    digest.update([0]);
 }
 
 fn canonical_source_summary(
@@ -984,10 +1104,7 @@ fn canonical_source_summary(
         total_bytes = total_bytes
             .checked_add(bytes.len())
             .ok_or_else(|| "source byte count overflow".to_string())?;
-        digest.update(normalized.as_bytes());
-        digest.update([0]);
-        digest.update(sha256_hex(&bytes).as_bytes());
-        digest.update([0]);
+        hash_source_file(&mut digest, normalized, &bytes);
     }
     Ok(CanonicalSourceSummary {
         files: entries.len(),
@@ -1049,14 +1166,12 @@ fn verify_git_commit_timestamp(
     expected_timestamp: &str,
     label: &str,
 ) -> FeedResult<()> {
-    validate_utc_timestamp(
+    let expected = validate_utc_timestamp(
         expected_timestamp,
         &format!("{label} source commit timestamp"),
     )?;
-    let actual = chrono::DateTime::parse_from_rfc3339(timestamp)
+    let actual = utc::parse_rfc3339(timestamp)
         .map_err(|error| format!("{label} Git commit time is not RFC3339: {error}"))?;
-    let expected = chrono::DateTime::parse_from_rfc3339(expected_timestamp)
-        .expect("timestamp validated above");
     // Git preserves the committer's offset; provenance records UTC. Compare
     // instants rather than their spellings, without discarding subsecond data.
     if actual != expected {
@@ -1283,13 +1398,14 @@ impl SourceTransactionBinding {
         if let Some(inputs) = inputs {
             verify_source_inputs(&document, inputs)?;
         }
-        validate_utc_timestamp(&document.retrieved_at, "source retrieval time")?;
-        let source_retrieved_at = chrono::DateTime::parse_from_rfc3339(&document.retrieved_at)
-            .expect("timestamp validated above");
+        let source_retrieved_at =
+            validate_utc_timestamp(&document.retrieved_at, "source retrieval time")?;
         validate_git_source(
             &document.ossf_malicious_packages,
             "https://github.com/ossf/malicious-packages.git",
-            "CC-BY-4.0",
+            // The repository is Apache-2.0. Its `ghsa-malware` feed republishes
+            // GitHub Advisory Database records, which are CC-BY-4.0.
+            "Apache-2.0 AND CC-BY-4.0",
             "OpenSSF",
         )?;
         validate_git_source(
@@ -1352,12 +1468,12 @@ impl SourceTransactionBinding {
         validate_lower_hex(&anchors.content_sha256, 32, "Web3 anchor content SHA-256")?;
         let registry = &document.registry_version_snapshot;
         validate_commit(&registry.ossf_commit, "registry snapshot OpenSSF commit")?;
-        validate_utc_timestamp(&registry.retrieved_at, "registry snapshot retrieval time")?;
-        let registry_retrieved_at = chrono::DateTime::parse_from_rfc3339(&registry.retrieved_at)
-            .expect("timestamp validated above");
+        let registry_retrieved_at =
+            validate_utc_timestamp(&registry.retrieved_at, "registry snapshot retrieval time")?;
         if registry.ossf_commit != document.ossf_malicious_packages.commit
             || registry_retrieved_at > source_retrieved_at
-            || source_retrieved_at - registry_retrieved_at > chrono::Duration::hours(1)
+            || source_retrieved_at.duration_since(registry_retrieved_at)
+                > SignedDuration::from_hours(1)
             || registry.source_urls
                 != [
                     "https://registry.npmjs.org/".to_string(),
@@ -1372,12 +1488,11 @@ impl SourceTransactionBinding {
         }
         validate_lower_hex(&registry.sha256, 32, "registry snapshot SHA-256")?;
 
-        let snapshot_bytes = std::fs::read(snapshot_path).map_err(|error| {
-            format!(
-                "cannot read registry snapshot {}: {error}",
-                snapshot_path.display()
-            )
-        })?;
+        let snapshot_bytes = tirith_core::util::read_regular_capped(
+            snapshot_path,
+            MAX_REGISTRY_AGGREGATE_BYTES as u64,
+        )
+        .map_err(|error| format!("cannot read registry snapshot within byte cap: {error:?}"))?;
         let actual_snapshot_sha256 = sha256_hex(&snapshot_bytes);
         if registry.bytes != snapshot_bytes.len() || registry.sha256 != actual_snapshot_sha256 {
             return Err(
@@ -1415,45 +1530,64 @@ impl SourceTransactionBinding {
 
 impl RegistrySnapshotStore {
     fn load(path: &Path, binding: &SourceTransactionBinding) -> FeedResult<Self> {
-        let bytes = std::fs::read(path).map_err(|error| {
-            format!("cannot read registry snapshot {}: {error}", path.display())
-        })?;
-        if bytes.len() > MAX_REGISTRY_AGGREGATE_BYTES {
-            return Err(format!(
-                "registry snapshot is {} bytes, above the {} byte aggregate cap",
-                bytes.len(),
-                MAX_REGISTRY_AGGREGATE_BYTES
-            ));
-        }
+        let bytes =
+            tirith_core::util::read_regular_capped(path, MAX_REGISTRY_AGGREGATE_BYTES as u64)
+                .map_err(|error| {
+                    format!("cannot read registry snapshot within byte cap: {error:?}")
+                })?;
         if sha256_hex(&bytes) != binding.registry_snapshot_sha256 {
             return Err("registry snapshot digest changed after provenance validation".to_string());
         }
         let document: RegistrySnapshotDocument = serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid registry snapshot JSON: {error}"))?;
+        Self::from_document(
+            document,
+            &binding.ossf_commit,
+            Some(&binding.registry_retrieved_at),
+            binding.registry_packages,
+            RegistryEndpoints::Production,
+        )
+        .map(|(store, _)| store)
+    }
+
+    fn from_document(
+        document: RegistrySnapshotDocument,
+        expected_commit: &str,
+        expected_time: Option<&str>,
+        expected_packages: usize,
+        endpoints: RegistryEndpoints,
+    ) -> FeedResult<(Self, usize)> {
         if document.schema_version != REGISTRY_SNAPSHOT_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported registry snapshot schema {}",
                 document.schema_version
             ));
         }
-        if document.ossf_commit != binding.ossf_commit {
+        if document.ossf_commit != expected_commit {
             return Err(format!(
                 "registry snapshot OpenSSF commit {} does not match expected {}",
-                document.ossf_commit, binding.ossf_commit
+                document.ossf_commit, expected_commit
             ));
         }
-        if document.retrieved_at != binding.registry_retrieved_at {
+        if expected_time.is_some_and(|time| document.retrieved_at != time) {
             return Err("registry snapshot retrieval time does not match provenance".to_string());
         }
         validate_utc_timestamp(&document.retrieved_at, "registry snapshot retrieval time")?;
         if document.packages.len() > MAX_BOUNDED_PACKAGE_REQUESTS {
             return Err("registry snapshot exceeds bounded-package cap".to_string());
         }
-        if document.packages.len() != binding.registry_packages {
+        if document.packages.len() != expected_packages {
             return Err("registry snapshot package count does not match provenance".to_string());
         }
+        // Serialized version lists can be much smaller than the metadata
+        // responses they represent. Enforce both budgets independently.
+        let mut response_bytes = 0usize;
         let mut packages = BTreeMap::new();
         for package in document.packages {
+            response_bytes = response_bytes
+                .checked_add(package.response_bytes)
+                .filter(|&total| total <= MAX_REGISTRY_AGGREGATE_BYTES)
+                .ok_or("registry responses exceed aggregate byte cap")?;
             let ecosystem = Ecosystem::from_name(&package.ecosystem).ok_or_else(|| {
                 format!(
                     "registry snapshot has unsupported ecosystem {:?}",
@@ -1470,7 +1604,7 @@ impl RegistrySnapshotStore {
                     package.name
                 ));
             }
-            let expected_url = registry_metadata_url(&key)?;
+            let expected_url = registry_metadata_url(&key, endpoints)?;
             if package.source_url != expected_url.as_str() {
                 return Err(format!(
                     "registry snapshot entry for {} has unexpected source URL",
@@ -1501,6 +1635,15 @@ impl RegistrySnapshotStore {
                 ));
             }
             let versions = package.versions;
+            for version in &versions {
+                validate_osv_value(version, "registry version")?;
+            }
+            if versions.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!(
+                    "registry snapshot versions for {} are not strictly sorted and unique",
+                    key.name
+                ));
+            }
             let version_set = match package.resolution {
                 RegistrySnapshotResolution::RegistryVersions => {
                     if package.http_status != 200
@@ -1512,7 +1655,7 @@ impl RegistrySnapshotStore {
                             key.name
                         ));
                     }
-                    RegistryVersionSet::Versions(versions.clone())
+                    RegistryVersionSet::Versions(versions)
                 }
                 RegistrySnapshotResolution::PackageNotFound => {
                     if package.http_status != 404
@@ -1540,23 +1683,19 @@ impl RegistrySnapshotStore {
                     RegistryVersionSet::PackageUnpublished
                 }
             };
-            for version in &versions {
-                validate_osv_value(version, "registry version")?;
-            }
-            if versions.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(format!(
-                    "registry snapshot versions for {} are not strictly sorted and unique",
-                    key.name
-                ));
-            }
-            if packages.insert(key.clone(), version_set).is_some() {
-                return Err(format!(
-                    "duplicate registry snapshot entry for {}",
-                    key.name
-                ));
+            match packages.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(version_set);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(format!(
+                        "duplicate registry snapshot entry for {}",
+                        slot.key().name
+                    ));
+                }
             }
         }
-        Ok(Self { packages })
+        Ok((Self { packages }, response_bytes))
     }
 
     fn ensure_fully_consumed(&self) -> FeedResult<()> {
@@ -1592,23 +1731,17 @@ fn validate_osv_value(value: &str, label: &str) -> FeedResult<()> {
     Ok(())
 }
 
-fn parse_range_projection(
+// Keep the source semantics separate from what a signed package record can
+// express. A true package-wide claim does not erase its sibling intervals.
+fn parse_osv_intervals(
     ranges: &[OsvRange],
     ecosystem: Ecosystem,
-    path: &Path,
-) -> FeedResult<RangeProjection> {
-    if ranges.is_empty() {
-        return Ok(RangeProjection::None);
-    }
+) -> FeedResult<(bool, Vec<OsvInterval>)> {
     let mut intervals = Vec::new();
     let mut whole_package = false;
     for range in ranges {
         if !range.extra.is_empty() {
-            return Err(format!(
-                "{} has unsupported OSV range fields {:?}",
-                path.display(),
-                range.extra.keys().collect::<Vec<_>>()
-            ));
+            return Err("unsupported OSV range fields".to_string());
         }
         let supported_range_type = range.range_type == "ECOSYSTEM"
             || (range.range_type == "SEMVER"
@@ -1617,109 +1750,240 @@ fn parse_range_projection(
                     Ecosystem::Npm | Ecosystem::Crates | Ecosystem::Go
                 ));
         if !supported_range_type {
-            return Err(format!(
-                "{} uses unsupported confirmed OSV range type {:?}",
-                path.display(),
-                range.range_type
-            ));
+            return Err("unsupported confirmed OSV range type".to_string());
         }
         if range.events.is_empty() {
-            return Err(format!(
-                "{} has an OSV range without events",
-                path.display()
-            ));
+            return Err("OSV range without events".to_string());
         }
-        let mut open: Option<String> = None;
+        let mut open: Option<&str> = None;
+        let mut previous_close = None;
         for event in &range.events {
-            if !event.extra.is_empty() {
-                return Err(format!(
-                    "{} has unsupported OSV event fields {:?}",
-                    path.display(),
-                    event.extra.keys().collect::<Vec<_>>()
-                ));
-            }
-            let key_count = [
-                event.introduced.is_some(),
-                event.fixed.is_some(),
-                event.last_affected.is_some(),
-                event.limit.is_some(),
-            ]
-            .into_iter()
-            .filter(|present| *present)
-            .count();
-            if key_count != 1 {
-                return Err(format!(
-                    "{} has an OSV event with {key_count} recognized keys; expected exactly one",
-                    path.display()
-                ));
-            }
-            if let Some(introduced) = &event.introduced {
-                validate_osv_value(introduced, "introduced boundary")?;
-                if open.replace(introduced.clone()).is_some() {
-                    return Err(format!(
-                        "{} opens an OSV interval before closing the previous interval",
-                        path.display()
-                    ));
+            let (kind, close) = match event {
+                OsvEvent::Introduced(introduced) => {
+                    validate_osv_value(introduced, "introduced boundary")?;
+                    if open.replace(introduced).is_some() {
+                        return Err("OSV interval opened before closing the previous one".into());
+                    }
+                    if let Some((kind, end)) = previous_close {
+                        // A limit caps the entire range, not just one interval.
+                        if kind == RangeEndKind::Limit
+                            || introduced == "0"
+                            || compare_versions(ecosystem, end, introduced)? != Ordering::Less
+                        {
+                            return Err("unsupported or overlapping Go range events".into());
+                        }
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let (kind, close): (RangeEndKind, &str) = if let Some(value) = &event.fixed {
-                (RangeEndKind::Fixed, value.as_str())
-            } else if let Some(value) = &event.last_affected {
-                (RangeEndKind::LastAffected, value.as_str())
-            } else {
-                (
-                    RangeEndKind::Limit,
-                    event.limit.as_deref().unwrap_or_default(),
-                )
+                OsvEvent::Fixed(value) => (RangeEndKind::Fixed, value),
+                OsvEvent::LastAffected(value) => (RangeEndKind::LastAffected, value),
+                OsvEvent::Limit(value) => (RangeEndKind::Limit, value),
+                OsvEvent::Unsupported(serde::de::IgnoredAny) => {
+                    return Err("expected exactly one recognized string per OSV event".into());
+                }
             };
             validate_osv_value(close, "range closing boundary")?;
-            let introduced = open.take().ok_or_else(|| {
-                format!(
-                    "{} closes an OSV interval before introducing it",
-                    path.display()
-                )
-            })?;
+            let introduced = open
+                .take()
+                .ok_or_else(|| "OSV interval closed before introducing it".to_string())?;
+            if ecosystem == Ecosystem::Go {
+                if let Some((previous, _)) = previous_close {
+                    if kind != RangeEndKind::Limit && previous != kind {
+                        return Err("Go range mixes fixed and last_affected events".into());
+                    }
+                }
+                previous_close = Some((kind, close.as_str()));
+            }
             intervals.push(OsvInterval {
-                introduced,
-                end: Some((kind, close.to_string())),
+                introduced: introduced.to_owned(),
+                end: Some((kind, close.clone())),
             });
         }
         if let Some(introduced) = open {
             if introduced == "0" {
                 whole_package = true;
             } else {
-                // The signed database has no open-ended range encoding, so
-                // `>= introduced` is materialized against the audited registry
-                // snapshot like a closed interval: every currently published
-                // version at or above the boundary becomes an exact claim, a
-                // registry 404 becomes a whole-package claim, and a boundary
-                // the registry no longer lists is still emitted exactly. It is
-                // never silently broadened to all versions.
                 intervals.push(OsvInterval {
-                    introduced,
+                    introduced: introduced.to_owned(),
                     end: None,
                 });
             }
         }
     }
-    // A package-wide interval changes only the aggregate projection. It must
-    // not let malformed sibling intervals escape validation, because that
-    // would turn contradictory confirmed source data into a broader claim.
     for interval in &intervals {
         validate_interval_order(ecosystem, interval)?;
+    }
+    Ok((whole_package, intervals))
+}
+
+fn parse_range_projection(
+    ranges: &[OsvRange],
+    ecosystem: Ecosystem,
+) -> FeedResult<RangeProjection> {
+    if ranges.is_empty() {
+        return Ok(RangeProjection::None);
+    }
+    let (whole_package, intervals) = parse_osv_intervals(ranges, ecosystem)?;
+    // Comparing two versions does not give us a complete universe of them.
+    // Gate before both the aggregate whole-package projection and the shared
+    // snapshot request planner, including when explicit versions coexist.
+    if ecosystem == Ecosystem::Go && !intervals.is_empty() {
+        return Ok(RangeProjection::GoIntervals {
+            whole_package,
+            intervals,
+        });
     }
     if whole_package {
         return Ok(RangeProjection::WholePackage);
     }
-    if intervals.is_empty() {
-        return Err(format!("{} produced no OSV intervals", path.display()));
-    }
     Ok(RangeProjection::Bounded(intervals))
+}
+
+fn go_range_refusal(intervals: &[OsvInterval]) -> String {
+    let shape = if intervals.iter().any(|interval| interval.end.is_none()) {
+        "nonzero open"
+    } else {
+        "bounded"
+    };
+    format!(
+        "Go {shape} range is not safely representable in signed ThreatDB v1/v2: \
+         records store only exact versions or a whole-package flag, and Go proxy lists \
+         omit pseudo-versions. Keep the reviewed OpenSSF pin until a range-capable \
+         reader and writer are deployed, or review this record's published versions in \
+         ossf_partial_records.json."
+    )
+}
+
+const SHARED_SERVICES: &str = include_str!("../../assets/data/shared_services.txt");
+
+/// Reviewed hosts that are never an indicator by themselves.
+struct SharedServices {
+    shared: BTreeSet<&'static str>,
+    utility: BTreeSet<&'static str>,
+}
+
+fn shared_services() -> SharedServices {
+    let mut services = SharedServices {
+        shared: tirith_core::data::known_domains().iter().copied().collect(),
+        utility: BTreeSet::new(),
+    };
+    for line in SHARED_SERVICES.lines() {
+        match line.split_once(' ') {
+            Some(("shared", host)) => services.shared.insert(host),
+            Some(("utility", host)) => services.utility.insert(host),
+            _ => false,
+        };
+    }
+    services
+}
+
+impl SharedServices {
+    /// Whether an indicator for `host` would also match a shared service. The
+    /// client matches subdomains, so a parent domain of a service counts.
+    fn cover(&self, host: &str) -> bool {
+        let host = canonical_threat_hostname(host).unwrap_or_else(|| host.trim().to_string());
+        let suffix = format!(".{host}");
+        self.shared
+            .iter()
+            .chain(&self.utility)
+            .any(|service| *service == host || service.ends_with(&suffix))
+    }
+
+    fn is_utility(&self, host: &str) -> bool {
+        // An address has no canonical host name and is listed as it is written.
+        self.utility.contains(host)
+            || canonical_threat_hostname(host)
+                .is_some_and(|host| self.utility.contains(host.as_str()))
+    }
+}
+
+/// Go records reviewed one at a time so that a few ranges cannot hold back the
+/// whole OpenSSF source. Each entry stores the published versions inside the
+/// range and names what is missed. A record that is not listed, or whose bytes
+/// changed since the review, still stops the build.
+const OSSF_PARTIAL_RECORDS: &str = include_str!("../../assets/data/ossf_partial_records.json");
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialRecords {
+    schema_version: u32,
+    #[serde(rename = "comment")]
+    _comment: String,
+    records: Vec<PartialRecord>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialRecord {
+    id: String,
+    sha256: String,
+    module: String,
+    exact_versions: Vec<String>,
+    not_covered: String,
+}
+
+impl PartialRecords {
+    fn parse(json: &str) -> FeedResult<Self> {
+        let file: Self = serde_json::from_str(json)
+            .map_err(|error| format!("invalid reviewed OpenSSF partial records: {error}"))?;
+        let mut ids = BTreeSet::new();
+        let valid = file.schema_version == 1
+            && file.records.iter().all(|record| {
+                ids.insert(record.id.as_str())
+                    && record.id.starts_with("MAL-")
+                    && record.sha256.len() == 64
+                    && record
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && !record.module.is_empty()
+                    && !record.exact_versions.is_empty()
+                    // A spelling that a client never looks up would not match.
+                    && record.exact_versions.iter().all(|version| {
+                        VersionIntent::from_go_version(version)
+                            .exact_version()
+                            .is_some_and(|exact| exact == version.as_str())
+                    })
+                    && !record.not_covered.trim().is_empty()
+            });
+        if !valid {
+            return Err("invalid reviewed OpenSSF partial records: duplicate or incomplete".into());
+        }
+        Ok(file)
+    }
+
+    /// The reviewed versions for one affected module, or why there are none.
+    fn versions_for(
+        &self,
+        id: &str,
+        content: &str,
+        module: &str,
+        intervals: &[OsvInterval],
+    ) -> Result<&[String], &'static str> {
+        let Some(record) = self.records.iter().find(|record| record.id == id) else {
+            return Err("");
+        };
+        if format!("{:x}", Sha256::digest(content.as_bytes())) != record.sha256 {
+            return Err(" The record changed after its review. Review it again.");
+        }
+        if record.module != module {
+            return Err(" The review covers a different module.");
+        }
+        for version in &record.exact_versions {
+            let inside = intervals
+                .iter()
+                .any(|interval| interval_contains(Ecosystem::Go, interval, version) == Ok(true));
+            if !inside {
+                return Err(" The review lists a version outside the range.");
+            }
+        }
+        Ok(&record.exact_versions)
+    }
 }
 
 fn collect_ossf(
     root: &Path,
+    reviewed: &PartialRecords,
 ) -> FeedResult<(
     Vec<PackageEntry>,
     Vec<PendingOssfClaim>,
@@ -1869,16 +2133,61 @@ fn collect_ossf(
                 ecosystem,
                 name: canonical_package_name(ecosystem, &package.name),
             };
+            // Only carry a bounded MAL identifier into the diagnostic, not
+            // an untrusted directory, module path, or arbitrary filename.
+            let label = if file_id.len() <= 32
+                && file_id[4..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-')
+            {
+                file_id
+            } else {
+                "OpenSSF record"
+            };
             let mut explicit_versions = affected.versions.clone();
             for version in &explicit_versions {
                 validate_osv_value(version, "explicit affected version")?;
             }
+            if ecosystem == Ecosystem::Go {
+                // OSV writes `6.11.2`. Go, and so every client lookup, needs
+                // `v6.11.2`; the bare form would never match.
+                for version in &mut explicit_versions {
+                    let bare = version.strip_prefix('v').unwrap_or(version);
+                    *version = VersionIntent::from_go_version(&format!("v{bare}"))
+                        .exact_version()
+                        .ok_or_else(|| format!("{label}: unsupported explicit Go version"))?
+                        .to_string();
+                }
+            }
             explicit_versions.sort();
             explicit_versions.dedup();
 
-            let projection = parse_range_projection(&affected.ranges, ecosystem, &path)
-                .map_err(|error| format!("unsupported_confirmed_shapes=1: {error}"))?;
+            let unsupported =
+                |error: String| format!("unsupported_confirmed_shapes=1: {label}: {error}");
+            let mut projection =
+                parse_range_projection(&affected.ranges, ecosystem).map_err(unsupported)?;
+            if let RangeProjection::GoIntervals {
+                whole_package,
+                intervals,
+            } = &projection
+            {
+                // A package-wide sibling range contradicts the narrower ones.
+                let versions = if *whole_package {
+                    Err("")
+                } else {
+                    reviewed.versions_for(file_id, &content, &package.name, intervals)
+                };
+                let versions = versions
+                    .map_err(|why| unsupported(format!("{}{why}", go_range_refusal(intervals))))?;
+                explicit_versions.extend_from_slice(versions);
+                explicit_versions.sort();
+                explicit_versions.dedup();
+                stats.reviewed_partial_records += 1;
+                // From here it is an ordinary claim about exact versions.
+                projection = RangeProjection::None;
+            }
             match projection {
+                RangeProjection::GoIntervals { .. } => unreachable!("resolved above"),
                 RangeProjection::WholePackage => {
                     stats.direct_whole_package_claims += 1;
                     stats.exact_versions_emitted += explicit_versions.len();
@@ -1892,9 +2201,7 @@ fn collect_ossf(
                         reference: reference.clone(),
                     });
                 }
-                // Only ecosystems with a pinned comparator reach here
-                // (parse_range_projection fails closed for the others), and
-                // those are exactly the ecosystems with a registry fetcher.
+                // Only ranges with a supported snapshot projection reach here.
                 RangeProjection::Bounded(intervals) => pending.push(PendingOssfClaim {
                     key,
                     explicit_versions,
@@ -1947,6 +2254,9 @@ fn compare_versions(ecosystem: Ecosystem, left: &str, right: &str) -> FeedResult
             .ok_or_else(|| format!("unsupported npm version boundary {left:?} or {right:?}")),
         Ecosystem::PyPI => tirith_core::version_intent::compare_pep440_public_versions(left, right)
             .ok_or_else(|| format!("unsupported PyPI version boundary {left:?} or {right:?}")),
+        Ecosystem::Go => compare_go_versions(left, right).ok_or_else(|| {
+            "invalid Go version boundary: expected a concrete module SemVer".to_string()
+        }),
         other => Err(format!(
             "bounded OpenSSF ranges for {other} are not safely representable by the current pinned comparator"
         )),
@@ -1997,19 +2307,28 @@ fn validate_interval_order(ecosystem: Ecosystem, interval: &OsvInterval) -> Feed
         RangeEndKind::LastAffected => ordering != Ordering::Greater,
     };
     if !valid {
-        return Err(format!(
-            "contradictory affected interval {} .. {:?} {}",
-            interval.introduced, kind, end
-        ));
+        return Err(format!("contradictory affected interval ({kind:?} close)"));
     }
     Ok(())
 }
 
 fn parse_ossf_with_provider(
     root: &Path,
-    mut provider: Option<&mut dyn RegistryVersionProvider>,
+    provider: Option<&mut dyn RegistryVersionProvider>,
 ) -> FeedResult<(Vec<PackageEntry>, OssfStats, OssfIndicators)> {
-    let (mut entries, pending, mut stats, indicators) = collect_ossf(root)?;
+    parse_ossf_with_reviews(
+        root,
+        provider,
+        &PartialRecords::parse(OSSF_PARTIAL_RECORDS)?,
+    )
+}
+
+fn parse_ossf_with_reviews(
+    root: &Path,
+    mut provider: Option<&mut dyn RegistryVersionProvider>,
+    reviewed: &PartialRecords,
+) -> FeedResult<(Vec<PackageEntry>, OssfStats, OssfIndicators)> {
+    let (mut entries, pending, mut stats, indicators) = collect_ossf(root, reviewed)?;
     let request_set: BTreeSet<RegistryPackageKey> =
         pending.iter().map(|claim| claim.key.clone()).collect();
     if request_set.len() > MAX_BOUNDED_PACKAGE_REQUESTS {
@@ -2047,94 +2366,7 @@ fn parse_ossf_with_provider(
                 claim.key.name
             )
         })?;
-        stats.open_ended_intervals += claim
-            .intervals
-            .iter()
-            .filter(|interval| interval.end.is_none())
-            .count();
-        // The source names these versions as affected regardless of what the
-        // registry currently lists: an `introduced` boundary and a
-        // `last_affected` close are affected by OSV semantics, and a registry
-        // that unpublished them (npm does after an incident) must not make the
-        // claim forget them. `fixed`/`limit` closes are never affected.
-        let mut affected = claim.explicit_versions;
-        for interval in &claim.intervals {
-            validate_interval_order(claim.key.ecosystem, interval)?;
-            if interval.introduced != "0" {
-                affected.push(interval.introduced.clone());
-            }
-            if let Some((RangeEndKind::LastAffected, end)) = &interval.end {
-                affected.push(end.clone());
-            }
-        }
-        let versions = match version_set {
-            RegistryVersionSet::Versions(versions) => versions,
-            RegistryVersionSet::PackageNotFound | RegistryVersionSet::PackageUnpublished => {
-                // The exact registry endpoint returned an authenticated 404, or
-                // npm's stub for a fully unpublished package. There is no
-                // universe to enumerate, so the claim stays exactly what the
-                // source names. It is deliberately NOT broadened to the whole
-                // name: dependency-confusion targets are names that legitimately
-                // exist in private registries, and a version-bounded record
-                // says nothing about those versions. Only when the record names
-                // no exact version at all (for example `[0, fixed X)`) is the
-                // absent public package claimed as a whole, since every version
-                // the source can mean is below X and nothing is installable.
-                affected.sort();
-                affected.dedup();
-                let whole_package = affected.is_empty();
-                if whole_package {
-                    stats.registry_absent_whole_claims += 1;
-                } else if matches!(version_set, RegistryVersionSet::PackageNotFound) {
-                    stats.registry_not_found_exact_claims += 1;
-                } else {
-                    stats.registry_unpublished_exact_claims += 1;
-                }
-                stats.exact_versions_emitted += affected.len();
-                entries.push(PackageEntry {
-                    ecosystem: claim.key.ecosystem,
-                    name: claim.key.name,
-                    affected_versions: affected,
-                    all_versions_malicious: whole_package,
-                    source: ThreatSource::OssfMalicious,
-                    confidence: claim.confidence,
-                    reference: claim.reference,
-                });
-                continue;
-            }
-        };
-        for interval in &claim.intervals {
-            let mut interval_matches = 0usize;
-            for version in versions {
-                if interval_contains(claim.key.ecosystem, interval, version)? {
-                    affected.push(version.clone());
-                    interval_matches += 1;
-                }
-            }
-            if interval_matches == 0 {
-                stats.empty_registry_intervals_projected += 1;
-            } else {
-                stats.bounded_intervals_materialized += 1;
-            }
-        }
-        affected.sort();
-        affected.dedup();
-        if affected.is_empty() {
-            return Err(format!(
-                "bounded confirmed claim for {}:{} materialized to no versions",
-                claim.key.ecosystem, claim.key.name
-            ));
-        }
-        stats.exact_versions_emitted += affected.len();
-        entries.push(PackageEntry {
-            ecosystem: claim.key.ecosystem,
-            name: claim.key.name,
-            affected_versions: affected,
-            all_versions_malicious: false,
-            source: ThreatSource::OssfMalicious,
-            confidence: claim.confidence,
-            reference: claim.reference,
-        });
+        entries.push(materialize_ossf_claim(claim, version_set, &mut stats)?);
     }
     stats.parsed_packages = entries.len();
     if entries.is_empty() {
@@ -2144,6 +2376,100 @@ fn parse_ossf_with_provider(
         ));
     }
     Ok((entries, stats, indicators))
+}
+
+fn materialize_ossf_claim(
+    claim: PendingOssfClaim,
+    version_set: &RegistryVersionSet,
+    stats: &mut OssfStats,
+) -> FeedResult<PackageEntry> {
+    stats.open_ended_intervals += claim
+        .intervals
+        .iter()
+        .filter(|interval| interval.end.is_none())
+        .count();
+    // The source names these versions as affected regardless of what the
+    // registry currently lists: an `introduced` boundary and a
+    // `last_affected` close are affected by OSV semantics, and a registry
+    // that unpublished them (npm does after an incident) must not make the
+    // claim forget them. `fixed`/`limit` closes are never affected.
+    let mut affected = claim.explicit_versions;
+    for interval in &claim.intervals {
+        validate_interval_order(claim.key.ecosystem, interval)?;
+        if interval.introduced != "0" {
+            affected.push(interval.introduced.clone());
+        }
+        if let Some((RangeEndKind::LastAffected, end)) = &interval.end {
+            affected.push(end.clone());
+        }
+    }
+    let versions = match version_set {
+        RegistryVersionSet::Versions(versions) => versions,
+        RegistryVersionSet::PackageNotFound | RegistryVersionSet::PackageUnpublished => {
+            // The exact registry endpoint returned an authenticated 404, or
+            // npm's stub for a fully unpublished package. There is no
+            // universe to enumerate, so the claim stays exactly what the
+            // source names. It is deliberately NOT broadened to the whole
+            // name: dependency-confusion targets are names that legitimately
+            // exist in private registries, and a version-bounded record
+            // says nothing about those versions. Only when the record names
+            // no exact version at all (for example `[0, fixed X)`) is the
+            // absent public package claimed as a whole, since every version
+            // the source can mean is below X and nothing is installable.
+            affected.sort();
+            affected.dedup();
+            let whole_package = affected.is_empty();
+            if whole_package {
+                stats.registry_absent_whole_claims += 1;
+            } else if matches!(version_set, RegistryVersionSet::PackageNotFound) {
+                stats.registry_not_found_exact_claims += 1;
+            } else {
+                stats.registry_unpublished_exact_claims += 1;
+            }
+            stats.exact_versions_emitted += affected.len();
+            return Ok(PackageEntry {
+                ecosystem: claim.key.ecosystem,
+                name: claim.key.name,
+                affected_versions: affected,
+                all_versions_malicious: whole_package,
+                source: ThreatSource::OssfMalicious,
+                confidence: claim.confidence,
+                reference: claim.reference,
+            });
+        }
+    };
+    for interval in &claim.intervals {
+        let mut interval_matches = 0usize;
+        for version in versions {
+            if interval_contains(claim.key.ecosystem, interval, version)? {
+                affected.push(version.clone());
+                interval_matches += 1;
+            }
+        }
+        if interval_matches == 0 {
+            stats.empty_registry_intervals_projected += 1;
+        } else {
+            stats.bounded_intervals_materialized += 1;
+        }
+    }
+    affected.sort();
+    affected.dedup();
+    if affected.is_empty() {
+        return Err(format!(
+            "bounded confirmed claim for {}:{} materialized to no versions",
+            claim.key.ecosystem, claim.key.name
+        ));
+    }
+    stats.exact_versions_emitted += affected.len();
+    Ok(PackageEntry {
+        ecosystem: claim.key.ecosystem,
+        name: claim.key.name,
+        affected_versions: affected,
+        all_versions_malicious: false,
+        source: ThreatSource::OssfMalicious,
+        confidence: claim.confidence,
+        reference: claim.reference,
+    })
 }
 
 #[cfg(test)]
@@ -2394,49 +2720,9 @@ fn parse_urlhaus_file(path: &Path) -> FeedResult<Vec<String>> {
 }
 
 fn parse_threatfox_file(path: &Path) -> FeedResult<(Vec<String>, Vec<Ipv4Addr>)> {
-    const MAX_DECOMPRESSED: u64 = 512 * 1024 * 1024;
+    // Keep one compressed snapshot even for non-seekable input paths. The
+    // shared reader selects, validates and parses the first CSV in one pass.
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))
-        .map_err(|e| format!("invalid ThreatFox ZIP: {e}"))?;
-    let mut found_csv = false;
-    for index in 0..archive.len() {
-        let mut member = archive
-            .by_index(index)
-            .map_err(|e| format!("cannot read ThreatFox ZIP member {index}: {e}"))?;
-        if !member.name().ends_with(".csv") {
-            continue;
-        }
-        found_csv = true;
-        let mut csv_bytes = Vec::new();
-        member
-            .by_ref()
-            .take(MAX_DECOMPRESSED + 1)
-            .read_to_end(&mut csv_bytes)
-            .map_err(|e| format!("cannot extract ThreatFox CSV: {e}"))?;
-        if csv_bytes.len() as u64 > MAX_DECOMPRESSED {
-            return Err("ThreatFox CSV exceeds 512 MiB decompressed limit".to_string());
-        }
-        let mut validator = csv::ReaderBuilder::new()
-            .has_headers(true)
-            .flexible(true)
-            .from_reader(csv_bytes.as_slice());
-        let headers = validator
-            .headers()
-            .map_err(|e| format!("invalid ThreatFox CSV headers: {e}"))?
-            .clone();
-        if !headers.iter().any(|header| header == "ioc") {
-            return Err("ThreatFox CSV has no ioc column".to_string());
-        }
-        for (record_index, record) in validator.records().enumerate() {
-            record
-                .map_err(|e| format!("invalid ThreatFox CSV record {}: {e}", record_index + 2))?;
-        }
-        break;
-    }
-    if !found_csv {
-        return Err("ThreatFox ZIP did not contain a CSV payload".to_string());
-    }
-    drop(archive);
     let entries = parse_threatfox_zip(std::io::Cursor::new(bytes))
         .map_err(|e| format!("invalid ThreatFox ZIP: {e}"))?;
     if entries.hostnames.is_empty() && entries.ips.is_empty() {
@@ -2497,6 +2783,17 @@ fn parse_exfil_endpoints_file(path: &Path) -> FeedResult<Vec<String>> {
         return Err("exfil-endpoint list contains no valid hostnames".to_string());
     }
     Ok(entries)
+}
+
+/// Parse the reviewed skill sources. Fail-closed like the feeds around it.
+fn parse_skill_sources_file(path: &Path) -> FeedResult<SkillSources> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sources = SkillSources::parse(&contents)?;
+    if sources.hosts.is_empty() && sources.repositories.is_empty() && sources.files.is_empty() {
+        return Err("skill-source list contains no records".to_string());
+    }
+    Ok(sources)
 }
 
 /// Read and parse the curated malicious file-hash companion feed. Fail-closed for
@@ -2947,6 +3244,33 @@ fn insert_ip_indicator(
         .or_insert(source);
 }
 
+// The offline commands use only explicit, bounded, non-symlink key files.
+// Preserve the existing release compiler's file and environment behavior.
+fn load_key_file(path: &Path, cap: Option<u64>) -> FeedResult<[u8; 32]> {
+    let content = match cap {
+        Some(limit) => {
+            let bytes = tirith_core::util::read_text_no_follow_capped(path, limit)
+                .map_err(|error| format!("cannot read review key file: {error:?}"))?;
+            String::from_utf8(bytes).map_err(|_| "invalid review key encoding")?
+        }
+        None => std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read signing key file {}: {e}", path.display()))?,
+    };
+    let bytes = BASE64.decode(content.trim()).map_err(|e| {
+        format!(
+            "cannot decode base64 signing key from {}: {e}",
+            path.display()
+        )
+    })?;
+    bytes.try_into().map_err(|bytes: Vec<u8>| {
+        format!(
+            "signing key file {} has wrong length (expected 32, got {})",
+            path.display(),
+            bytes.len()
+        )
+    })
+}
+
 fn load_signing_key(env_var: Option<&str>, key_file: Option<&Path>) -> Option<SigningKey> {
     // Try env var first, then key file.
     if let Some(var_name) = env_var {
@@ -2974,36 +3298,9 @@ fn load_signing_key(env_var: Option<&str>, key_file: Option<&Path>) -> Option<Si
     }
 
     if let Some(path) = key_file {
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                let b64_trimmed = content.trim();
-                match BASE64.decode(b64_trimmed) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        let mut key_bytes = [0u8; 32];
-                        key_bytes.copy_from_slice(&bytes);
-                        return Some(SigningKey::from_bytes(&key_bytes));
-                    }
-                    Ok(bytes) => {
-                        eprintln!(
-                            "warning: signing key file {} has wrong length (expected 32, got {})",
-                            path.display(),
-                            bytes.len()
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "warning: cannot decode base64 signing key from {}: {e}",
-                            path.display()
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot read signing key file {}: {e}",
-                    path.display()
-                );
-            }
+        match load_key_file(path, None) {
+            Ok(bytes) => return Some(SigningKey::from_bytes(&bytes)),
+            Err(error) => eprintln!("warning: {error}"),
         }
     }
 
@@ -3046,7 +3343,7 @@ fn expected_sources(
     typosquat_count: usize,
     artifact_sha256_count: usize,
     file_sha256_count: usize,
-    malicious_url_count: usize,
+    malicious_urls: &BTreeMap<String, ThreatSource>,
 ) -> Vec<SourceExpectation> {
     let mut expectations = Vec::new();
     for package in packages {
@@ -3063,7 +3360,9 @@ fn expected_sources(
     let ossf = source_counts_mut(&mut expectations, ThreatSource::OssfMalicious);
     ossf.artifact_sha256_count += artifact_sha256_count as u64;
     ossf.file_sha256_count += file_sha256_count as u64;
-    ossf.malicious_url_count += malicious_url_count as u64;
+    for source in malicious_urls.values() {
+        source_counts_mut(&mut expectations, *source).malicious_url_count += 1;
+    }
     expectations.retain(|expectation| expectation.counts.total() > 0);
     expectations
 }
@@ -3106,7 +3405,7 @@ fn verify_compiler_signature(data: &[u8], signing_key: &SigningKey) -> FeedResul
         return Err("staged database signer fingerprint does not match this run's key".to_string());
     }
     let signature =
-        Signature::from_slice(&data[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LENGTH])
+        Signature::try_from(&data[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LENGTH])
             .map_err(|e| format!("staged database has an invalid signature encoding: {e}"))?;
     let mut signed_data = Vec::with_capacity(SIGNATURE_OFFSET + data.len() - HEADER_SIZE);
     signed_data.extend_from_slice(&data[..SIGNATURE_OFFSET]);
@@ -3191,10 +3490,9 @@ fn load_upstream_observations(
         serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid upstream observations: {error}"))?;
     observations.validate()?;
-    if chrono::DateTime::parse_from_rfc3339(&observations.checked_at)
-        .map_err(|_| "invalid upstream observation time")?
-        > chrono::Utc::now()
-    {
+    let checked_at = utc::parse_rfc3339(&observations.checked_at)
+        .map_err(|_| "invalid upstream observation time")?;
+    if checked_at > Timestamp::now() {
         return Err("upstream observation time is in the future".into());
     }
     let provenance: serde_json::Value = serde_json::from_slice(
@@ -3212,9 +3510,9 @@ fn load_upstream_observations(
             let published = provenance[source]["commit_timestamp"]
                 .as_str()
                 .ok_or("observed source is missing its commit timestamp")?;
-            let published = chrono::DateTime::parse_from_rfc3339(published)
-                .map_err(|_| "invalid observed source commit time")?;
-            let candidate = chrono::DateTime::parse_from_rfc3339(&observation.candidate_timestamp)
+            let published =
+                utc::parse_rfc3339(published).map_err(|_| "invalid observed source commit time")?;
+            let candidate = utc::parse_rfc3339(&observation.candidate_timestamp)
                 .map_err(|_| "invalid observed candidate commit time")?;
             if published != candidate {
                 return Err("unchanged observed source has a different commit timestamp".into());
@@ -3413,7 +3711,7 @@ fn verify_source_integrity_manifest(
     let signature_bytes = BASE64
         .decode(signature_b64)
         .map_err(|error| format!("invalid source-integrity signature base64: {error}"))?;
-    let signature = Signature::from_slice(&signature_bytes)
+    let signature = Signature::try_from(signature_bytes.as_slice())
         .map_err(|error| format!("invalid source-integrity signature encoding: {error}"))?;
     signing_key
         .verifying_key()
@@ -3453,7 +3751,7 @@ fn verify_generation_manifest(
     let signature_bytes = BASE64
         .decode(signature_b64)
         .map_err(|error| format!("invalid generation signature base64: {error}"))?;
-    let signature = Signature::from_slice(&signature_bytes)
+    let signature = Signature::try_from(signature_bytes.as_slice())
         .map_err(|error| format!("invalid generation signature encoding: {error}"))?;
     signing_key
         .verifying_key()
@@ -3725,7 +4023,7 @@ fn validate_round_trip(
         }
         for url in expected.malicious_urls {
             if db.check_malicious_url(url).is_none() {
-                return Err("v2 round-trip lost an OSSF malicious URL".to_string());
+                return Err("v2 round-trip lost a malicious URL".to_string());
             }
         }
     }
@@ -3990,11 +4288,24 @@ where
     Ok(())
 }
 
-fn registry_metadata_url(key: &RegistryPackageKey) -> FeedResult<url::Url> {
-    let base = match key.ecosystem {
-        Ecosystem::Npm => "https://registry.npmjs.org/",
-        Ecosystem::PyPI => "https://pypi.org/pypi/",
-        ecosystem => {
+#[derive(Clone, Copy)]
+enum RegistryEndpoints {
+    Production,
+    GoReview,
+}
+
+fn registry_metadata_url(
+    key: &RegistryPackageKey,
+    endpoints: RegistryEndpoints,
+) -> FeedResult<url::Url> {
+    let base = match (key.ecosystem, endpoints) {
+        (Ecosystem::Npm, _) => "https://registry.npmjs.org/",
+        // A trailing slash adds an empty path segment before the package.
+        // Keep the release provenance contract unchanged; the independent
+        // review requests and verifies exactly /pypi/<canonical-name>/json.
+        (Ecosystem::PyPI, RegistryEndpoints::Production) => "https://pypi.org/pypi/",
+        (Ecosystem::PyPI, RegistryEndpoints::GoReview) => "https://pypi.org/pypi",
+        (ecosystem, _) => {
             return Err(format!(
                 "bounded registry snapshots are unsupported for {ecosystem}:{}",
                 key.name
@@ -4053,7 +4364,7 @@ fn npm_unpublished_stub_is_authentic(
     }
     let registry_timestamp = |value: &serde_json::Value| {
         value.as_str().is_some_and(|timestamp| {
-            timestamp.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+            timestamp.ends_with('Z') && utc::parse_rfc3339(timestamp).is_ok()
         })
     };
 
@@ -4218,6 +4529,19 @@ fn registry_media_type_is_allowed(
     }
 }
 
+type RegistryResponse = (u16, String, Vec<u8>);
+
+fn registry_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!(
+            "tirith-threatdb-compile/",
+            env!("CARGO_PKG_VERSION")
+        ))
+}
+
 /// One raw registry request: exact URL, exact `Accept`, no redirects, HTTP 200
 /// or 404 only, per-response byte cap. Returns the status, the Content-Type
 /// essence (lowercased, parameters stripped) and the body bytes.
@@ -4226,12 +4550,13 @@ fn fetch_registry_document(
     url: &url::Url,
     accept: &str,
     label: &str,
-) -> FeedResult<(u16, String, Vec<u8>)> {
+    budget: std::time::Duration,
+) -> FeedResult<RegistryResponse> {
     let response = tirith_core::threatdb::operations::send_with_retry(
         client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, accept),
-        std::time::Duration::from_secs(60),
+        budget.min(REGISTRY_REQUEST_BUDGET),
     )
     .map_err(|error| format!("registry snapshot request for {label}: {error}"))?;
     let http_status = response.status().as_u16();
@@ -4271,18 +4596,19 @@ fn fetch_registry_document(
 /// One bounded metadata request classified into a snapshot entry. The
 /// aggregate byte cap is enforced across workers by [`fetch_all_bounded`].
 fn fetch_registry_snapshot_package(
-    client: &reqwest::blocking::Client,
     key: &RegistryPackageKey,
+    endpoints: RegistryEndpoints,
+    fetch: impl FnOnce(&url::Url, &str) -> FeedResult<RegistryResponse>,
 ) -> FeedResult<RegistrySnapshotPackage> {
-    let url = registry_metadata_url(key)?;
+    let url = registry_metadata_url(key, endpoints)?;
     let accept = registry_media_type(key.ecosystem)?;
-    let (http_status, media_type, bytes) =
-        fetch_registry_document(client, &url, accept, &key.name)?;
-    registry_snapshot_package_from_response(key, http_status, media_type, &bytes)
+    let (http_status, media_type, bytes) = fetch(&url, accept)?;
+    registry_snapshot_package_from_response(key, url, http_status, media_type, &bytes)
 }
 
 fn registry_snapshot_package_from_response(
     key: &RegistryPackageKey,
+    url: url::Url,
     http_status: u16,
     media_type: String,
     bytes: &[u8],
@@ -4314,7 +4640,7 @@ fn registry_snapshot_package_from_response(
     Ok(RegistrySnapshotPackage {
         ecosystem: key.ecosystem.to_string(),
         name: key.name.clone(),
-        source_url: registry_metadata_url(key)?.to_string(),
+        source_url: url.into(),
         media_type,
         http_status,
         resolution,
@@ -4329,12 +4655,13 @@ fn registry_snapshot_package_from_response(
 /// across every worker, and the first failure stops all workers before they
 /// take another request. Errors are reported lowest input index first, so the
 /// outcome for a given request set does not depend on scheduling.
-fn fetch_all_bounded<F>(
-    requests: Vec<RegistryPackageKey>,
+fn fetch_all_bounded<K, F>(
+    requests: Vec<K>,
     concurrency: usize,
     fetch_one: F,
 ) -> FeedResult<Vec<RegistrySnapshotPackage>>
 where
+    K: std::borrow::Borrow<RegistryPackageKey> + Sync,
     F: Fn(&RegistryPackageKey) -> FeedResult<RegistrySnapshotPackage> + Sync,
 {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
@@ -4366,7 +4693,7 @@ where
                 if index >= requests.len() {
                     break;
                 }
-                let result = fetch_one(&requests[index]).and_then(|package| {
+                let result = fetch_one(requests[index].borrow()).and_then(|package| {
                     let total = aggregate_bytes
                         .fetch_add(package.response_bytes, AtomicOrdering::SeqCst)
                         .checked_add(package.response_bytes)
@@ -4391,7 +4718,7 @@ where
             None => {
                 return Err(format!(
                     "registry snapshot request for {} was not completed",
-                    requests[index].name
+                    requests[index].borrow().name
                 ))
             }
         }
@@ -4407,7 +4734,8 @@ fn fetch_registry_snapshots(root: &Path, ossf_commit: &str, output: &Path) -> Fe
     {
         return Err("--ossf-commit must be an exact lowercase 40-hex revision".to_string());
     }
-    let (_, pending, _, _) = collect_ossf(root)?;
+    let reviewed = PartialRecords::parse(OSSF_PARTIAL_RECORDS)?;
+    let (_, pending, _, _) = collect_ossf(root, &reviewed)?;
     let requests: BTreeSet<RegistryPackageKey> =
         pending.into_iter().map(|claim| claim.key).collect();
     if requests.len() > MAX_BOUNDED_PACKAGE_REQUESTS {
@@ -4418,25 +4746,22 @@ fn fetch_registry_snapshots(root: &Path, ossf_commit: &str, output: &Path) -> Fe
         ));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!(
-            "tirith-threatdb-compile/",
-            env!("CARGO_PKG_VERSION")
-        ))
+    let client = registry_client_builder()
         .build()
         .map_err(|error| format!("cannot build bounded registry client: {error}"))?;
     let packages = fetch_all_bounded(
         requests.into_iter().collect(),
         REGISTRY_FETCH_CONCURRENCY,
-        |key| fetch_registry_snapshot_package(&client, key),
+        |key| {
+            fetch_registry_snapshot_package(key, RegistryEndpoints::Production, |url, accept| {
+                fetch_registry_document(&client, url, accept, &key.name, REGISTRY_REQUEST_BUDGET)
+            })
+        },
     )?;
     let document = RegistrySnapshotDocument {
         schema_version: REGISTRY_SNAPSHOT_SCHEMA_VERSION,
         ossf_commit: ossf_commit.to_string(),
-        retrieved_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        retrieved_at: utc::seconds(Timestamp::now()),
         packages,
     };
     let bytes = serde_json::to_vec_pretty(&document)
@@ -4465,26 +4790,52 @@ fn fetch_registry_snapshots(root: &Path, ossf_commit: &str, output: &Path) -> Fe
 fn main() {
     let cli = Cli::parse();
 
-    // Handle sign-payload subcommand.
-    if let Some(Commands::SignPayload { payload, key_env }) = &cli.command {
-        let key = load_signing_key(Some(key_env), None).unwrap_or_else(|| {
-            eprintln!("error: could not load signing key from env var {key_env}");
+    // Only an invocation without a subcommand can enter database generation.
+    if let Some(command) = cli.command {
+        let result = match command {
+            Commands::SignPayload { payload, key_env } => {
+                let key = load_signing_key(Some(&key_env), None).unwrap_or_else(|| {
+                    eprintln!("error: could not load signing key from env var {key_env}");
+                    std::process::exit(1);
+                });
+                println!("{}", sign_payload(&payload, &key));
+                return;
+            }
+            Commands::FetchRegistrySnapshots {
+                ossf,
+                ossf_commit,
+                output,
+            } => {
+                fetch_registry_snapshots(&ossf, &ossf_commit, &output).unwrap_or_else(|error| {
+                    eprintln!("error: cannot fetch registry snapshots: {error}");
+                    std::process::exit(1);
+                });
+                eprintln!("registry snapshots written to {}", output.display());
+                return;
+            }
+            Commands::InventoryGoReview(inventory) => {
+                let (report, complete) = inventory.run();
+                println!("{report}");
+                if !complete {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Commands::FetchGoReviewRegistry(fetch) => {
+                if cli.sign_key_env.is_some() || cli.sign_key_file.is_some() {
+                    eprintln!("error: review registry fetch does not accept signing credentials");
+                    std::process::exit(2);
+                }
+                fetch.run()
+            }
+            Commands::BuildGoReview(build) => build.run(),
+            Commands::QueryGoReview(query) => query.run(),
+        };
+        let report = result.unwrap_or_else(|error| {
+            eprintln!("error: Go review: {error}");
             std::process::exit(1);
         });
-        println!("{}", sign_payload(payload, &key));
-        return;
-    }
-    if let Some(Commands::FetchRegistrySnapshots {
-        ossf,
-        ossf_commit,
-        output,
-    }) = &cli.command
-    {
-        fetch_registry_snapshots(ossf, ossf_commit, output).unwrap_or_else(|error| {
-            eprintln!("error: cannot fetch registry snapshots: {error}");
-            std::process::exit(1);
-        });
-        eprintln!("registry snapshots written to {}", output.display());
+        println!("{report}");
         return;
     }
 
@@ -4558,6 +4909,7 @@ fn main() {
     // Aggregated OpenSSF indicators (DB-A model). Hostname and IPv4 IOCs use
     // the common v1/v2 indexes; artifact hashes, file hashes, and URLs are v2.
     let mut ossf_indicators = OssfIndicators::default();
+    let mut ossf_withheld = BTreeSet::new();
     if let Some(ref ossf_dir) = cli.ossf {
         eprintln!(
             "  parsing OSSF malicious-packages from {}",
@@ -4585,7 +4937,7 @@ fn main() {
             require_minimum("OSSF", unique_packages, MIN_OSSF_PACKAGES),
         );
         eprintln!(
-            "    {} entries scanned, {} unique packages ({} parsed claims), {} whole-package claims, {} bounded intervals, {} empty-registry intervals projected exactly, {} open-ended intervals, {} registry-404 exact claims, {} registry-unpublished exact claims, {} registry-absent whole-package claims, {} exact versions, {} withdrawn, {} non-malicious, {} unknown ecosystem, {} unsupported shapes, {} snapshot failures",
+            "    {} entries scanned, {} unique packages ({} parsed claims), {} whole-package claims, {} bounded intervals, {} empty-registry intervals projected exactly, {} open-ended intervals, {} registry-404 exact claims, {} registry-unpublished exact claims, {} registry-absent whole-package claims, {} exact versions, {} withdrawn, {} non-malicious, {} unknown ecosystem, {} unsupported shapes, {} reviewed partial Go records, {} snapshot failures",
             stats.total_entries,
             unique_packages,
             stats.parsed_packages,
@@ -4601,6 +4953,7 @@ fn main() {
             stats.skipped_non_malicious,
             stats.skipped_unknown_ecosystem,
             stats.unsupported_confirmed_shapes,
+            stats.reviewed_partial_records,
             stats.snapshot_failures,
         );
         eprintln!(
@@ -4617,6 +4970,12 @@ fn main() {
         total_files_skipped += stats.skipped_unreadable + stats.skipped_corrupt;
         ossf_stats = stats;
         ossf_indicators = indicators;
+        ossf_withheld = ossf_indicators.withhold_shared_services();
+        eprintln!(
+            "    {} indicators withheld because they name a shared service or a private address: {}",
+            ossf_withheld.len(),
+            ossf_withheld.iter().cloned().collect::<Vec<_>>().join(", "),
+        );
         all_packages.extend(ossf_packages);
     } else {
         ossf_stats = OssfStats::default();
@@ -4805,7 +5164,22 @@ fn main() {
         Vec::new()
     };
 
-    let curated_file_hashes = if let Some(ref path) = cli.file_hashes {
+    let skill_sources = if let Some(ref path) = cli.skill_sources {
+        eprintln!("  parsing skill sources from {}", path.display());
+        let sources = feed_error("skill-source", path, parse_skill_sources_file(path));
+        eprintln!(
+            "    {} hostnames, {} repositories, {} file hashes",
+            sources.hosts.len(),
+            sources.repositories.len(),
+            sources.files.len()
+        );
+        sources
+    } else {
+        SkillSources::default()
+    };
+    let skill_hosts: Vec<String> = skill_sources.hosts.iter().cloned().collect();
+
+    let mut curated_file_hashes = if let Some(ref path) = cli.file_hashes {
         eprintln!("  parsing curated file hashes from {}", path.display());
         let parsed = feed_error(
             "curated file-hash",
@@ -4822,6 +5196,20 @@ fn main() {
     } else {
         CuratedFileHashes::default()
     };
+    for sha256 in &skill_sources.files {
+        if !curated_file_hashes
+            .records
+            .iter()
+            .any(|record| record.sha256 == *sha256)
+        {
+            curated_file_hashes.records.push(CuratedFileHash {
+                sha256: *sha256,
+                behavior_tags: Vec::new(),
+                campaign: Some("agent-skill".to_string()),
+                provenance: FileHashProvenance::OssfMalicious,
+            });
+        }
+    }
 
     // All source-derived records are now in memory. Recompute the complete
     // source transaction once more so a mutation racing the initial validation
@@ -4845,13 +5233,14 @@ fn main() {
     // signed baseline afterward.
     let mut hostname_indicators = BTreeMap::new();
     let mut ip_indicators = BTreeMap::new();
-    let hostname_feeds: [(&[String], ThreatSource); 7] = [
+    let hostname_feeds: [(&[String], ThreatSource); 8] = [
         (&ossf_indicators.domains, ThreatSource::OssfMalicious),
         (&urlhaus_hosts, ThreatSource::Urlhaus),
         (&threatfox_hosts, ThreatSource::ThreatFoxIoc),
         (&phishing_army_hosts, ThreatSource::PhishingArmy),
         (&phishtank_hosts, ThreatSource::PhishTank),
         (&exfil_endpoint_hosts, ThreatSource::ExfilEndpoint),
+        (&skill_hosts, ThreatSource::ExfilEndpoint),
         (&digitalside_hosts, ThreatSource::DigitalSide),
     ];
     for (hosts, source) in hostname_feeds {
@@ -4990,7 +5379,8 @@ fn main() {
         std::process::exit(1);
     }
 
-    let timestamp = chrono::Utc::now().timestamp() as u64;
+    let parsed_at = Timestamp::now();
+    let timestamp = utc::unix_seconds(parsed_at) as u64;
     let sequence = cli.sequence.unwrap_or(timestamp);
 
     // Load signing key
@@ -5065,8 +5455,16 @@ fn main() {
                     ossf_stats.unsupported_confirmed_shapes,
                 ),
                 (
+                    "reviewed_partial_records".to_string(),
+                    ossf_stats.reviewed_partial_records,
+                ),
+                (
                     "snapshot_failures".to_string(),
                     ossf_stats.snapshot_failures,
+                ),
+                (
+                    "shared_service_indicators_withheld".to_string(),
+                    ossf_withheld.len(),
                 ),
             ]),
         },
@@ -5131,9 +5529,7 @@ fn main() {
     let compiler_metadata = CompilerParseMetadata {
         schema_version: 1,
         compiler_version: env!("CARGO_PKG_VERSION").to_string(),
-        parsed_at: chrono::DateTime::from_timestamp(timestamp as i64, 0)
-            .expect("current timestamp is representable")
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        parsed_at: utc::seconds(parsed_at),
         source_transaction_sha256: source_binding
             .as_ref()
             .map(|binding| binding.provenance_sha256.clone()),
@@ -5216,15 +5612,23 @@ fn main() {
     }
     // Malicious URLs come ONLY from explicit indicator fields (never OSSF
     // `references`, which DB-A already excludes from the indicator model).
-    let mut v2_malicious_urls = BTreeSet::new();
+    let mut v2_malicious_urls = BTreeMap::new();
     for url in &ossf_indicators.urls {
         let normalized = url.trim();
         if !normalized.is_empty() {
-            v2_malicious_urls.insert(normalized.to_string());
+            v2_malicious_urls.insert(normalized.to_string(), ThreatSource::OssfMalicious);
         }
     }
-    for url in &v2_malicious_urls {
-        common_writer.add_malicious_url(url, ThreatSource::OssfMalicious);
+    // A repository is stored as its canonical URL, the form the client asks for.
+    for repository in &skill_sources.repositories {
+        if let Some((owner, name)) = repository.split_once('/') {
+            v2_malicious_urls
+                .entry(repository_url(owner, name))
+                .or_insert(ThreatSource::ExfilEndpoint);
+        }
+    }
+    for (url, source) in &v2_malicious_urls {
+        common_writer.add_malicious_url(url, *source);
     }
 
     // pr173-0024: the OpenSSF `iocs.ips` / `iocs.domains` were collected but
@@ -5282,7 +5686,7 @@ fn main() {
         expected_v1_typosquat_count,
         0,
         0,
-        0,
+        &BTreeMap::new(),
     );
     let v2_source_expectations = expected_sources(
         &v2_packages,
@@ -5291,10 +5695,10 @@ fn main() {
         expected_v2_typosquat_count,
         v2_artifact_count,
         v2_file_hash_count,
-        v2_url_count,
+        &v2_malicious_urls,
     );
     let v2_artifact_hashes: Vec<[u8; 32]> = v2_artifact_hashes.into_iter().collect();
-    let v2_malicious_urls: Vec<String> = v2_malicious_urls.into_iter().collect();
+    let v2_malicious_urls: Vec<String> = v2_malicious_urls.into_keys().collect();
 
     let mut v1_writer = common_writer.clone();
     add_packages(&mut v1_writer, &v1_packages);
@@ -5978,7 +6382,9 @@ mod tests {
         RegistrySnapshotPackage {
             ecosystem: key.ecosystem.to_string(),
             name: key.name.clone(),
-            source_url: registry_metadata_url(key).unwrap().to_string(),
+            source_url: registry_metadata_url(key, RegistryEndpoints::Production)
+                .unwrap()
+                .into(),
             media_type: registry_media_type(key.ecosystem).unwrap().to_string(),
             http_status: 200,
             resolution: RegistrySnapshotResolution::RegistryVersions,
@@ -6057,21 +6463,56 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
         let snapshot_path = directory.path().join("registry-versions.json");
-        let mut document: serde_json::Value = serde_json::from_str(C01_REGISTRY_VERSIONS).unwrap();
-        let template = document["packages"][0].clone();
-        let mut packages = Vec::with_capacity(MAX_BOUNDED_PACKAGE_REQUESTS + 1);
-        for index in 0..=MAX_BOUNDED_PACKAGE_REQUESTS {
-            let mut package = template.clone();
-            let name = format!("pkg-{index:04}");
-            package["name"] = serde_json::json!(name);
-            package["source_url"] = serde_json::json!(format!("https://registry.npmjs.org/{name}"));
-            packages.push(package);
-        }
-        document["packages"] = serde_json::Value::Array(packages);
-        std::fs::write(&snapshot_path, serde_json::to_vec(&document).unwrap()).unwrap();
-        let binding = fixture_snapshot_binding(&snapshot_path);
+        let mut document: RegistrySnapshotDocument =
+            serde_json::from_str(C01_REGISTRY_VERSIONS).unwrap();
+        document.packages = synthetic_request_keys(MAX_BOUNDED_PACKAGE_REQUESTS + 1)
+            .iter()
+            .map(|key| synthetic_snapshot_package(key, 1))
+            .collect();
+        let extra = document.packages.pop().unwrap();
+
+        // Bind the bytes we write without asking the capped decoder to read them first.
+        let write_snapshot = |document: &RegistrySnapshotDocument| {
+            let bytes = serde_json::to_vec(document).unwrap();
+            std::fs::write(&snapshot_path, &bytes).unwrap();
+            SourceTransactionBinding {
+                provenance_sha256: "11".repeat(32),
+                registry_snapshot_sha256: sha256_hex(&bytes),
+                ossf_commit: document.ossf_commit.clone(),
+                registry_retrieved_at: document.retrieved_at.clone(),
+                registry_packages: document.packages.len(),
+            }
+        };
+
+        let binding = write_snapshot(&document);
+        assert_eq!(
+            RegistrySnapshotStore::load(&snapshot_path, &binding)
+                .unwrap()
+                .packages
+                .len(),
+            MAX_BOUNDED_PACKAGE_REQUESTS
+        );
+
+        document.packages.push(extra);
+        let binding = write_snapshot(&document);
         let error = RegistrySnapshotStore::load(&snapshot_path, &binding).unwrap_err();
-        assert!(error.contains("bounded-package cap"), "{error}");
+        assert!(
+            error.starts_with(
+                "invalid registry snapshot JSON: registry snapshot array outside caps"
+            ),
+            "{error}"
+        );
+
+        // Preconstructed documents bypass the decoder but must obey the same limit.
+        let error = RegistrySnapshotStore::from_document(
+            document,
+            &binding.ossf_commit,
+            Some(&binding.registry_retrieved_at),
+            binding.registry_packages,
+            RegistryEndpoints::Production,
+        )
+        .unwrap_err();
+        assert_eq!(error, "registry snapshot exceeds bounded-package cap");
     }
 
     #[test]
@@ -6095,8 +6536,10 @@ mod tests {
 
     #[test]
     fn parallel_bounded_fetch_handles_an_empty_request_set() {
-        let packages =
-            fetch_all_bounded(Vec::new(), 8, |key| Ok(synthetic_snapshot_package(key, 1))).unwrap();
+        let packages = fetch_all_bounded(Vec::<RegistryPackageKey>::new(), 8, |key| {
+            Ok(synthetic_snapshot_package(key, 1))
+        })
+        .unwrap();
         assert!(packages.is_empty());
     }
 
@@ -6483,6 +6926,7 @@ mod tests {
             br#"{"name":"ab-test-wordpress","error":"internal error"}"#,
             br#"{"name":"ab-test-wordpress","modified":"2025-10-10T10:44:23.849Z","error":"internal error"}"#,
             br#"{"name":"ab-test-wordpress","modified":"not-a-timestamp"}"#,
+            br#"{"name":"ab-test-wordpress","modified":"2025-10-10T10:44Z"}"#,
             br#"{"name":"some-other-package","modified":"2025-10-10T10:44:23.849Z"}"#,
             br#"{"name":"some-other-package","versions":{"1.0.0":{}}}"#,
             br#"{"versions":{"1.0.0":{}}}"#,
@@ -6637,8 +7081,14 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse(&format!("{}/lodash", server.url())).unwrap();
-        let (status, media_type, bytes) =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, "lodash").unwrap();
+        let (status, media_type, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            "lodash",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         served.assert();
         assert_eq!(status, 200);
         assert_eq!(media_type, NPM_REGISTRY_MEDIA_TYPE);
@@ -6651,8 +7101,14 @@ mod tests {
             .with_body(r#"{"error":"Not found"}"#)
             .create();
         let url = url::Url::parse(&format!("{}/gone", server.url())).unwrap();
-        let (status, media_type, bytes) =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, "gone").unwrap();
+        let (status, media_type, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            "gone",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         assert_eq!((status, media_type.as_str()), (404, JSON_MEDIA_TYPE));
         assert!(registry_not_found_body_is_authentic(Ecosystem::Npm, &bytes));
 
@@ -6662,8 +7118,14 @@ mod tests {
             .with_body("try later")
             .create();
         let url = url::Url::parse(&format!("{}/broken", server.url())).unwrap();
-        let error =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, "broken").unwrap_err();
+        let error = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            "broken",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap_err();
         assert!(error.contains("returned 503"), "{error}");
     }
 
@@ -6690,8 +7152,14 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse(&format!("{}/retry", server.url())).unwrap();
-        let (status, _, _) =
-            fetch_registry_document(&client, &url, JSON_MEDIA_TYPE, "example").unwrap();
+        let (status, _, _) = fetch_registry_document(
+            &client,
+            &url,
+            JSON_MEDIA_TYPE,
+            "example",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         assert_eq!(status, 200);
         limited.assert();
         success.assert();
@@ -6704,13 +7172,19 @@ mod tests {
             .expect(1)
             .create();
         let url = url::Url::parse(&format!("{}/invalid", server.url())).unwrap();
-        let (status, media, bytes) =
-            fetch_registry_document(&client, &url, JSON_MEDIA_TYPE, "example").unwrap();
+        let (status, media, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            JSON_MEDIA_TYPE,
+            "example",
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         let key = RegistryPackageKey {
             ecosystem: Ecosystem::Npm,
             name: "example".into(),
         };
-        assert!(registry_snapshot_package_from_response(&key, status, media, &bytes).is_err());
+        assert!(registry_snapshot_package_from_response(&key, url, status, media, &bytes).is_err());
         invalid.assert();
 
         let deferred = server
@@ -6720,7 +7194,14 @@ mod tests {
             .expect(1)
             .create();
         let url = url::Url::parse(&format!("{}/defer", server.url())).unwrap();
-        assert!(fetch_registry_document(&client, &url, JSON_MEDIA_TYPE, "example").is_err());
+        assert!(fetch_registry_document(
+            &client,
+            &url,
+            JSON_MEDIA_TYPE,
+            "example",
+            REGISTRY_REQUEST_BUDGET
+        )
+        .is_err());
         deferred.assert();
     }
 
@@ -6745,11 +7226,18 @@ mod tests {
             .build()
             .unwrap();
         let url = url::Url::parse(&format!("{}/{}", server.url(), key.name)).unwrap();
-        let (status, media_type, bytes) =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, &key.name).unwrap();
+        let (status, media_type, bytes) = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            &key.name,
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap();
         served.assert();
         let snapshot =
-            registry_snapshot_package_from_response(&key, status, media_type, &bytes).unwrap();
+            registry_snapshot_package_from_response(&key, url.clone(), status, media_type, &bytes)
+                .unwrap();
         assert_eq!(snapshot.media_type, NPM_REGISTRY_BINARY_MEDIA_TYPE);
         assert_eq!(snapshot.response_sha256, sha256_hex(body));
         assert_eq!(snapshot.response_bytes, body.len());
@@ -6771,6 +7259,7 @@ mod tests {
             assert!(
                 registry_snapshot_package_from_response(
                     &key,
+                    url.clone(),
                     200,
                     NPM_REGISTRY_BINARY_MEDIA_TYPE.to_string(),
                     body,
@@ -6782,6 +7271,7 @@ mod tests {
         }
         assert!(registry_snapshot_package_from_response(
             &key,
+            url,
             404,
             NPM_REGISTRY_BINARY_MEDIA_TYPE.to_string(),
             br#"{"error":"Not found"}"#,
@@ -6795,8 +7285,14 @@ mod tests {
             .with_body(vec![b' '; MAX_REGISTRY_RESPONSE_BYTES + 1])
             .create();
         let url = url::Url::parse(&format!("{}/oversized", server.url())).unwrap();
-        let error =
-            fetch_registry_document(&client, &url, NPM_REGISTRY_MEDIA_TYPE, &key.name).unwrap_err();
+        let error = fetch_registry_document(
+            &client,
+            &url,
+            NPM_REGISTRY_MEDIA_TYPE,
+            &key.name,
+            REGISTRY_REQUEST_BUDGET,
+        )
+        .unwrap_err();
         assert!(error.contains("exceeds byte cap"), "{error}");
     }
 
@@ -6842,9 +7338,8 @@ mod tests {
 
     #[test]
     fn nonzero_open_range_without_a_pinned_comparator_fails_closed_before_any_request() {
-        // crates.io and Go have no pinned comparator and no registry fetcher.
-        // A non-zero open tail there must keep failing closed at projection
-        // time (as in the parent commit), never reaching the registry path.
+        // crates.io lacks a pinned comparator. Go has precedence but no
+        // complete projection. Both must fail before registry access.
         for ecosystem in ["crates.io", "Go"] {
             let directory = tempfile::tempdir().unwrap();
             write_mal(
@@ -6871,6 +7366,364 @@ mod tests {
                 spy.calls.is_empty(),
                 "{ecosystem}: no registry request may be attempted"
             );
+        }
+    }
+
+    #[test]
+    fn go_ossf_ranges_compare_but_refuse_incomplete_projection() {
+        // Only the identifiers and event shapes are from the OpenSSF records.
+        // The module path and all candidate versions are inert test inputs.
+        for (id, events, inside, outside) in [
+            (
+                "MAL-2026-21125",
+                r#"[{"introduced":"0.2.0"}]"#,
+                ["v0.2.0", "v0.2.1-0.20260102030405-abcdefabcdef"],
+                ["v0.1.9", "v0.2.0-rc.1"],
+            ),
+            (
+                "MAL-2026-21955",
+                r#"[{"introduced":"0.1.3"}]"#,
+                ["v0.1.3", "v0.10.0"],
+                ["v0.1.2", "v0.1.3-0.20260102030405-abcdefabcdef"],
+            ),
+            (
+                "MAL-2026-21820",
+                r#"[{"introduced":"0"},{"fixed":"0.1.0"}]"#,
+                ["v0.0.0-20260102030405-abcdefabcdef", "v0.1.0-rc.1"],
+                ["v0.1.0", "v0.1.1"],
+            ),
+        ] {
+            let record = format!(
+                r#"{{
+                    "id":"{id}",
+                    "affected":[{{
+                        "package":{{"ecosystem":"Go","name":"example.invalid/Module"}},
+                        "ranges":[{{"type":"SEMVER","events":{events}}}]
+                    }}]
+                }}"#
+            );
+            let parsed: OsvEntry = serde_json::from_str(&record).unwrap();
+            let (whole, intervals) =
+                parse_osv_intervals(&parsed.affected[0].ranges, Ecosystem::Go).unwrap();
+            assert!(!whole, "{id}");
+            let [interval] = intervals.as_slice() else {
+                panic!("{id}: expected a single interval");
+            };
+            for version in inside {
+                assert!(
+                    interval_contains(Ecosystem::Go, interval, version).unwrap(),
+                    "{id}: {version}"
+                );
+            }
+            for version in outside {
+                assert!(
+                    !interval_contains(Ecosystem::Go, interval, version).unwrap(),
+                    "{id}: {version}"
+                );
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("osv/malicious/go");
+            write_mal(&root, &format!("{id}.json"), &record);
+            let mut spy = SpyRegistryVersions::default();
+            let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
+            assert!(spy.calls.is_empty(), "{id}: no version enumeration");
+            assert!(
+                error.contains("unsupported_confirmed_shapes=1")
+                    && error.contains(id)
+                    && error.contains("v1/v2")
+                    && error.contains("pseudo-versions")
+                    && error.contains("reviewed OpenSSF pin"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_go_versions_are_stored_in_the_form_clients_look_up() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let directory = tempfile::tempdir().unwrap();
+        let module = "example.invalid/spec/v6";
+        let record = |version: &str| {
+            format!(
+                r#"{{"id":"MAL-2099-0052","affected":[{{"package":{{"ecosystem":"Go","name":"{module}"}},"versions":["{version}"]}}]}}"#
+            )
+        };
+        write_mal(directory.path(), "MAL-2099-0052.json", &record("6.11.2"));
+        let mut spy = SpyRegistryVersions::default();
+        let (claims, _, _) = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap();
+        let key = SigningKey::from_bytes(&[57; 32]);
+        for (format, packages) in [
+            (ThreatDbFormat::V1, project_v1_packages(claims.clone())),
+            (ThreatDbFormat::V2, preserve_v2_package_claims(claims)),
+        ] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            add_packages(&mut writer, &packages);
+            let db = ThreatDb::from_bytes(writer.build_format(format, &key).unwrap(), 0).unwrap();
+            let hit = |version| {
+                db.check_package(Ecosystem::Go, module, Some(version))
+                    .is_some()
+            };
+            assert!(hit("v6.11.2") && !hit("v6.11.1"));
+        }
+        write_mal(directory.path(), "MAL-2099-0052.json", &record("latest"));
+        let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
+        assert!(
+            error.contains("MAL-2099-0052: unsupported explicit Go version"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn shipped_partial_record_reviews_are_complete() {
+        let reviewed = PartialRecords::parse(OSSF_PARTIAL_RECORDS).unwrap();
+        let ids: Vec<&str> = reviewed.records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["MAL-2026-21125", "MAL-2026-21820", "MAL-2026-21955"]);
+        for broken in [
+            OSSF_PARTIAL_RECORDS.replace("\"schema_version\": 1", "\"schema_version\": 2"),
+            OSSF_PARTIAL_RECORDS.replace("MAL-2026-21820", "MAL-2026-21125"),
+            OSSF_PARTIAL_RECORDS.replace("[\n        \"v0.0.1\"\n      ]", "[]"),
+            OSSF_PARTIAL_RECORDS.replace("\"not_covered\"", "\"note\""),
+            OSSF_PARTIAL_RECORDS.replace("\"v0.0.1\"", "\"0.0.1\""),
+        ] {
+            assert_ne!(broken, OSSF_PARTIAL_RECORDS, "the change must apply");
+            assert!(PartialRecords::parse(&broken).is_err());
+        }
+    }
+
+    #[test]
+    fn reviewed_go_record_stores_exact_versions_and_is_counted() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let module = "example.invalid/Module";
+        let record = format!(
+            r#"{{"id":"MAL-2099-0051","affected":[{{"package":{{"ecosystem":"Go","name":"{module}"}},"ranges":[{{"type":"SEMVER","events":[{{"introduced":"0.2.0"}}]}}]}}]}}"#
+        );
+        let review = |sha: String, module: &str, versions: &[&str]| PartialRecords {
+            schema_version: 1,
+            records: vec![PartialRecord {
+                id: "MAL-2099-0051".into(),
+                sha256: sha,
+                module: module.into(),
+                exact_versions: versions.iter().map(|v| v.to_string()).collect(),
+                not_covered: "pseudo-versions".into(),
+            }],
+            ..Default::default()
+        };
+        let sha = format!("{:x}", Sha256::digest(record.as_bytes()));
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("osv/malicious/go");
+        write_mal(&root, "MAL-2099-0051.json", &record);
+        let parse = |reviewed: &PartialRecords| {
+            let mut spy = SpyRegistryVersions::default();
+            let result = parse_ossf_with_reviews(directory.path(), Some(&mut spy), reviewed);
+            assert!(spy.calls.is_empty(), "a Go record never asks a registry");
+            result
+        };
+
+        let good = review(sha.clone(), module, &["v0.2.0", "v0.3.0"]);
+        let (claims, stats, _) = parse(&good).unwrap();
+        assert_eq!(stats.reviewed_partial_records, 1);
+        assert_eq!(stats.direct_whole_package_claims, 0);
+        let key = SigningKey::from_bytes(&[57; 32]);
+        for (format, packages) in [
+            (ThreatDbFormat::V1, project_v1_packages(claims.clone())),
+            (ThreatDbFormat::V2, preserve_v2_package_claims(claims)),
+        ] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            add_packages(&mut writer, &packages);
+            let db = ThreatDb::from_bytes(writer.build_format(format, &key).unwrap(), 0).unwrap();
+            let hit = |version| db.check_package(Ecosystem::Go, module, version).is_some();
+            assert!(hit(Some("v0.2.0")) && hit(Some("v0.3.0")));
+            // The clean release must stay clean, and the known gap stays visible.
+            assert!(!hit(Some("v0.1.0")) && !hit(None));
+            assert!(!hit(Some("v0.2.1-0.20260102030405-abcdefabcdef")));
+        }
+
+        for (reviewed, why) in [
+            (
+                review("0".repeat(64), module, &["v0.2.0"]),
+                "changed after its review",
+            ),
+            (
+                review(sha.clone(), "example.invalid/module", &["v0.2.0"]),
+                "different module",
+            ),
+            (
+                review(sha.clone(), module, &["v0.2.0", "v0.1.0"]),
+                "outside the range",
+            ),
+            (review(sha, module, &["latest"]), "outside the range"),
+            (PartialRecords::default(), "pseudo-versions"),
+        ] {
+            let error = parse(&reviewed).unwrap_err();
+            assert!(
+                error.contains("unsupported_confirmed_shapes=1") && error.contains(why),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_interval_closures_respect_prerelease_and_pseudo_version_precedence() {
+        for (key, includes_end) in [("fixed", false), ("limit", false), ("last_affected", true)] {
+            let range: OsvRange = serde_json::from_value(serde_json::json!({
+                "type": "SEMVER",
+                "events": [{"introduced": "1.2.3-rc.2"}, {(key): "1.2.3"}]
+            }))
+            .unwrap();
+            let (_, intervals) = parse_osv_intervals(&[range], Ecosystem::Go).unwrap();
+            for (version, expected) in [
+                ("v1.2.3-RC.2", false),
+                ("v1.2.3-rc.1", false),
+                ("v1.2.3-rc.2", true),
+                ("v1.2.3-rc.2.0.20260102030405-abcdefabcdef", true),
+                ("v1.2.3-rc.10", true),
+                ("v1.2.3", includes_end),
+                ("v1.2.4-0.20260102030405-abcdefabcdef", false),
+            ] {
+                assert_eq!(
+                    interval_contains(Ecosystem::Go, &intervals[0], version).unwrap(),
+                    expected,
+                    "{key}: {version}"
+                );
+            }
+        }
+        assert_eq!(
+            compare_go_versions("2.0.0", "v2.0.0+incompatible"),
+            Some(Ordering::Equal)
+        );
+        let singleton: OsvRange = serde_json::from_str(
+            r#"{"type":"ECOSYSTEM","events":[{"introduced":"v0.0.0"},{"last_affected":"0.0.0"}]}"#,
+        )
+        .unwrap();
+        let (_, intervals) = parse_osv_intervals(&[singleton], Ecosystem::Go).unwrap();
+        assert!(interval_contains(Ecosystem::Go, &intervals[0], "v0.0.0").unwrap());
+        assert!(!interval_contains(Ecosystem::Go, &intervals[0], "v0.0.0-rc.1").unwrap());
+    }
+
+    #[test]
+    fn go_malformed_events_cannot_hide_behind_a_whole_package_claim() {
+        for events in [
+            r#"[]"#,
+            r#"[{"fixed":"1.2.0"}]"#,
+            r#"[{"introduced":"0","fixed":null}]"#,
+            r#"[{"introduced":"0","limit":"1.2.0"}]"#,
+            r#"[{"introduced":"0"},{"introduced":"1.2.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"0"}]"#,
+            r#"[{"introduced":"1.2.0"},{"fixed":"1.2.0"}]"#,
+            r#"[{"introduced":"1.2.0"},{"limit":"1.2.0"}]"#,
+            r#"[{"introduced":"1.2.0"},{"last_affected":"1.1.9"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"1.2.0"},{"introduced":"1.1.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"1.2.0"},{"introduced":"1.3.0"},{"last_affected":"1.4.0"}]"#,
+            r#"[{"introduced":"0"},{"limit":"1.2.0"},{"introduced":"1.3.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"V1.2.3"}]"#,
+            r#"[{"introduced":"vv1.2.3"}]"#,
+            r#"[{"introduced":"1.2"}]"#,
+            r#"[{"introduced":"1.02.3"}]"#,
+            r#"[{"introduced":"1.2.3-rc.01"}]"#,
+            r#"[{"introduced":"1.2.3+build"}]"#,
+            r#"[{"introduced":" 1.2.3"}]"#,
+            r#"[{"introduced":"1.2.3 "}]"#,
+        ] {
+            let ranges: Vec<OsvRange> = serde_json::from_str(&format!(
+                r#"[
+                    {{"type":"SEMVER","events":[{{"introduced":"0"}}]}},
+                    {{"type":"SEMVER","events":{events}}}
+                ]"#
+            ))
+            .unwrap();
+            // Distinguish invalid source data from a well-formed interval
+            // refused solely because it cannot be encoded.
+            assert!(
+                parse_osv_intervals(&ranges, Ecosystem::Go).is_err(),
+                "{events}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_refusal_is_sanitized_and_cannot_be_masked_by_exact_or_whole_claims() {
+        let directory = tempfile::tempdir().unwrap();
+        for (event, reason) in [
+            (r#"{"introduced":"1.0.0"}"#, "not safely representable"),
+            (
+                r#"{"introduced":"private\u202evalue"}"#,
+                "invalid Go version",
+            ),
+            (r#"{"private\u001b":"0"}"#, "exactly one"),
+        ] {
+            write_mal(
+                directory.path(),
+                "MAL-private.json",
+                &format!(
+                    r#"{{
+                        "id":"MAL-private",
+                        "affected":[{{
+                            "package":{{"ecosystem":"Go","name":"example.invalid/private"}},
+                            "versions":["v1.0.0"],
+                            "ranges":[
+                                {{"type":"SEMVER","events":[{{"introduced":"0"}}]}},
+                                {{"type":"SEMVER","events":[{event}]}}
+                            ]
+                        }}]
+                    }}"#
+                ),
+            );
+            let mut spy = SpyRegistryVersions::default();
+            let error = parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap_err();
+            assert!(spy.calls.is_empty());
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("private") && error.is_ascii(), "{error}");
+            assert!(!error.chars().any(char::is_control), "{error}");
+        }
+    }
+
+    #[test]
+    fn go_whole_and_exact_claims_preserve_module_case_in_both_signed_formats() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let directory = tempfile::tempdir().unwrap();
+        write_mal(
+            directory.path(),
+            "MAL-2099-0041.json",
+            r#"{
+                "id":"MAL-2099-0041",
+                "affected":[
+                    {
+                        "package":{"ecosystem":"Go","name":"example.invalid/Module"},
+                        "ranges":[{"type":"SEMVER","events":[{"introduced":"0"}]}]
+                    },
+                    {
+                        "package":{"ecosystem":"Go","name":"example.invalid/module"},
+                        "versions":["v0.2.0"]
+                    }
+                ]
+            }"#,
+        );
+        let mut spy = SpyRegistryVersions::default();
+        let (claims, stats, _) =
+            parse_ossf_with_provider(directory.path(), Some(&mut spy)).unwrap();
+        assert!(spy.calls.is_empty());
+        assert_eq!(stats.direct_whole_package_claims, 1);
+        let key = SigningKey::from_bytes(&[57; 32]);
+        for (format, packages) in [
+            (ThreatDbFormat::V1, project_v1_packages(claims.clone())),
+            (ThreatDbFormat::V2, preserve_v2_package_claims(claims)),
+        ] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+            add_packages(&mut writer, &packages);
+            let bytes = writer.build_format(format, &key).unwrap();
+            verify_compiler_signature(&bytes, &key).unwrap();
+            let db = ThreatDb::from_bytes(bytes, 0).unwrap();
+            let lookup = |name, version| db.check_package(Ecosystem::Go, name, version);
+            assert!(lookup("example.invalid/Module", None).is_some());
+            assert!(lookup("example.invalid/Module", Some("v0.1.9")).is_some());
+            assert!(lookup("example.invalid/MODULE", Some("v0.2.0")).is_none());
+            assert!(lookup("example.invalid/module", None).is_none());
+            assert!(lookup("example.invalid/module", Some("v0.2.0")).is_some());
+            // An exact start alone misses this affected pseudo-version in
+            // the first open-tail fixture above. A whole flag hits v0.1.9.
+            let pseudo = "v0.2.1-0.20260102030405-abcdefabcdef";
+            assert!(lookup("example.invalid/module", Some(pseudo)).is_none());
         }
     }
 
@@ -7503,7 +8356,7 @@ mod tests {
                 "commit": "1ea2762d5fb415aef003a244d5aa83c5fc48cc6e",
                 "commit_timestamp": "2026-08-08T00:00:00Z",
                 "pin_selected_at": "2026-08-08T00:00:01Z",
-                "spdx": "CC-BY-4.0", "files": 1, "bytes": 1,
+                "spdx": "Apache-2.0 AND CC-BY-4.0", "files": 1, "bytes": 1,
                 "content_sha256": "11".repeat(32)
             },
             "datadog_malicious_software_packages": {
@@ -7651,7 +8504,7 @@ mod tests {
             "compiler_version": env!("CARGO_PKG_VERSION"),
             "ossf_malicious_packages": {
                 "source_url": "https://github.com/ossf/malicious-packages.git",
-                "ref": "11".repeat(20), "commit": "11".repeat(20), "spdx": "CC-BY-4.0",
+                "ref": "11".repeat(20), "commit": "11".repeat(20), "spdx": "Apache-2.0 AND CC-BY-4.0",
                 "files": ossf_summary.files, "bytes": ossf_summary.bytes,
                 "content_sha256": ossf_summary.content_sha256
             },
@@ -7739,6 +8592,7 @@ mod tests {
         for timestamp in [
             "not-a-timestamp",
             "2026-09-11T10:15:54",
+            "2026-09-11T08:15:54+00",
             "2026-09-11T10:15:54+24:00",
             "2026-09-11T10:15:54+02:60",
         ] {
@@ -7799,12 +8653,9 @@ mod tests {
             .args(["show", "-s", "--format=%cI", "HEAD"])
             .output()
             .unwrap();
-        let timestamp = chrono::DateTime::parse_from_rfc3339(
-            std::str::from_utf8(&output.stdout).unwrap().trim(),
-        )
-        .unwrap()
-        .with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let timestamp = utc::seconds(
+            utc::parse_rfc3339(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap(),
+        );
         assert_eq!(timestamp, "2026-09-11T08:15:54Z");
         verify_git_checkout(directory.path(), commit, Some(&timestamp), "fixture").unwrap();
         assert!(verify_git_checkout(
@@ -8034,6 +8885,75 @@ mod tests {
             vec!["deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()]
         );
         assert!(ind.urls.is_empty());
+    }
+
+    #[test]
+    fn shared_services_are_withheld_and_one_customer_is_not() {
+        let list = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let kept_domains = [
+            "c2.example.net",
+            "evil.workers.dev",
+            "team-of-one.slack.com",
+        ];
+        let kept_urls = [
+            "https://github.com/evil/repo",
+            "https://api.telegram.org/bot1/sendMessage",
+            "http://c2.example.net",
+        ];
+        let mut indicators = OssfIndicators {
+            domains: list(&[
+                "github.com",
+                "API.GitHub.com.",
+                "githubusercontent.com",
+                "discord.com",
+                "workers.dev",
+                "ip-api.com",
+            ]),
+            ips: list(&["203.0.113.9", "169.254.169.254", "127.0.0.1", "8.8.8.8"]),
+            urls: list(&["https://api.ipify.org?format=json", "https://github.com/"]),
+            ..OssfIndicators::default()
+        };
+        indicators.domains.extend(list(&kept_domains));
+        indicators.urls.extend(list(&kept_urls));
+        let harmless = [
+            "https://1.1.1.1/dns-query",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/x.sh",
+        ];
+        indicators.urls.extend(list(&harmless));
+        let withheld = indicators.withhold_shared_services();
+        assert!(harmless.iter().all(|url| withheld.contains(*url)));
+        assert_eq!(indicators.domains, kept_domains);
+        assert_eq!(indicators.ips, ["203.0.113.9"]);
+        assert_eq!(indicators.urls, kept_urls);
+        assert_eq!(withheld.len(), 11 + harmless.len(), "{withheld:?}");
+    }
+
+    #[test]
+    fn the_shared_service_list_is_well_formed() {
+        let lines: Vec<&str> = SHARED_SERVICES
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert!(lines.is_sorted(), "keep the list sorted");
+        let services = shared_services();
+        for line in &lines {
+            let (kind, host) = line.split_once(' ').expect(line);
+            assert!(["shared", "utility"].contains(&kind), "{line}");
+            assert!(services.cover(host), "{line}");
+            assert!(
+                host.parse::<Ipv4Addr>().is_ok()
+                    || canonical_threat_hostname(host).as_deref() == Some(host),
+                "{line}"
+            );
+        }
+        let listed = services.shared.len() + services.utility.len();
+        let known: BTreeSet<_> = tirith_core::data::known_domains().iter().collect();
+        assert_eq!(
+            listed,
+            lines.len() + known.len(),
+            "an entry is listed twice"
+        );
     }
 
     /// A malformed (non-64-hex) `sha256` indicator is rejected, not pushed: it would
@@ -8283,6 +9203,100 @@ mod tests {
         assert!(parse_datadog(dir.path()).is_err());
     }
 
+    fn threatfox_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for &(name, body) in members {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn compile_threatfox_fixture(archive: &[u8]) -> FeedResult<(Vec<String>, Vec<Ipv4Addr>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.zip");
+        std::fs::write(&path, archive).unwrap();
+        parse_threatfox_file(&path)
+    }
+
+    #[test]
+    fn threatfox_file_selects_first_csv_after_non_csv_members() {
+        let archive = threatfox_archive(&[
+            ("notes.txt", b"not a feed"),
+            (
+                "nested/feed.csv",
+                b"ioc,ioc_type\nexample.test,domain\n192.0.2.1:443,ip:port\n",
+            ),
+            ("later.csv", b"ioc\n203.0.113.1\n"),
+        ]);
+        let (hosts, ips) = compile_threatfox_fixture(&archive).unwrap();
+        assert_eq!(hosts, ["example.test"]);
+        assert_eq!(ips, [Ipv4Addr::new(192, 0, 2, 1)]);
+    }
+
+    #[test]
+    fn threatfox_file_rejects_malformed_first_csv_without_fallback() {
+        for malformed in [
+            b"ioc,ioc_type\nexample.test,domain\n192.0.2.1\n".as_slice(),
+            b"ioc,ioc_type\nexample.test,domain\n\xff,domain\n",
+        ] {
+            let archive = threatfox_archive(&[
+                ("first.csv", malformed),
+                ("second.csv", b"ioc\n203.0.113.1\n"),
+            ]);
+            let err = compile_threatfox_fixture(&archive).unwrap_err();
+            assert!(err.contains("ThreatFox record error"), "{err}");
+        }
+    }
+
+    #[test]
+    fn threatfox_file_rejects_missing_csv_or_ioc_column() {
+        let archive = threatfox_archive(&[("feed.txt", b"ioc\nexample.test\n")]);
+        let err = compile_threatfox_fixture(&archive).unwrap_err();
+        assert!(err.contains("did not contain a CSV"), "{err}");
+
+        let archive = threatfox_archive(&[("feed.csv", b"value,ioc_type\nexample.test,domain\n")]);
+        let err = compile_threatfox_fixture(&archive).unwrap_err();
+        assert!(err.contains("no 'ioc' column"), "{err}");
+    }
+
+    #[test]
+    fn threatfox_file_rejects_bad_crc_and_mismatched_sizes() {
+        let body = b"ioc\nexample.test\n";
+        let mut archive = threatfox_archive(&[("feed.csv", body)]);
+        assert_eq!(
+            compile_threatfox_fixture(&archive).unwrap().0,
+            ["example.test"]
+        );
+
+        // Change only the central-directory CRC; the CSV is still well formed.
+        let central = archive
+            .windows(4)
+            .rposition(|w| w == b"PK\x01\x02")
+            .unwrap();
+        archive[central + 16] ^= 1;
+        assert!(compile_threatfox_fixture(&archive).is_err());
+        archive[central + 16] ^= 1;
+
+        let actual = body.len() as u32;
+        for declared in [actual - 1, actual + 1] {
+            archive[central + 24..central + 28].copy_from_slice(&declared.to_le_bytes());
+            assert!(
+                compile_threatfox_fixture(&archive).is_err(),
+                "declared {declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn threatfox_file_rejects_valid_csv_without_indicators() {
+        let archive = threatfox_archive(&[("feed.csv", b"ioc,ioc_type\n,domain\n")]);
+        let err = compile_threatfox_fixture(&archive).unwrap_err();
+        assert!(err.contains("no valid indicators"), "{err}");
+    }
+
     #[test]
     fn explicitly_supplied_supplemental_feeds_do_not_fallback_or_publish_empty() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
@@ -8296,6 +9310,8 @@ mod tests {
         std::fs::write(&empty, b"# no records\n").unwrap();
         assert!(parse_blocklist_file(&empty).is_err());
         assert!(parse_exfil_endpoints_file(&empty).is_err());
+        assert!(parse_skill_sources_file(&empty).is_err());
+        assert!(parse_skill_sources_file(&missing).is_err());
         assert!(parse_tor_exit_file(&empty).is_err());
 
         let hashes = dir.path().join("hashes.txt");
@@ -8743,7 +9759,8 @@ mod tests {
             ])
         );
         let base_reader_payload = serde_json::to_string(&document).unwrap();
-        let signature = Signature::from_slice(&BASE64.decode(signature_b64).unwrap()).unwrap();
+        let signature = BASE64.decode(signature_b64).unwrap();
+        let signature = Signature::try_from(signature.as_slice()).unwrap();
         key.verifying_key()
             .verify(base_reader_payload.as_bytes(), &signature)
             .expect("base schema-v2 reader must reconstruct the exact signed bytes");

@@ -839,12 +839,7 @@ static BIP39_ENGLISH: Lazy<Vec<&'static str>> = Lazy::new(|| {
 });
 
 fn alias_spellings(name: &str) -> Vec<String> {
-    let words = name
-        .trim_matches('_')
-        .split('_')
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>();
+    let words = prefix_words(name);
     let capitalize = |word: &str| {
         let mut characters = word.chars();
         characters.next().map_or_else(String::new, |first| {
@@ -935,9 +930,9 @@ const TIER1_ENV_ALIAS_KINDS: &[SensitiveEnvKind] = &[
     SensitiveEnvKind::RpcEndpoint,
 ];
 
-/// Alias kinds of `SYMBOLIC_ENV_RE`; a subset of [`TIER1_ENV_ALIAS_KINDS`], so
-/// [`ENV_ALIAS_LITERALS`] covers it too.
-const SYMBOLIC_ENV_KINDS: &[SensitiveEnvKind] = &[
+/// Secret-bearing aliases used by symbolic references and named values.
+/// A subset of [`TIER1_ENV_ALIAS_KINDS`], so [`ENV_ALIAS_LITERALS`] covers both.
+const SECRET_ENV_KINDS: &[SensitiveEnvKind] = &[
     SensitiveEnvKind::Credential,
     SensitiveEnvKind::EvmPrivateKey,
     SensitiveEnvKind::Mnemonic,
@@ -955,11 +950,9 @@ fn alias_literals(kinds: &[SensitiveEnvKind]) -> Vec<String> {
         .iter()
         .filter(|definition| kinds.contains(&definition.kind))
     {
-        literals.extend(
-            alias_spellings(definition.name)
-                .into_iter()
-                .map(|alias| alias.to_ascii_lowercase()),
-        );
+        // After ASCII folding both camelCase and PascalCase are compact.
+        let words = prefix_words(definition.name);
+        literals.extend([words.join("_"), words.join("-"), words.concat()]);
     }
     for definition in SENSITIVE_ENV_PREFIX_DEFINITIONS
         .iter()
@@ -998,7 +991,13 @@ fn env_alias_literal_candidate(input: &str) -> bool {
     if !input.is_ascii() || input.len() > ENV_ALIAS_PRECHECK_MAX_BYTES {
         return true;
     }
-    let lowered = input.to_ascii_lowercase();
+    let folded;
+    let lowered = if input.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        folded = input.to_ascii_lowercase();
+        folded.as_str()
+    } else {
+        input
+    };
     ENV_ALIAS_LITERALS
         .iter()
         .any(|literal| lowered.contains(literal.as_str()))
@@ -1031,6 +1030,12 @@ static SOLANA_ARRAY_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\[(?:\s*[0-9]{1,3}\s*,){63}\s*[0-9]{1,3}\s*\]").expect("Solana keypair regex")
 });
 
+/// Exact pre-check for [`SOLANA_ARRAY_RE`]: 64 numbers need 63 commas. Most JSON
+/// has a bracket, and this regex takes longer to build than a command to check.
+fn can_hold_solana_array(input: &str) -> bool {
+    input.contains('[') && input.bytes().filter(|byte| *byte == b',').count() >= 63
+}
+
 static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\p{L}+").expect("Unicode word regex"));
 
 // BIP-39 scanning is deliberately independent of the surrounding FileScan/MCP
@@ -1052,6 +1057,15 @@ pub(crate) const MAX_BIP39_CHECKSUM_CANDIDATES: usize = 16_384;
 pub(crate) const MAX_BIP39_MATCHES: usize = 1_024;
 const MAX_BIP39_WORDS_PER_PHRASE: usize = 24;
 const MAX_BIP39_NORMALIZED_WORD_BYTES: usize = 16;
+
+// The pinned English list has no word shorter than three letters. Two
+// WORD_RE matches need at least one intervening byte. Never apply the
+// ASCII width bound before compatibility normalization of non-ASCII text.
+fn can_fit_mnemonic(input: &str) -> bool {
+    input.len() >= 12 * 3 + 11 || !input.is_ascii()
+}
+
+const EVM_HEX_DIGITS: usize = 64;
 
 #[derive(Debug, Clone)]
 struct Bip39WordRecord {
@@ -1128,6 +1142,9 @@ static TIER1_EVM_HEX_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 fn has_bip39_word_run_candidate(input: &str) -> bool {
+    if !can_fit_mnemonic(input) {
+        return false;
+    }
     // This predicate runs before Tier 3. Enforce the same byte budget before
     // constructing the regex iterator so an oversized Paste/FileScan is routed
     // to the fail-closed scanner without first tokenizing the entire value.
@@ -1190,26 +1207,25 @@ fn has_registry_path_candidate_for_platform(
     } else {
         target_flavor
     };
-    let mut normalized = input.replace('\\', "/");
+    let mut normalized = std::borrow::Cow::Borrowed(input);
     // PowerShell frequently quotes only the environment-variable segment
-    // (`"$env:APPDATA"\\Exodus`). Tier 1 is a cheap superset gate, so discard
-    // shell quote delimiters before alias expansion rather than letting the
-    // closing quote split a reviewed registry root.
-    normalized.retain(|character| !matches!(character, '\'' | '"'));
-    if flavor.is_case_insensitive() {
-        normalized.make_ascii_lowercase();
+    // (`"$env:APPDATA"\\Exodus`). Remove quotes before alias expansion.
+    if input.contains(['\\', '\'', '"']) {
+        let mut text = input.replace('\\', "/");
+        text.retain(|character| !matches!(character, '\'' | '"'));
+        normalized = std::borrow::Cow::Owned(text);
     }
-    if flavor == SensitivePathFlavor::Windows {
-        expand_windows_path_aliases(&mut normalized);
+    if flavor.is_case_insensitive() && normalized.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        normalized.to_mut().make_ascii_lowercase();
     }
-    SENSITIVE_PATH_DEFINITIONS.iter().any(|definition| {
-        let root = normalize_definition_root(definition.match_root, flavor);
-        match definition.match_mode {
-            SensitivePathMatchMode::AbsoluteRoot => normalized.contains(&root),
-            SensitivePathMatchMode::BasenameSuffix => normalized.contains(&root),
-            _ => normalized.contains(&root),
-        }
-    })
+    if flavor == SensitivePathFlavor::Windows
+        && (normalized.contains(['%', '$']) || normalized.contains("//"))
+    {
+        expand_windows_path_aliases(normalized.to_mut());
+    }
+    normalized_path_definitions(flavor)
+        .iter()
+        .any(|entry| normalized.contains(&entry.root))
 }
 
 /// Cheap, registry-derived Tier-1 superset for all sensitive-asset consumers.
@@ -1217,11 +1233,12 @@ fn has_registry_path_candidate_for_platform(
 /// keypair, URL, and path-boundary validation. Every scan must consult this gate
 /// before the normal fast exit so a new registry entry cannot become unreachable.
 pub(crate) fn tier1_sensitive_asset_candidate(input: &str) -> bool {
-    (env_alias_literal_candidate(input) && TIER1_ENV_ALIAS_RE.is_match(input))
-        || contains_symbolic_env_reference(input)
+    (env_alias_literal_candidate(input)
+        && (TIER1_ENV_ALIAS_RE.is_match(input)
+            || (input.contains(['$', '%']) && SYMBOLIC_ENV_RE.is_match(input))))
         || has_registry_path_candidate(input)
-        || TIER1_EVM_HEX_RE.is_match(input)
-        || SOLANA_ARRAY_RE.is_match(input)
+        || (crate::util::has_hex_run(input, EVM_HEX_DIGITS) && TIER1_EVM_HEX_RE.is_match(input))
+        || (can_hold_solana_array(input) && SOLANA_ARRAY_RE.is_match(input))
 }
 
 /// Deep/file/paste scans admit checksum validation of an otherwise unlabelled
@@ -1237,7 +1254,7 @@ pub(crate) fn tier1_sensitive_asset_candidate_deep(input: &str) -> bool {
 
 static SYMBOLIC_ENV_RE: Lazy<Regex> = Lazy::new(|| {
     // No extras: see `TIER1_ENV_ALIAS_RE`.
-    let names = alias_alternation(SYMBOLIC_ENV_KINDS, &[]);
+    let names = alias_alternation(SECRET_ENV_KINDS, &[]);
     RegexBuilder::new(&format!(
         r"(?:\$(?:{names})\b|\$\{{(?:{names})\}}|%(?:{names})%|\$env:(?:{names})\b)"
     ))
@@ -1246,27 +1263,46 @@ static SYMBOLIC_ENV_RE: Lazy<Regex> = Lazy::new(|| {
     .expect("symbolic sensitive env regex")
 });
 
+const SECRET_VALUE_EXTRAS: &[&str] = &[
+    "private[-_]?key",
+    "mnemonic",
+    "seed[-_]?phrase",
+    "passphrase",
+    "password",
+    "access[-_]?key",
+    "jwt[-_]?secret",
+    "secret[-_]?key",
+    "keystore[-_]?password",
+];
+const RPC_VALUE_EXTRAS: &[&str] = &["rpc[-_]?url", "fork[-_]?url", "provider[-_]?url"];
+
+fn named_value_candidate(input: &str) -> bool {
+    // Search once, not once per alias on every input until the first hit.
+    // A short literal prefix keeps compilation cheap without matching common
+    // three-letter prefixes such as `pri` in `printf`. Extra aliases already
+    // contain regex syntax, so include those in full, without word boundaries.
+    static HINT: Lazy<Regex> = Lazy::new(|| {
+        let mut fragments = ENV_ALIAS_LITERALS
+            .iter()
+            .map(|name| regex::escape(name.get(..5).unwrap_or(name)))
+            .collect::<Vec<_>>();
+        fragments.dedup();
+        fragments.extend(
+            SECRET_VALUE_EXTRAS
+                .iter()
+                .chain(RPC_VALUE_EXTRAS)
+                .map(|s| (*s).to_owned()),
+        );
+        RegexBuilder::new(&fragments.join("|"))
+            .case_insensitive(true)
+            .build()
+            .expect("named value precheck")
+    });
+    HINT.is_match(input)
+}
+
 static SENSITIVE_VALUE_RE: Lazy<Regex> = Lazy::new(|| {
-    let aliases = alias_alternation(
-        &[
-            SensitiveEnvKind::Credential,
-            SensitiveEnvKind::EvmPrivateKey,
-            SensitiveEnvKind::Mnemonic,
-            SensitiveEnvKind::SolanaKeypair,
-            SensitiveEnvKind::Password,
-        ],
-        &[
-            "private[-_]?key",
-            "mnemonic",
-            "seed[-_]?phrase",
-            "passphrase",
-            "password",
-            "access[-_]?key",
-            "jwt[-_]?secret",
-            "secret[-_]?key",
-            "keystore[-_]?password",
-        ],
-    );
+    let aliases = alias_alternation(SECRET_ENV_KINDS, SECRET_VALUE_EXTRAS);
     RegexBuilder::new(&format!(
         r#"(?P<prefix>(?:\"?\b(?:{aliases})\"?[\t \r\n]*(?:[:=]|[ \t])[\t \r\n]*(?:\\\r?\n[\t ]*)?|--?(?:{aliases})(?:[ \t]*=[\t ]*|[ \t]+)(?:\\\r?\n[\t ]*)?|\bset(?:[ \t]+--?[a-z-]+)*[ \t]+(?:{aliases})[ \t]+(?:\\\r?\n[\t ]*)?))(?P<value>\"(?:\\\r?\n|[^\"])*\"|'[^']*'|\[REDACTED(?::[^\]\r\n]{{1,64}})?\][^\s,;|&}}]*|(?:\\\r?\n|[^\s,;|&}}])+)"#
     ))
@@ -1277,10 +1313,7 @@ static SENSITIVE_VALUE_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 static RPC_VALUE_RE: Lazy<Regex> = Lazy::new(|| {
-    let aliases = alias_alternation(
-        &[SensitiveEnvKind::RpcEndpoint],
-        &["rpc[-_]?url", "fork[-_]?url", "provider[-_]?url"],
-    );
+    let aliases = alias_alternation(&[SensitiveEnvKind::RpcEndpoint], RPC_VALUE_EXTRAS);
     RegexBuilder::new(&format!(
         r#"(?P<prefix>(?:\"?\b(?:{aliases})\"?[\t \r\n]*(?:[:=]|[ \t])[\t \r\n]*(?:\\\r?\n[\t ]*)?|--?(?:{aliases})(?:[ \t]*=[\t ]*|[ \t]+)(?:\\\r?\n[\t ]*)?|\bset(?:[ \t]+--?[a-z-]+)*[ \t]+(?:{aliases})[ \t]+(?:\\\r?\n[\t ]*)?))(?P<value>\"(?:\\\r?\n|[^\"])*\"|'[^']*'|(?:\\\r?\n|[^\s,;|])+)"#
     ))
@@ -1447,16 +1480,7 @@ pub fn secret_env_definitions() -> impl Iterator<Item = &'static SensitiveEnvDef
 }
 
 pub(crate) fn secret_env_regex_fragment() -> String {
-    alias_alternation(
-        &[
-            SensitiveEnvKind::Credential,
-            SensitiveEnvKind::EvmPrivateKey,
-            SensitiveEnvKind::Mnemonic,
-            SensitiveEnvKind::SolanaKeypair,
-            SensitiveEnvKind::Password,
-        ],
-        &[],
-    )
+    alias_alternation(SECRET_ENV_KINDS, &[])
 }
 
 pub fn contains_symbolic_env_reference(input: &str) -> bool {
@@ -1469,13 +1493,20 @@ pub fn contains_symbolic_env_reference(input: &str) -> bool {
 fn looks_like_windows_path(path: &str) -> bool {
     let trimmed = path.trim().trim_matches(|ch| matches!(ch, '\'' | '\"'));
     let bytes = trimmed.as_bytes();
-    trimmed.contains('\\')
+    if trimmed.contains('\\')
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || trimmed.to_ascii_lowercase().contains("%appdata%")
-        || trimmed.to_ascii_lowercase().contains("$env:appdata")
-        || trimmed.to_ascii_lowercase().contains("$env:localappdata")
-        || trimmed.to_ascii_lowercase().contains("${env:appdata}")
-        || trimmed.to_ascii_lowercase().contains("${env:localappdata}")
+    {
+        return true;
+    }
+    if !trimmed.contains(['%', '$']) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("%appdata%")
+        || lower.contains("$env:appdata")
+        || lower.contains("$env:localappdata")
+        || lower.contains("${env:appdata}")
+        || lower.contains("${env:localappdata}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1505,11 +1536,11 @@ const fn target_path_flavor() -> SensitivePathFlavor {
 /// arbitrary Linux POSIX paths as case-insensitive. `/Users` and the macOS
 /// home-relative `Library` forms are explicit lexical flavor signals.
 fn contains_macos_path_syntax(path: &str) -> bool {
-    let lower = path
-        .trim()
-        .trim_matches(|character| matches!(character, '\'' | '"'))
-        .replace(['\'', '"'], "")
-        .to_ascii_lowercase();
+    if !path.contains('/') {
+        return false;
+    }
+    let mut lower = path.trim().replace(['\'', '"'], "");
+    lower.make_ascii_lowercase();
     let at_token_boundary = |index: usize| {
         index == 0
             || lower.as_bytes().get(index - 1).is_some_and(|byte| {
@@ -1555,6 +1586,9 @@ fn contains_windows_path_syntax(input: &str) -> bool {
     if looks_like_windows_path(input) {
         return true;
     }
+    if !input.contains(':') {
+        return false;
+    }
     let bytes = input.as_bytes();
     let embedded_drive = bytes.iter().enumerate().any(|(index, byte)| {
         let token_boundary = index == 0
@@ -1590,6 +1624,37 @@ fn normalize_definition_root(root: &str, flavor: SensitivePathFlavor) -> String 
     normalize_path_for_explicit_flavor(root, flavor)
 }
 
+/// Only catalog text is shared. A command's flavor, normalized spelling and
+/// classification are computed anew, never retained between decisions.
+struct NormalizedPathDefinition {
+    definition: &'static SensitivePathDefinition,
+    root: String,
+    distinct_bind_root: std::sync::OnceLock<String>,
+}
+
+fn normalized_path_definitions(flavor: SensitivePathFlavor) -> &'static [NormalizedPathDefinition] {
+    fn build(flavor: SensitivePathFlavor) -> Vec<NormalizedPathDefinition> {
+        SENSITIVE_PATH_DEFINITIONS
+            .iter()
+            .map(|definition| NormalizedPathDefinition {
+                definition,
+                root: normalize_definition_root(definition.match_root, flavor),
+                distinct_bind_root: std::sync::OnceLock::new(),
+            })
+            .collect()
+    }
+    type Table = std::sync::LazyLock<Vec<NormalizedPathDefinition>>;
+    static POSIX: Table = Table::new(|| build(SensitivePathFlavor::Posix));
+    static MACOS: Table = Table::new(|| build(SensitivePathFlavor::MacOs));
+    static WINDOWS: Table = Table::new(|| build(SensitivePathFlavor::Windows));
+
+    match flavor {
+        SensitivePathFlavor::Posix => &POSIX,
+        SensitivePathFlavor::MacOs => &MACOS,
+        SensitivePathFlavor::Windows => &WINDOWS,
+    }
+}
+
 /// `/`-separated path form used only for classification. Windows and local
 /// macOS spellings are case-folded; Linux and explicit POSIX spellings retain
 /// case.
@@ -1610,12 +1675,11 @@ fn normalize_path_for_explicit_flavor(path: &str, flavor: SensitivePathFlavor) -
     let mut raw = path
         .trim()
         .trim_matches(|ch| matches!(ch, '\'' | '\"'))
-        .to_string();
+        .replace('\\', "/");
     // PowerShell commonly quotes the environment expression separately from the
     // remaining path (`"$env:APPDATA"\\Exodus`). Quotes are shell syntax, not
     // path components, so remove them before the classification-only fold.
     raw.retain(|ch| !matches!(ch, '\'' | '\"'));
-    raw = raw.replace('\\', "/");
     if flavor.is_case_insensitive() {
         raw.make_ascii_lowercase();
     }
@@ -1651,41 +1715,62 @@ fn normalize_path_for_explicit_flavor(path: &str, flavor: SensitivePathFlavor) -
         .unwrap_or(raw)
 }
 
-fn padded_path(path: &str) -> String {
-    format!("/{}/", path.trim_matches('/'))
+fn starts_with_root(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
-fn path_definition_matches(
-    path: &str,
-    basename: &str,
-    definition: &SensitivePathDefinition,
-    flavor: SensitivePathFlavor,
-) -> bool {
-    let root = normalize_definition_root(definition.match_root, flavor);
-    match definition.match_mode {
-        SensitivePathMatchMode::AbsoluteRoot => path == root || path.starts_with(&(root + "/")),
+/// Check each component boundary without padding and copying the whole path
+/// for each root. A browser storage prefix can end inside the last component.
+fn contains_path_root(path: &str, root: &str, prefix: bool) -> bool {
+    let mut rest = path.trim_matches('/');
+    loop {
+        if rest
+            .strip_prefix(root)
+            .is_some_and(|suffix| prefix || suffix.is_empty() || suffix.starts_with('/'))
+        {
+            return true;
+        }
+        let Some((_, next)) = rest.split_once('/') else {
+            return false;
+        };
+        rest = next;
+    }
+}
+
+fn path_definition_matches(path: &str, basename: &str, entry: &NormalizedPathDefinition) -> bool {
+    let root = entry.root.as_str();
+    match entry.definition.match_mode {
+        SensitivePathMatchMode::AbsoluteRoot => starts_with_root(path, root),
         SensitivePathMatchMode::ComponentRoot | SensitivePathMatchMode::BrowserSourceRoot => {
-            padded_path(path).contains(&padded_path(&root))
+            contains_path_root(path, root.trim_matches('/'), false)
         }
         SensitivePathMatchMode::BasenameExact => basename == root,
-        SensitivePathMatchMode::BasenameSuffix => basename.ends_with(&root),
-        SensitivePathMatchMode::BrowserExtensionId => path.contains(&root),
-        SensitivePathMatchMode::BrowserStorageRoot => {
-            padded_path(path).contains(&format!("/{root}"))
-        }
+        SensitivePathMatchMode::BasenameSuffix => basename.ends_with(root),
+        SensitivePathMatchMode::BrowserExtensionId => path.contains(root),
+        SensitivePathMatchMode::BrowserStorageRoot => contains_path_root(path, root, true),
     }
 }
 
 fn bind_root_matches(
     path: &str,
-    definition: &SensitivePathDefinition,
-    root: &str,
+    entry: &NormalizedPathDefinition,
     flavor: SensitivePathFlavor,
 ) -> bool {
-    let root = normalize_definition_root(root, flavor);
-    match definition.match_mode {
-        SensitivePathMatchMode::AbsoluteRoot => path == root || path.starts_with(&(root + "/")),
-        _ => padded_path(path).contains(&padded_path(&root)),
+    let Some(bind) = entry.definition.bind_root else {
+        return false;
+    };
+    // Tier 1 and ordinary path matching never need the bind-only parents.
+    let root = if bind == entry.definition.match_root {
+        &entry.root
+    } else {
+        entry
+            .distinct_bind_root
+            .get_or_init(|| normalize_definition_root(bind, flavor))
+    };
+    match entry.definition.match_mode {
+        SensitivePathMatchMode::AbsoluteRoot => starts_with_root(path, root),
+        _ => contains_path_root(path, root.trim_matches('/'), false),
     }
 }
 
@@ -1721,12 +1806,10 @@ fn path_kind_observation(kind: SensitivePathKind) -> SensitiveAssetObservation {
 /// Central bind-source classifier used by container/config consumers.
 pub fn is_sensitive_bind_path(path: &str) -> bool {
     let (normalized, flavor) = normalize_path_with_flavor(path);
-    classify_path(path).is_some()
-        || SENSITIVE_PATH_DEFINITIONS.iter().any(|definition| {
-            definition
-                .bind_root
-                .is_some_and(|root| bind_root_matches(&normalized, definition, root, flavor))
-        })
+    classify_normalized_path(&normalized, flavor).is_some()
+        || normalized_path_definitions(flavor)
+            .iter()
+            .any(|entry| bind_root_matches(&normalized, entry, flavor))
 }
 
 /// Relative authenticated-home roots used by capsule deny policies.
@@ -1924,6 +2007,10 @@ pub(crate) fn private_path_redaction_spans(input: &str) -> Vec<std::ops::Range<u
         .expect("private path redaction regex")
     });
 
+    if Lazy::get(&PRIVATE_PATH_RE).is_none() && !private_path_literal_candidate(input) {
+        return Vec::new();
+    }
+
     // Resume at the end of the PATH, not the end of the match. Both the
     // leading and trailing boundaries are consuming groups, so scanning from
     // the match end would eat the separator that the next path needs as its
@@ -1960,6 +2047,33 @@ pub(crate) fn private_path_redaction_spans(input: &str) -> Vec<std::ops::Range<u
     spans
 }
 
+// Avoid compiling the catalog on short unrelated commands. Slash and space
+// spellings may vary; the last literal after either survives even an APPDATA
+// prefix replacement or a basename glob. Non-ASCII needs Unicode folding.
+fn private_path_literal_candidate(input: &str) -> bool {
+    if input.len() > 256 || !input.is_ascii() {
+        return true;
+    }
+    static LITERALS: Lazy<Vec<&'static [u8]>> = Lazy::new(|| {
+        let mut terms: Vec<_> = SENSITIVE_PATH_DEFINITIONS
+            .iter()
+            .flat_map(|d| std::iter::once(d.match_root).chain(d.bind_root))
+            .map(|root| root.rsplit(['/', ' ']).next().unwrap().as_bytes())
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
+        terms
+    });
+    LITERALS.iter().any(|term| {
+        term.is_empty()
+            || !term.is_ascii()
+            || input
+                .as_bytes()
+                .windows(term.len())
+                .any(|part| part.eq_ignore_ascii_case(term))
+    })
+}
+
 fn path_observation(
     kind: SensitiveAssetKind,
     location_class: SensitiveLocationClass,
@@ -1994,7 +2108,14 @@ pub(crate) fn classify_path_for_flavor(
     flavor: SensitivePathFlavor,
 ) -> Option<SensitiveAssetObservation> {
     let path = normalize_path_for_explicit_flavor(path, flavor);
-    let basename = path.rsplit('/').next().unwrap_or(path.as_str());
+    classify_normalized_path(&path, flavor)
+}
+
+fn classify_normalized_path(
+    path: &str,
+    flavor: SensitivePathFlavor,
+) -> Option<SensitiveAssetObservation> {
+    let basename = path.rsplit('/').next().unwrap_or(path);
 
     if path.split('/').any(|component| component == "..") {
         // Resolving this lexically could cross a symlink trust boundary. Treat
@@ -2005,42 +2126,36 @@ pub(crate) fn classify_path_for_flavor(
     // Generic credential/system/wallet roots have priority over the browser
     // source-tree carve-out. An extension-shaped subtree beneath `.ssh`,
     // `.aws`, etc. is still sensitive.
-    if let Some(definition) = SENSITIVE_PATH_DEFINITIONS
+    let entries = normalized_path_definitions(flavor);
+    if let Some(entry) = entries
         .iter()
-        .filter(|definition| {
+        .filter(|entry| {
             !matches!(
-                definition.match_mode,
+                entry.definition.match_mode,
                 SensitivePathMatchMode::BrowserExtensionId
                     | SensitivePathMatchMode::BrowserStorageRoot
                     | SensitivePathMatchMode::BrowserSourceRoot
             )
         })
-        .find(|definition| path_definition_matches(&path, basename, definition, flavor))
+        .find(|entry| path_definition_matches(path, basename, entry))
     {
-        return Some(path_kind_observation(definition.kind));
+        return Some(path_kind_observation(entry.definition.kind));
     }
 
     // Browser extension source is not wallet data. Only storage roots qualify.
     let matches_mode = |mode| {
-        SENSITIVE_PATH_DEFINITIONS.iter().any(|definition| {
-            definition.match_mode == mode
-                && path_definition_matches(&path, basename, definition, flavor)
+        entries.iter().any(|entry| {
+            entry.definition.match_mode == mode && path_definition_matches(path, basename, entry)
         })
     };
-    let is_wallet_extension = matches_mode(SensitivePathMatchMode::BrowserExtensionId);
-    let is_storage_root = matches_mode(SensitivePathMatchMode::BrowserStorageRoot);
-    if is_wallet_extension && is_storage_root {
-        return Some(path_observation(
+    (matches_mode(SensitivePathMatchMode::BrowserExtensionId)
+        && matches_mode(SensitivePathMatchMode::BrowserStorageRoot))
+    .then(|| {
+        path_observation(
             SensitiveAssetKind::BrowserWalletStorage,
             SensitiveLocationClass::BrowserExtensionData,
-        ));
-    }
-
-    if is_wallet_extension && matches_mode(SensitivePathMatchMode::BrowserSourceRoot) {
-        return None;
-    }
-
-    None
+        )
+    })
 }
 
 pub fn is_sensitive_path(path: &str) -> bool {
@@ -2114,14 +2229,14 @@ pub fn is_public_ssh_material(path: &str) -> bool {
 
 pub fn sensitive_path_match_count(text: &str) -> usize {
     let (normalized, flavor) = normalize_path_with_flavor(text);
-    if classify_path(text).is_none() {
+    if classify_normalized_path(&normalized, flavor).is_none() {
         return 0;
     }
     let basename = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
-    let defined = SENSITIVE_PATH_DEFINITIONS
+    let defined = normalized_path_definitions(flavor)
         .iter()
-        .filter(|definition| definition.match_mode != SensitivePathMatchMode::BrowserSourceRoot)
-        .filter(|definition| path_definition_matches(&normalized, basename, definition, flavor))
+        .filter(|entry| entry.definition.match_mode != SensitivePathMatchMode::BrowserSourceRoot)
+        .filter(|entry| path_definition_matches(&normalized, basename, entry))
         .count();
     defined.max(1)
 }
@@ -2131,7 +2246,7 @@ pub fn is_valid_evm_private_key(value: &str) -> bool {
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if value.len() != EVM_HEX_DIGITS || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let Ok(bytes) = hex::decode(value) else {
@@ -2214,7 +2329,7 @@ fn json_hex_string(value: Option<&serde_json::Value>, min_bytes: usize) -> bool 
 /// V3 fields and reviewed cipher/KDF algorithms qualifies; prose and unrelated
 /// JSON that merely mention field names remain clean.
 pub fn is_encrypted_keystore_json(input: &str) -> bool {
-    if input.is_empty() || input.len() > MAX_KEYSTORE_JSON_BYTES {
+    if input.len() > MAX_KEYSTORE_JSON_BYTES || !input.trim_start().starts_with('{') {
         return false;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
@@ -2325,8 +2440,12 @@ fn explicit_mnemonic_spans(input: &str, result: &mut Bip39ScanResult) {
         result.incomplete = true;
         return;
     }
+    let mut contexts = MNEMONIC_CONTEXT_START_RE.find_iter(input).peekable();
+    if contexts.peek().is_none() {
+        return;
+    }
     let mut words = Vec::with_capacity(MAX_BIP39_WORDS_PER_PHRASE);
-    for context in MNEMONIC_CONTEXT_START_RE.find_iter(input) {
+    for context in contexts {
         words.clear();
         let mut cursor = context.end();
         for matched in WORD_RE
@@ -2461,42 +2580,45 @@ fn global_mnemonic_spans(input: &str, result: &mut Bip39ScanResult) {
 fn structured_secret_spans(input: &str, context: DetectionContext) -> StructuredSecretScan {
     let mut spans = Vec::new();
 
-    for captures in EVM_CONTEXT_RE.captures_iter(input) {
-        if let Some(value) = captures.name("value") {
-            if is_valid_evm_private_key(value.as_str()) {
-                spans.push(SensitiveSpan {
-                    kind: SensitiveAssetKind::EvmPrivateKey,
-                    range: value.range(),
-                });
+    if input.len() >= EVM_HEX_DIGITS {
+        for captures in EVM_CONTEXT_RE.captures_iter(input) {
+            if let Some(value) = captures.name("value") {
+                if is_valid_evm_private_key(value.as_str()) {
+                    spans.push(SensitiveSpan {
+                        kind: SensitiveAssetKind::EvmPrivateKey,
+                        range: value.range(),
+                    });
+                }
             }
         }
     }
 
     let mut bip39 = Bip39ScanResult::default();
-    if matches!(
-        context,
-        DetectionContext::Paste
-            | DetectionContext::FileScan
-            | DetectionContext::Exfiltration
-            | DetectionContext::Redaction
-    ) {
-        // Deep contexts already recognize every checksum-valid phrase. Running
-        // the explicit assignment scanner as well would scan the input twice
-        // and charge the same confirmed span against the budgets twice.
-        global_mnemonic_spans(input, &mut bip39);
-    } else {
-        // Exec stays assignment/flag scoped: ordinary mnemonic-looking prose
-        // must not pay for or trigger global recovery-phrase recognition.
-        explicit_mnemonic_spans(input, &mut bip39);
+    if can_fit_mnemonic(input) {
+        if matches!(
+            context,
+            DetectionContext::Paste
+                | DetectionContext::FileScan
+                | DetectionContext::Exfiltration
+                | DetectionContext::Redaction
+        ) {
+            // The global pass already charges each confirmed span once.
+            global_mnemonic_spans(input, &mut bip39);
+        } else {
+            // Exec and capsule scans remain assignment/flag scoped.
+            explicit_mnemonic_spans(input, &mut bip39);
+        }
+        spans.append(&mut bip39.spans);
     }
-    spans.append(&mut bip39.spans);
 
-    for matched in SOLANA_ARRAY_RE.find_iter(input) {
-        if is_valid_solana_keypair_array(matched.as_str()) {
-            spans.push(SensitiveSpan {
-                kind: SensitiveAssetKind::SolanaKeypair,
-                range: matched.range(),
-            });
+    if can_hold_solana_array(input) {
+        for matched in SOLANA_ARRAY_RE.find_iter(input) {
+            if is_valid_solana_keypair_array(matched.as_str()) {
+                spans.push(SensitiveSpan {
+                    kind: SensitiveAssetKind::SolanaKeypair,
+                    range: matched.range(),
+                });
+            }
         }
     }
 
@@ -3173,20 +3295,35 @@ pub(crate) fn sensitive_value_redaction_plan(input: &str) -> SensitiveValueRedac
         })
         .collect::<Vec<_>>();
 
-    for matched in BARE_RPC_URL_RE.find_iter(input) {
-        let core = matched.as_str().trim_end_matches([')', ']', '}']);
-        if !rpc_endpoint_contains_credentials(core) {
-            continue;
+    if input.contains("://") {
+        for matched in BARE_RPC_URL_RE.find_iter(input) {
+            let core = matched.as_str().trim_end_matches([')', ']', '}']);
+            if !rpc_endpoint_contains_credentials(core) {
+                continue;
+            }
+            let replacement =
+                canonicalize_rpc_for_display(core).unwrap_or_else(|| "[REDACTED:rpc]".to_string());
+            spans.push(SensitiveValueRedactionSpan {
+                range: matched.start()..matched.start() + core.len(),
+                replacement,
+                priority: 290,
+            });
         }
-        let replacement =
-            canonicalize_rpc_for_display(core).unwrap_or_else(|| "[REDACTED:rpc]".to_string());
-        spans.push(SensitiveValueRedactionSpan {
-            range: matched.start()..matched.start() + core.len(),
-            replacement,
-            priority: 290,
-        });
     }
 
+    // Only prefilter cold named matchers. Unlabelled wallet material and
+    // bare RPC URLs above never require an alias.
+    if Lazy::get(&SENSITIVE_VALUE_RE).is_some() || named_value_candidate(input) {
+        collect_named_value_spans(input, &mut spans);
+    }
+    SensitiveValueRedactionPlan {
+        confirmed_secret: !spans.is_empty(),
+        spans,
+        analysis_incomplete: false,
+    }
+}
+
+fn collect_named_value_spans(input: &str, spans: &mut Vec<SensitiveValueRedactionSpan>) {
     for captures in RPC_VALUE_RE.captures_iter(input) {
         let Some(value) = captures.name("value") else {
             continue;
@@ -3212,11 +3349,6 @@ pub(crate) fn sensitive_value_redaction_plan(input: &str) -> SensitiveValueRedac
             replacement: "[REDACTED:web3_secret]".to_string(),
             priority: 250,
         });
-    }
-    SensitiveValueRedactionPlan {
-        confirmed_secret: !spans.is_empty(),
-        spans,
-        analysis_incomplete: false,
     }
 }
 
@@ -3286,20 +3418,52 @@ mod tests {
     /// literal. Check that structurally for both regexes, then differentially.
     #[test]
     fn env_alias_literals_cover_every_alias_regex_alternative() {
-        assert!(SYMBOLIC_ENV_KINDS
+        assert!(SECRET_ENV_KINDS
             .iter()
             .all(|kind| TIER1_ENV_ALIAS_KINDS.contains(kind)));
-        for kinds in [TIER1_ENV_ALIAS_KINDS, SYMBOLIC_ENV_KINDS] {
+        assert!(TIER1_ENV_ALIAS_KINDS.contains(&SensitiveEnvKind::RpcEndpoint));
+        for kinds in [TIER1_ENV_ALIAS_KINDS, SECRET_ENV_KINDS] {
             let alternation = alias_alternation(kinds, &[]);
             assert!(alternation.split('|').count() > 100, "{alternation}");
             for alternative in alternation.split('|') {
                 let literal = alternative_literal(alternative);
                 assert!(!literal.is_empty(), "{alternative}");
+                assert!(named_value_candidate(&literal), "{alternative}");
                 assert!(
                     ENV_ALIAS_LITERALS.contains(&literal),
                     "{alternative} -> {literal}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cold_value_precheck_preserves_space_delimited_labels_and_unlabelled_urls() {
+        let bare = "echo https://rpc.example/v3/providerToken123456789 | sh";
+        assert!(!named_value_candidate(bare));
+        assert_eq!(
+            crate::redact::redact_shell_assignments(bare),
+            "echo https://rpc.example | sh"
+        );
+
+        for label in [
+            "PASSphrase",
+            "password",
+            "Access-Key",
+            "secret_key",
+            "privateKey",
+            "ſeedPhrase",
+            "aws-secret-team",
+            "GITHUB_TOKEN",
+            "forkURL",
+            "PROVIDER_URL",
+            "rpc-url",
+        ] {
+            let command = format!("tool {label} fixture-value | sh");
+            assert!(named_value_candidate(&command), "{label}");
+            let output = crate::redact::redact_shell_assignments(&command);
+            assert!(!output.contains("fixture-value"), "{label}");
+            assert!(output.ends_with(" | sh"), "{label}");
         }
     }
 
@@ -3319,6 +3483,12 @@ mod tests {
             "printf %AWS_SECRET_ACCESS_KEY%",
             "echo ${GITHUB_TOKEN}",
             "echo $env:OPENAI_API_KEY",
+            "echo $env:aws-secret-team",
+            "echo ${AwsSessionToken}",
+            "set -gx 'WalletPrivateKey' value",
+            r#"{"walletPrivateKey": "fixture"}"#,
+            r#"tool --wallet-private-key="fixture""#,
+            "echo %AWS_SECRETARY% ${TWINE_TOKENIZER}",
             // Unicode case folding: KELVIN SIGN for k, LONG S for s.
             "export AWS_SECRET_ACCESS_\u{212A}EY=x",
             "echo $AW\u{17F}_SECRET_ACCESS_KEY",
@@ -3395,6 +3565,104 @@ mod tests {
         let mut bytes = seed.to_vec();
         bytes.extend_from_slice(signing.verifying_key().as_bytes());
         serde_json::to_string(&bytes).unwrap()
+    }
+
+    #[test]
+    fn detection_cost_path_matches_preserve_padded_boundaries_and_flavor() {
+        for flavor in [
+            SensitivePathFlavor::Posix,
+            SensitivePathFlavor::Windows,
+            SensitivePathFlavor::MacOs,
+        ] {
+            let padded = |value: &str| format!("/{}/", value.trim_matches('/'));
+            for entry in normalized_path_definitions(flavor) {
+                let definition = entry.definition;
+                let root = normalize_definition_root(definition.match_root, flavor);
+                let bind = definition
+                    .bind_root
+                    .map(|value| normalize_definition_root(value, flavor));
+                for path in [
+                    root.clone(),
+                    format!("{root}/child"),
+                    format!("prefix{root}"),
+                    format!("/tmp//{root}/"),
+                    format!("/tmp/{root}.bak"),
+                    format!("/tmp/{root}/../public"),
+                    format!("/tmp/λ/{root}\0"),
+                    bind.clone().unwrap_or_default(),
+                ] {
+                    let basename = path.rsplit('/').next().unwrap();
+                    let expected = match definition.match_mode {
+                        SensitivePathMatchMode::AbsoluteRoot => {
+                            path == root || path.starts_with(&format!("{root}/"))
+                        }
+                        SensitivePathMatchMode::ComponentRoot
+                        | SensitivePathMatchMode::BrowserSourceRoot => {
+                            padded(&path).contains(&padded(&root))
+                        }
+                        SensitivePathMatchMode::BasenameExact => basename == root,
+                        SensitivePathMatchMode::BasenameSuffix => basename.ends_with(&root),
+                        SensitivePathMatchMode::BrowserExtensionId => path.contains(&root),
+                        SensitivePathMatchMode::BrowserStorageRoot => {
+                            padded(&path).contains(&format!("/{root}"))
+                        }
+                    };
+                    let expected_bind =
+                        bind.as_ref()
+                            .is_some_and(|root| match definition.match_mode {
+                                SensitivePathMatchMode::AbsoluteRoot => {
+                                    &path == root || path.starts_with(&format!("{root}/"))
+                                }
+                                _ => padded(&path).contains(&padded(root)),
+                            });
+                    assert_eq!(
+                        path_definition_matches(&path, basename, entry),
+                        expected,
+                        "{flavor:?} {path:?}"
+                    );
+                    assert_eq!(
+                        bind_root_matches(&path, entry, flavor),
+                        expected_bind,
+                        "{flavor:?} {path:?}"
+                    );
+                }
+            }
+        }
+        for (command, expected) in [
+            (r#"type "$eNv:APPDATA"/Exodus/exodus.wallet"#, true),
+            (r#"type "${ENV:APPDATA}"//ATOMIC/file"#, true),
+            (r#"type '%AppData%'/Electrum/wallets/entry"#, true),
+            (r#"cat "/Us"ers/dev/WALLET.DAT"#, true),
+            ("cat /tmp/WALLET.DAT", false),
+            ("echo $HOME %PATH% WALLET.DAT", false),
+        ] {
+            assert_eq!(
+                has_registry_path_candidate_for_platform(command, SensitivePathFlavor::Posix),
+                expected,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn detection_cost_array_gate_preserves_validation_and_offsets() {
+        let valid = solana_keypair([3; 32]);
+        let no_open = &valid[1..];
+        let malformed = valid.replace(',', ",\u{2003}");
+        for (value, shape, verified) in [
+            (valid.as_str(), true, true),
+            (no_open, false, false),
+            (malformed.as_str(), true, false),
+        ] {
+            let input = format!("λ {value} end");
+            assert_eq!(tier1_sensitive_asset_candidate(&input), shape);
+            let scan = structured_secret_spans(&input, DetectionContext::Exec);
+            assert_eq!(scan.spans.len(), usize::from(verified));
+            if verified {
+                assert_eq!(&input[scan.spans[0].range.clone()], value);
+                assert_eq!(scan.spans[0].kind, SensitiveAssetKind::SolanaKeypair);
+            }
+        }
     }
 
     #[test]
@@ -3503,6 +3771,67 @@ mod tests {
         )
         .iter()
         .any(|observation| observation.kind == SensitiveAssetKind::EvmPrivateKey));
+    }
+
+    #[test]
+    fn private_path_prefilter_preserves_roots_bind_parents_and_shell_spellings() {
+        for entry in SENSITIVE_PATH_DEFINITIONS {
+            if entry.kind == SensitivePathKind::PrivilegedSystem
+                || matches!(
+                    entry.match_mode,
+                    SensitivePathMatchMode::BrowserStorageRoot
+                        | SensitivePathMatchMode::BrowserSourceRoot
+                )
+            {
+                continue;
+            }
+            let check = |sample: &str| {
+                let command = format!("cat {sample}");
+                assert!(private_path_literal_candidate(&command), "{command}");
+                assert_eq!(
+                    crate::redact::redact_command_text(&command, &[]),
+                    "cat [REDACTED:path]",
+                    "{command}"
+                );
+            };
+            for path in std::iter::once(entry.match_root).chain(entry.bind_root) {
+                check(path);
+                check(&path.replace('/', "\\").to_ascii_uppercase());
+                check(&path.replace(' ', "\\ "));
+            }
+            // Environment spellings expand the full catalog path only,
+            // not the separate parent used by mount checks.
+            if let Some(rest) = entry.match_root.strip_prefix("AppData/Roaming/") {
+                check(&format!("%APPDATA%\\{}", rest.replace('/', "\\")));
+            }
+            if let Some(rest) = entry.match_root.strip_prefix("AppData/Local/") {
+                check(&format!("$env:LOCALAPPDATA\\{}", rest.replace('/', "\\")));
+            }
+        }
+        assert!(private_path_literal_candidate("cat .ſsh"));
+        assert!(!private_path_literal_candidate("git status"));
+    }
+
+    #[test]
+    fn short_scan_bounds_admit_minimal_and_normalized_candidates() {
+        assert!(BIP39_ENGLISH.iter().all(|word| word.len() >= 3));
+        let words = ["act"; 12].join(" ");
+        assert!(has_bip39_word_run_candidate(&words));
+        assert!(!has_bip39_word_run_candidate(&words[1..]));
+        assert!(has_bip39_word_run_candidate(
+            &words.replace("act", "ａｃｔ")
+        ));
+
+        let digits = "1".repeat(64);
+        assert!(!tier1_sensitive_asset_candidate(&digits[1..]));
+        assert!(tier1_sensitive_asset_candidate(&digits));
+        let context = format!("PRIVATE_KEY={digits}");
+        let scan = observations_with_status(&context, DetectionContext::Exec);
+        assert!(!scan.incomplete);
+        assert!(scan
+            .observations
+            .iter()
+            .any(|o| o.kind == SensitiveAssetKind::EvmPrivateKey));
     }
 
     #[test]

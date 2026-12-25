@@ -2,12 +2,15 @@
 //! `entries` member: 0.4.2 readers cannot interpret project grants as global.
 //! Runtime consumers read this file on every resolution and check time then;
 //! an accepted grant is never a cached execution permission.
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::utc;
 
 pub const STORE_FILE: &str = "trust-grants.json";
 pub const STORE_VERSION: u32 = 1;
@@ -16,14 +19,14 @@ pub const STORE_READ_CAP: u64 = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expiry {
     Permanent,
-    Active(DateTime<Utc>),
+    Active(utc::GrantDeadline),
     Expired,
     Invalid,
 }
 
 /// Missing/null is legacy permanent trust. Every other value must be a valid
 /// RFC3339 string; a number, object or malformed date never becomes permanent.
-pub fn expiry_value(value: Option<&Value>, now: DateTime<Utc>) -> Expiry {
+pub fn expiry_value(value: Option<&Value>, now: Timestamp) -> Expiry {
     match value {
         None | Some(Value::Null) => Expiry::Permanent,
         Some(Value::String(value)) => expiry(Some(value), now),
@@ -31,21 +34,19 @@ pub fn expiry_value(value: Option<&Value>, now: DateTime<Utc>) -> Expiry {
     }
 }
 
-pub fn expiry(value: Option<&str>, now: DateTime<Utc>) -> Expiry {
+pub fn expiry(value: Option<&str>, now: impl Into<utc::GrantDeadline>) -> Expiry {
     match value {
         None => Expiry::Permanent,
-        Some(value) => match DateTime::parse_from_rfc3339(value) {
-            Ok(deadline) if deadline.with_timezone(&Utc) > now => {
-                Expiry::Active(deadline.with_timezone(&Utc))
-            }
+        Some(value) => match value.parse::<utc::GrantDeadline>() {
+            Ok(deadline) if deadline > now.into() => Expiry::Active(deadline),
             Ok(_) => Expiry::Expired,
             Err(_) => Expiry::Invalid,
         },
     }
 }
 
-/// Parse CLI durations with checked arithmetic, including Chrono's date range.
-pub fn expiry_from_ttl(ttl: &str, now: DateTime<Utc>) -> Result<String, String> {
+/// Parse CLI durations with checked arithmetic, including the timestamp range.
+pub fn expiry_from_ttl(ttl: &str, now: Timestamp) -> Result<String, String> {
     let (number, multiplier) = if let Some(n) = ttl.strip_suffix('m') {
         (n, 60i64)
     } else if let Some(n) = ttl.strip_suffix('h') {
@@ -61,11 +62,9 @@ pub fn expiry_from_ttl(ttl: &str, now: DateTime<Utc>) -> Result<String, String> 
         .filter(|number| *number > 0)
         .and_then(|number| number.checked_mul(multiplier))
         .ok_or("TTL must be positive and within the supported date range")?;
-    let duration =
-        chrono::Duration::try_seconds(seconds).ok_or("TTL exceeds the supported date range")?;
-    now.checked_add_signed(duration)
-        .map(|deadline| deadline.to_rfc3339())
-        .ok_or_else(|| "TTL exceeds the supported date range".into())
+    now.checked_add(SignedDuration::from_secs(seconds))
+        .map(utc::rfc3339)
+        .map_err(|_| "TTL exceeds the supported date range".into())
 }
 
 /// A checkout identity, not a repository-provided token. Canonical paths make
@@ -207,6 +206,23 @@ pub struct GrantStatus {
 }
 
 impl TrustGrant {
+    fn from_record(value: &Value) -> Result<Self, &'static str> {
+        let grant = Self::deserialize(value).map_err(|_| "invalid_grant_record")?;
+        grant.validate()?;
+        Ok(grant)
+    }
+
+    // Pattern-based changes need a readable deadline. Keep this separate from
+    // structural validation so an operator can still repair or revoke by ID.
+    fn validate_expiry(&self) -> Result<(), &'static str> {
+        if let Some(deadline) = &self.expires_at {
+            deadline
+                .parse::<utc::GrantDeadline>()
+                .map_err(|_| "invalid_expiry")?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if uuid::Uuid::parse_str(&self.id).is_err() {
             return Err("invalid_grant_id");
@@ -219,11 +235,11 @@ impl TrustGrant {
         {
             return Err("invalid_pattern_or_rule");
         }
-        if DateTime::parse_from_rfc3339(&self.created_at).is_err()
+        if self.created_at.parse::<utc::GrantDeadline>().is_err()
             || self
                 .revoked_at
                 .as_ref()
-                .is_some_and(|value| DateTime::parse_from_rfc3339(value).is_err())
+                .is_some_and(|value| value.parse::<utc::GrantDeadline>().is_err())
         {
             return Err("invalid_record_timestamp");
         }
@@ -245,7 +261,7 @@ impl TrustGrant {
         &self,
         project: Option<&ProjectIdentity>,
         policy: Option<&crate::policy::Policy>,
-        now: DateTime<Utc>,
+        now: impl Into<utc::GrantDeadline>,
     ) -> GrantStatus {
         let status = |state, reason| GrantStatus { state, reason };
         if let Err(reason) = self.validate() {
@@ -301,6 +317,22 @@ impl Default for TrustGrantStore {
     }
 }
 
+fn unrevoked_scope(raw: &Value) -> Option<GrantScope> {
+    if !raw["revoked_at"].is_null() {
+        return None;
+    }
+    GrantScope::deserialize(&raw["scope"]).ok()
+}
+
+// Match eq_ignore_ascii_case without changing the rule spelling on disk.
+fn rule_key(rule: &str) -> Cow<'_, str> {
+    if rule.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(rule.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(rule)
+    }
+}
+
 impl TrustGrantStore {
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         // Protected undo of a first publication retains an empty file rather
@@ -322,7 +354,7 @@ impl TrustGrantStore {
             .iter()
             .filter_map(|value| {
                 let id = value.get("id")?.as_str()?;
-                (!seen.insert(id.to_string())).then(|| id.to_string())
+                (!seen.insert(id)).then(|| id.to_string())
             })
             .collect()
     }
@@ -337,9 +369,7 @@ impl TrustGrantStore {
         duplicates: &BTreeSet<String>,
     ) -> Result<TrustGrant, &'static str> {
         let value = self.grants.get(index).ok_or("grant_not_found")?;
-        let grant: TrustGrant =
-            serde_json::from_value(value.clone()).map_err(|_| "invalid_grant_record")?;
-        grant.validate()?;
+        let grant = TrustGrant::from_record(value)?;
         if duplicates.contains(&grant.id) {
             return Err("duplicate_grant_id");
         }
@@ -351,6 +381,85 @@ impl TrustGrantStore {
         (0..self.grants.len())
             .map(|index| self.decode_with_duplicates(index, &duplicates))
             .collect()
+    }
+
+    /// Select by identity *before* validating timestamps. A previous reader
+    /// may still honor a grant whose creation or expiry this reader cannot express.
+    /// A pattern-based edit cannot treat such a match as an empty slot.
+    pub fn matching_unrevoked(
+        &self,
+        pattern: &str,
+        selected: impl Fn(&GrantScope, Option<&str>) -> bool,
+    ) -> Result<Vec<(usize, TrustGrant)>, &'static str> {
+        let mut matches = Vec::new();
+        let mut duplicates = None;
+        for (index, raw) in self.grants.iter().enumerate() {
+            if raw["pattern"] != pattern {
+                continue;
+            }
+            let Some(scope) = unrevoked_scope(raw) else {
+                continue;
+            };
+            if selected(&scope, raw["rule_id"].as_str()) {
+                let ids = duplicates.get_or_insert_with(|| self.duplicate_ids());
+                let grant = self.decode_with_duplicates(index, ids)?;
+                grant.validate_expiry()?;
+                matches.push((index, grant));
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Preflight the original store once, then append each legacy user grant
+    /// in order. Repeated identities can have distinct deadlines and IDs.
+    pub fn with_migrated_users(mut self, imports: &[TrustGrant]) -> Result<Self, &'static str> {
+        if imports.is_empty() {
+            return Ok(self);
+        }
+        let mut targets = BTreeSet::new();
+        // A duplicate matters if either occurrence is imported or selected,
+        // even when the other record is malformed, revoked or out of scope.
+        let mut ids = BTreeMap::new();
+        for grant in imports {
+            if grant.scope != GrantScope::User || grant.revoked_at.is_some() {
+                return Err("invalid_migration_grant");
+            }
+            grant.validate()?;
+            grant.validate_expiry()?;
+            if ids.insert(grant.id.as_str(), true).is_some() {
+                return Err("duplicate_grant_id");
+            }
+            if !self.grants.is_empty() {
+                targets.insert((
+                    grant.pattern.as_str(),
+                    grant.rule_id.as_deref().map(rule_key),
+                ));
+            }
+        }
+        for raw in &self.grants {
+            let selected = raw["pattern"].as_str().is_some_and(|pattern| {
+                targets.contains(&(pattern, raw["rule_id"].as_str().map(rule_key)))
+            }) && matches!(unrevoked_scope(raw), Some(GrantScope::User));
+            if selected {
+                TrustGrant::from_record(raw)?.validate_expiry()?;
+            }
+            let Some(id) = raw["id"].as_str() else {
+                continue;
+            };
+            if ids
+                .insert(id, selected)
+                .is_some_and(|prior| prior || selected)
+            {
+                return Err("duplicate_grant_id");
+            }
+        }
+
+        self.grants.reserve(imports.len());
+        for grant in imports {
+            self.grants
+                .push(serde_json::to_value(grant).map_err(|_| "grant_serialization_failed")?);
+        }
+        Ok(self)
     }
 
     pub fn find(&self, id: &str) -> Result<(usize, TrustGrant), &'static str> {
@@ -399,11 +508,7 @@ impl TrustGrantStore {
         })
     }
 
-    pub fn applicable(
-        &self,
-        project: Option<&ProjectIdentity>,
-        now: DateTime<Utc>,
-    ) -> Vec<TrustGrant> {
+    pub fn applicable(&self, project: Option<&ProjectIdentity>, now: Timestamp) -> Vec<TrustGrant> {
         self.records()
             .into_iter()
             .filter_map(Result::ok)
@@ -432,15 +537,16 @@ mod tests {
 
     #[test]
     fn malformed_expiry_is_never_permanent_and_deadline_is_exclusive() {
-        let now = DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = utc::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
         for value in [
             json!(1),
             json!(false),
             json!({}),
             json!("tomorrow"),
             json!(""),
+            json!("2026-01-02T00:00:00"),
+            json!("2026-01-02T00:00Z"),
+            json!("2026-01-02T00:00:00Z[UTC]"),
         ] {
             assert_eq!(expiry_value(Some(&value), now), Expiry::Invalid);
         }
@@ -449,6 +555,17 @@ mod tests {
         assert!(expiry_from_ttl("9223372036854775807d", now).is_err());
         assert!(expiry_from_ttl("99999999999999h", now).is_err());
         assert!(expiry_from_ttl("0d", now).is_err());
+        assert!(expiry_from_ttl("1m", Timestamp::MAX).is_err());
+    }
+
+    #[test]
+    fn ttl_preserves_fractional_deadline_across_utc_midnight() {
+        let now = utc::parse_rfc3339("2026-01-01T23:59:00.120Z").unwrap();
+        let text = expiry_from_ttl("1m", now).unwrap();
+        assert_eq!(text, "2026-01-02T00:00:00.120+00:00");
+        let deadline = utc::parse_rfc3339("2026-01-02T01:00:00.120+01:00").unwrap();
+        assert_eq!(expiry(Some(&text), now), Expiry::Active(deadline.into()));
+        assert_eq!(expiry(Some(&text), deadline), Expiry::Expired);
     }
 
     #[test]
@@ -475,7 +592,7 @@ mod tests {
         // This is the 0.4.2 trust reader's exact envelope entry point.
         let old: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(old.get("entries").and_then(Value::as_array).is_none());
-        assert!(store.applicable(None, Utc::now()).is_empty());
+        assert!(store.applicable(None, Timestamp::now()).is_empty());
     }
 
     #[test]
@@ -490,15 +607,102 @@ mod tests {
             store.find(&grant.id).unwrap().1.expires_at,
             grant.expires_at
         );
+        let now = utc::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(grant.status(None, None, now).state, GrantState::Expired);
+        grant.revoked_at = Some(utc::rfc3339(now));
+        assert_eq!(grant.status(None, None, now).state, GrantState::Revoked);
+    }
+
+    #[test]
+    fn grant_metadata_preserves_the_record_without_reactivating_tombstones() {
+        let now = utc::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
+        for text in ["2017-01-01T05:29:60.1250+05:30", "9999-12-31T23:59:59Z"] {
+            let mut original = grant();
+            original.created_at = text.into();
+            let mut store = TrustGrantStore::default();
+            store.insert(&original).unwrap();
+            assert_eq!(store.applicable(None, now), std::slice::from_ref(&original));
+
+            original.revoked_at = Some(text.into());
+            store.replace(0, &original).unwrap();
+            let decoded = store.decode(0).unwrap();
+            assert_eq!(decoded, original);
+            assert_eq!(decoded.status(None, None, now).state, GrantState::Revoked);
+            assert!(store.applicable(None, now).is_empty());
+
+            for bad in [
+                "2016-12-31T23:59:61Z",
+                "9999-12-31T23:59:59-00:01",
+                "2017-1-1 1:59:60+0200",
+            ] {
+                let mut changed = original.clone();
+                changed.revoked_at = Some(bad.into());
+                assert_eq!(store.replace(0, &changed), Err("invalid_record_timestamp"));
+                assert_eq!(store.decode(0).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn matching_unrevoked_rejects_an_unreadable_creation_even_beside_a_live_grant() {
+        let now = utc::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
+        let live = grant();
+        let prior = TrustGrant {
+            created_at: "9999-12-31T23:59:59-00:01".into(),
+            ..grant()
+        };
+        let mut store = TrustGrantStore {
+            schema_version: STORE_VERSION,
+            grants: vec![json!(live), json!(prior)],
+        };
+        let user = |scope: &GrantScope, _: Option<&str>| scope == &GrantScope::User;
+        assert_eq!(store.applicable(None, now), std::slice::from_ref(&live));
         assert_eq!(
-            grant.status(None, None, Utc::now()).state,
-            GrantState::Expired
+            store.matching_unrevoked(&live.pattern, user).unwrap_err(),
+            "invalid_record_timestamp"
         );
-        grant.revoked_at = Some(Utc::now().to_rfc3339());
+        store.grants[1]["revoked_at"] = json!("2026-01-01T00:00:00Z");
         assert_eq!(
-            grant.status(None, None, Utc::now()).state,
-            GrantState::Revoked
+            store.matching_unrevoked(&live.pattern, user).unwrap(),
+            [(0, live)]
         );
+    }
+
+    #[test]
+    fn migration_refuses_id_conflicts_only_when_the_batch_or_a_match_is_involved() {
+        let incoming = grant();
+        let original = TrustGrant {
+            rule_id: Some("PIPE_TO_INTERPRETER".into()),
+            ..grant()
+        };
+        let shadow = json!({"id":original.id,"pattern":"unrelated.example"});
+        let store = |grants| TrustGrantStore {
+            schema_version: STORE_VERSION,
+            grants,
+        };
+        for records in [
+            vec![shadow.clone(), json!(original)],
+            vec![json!(original), shadow.clone()],
+            vec![json!({"id":incoming.id})],
+        ] {
+            assert_eq!(
+                store(records)
+                    .with_migrated_users(std::slice::from_ref(&incoming))
+                    .unwrap_err(),
+                "duplicate_grant_id"
+            );
+        }
+        assert_eq!(
+            store(Vec::new())
+                .with_migrated_users(&[incoming.clone(), incoming.clone()])
+                .unwrap_err(),
+            "duplicate_grant_id"
+        );
+        let unrelated = store(vec![shadow.clone(), shadow]);
+        let migrated = unrelated
+            .with_migrated_users(std::slice::from_ref(&incoming))
+            .unwrap();
+        assert_eq!(migrated.find(&incoming.id).unwrap(), (2, incoming));
     }
 
     #[test]
@@ -508,7 +712,7 @@ mod tests {
         store.insert(&grant).unwrap();
         store.grants.push(store.grants[0].clone());
         store.grants.push(json!({"pattern":"*"}));
-        assert!(store.applicable(None, Utc::now()).is_empty());
+        assert!(store.applicable(None, Timestamp::now()).is_empty());
         assert_eq!(store.find(&grant.id).unwrap_err(), "duplicate_grant_id");
     }
 
@@ -562,16 +766,14 @@ mod tests {
         let mut broad = grant();
         broad.pattern = "mirror.example".into();
         broad.rule_id = None;
-        narrow.revoked_at = Some(Utc::now().to_rfc3339());
-        assert_eq!(
-            narrow.status(None, None, Utc::now()).state,
-            GrantState::Revoked
-        );
+        let now = Timestamp::now();
+        narrow.revoked_at = Some(utc::rfc3339(now));
+        assert_eq!(narrow.status(None, None, now).state, GrantState::Revoked);
         assert!(broad.matches(&narrow.pattern, narrow.rule_id.as_deref()));
         let mut policy = crate::policy::Policy::default();
         policy.blocklist.push("mirror.example".into());
         assert_eq!(
-            broad.status(None, Some(&policy), Utc::now()).state,
+            broad.status(None, Some(&policy), now).state,
             GrantState::Overridden
         );
     }

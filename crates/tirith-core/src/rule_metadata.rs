@@ -1,4 +1,7 @@
+use jiff::{civil::Date, Timestamp};
+
 use crate::license::Tier;
+use crate::utc;
 use crate::verdict::{Finding, RuleId, Severity};
 
 /// Metadata for time-boxed early access gating (ADR-14): a rule may ship to
@@ -26,11 +29,11 @@ pub const RULE_META: &[RuleMeta] = &[
 
 /// Whether the early-access gate is active for `meta` on `now` (rule suppressed
 /// for sub-`min_tier`). `early_access_until` is exclusive (expires at UTC midnight).
-pub fn is_early_access_active(meta: &RuleMeta, now: chrono::NaiveDate) -> bool {
+pub fn is_early_access_active(meta: &RuleMeta, now: Date) -> bool {
     let Some(date_str) = meta.early_access_until else {
         return false;
     };
-    match chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+    match utc::parse_date(date_str) {
         Ok(expiry) => now < expiry, // Exclusive: gate expires ON this date
         Err(_) => {
             // Malformed date → fail open (never silently gate forever)
@@ -47,12 +50,12 @@ pub fn is_early_access_active(meta: &RuleMeta, now: chrono::NaiveDate) -> bool {
 /// Remove findings whose rule is in an active early-access window below `tier`;
 /// Critical findings always pass through.
 pub fn filter_early_access(findings: &mut Vec<Finding>, tier: Tier) {
-    let today = chrono::Utc::now().date_naive();
+    let today = utc::date(Timestamp::now());
     filter_early_access_at(findings, tier, today);
 }
 
 /// Testable version of `filter_early_access` with explicit date.
-pub fn filter_early_access_at(findings: &mut Vec<Finding>, tier: Tier, now: chrono::NaiveDate) {
+pub fn filter_early_access_at(findings: &mut Vec<Finding>, tier: Tier, now: Date) {
     filter_early_access_with(findings, tier, now, RULE_META);
 }
 
@@ -60,7 +63,7 @@ pub fn filter_early_access_at(findings: &mut Vec<Finding>, tier: Tier, now: chro
 pub fn filter_early_access_with(
     findings: &mut Vec<Finding>,
     tier: Tier,
-    now: chrono::NaiveDate,
+    now: Date,
     rule_meta: &[RuleMeta],
 ) {
     findings.retain(|finding| {
@@ -91,7 +94,7 @@ pub fn filter_early_access_with(
 mod tests {
     use super::*;
     use crate::verdict::Evidence;
-    use chrono::NaiveDate;
+    use jiff::civil::date;
 
     fn make_finding(rule_id: RuleId, severity: Severity) -> Finding {
         Finding {
@@ -123,7 +126,7 @@ mod tests {
     #[test]
     fn test_day_before_expiry_gate_active() {
         let meta = test_meta(Some("2026-03-15"));
-        let day_before = NaiveDate::from_ymd_opt(2026, 3, 14).unwrap();
+        let day_before = date(2026, 3, 14);
         assert!(is_early_access_active(&meta, day_before));
     }
 
@@ -131,21 +134,21 @@ mod tests {
     fn test_day_of_expiry_gate_expired() {
         // Exclusive boundary: gate expires ON this date
         let meta = test_meta(Some("2026-03-15"));
-        let day_of = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        let day_of = date(2026, 3, 15);
         assert!(!is_early_access_active(&meta, day_of));
     }
 
     #[test]
     fn test_day_after_expiry_gate_expired() {
         let meta = test_meta(Some("2026-03-15"));
-        let day_after = NaiveDate::from_ymd_opt(2026, 3, 16).unwrap();
+        let day_after = date(2026, 3, 16);
         assert!(!is_early_access_active(&meta, day_after));
     }
 
     #[test]
     fn test_none_date_means_no_gate() {
         let meta = test_meta(None);
-        let any_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let any_date = date(2026, 6, 1);
         assert!(!is_early_access_active(&meta, any_date));
     }
 
@@ -156,7 +159,7 @@ mod tests {
             min_tier: Some(Tier::Pro),
             early_access_until: Some("not-a-date"),
         };
-        let any_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let any_date = date(2026, 6, 1);
         // Malformed → fail open (gate not active)
         assert!(!is_early_access_active(&meta, any_date));
     }
@@ -170,7 +173,7 @@ mod tests {
             min_tier: Some(Tier::Pro),
             early_access_until: Some("2099-12-31"),
         }];
-        let now = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let now = date(2026, 1, 1);
 
         let mut findings = vec![make_finding(TEST_RULE, Severity::Critical)];
         filter_early_access_with(&mut findings, Tier::Community, now, custom_meta);
@@ -190,7 +193,7 @@ mod tests {
             min_tier: Some(Tier::Pro),
             early_access_until: Some("2099-12-31"),
         }];
-        let now = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let now = date(2026, 1, 1);
 
         let mut findings = vec![make_finding(TEST_RULE, Severity::Medium)];
         filter_early_access_with(&mut findings, Tier::Community, now, custom_meta);
@@ -209,7 +212,7 @@ mod tests {
             min_tier: Some(Tier::Pro),
             early_access_until: Some("2099-12-31"),
         }];
-        let now = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let now = date(2026, 1, 1);
 
         let mut findings = vec![make_finding(TEST_RULE, Severity::Medium)];
         filter_early_access_with(&mut findings, Tier::Pro, now, custom_meta);
@@ -224,7 +227,7 @@ mod tests {
     fn test_filter_no_metadata_passes_through() {
         // Finding with no entry in metadata table always passes through.
         let mut findings = vec![make_finding(TEST_RULE, Severity::Medium)];
-        let now = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let now = date(2026, 1, 1);
         filter_early_access_with(&mut findings, Tier::Community, now, &[]);
         assert_eq!(
             findings.len(),

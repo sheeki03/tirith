@@ -1,0 +1,140 @@
+name: PowerShell console qualification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      observations:
+        description: Evidence controls and both interactive native console witnesses
+        value: ${{ toJSON(jobs) }}
+
+permissions:
+  contents: read
+
+jobs:
+  evidence-controls:
+    name: Console evidence controls (not native qualification)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -I -B scripts/test-certify-powershell-console.py
+      - run: python3 -I -B .github/scripts/test-powershell-console-evidence.py
+
+  native:
+    name: PowerShell 7 (${{ matrix.terminal }})
+    outputs:
+      Windows: ${{ steps.witness.outputs.Windows }}
+      macOS: ${{ steps.witness.outputs.macOS }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: Windows, terminal: Windows ConPTY }
+          - { os: macos-latest, platform: macOS, terminal: macOS PTY }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 1
+      CARGO_PROFILE_TEST_DEBUG: 1
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_UPDATECHECK: 'Off'
+      PS_ROOT: ps-qualification-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: stable
+      - name: Select a macOS Python with non-reaping process observation
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14'
+      - name: Build the checked-out candidate
+        id: candidate
+        shell: pwsh
+        run: |
+          cargo build --locked -p tirith --bin tirith
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+          $binary = Join-Path $PWD 'target/debug/tirith'
+          if ($IsWindows) { $binary += '.exe' }
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $env:PS_ROOT) | Out-Null
+          "binary_sha256=$((Get-FileHash -LiteralPath $binary).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Native interactive hook and editor
+        id: interactive
+        shell: pwsh
+        run: |
+          $binary = Join-Path $PWD 'target/debug/tirith'
+          $output = Join-Path $env:RUNNER_TEMP $env:PS_ROOT 'interactive'
+          $params = @(
+            '--powershell', (Get-Process -Id $PID).Path,
+            '--hook', (Join-Path $PWD 'crates/tirith/assets/shell/lib/powershell-hook.ps1'),
+            '--output', $output
+          )
+          if ($IsWindows) {
+            python3 -I -B scripts/certify-powershell-console.py --binary "${binary}.exe" @params
+          } elseif ($IsMacOS) {
+            python3 -I -B scripts/certify-powershell-hook.py --interactive-only --binary $binary @params
+          } else { throw 'Unsupported console host' }
+          if ($LASTEXITCODE -ne 0) { throw 'Native interactive qualification failed' }
+          "report_sha256=$((Get-FileHash -LiteralPath (Join-Path $output 'report.json')).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      # Neither an interactive failure nor an upload can suppress these controls.
+      - name: Windows redirected and noninteractive invocation controls
+        id: redirected
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.candidate.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP $env:PS_ROOT 'redirected'
+          python3 -I -B scripts/certify-powershell-hook.py --noninteractive-only `
+            --binary (Join-Path $PWD 'target/debug/tirith.exe') `
+            --powershell (Get-Process -Id $PID).Path `
+            --hook (Join-Path $PWD 'crates/tirith/assets/shell/lib/powershell-hook.ps1') `
+            --output $output
+          if ($LASTEXITCODE -ne 0) { throw 'Native redirected qualification failed' }
+          "report_sha256=$((Get-FileHash -LiteralPath (Join-Path $output 'report.json')).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: macOS current-user profile resolution (no profile writes)
+        id: profile
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.candidate.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/$PS_ROOT"
+          cargo test --locked -p tirith --bin tirith --no-run --message-format=json > "$root/cargo.jsonl"
+          python3 -I -B scripts/certify-powershell-target.py --stage-runtime \
+            --cargo-messages "$root/cargo.jsonl" --powershell "$(command -v pwsh)" \
+            --output "$root/tirith-powershell-targets"
+          shasum -a 256 "$root/tirith-powershell-targets/report.json" | awk '{ print "report_sha256=" $1 }' >> "$GITHUB_OUTPUT"
+      - name: Preserve native reports only
+        id: keep
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powershell-console-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/${{ env.PS_ROOT }}/interactive/report.json
+            ${{ runner.temp }}/${{ env.PS_ROOT }}/redirected/report.json
+            ${{ runner.temp }}/${{ env.PS_ROOT }}/tirith-powershell-targets/report.json
+            ${{ runner.temp }}/${{ env.PS_ROOT }}/tirith-powershell-targets/default-xdg/native.json
+            ${{ runner.temp }}/${{ env.PS_ROOT }}/tirith-powershell-targets/private-xdg/native.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Bind both reports to the candidate and the platform upload
+        id: witness
+        shell: pwsh
+        env:
+          RUN_STEPS: ${{ toJSON(steps) }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong candidate checkout' }
+          python3 -I -B .github/scripts/powershell-console-evidence.py `
+            --powershell (Get-Process -Id $PID).Path --version ($PSVersionTable.PSVersion.ToString())
+          if ($LASTEXITCODE -ne 0) { throw 'Missing, failed or stale native console evidence' }

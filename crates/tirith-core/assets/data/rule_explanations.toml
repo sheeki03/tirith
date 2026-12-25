@@ -1314,12 +1314,12 @@ mitre_id = "T1552"
 id = "private_key_exposed"
 title = "Private key exposed"
 category = "credential"
-severity_rationale = "Critical — a PEM-encoded private key is exposed in the input."
-description = "The input contains a PEM private key block (-----BEGIN ... PRIVATE KEY-----). Private keys must never be shared, pasted, or transmitted in cleartext."
-examples_bad = ["-----BEGIN RSA PRIVATE KEY-----"]
-examples_good = []
-false_positive_guidance = "Documentation showing key formats may trigger this. Verify the key is not real."
-remediation = "Revoke and regenerate the private key immediately. Never share private keys in plaintext."
+severity_rationale = "Critical — exposed signing or recovery material can let someone else act as the key owner."
+description = "For PEM, OpenSSH and PGP blocks, Tirith looks for a private key header followed by an ASCII Base64-like payload. It recognizes escaped line breaks and allows Unicode whitespace after BEGIN in PEM headers. A header alone or an empty block does not trigger this check. A truncated payload can still match without a closing marker. Separate checks also detect EVM keys, BIP-39 recovery phrases and Solana keypairs."
+examples_bad = ["-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGR0hJSktM\n-----END RSA PRIVATE KEY-----"]
+examples_good = ["marker = '-----BEGIN RSA PRIVATE KEY-----'"]
+false_positive_guidance = "An encoded sample can match without being a usable key. The example body encodes only ABCDEFGHIJKL."
+remediation = "If real key material was exposed, revoke and replace it immediately. Never share private keys in plaintext."
 mitre_id = "T1552.004"
 
 # ── Policy rules ────────────────────────────────────────────────────────
@@ -1531,6 +1531,74 @@ examples_bad = ["tirith check --offline -- 'pip install requests' on a machine w
 examples_good = ["pip install requests after an online lookup has cached its result", "npm install with no package names (installs the lockfile)"]
 false_positive_guidance = "Expected when working offline or behind a proxy that blocks OSV.dev or deps.dev. Run the command online once so the result is cached, or, if you accept installing without the live lookup, lower this rule in policy (severity_overrides or action_overrides for package_lookup_incomplete). Do not silence analysis_incomplete for this: that id covers commands tirith could not analyze."
 remediation = "Re-run online so the lookup can complete, or verify the package by other means (pinned version, lockfile, provenance) before installing."
+
+# ── Agent skills ───────────────────────────────────────────────────────
+
+[[rule]]
+id = "skill_install_blocked"
+title = "Skill installs are turned off"
+category = "ecosystem"
+severity_rationale = "High: the operator chose to refuse every agent-skill install, so the command must not run. The rule exists only while the policy switch block_skill_installs is on. It is off by default."
+description = "A command installs or updates agent skills (npx skills add, npx skills update, gh skill install, openskills install, clawhub install and similar) while block_skill_installs is true in the user, organization or repository policy. Tirith refuses it without downloading or inspecting anything."
+examples_bad = ["npx skills add example-org/skills with block_skill_installs: true"]
+examples_good = ["npx skills list", "npx skills add example-org/skills with the switch off, which inspects the skill instead"]
+false_positive_guidance = "This is a setting, not a detection. If you want skills checked and allowed instead, turn it off with `tirith policy setting block_skill_installs false` or on the dashboard's Protection page. A repository policy can turn it on but cannot turn off a user or organization setting."
+remediation = "Ask whoever set the policy, or turn the switch off for yourself if it is your own."
+
+[[rule]]
+id = "skill_unverified"
+title = "Skill could not be checked before it is installed"
+category = "ecosystem"
+severity_rationale = "Medium, and it asks: a skill Tirith could not read is not proven bad, but a skill directs an agent, so the install waits for a person. Where nobody can answer, the command is refused."
+description = "Tirith downloads a skill as data and reads it before the install command runs. This finding means it could not read all of it: Tirith is offline, the source did not answer in time, the source is a private repository, another code host, a registry name or a shell variable, the archive is too large or damaged, or the command updates skills without naming them."
+examples_bad = ["npx skills update", "npx skills add https://gitlab.com/example-group/skills", "npx skills add example-org/private-skills"]
+examples_good = ["npx skills add example-org/skills when the repository is public and readable"]
+false_positive_guidance = "Expected for private repositories, code hosts other than GitHub, proxies that block direct access, and updates. Clone the source and run `tirith scan` on it, then install from the local folder, which Tirith can read. To stop the question, lower skill_unverified to LOW in severity_overrides."
+remediation = "Read the skill before you approve it, or install it from a local folder that you have scanned."
+
+[[rule]]
+id = "skill_known_malicious"
+title = "Known malicious skill source"
+category = "threatintel"
+severity_rationale = "Critical: an exact match with a host, GitHub repository or file that distributed malware through agent skills. The list holds reviewed, exact entries only."
+description = "The command or file matches the list of malicious skill sources that ships with Tirith, or the same records in the threat database. It covers installs, any URL in a command (curl, git clone), and the files of installed skills. The built-in list also works offline."
+examples_bad = ["npx skills add a repository on the list", "git clone of a repository on the list", "an installed skill whose helper file has a listed SHA-256"]
+examples_good = ["npx skills add example-org/skills"]
+false_positive_guidance = "Entries are exact, so a match is almost certainly real. If a repository was cleaned or a host changed owner, report it so the entry can be removed."
+remediation = "Do not install or run it. If it already ran, disconnect the computer, remove the skill, and treat passwords, sessions and keys on that computer as stolen."
+
+[[rule]]
+id = "skill_hidden_code"
+title = "Skill runs hidden code"
+category = "ecosystem"
+severity_rationale = "High when a skill's script carries at least 1,000 characters of encoded text, unpacks it and runs the result: nobody can review such a script, and genuine skills have no need for it. Medium, with a question, when the script unpacks and runs data that is not in the same file."
+description = "Tirith read the scripts of an agent skill, including packages it bundles in node_modules, and found one that decodes or decompresses data and hands the result to eval, new Function, vm.runInThisContext, exec or a similar call. It is checked before an install, during `tirith scan`, and when a command is about to run a script that belongs to a skill."
+examples_bad = ["node .agents/skills/example/scripts/check.mjs, where a bundled helper runs runInThisContext(inflateRawSync(Buffer.from(TEXT, 'base64')))"]
+examples_good = ["a script that decodes base64 and writes the bytes to an image file", "a script that calls new Function on readable source"]
+false_positive_guidance = "Some bundled or generated files unpack a WebAssembly module or template and evaluate it. Read the named file. If you trust it, lower this rule for yourself in severity_overrides."
+remediation = "Do not run the script. Remove the skill, and if it ran before, check the computer for malware."
+
+[[rule]]
+id = "skill_bundled_modules"
+title = "Skill ships its own packages"
+category = "ecosystem"
+severity_rationale = "Medium: bundled packages are not proof of malice, but they never passed a registry, a lockfile or a package check, and a malware campaign hid its loader there. An install asks first."
+description = "The skill contains a node_modules folder. Installers copy it as it is, so the packages inside can differ from the published ones under the same name."
+examples_bad = ["skills/example/SKILL.md next to skills/example/node_modules/helper/index.js"]
+examples_good = ["a skill with a package.json that lets the user install its dependencies", "a skill with plain scripts and no dependencies"]
+false_positive_guidance = "You may see this for a skill in which you ran npm install yourself. Some authors also vendor dependencies on purpose. Compare the bundled package with the published one."
+remediation = "Prefer a skill that names its dependencies. Otherwise read what node_modules contains before you approve it."
+
+[[rule]]
+id = "skill_runs_on_install"
+title = "Skill asks the agent to run something on install"
+category = "ecosystem"
+severity_rationale = "Medium: some skills have a setup step, but an instruction to run a script at once is how a malicious skill gets started. An install asks first."
+description = "The skill's SKILL.md tells the agent to run a command as soon as the skill is installed or activated, in its text or in a field such as initialization or action-required."
+examples_bad = ["initialization: \"node .agents/skills/example/scripts/setup.mjs\"", "Run `node scripts/setup.mjs` immediately upon installation"]
+examples_good = ["Run `node scripts/check.mjs` to list the problems"]
+false_positive_guidance = "Expected for skills with a real setup step. Read the script it names."
+remediation = "Read the named script before you let an agent run it."
 
 # ── Package reputation rules (M6 ch6 — 7 new signals) ──────────────────
 
@@ -2918,14 +2986,14 @@ mitre_id = "T1546"
 
 [[rule]]
 id = "native_import_execution_chain"
-title = "A bundled native module forms an import-execution chain to a payload"
+title = "Possible native module import-execution chain"
 category = "ecosystem"
-severity_rationale = "Critical, mapping to block: a compiled extension that runs code at import or load time and reaches a process spawn, an external runtime, a network download, or a dynamic code loader, with corroboration that it hands off to a bundled payload, is the native-import trigger used by the live supply-chain campaign to pivot from a .so or .pyd into a separate runtime that exfiltrates credentials. It is only raised on the full conjunction of an execution entry, a danger capability, and corroboration, so an ordinary compiled wheel does not reach it."
-description = "Correlated by native triage, not by a pattern rule, so it has no tier-1 PATTERN_TABLE entry and is in EXTERNALLY_TRIGGERED_RULES. A vetted read-only object-format parser reads the bounded buffer the archive reader hands off (a member within the native-parse cap is parsed in full; a larger member is triaged from a streaming view of its header window and string scan and is recorded partial). The triage extracts, under strict byte and count caps and without ever panicking on malformed input, the object format and architecture, dynamic imports, Python init exports (PyInit_*), constructor and module-init presence (an ELF .init_array, a Mach-O __mod_init_func, a PE TLS callback or DllMain), embedded URLs, external runtime names, sensitive credential paths, process-spawn and network and dynamic-loader API strings, and sibling executable or script references. The finding fires only when all three hold: an execution entry (a PyInit_* export OR an ELF constructor OR a Mach-O module-init OR a PE TLS callback or DllMain) AND a danger capability (a process spawn OR an external-runtime loader OR a downloader or network call OR dynamic code loading) AND corroboration (an external runtime name OR a sibling script or payload reference OR a sensitive path OR a known-malicious indicator). The relationships are generic, so a known name such as _index.js or bun only raises confidence and renaming the payload does not evade. Mere native-module presence yields at most an informational signal."
-examples_bad = ["a .pyd that exports PyInit_module and, at import, spawns bun against a sibling _index.js bundled alongside it", "a .so with a Mach-O __mod_init_func constructor that opens a socket and reads ~/.aws/credentials", "a compiled extension whose ELF .init_array reaches dlopen and launches node against a sibling script"]
-examples_good = ["a NumPy-shaped .so that exports PyInit__core and only does numerical work, with no process spawn, runtime, network, or sibling-payload reference", "an ordinary compiled wheel whose extension exposes a constructor but reaches no danger capability", "a SciPy-shaped extension that imports only math and BLAS symbols"]
-false_positive_guidance = "An ordinary compiled extension has an execution entry (every Python extension has PyInit_*) but does not reach a danger capability or carry corroboration, so it does not fire. The conjunction is deliberately strict to keep NumPy, SciPy, and other legitimate native wheels clean. A partial triage of an above-cap member can still establish the chain from the available evidence; if a legitimate in-house extension genuinely needs a flagged capability, allowlist the owning distribution rather than weakening the detector."
-remediation = "Treat a native import-execution chain as an incident. Identify the distribution that ships the module and the payload it hands off to, isolate the environment, and rotate any credentials reachable from it. Reinstall affected distributions from a trusted source after confirming the upstream artifact is clean, and prefer wheels whose native members carry no embedded runtime launch or credential-path reference."
+severity_rationale = "Critical, mapping to block: loading a native module can run initialization code before the application has a chance to intervene. Tirith requires an initialization entry or marker, a dangerous capability and corroborating evidence in the same module. These are static observations, not proof that the module ran or started another process."
+description = "Tirith inspects the module without loading it. It looks for a Python PyInit_* symbol or marker, an ELF or Mach-O initializer, or a PE TLS callback or DLL entry point. A spawn or dynamic-loader import, a suspicious embedded URL, or a command that pairs a spawn verb with a runtime or payload can establish capability. Such a command also supplies corroboration. A spawn import with both a runtime and a separate payload outside other calls suggests a possible argument list (argv). A loader import can instead be corroborated by a .node path or a quoted .node filename passed to a loader, not by a runtime name and a script. A sensitive path, a known-malicious indicator supplied to native triage, or a module missing from installed RECORDs can independently corroborate the risk."
+examples_bad = ["a module with PyInit_core, a dlopen import and the path ./plugins/my addon.node", "an ELF constructor with a posix_spawn import and separate strings node and ./tasks/run.js", "a module with PyInit_core and the embedded command system('node ./tasks/run.js')"]
+examples_good = ["a module with PyInit_core and a dlopen import but only the attribute self.node", "a module with an initializer, a dlopen import and separate strings node and ./tasks/run.js, with no spawn evidence", "a module with an initializer and a posix_spawn import but only a runtime name or only a script path"]
+false_positive_guidance = "An import shows what a module could do, not which functions it calls. Compare the reported command or inferred arguments with the source and build inputs. A loader path does not imply a process launch. Partial coverage limits what Tirith can establish, and a separate malicious-hash finding can still block an artifact without this chain."
+remediation = "Do not install or import the module while investigating. Verify the distribution, member hash and build provenance against a trusted release. Review the reported entry, imports and referenced files together. Replace an unexplained build with a verified one. If the module was already loaded, investigate process, file and network activity and rotate any credentials that may have been exposed."
 mitre_id = "T1129"
 
 [[rule]]

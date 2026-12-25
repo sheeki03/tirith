@@ -803,9 +803,10 @@ pub(crate) fn respond_framed(
         headers.push_str(&format!("Allow: {}\r\n", policy.allow));
     }
     if policy.date {
-        // IMF-fixdate (RFC 9110 section 5.6.7); chrono's names are English.
-        let now = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
-        headers.push_str(&format!("Date: {now}\r\n"));
+        use std::fmt::Write as _;
+        // IMF-fixdate (RFC 9110 section 5.6.7): English names and UTC.
+        let now = jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT");
+        write!(headers, "Date: {now}\r\n").expect("writing to a String cannot fail");
     }
     headers.push_str("\r\n");
     let body = if framing.head { &[][..] } else { bytes };

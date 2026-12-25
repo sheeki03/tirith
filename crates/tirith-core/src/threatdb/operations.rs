@@ -62,9 +62,9 @@ pub struct UpstreamObservations {
 }
 
 fn timestamp(value: &str) -> Result<u64, String> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    crate::utc::parse_rfc3339(value)
         .ok()
-        .and_then(|time| u64::try_from(time.timestamp()).ok())
+        .and_then(|time| u64::try_from(crate::utc::unix_seconds(time)).ok())
         .ok_or_else(|| "invalid timezone-aware ThreatDB timestamp".to_string())
 }
 
@@ -166,7 +166,7 @@ pub fn verify_source_evidence(
                 .ok_or("invalid source-integrity signature")?,
         )
         .map_err(|_| "invalid source-integrity signature encoding")?;
-    let signature = Signature::from_slice(&signature)
+    let signature = Signature::try_from(signature.as_slice())
         .map_err(|_| "invalid source-integrity signature length")?;
     let canonical = serde_json::to_vec(&sidecar).map_err(|_| "cannot encode source-integrity")?;
     key.verify_strict(&canonical, &signature)
@@ -307,6 +307,44 @@ fn attempt_timeout(remaining: Duration, attempt: u32) -> Duration {
     remaining / MAX_ATTEMPTS.saturating_sub(attempt).max(1)
 }
 
+fn retry_after_date(value: &str) -> Option<u64> {
+    // Keep the header's existing whitespace rules. The RFC 2822 parser also
+    // accepts space before the weekday comma, after the final colon and at EOF.
+    let date = value.split('(').next()?.trim_start();
+    if value.ends_with(char::is_whitespace)
+        || date.find(',').is_some_and(|comma| comma != 3)
+        || date
+            .split(':')
+            .nth(2)
+            .is_some_and(|seconds| seconds.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+
+    // Jiff interprets unknown alphabetic zones as UTC and allows offsets
+    // beyond a day. Neither may authorize a retry. It validates the single
+    // letter military zones and the rest of the date itself.
+    let zone = date.split_ascii_whitespace().next_back()?;
+    let known_zone = match zone.strip_prefix(['+', '-']) {
+        Some(hhmm) => hhmm.parse::<u16>().ok()? < 2400,
+        None => {
+            zone.len() == 1
+                || [
+                    "UT", "GMT", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT",
+                ]
+                .iter()
+                .any(|known| zone.eq_ignore_ascii_case(known))
+        }
+    };
+    if !known_zone {
+        return None;
+    }
+    let time = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(value)
+        .ok()?;
+    u64::try_from(crate::utc::unix_seconds(time)).ok()
+}
+
 /// Retry only transient status codes; caller still validates identity, schema,
 /// size and integrity exactly once after receiving a successful response.
 pub fn retry_delay(
@@ -320,12 +358,11 @@ pub fn retry_delay(
         return None;
     }
     let seconds = match retry_after {
-        Some(value) => value.trim().parse::<u64>().ok().or_else(|| {
-            chrono::DateTime::parse_from_rfc2822(value)
-                .ok()
-                .and_then(|date| u64::try_from(date.timestamp()).ok())
-                .map(|date| date.saturating_sub(now))
-        })?,
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .or_else(|| retry_after_date(value).map(|date| date.saturating_sub(now)))?,
         None => 1 << attempt,
     };
     let delay = Duration::from_secs(seconds);
@@ -649,6 +686,23 @@ mod tests {
             retry_delay(429, Some("Thu, 01 Jan 1970 00:00:10 GMT"), 0, budget, 0),
             Some(Duration::from_secs(10))
         );
+        assert_eq!(
+            retry_delay(429, Some("Wed, 31 Dec 1969 19:00:10 -0500"), 0, budget, 3),
+            Some(Duration::from_secs(7))
+        );
+        for refused in [
+            "Thu, 01 Jan 1970 00:00:20 GMT", // exactly the remaining budget
+            "Thu, 01 Jan 1970 00:00:10 XYZ",
+            "Fri, 02 Jan 1970 00:00:10 +2400",
+            "Thu , 01 Jan 1970 00:00:10 GMT",
+            "Thu, 01 Jan 1970 00:00: 10 GMT",
+        ] {
+            assert_eq!(
+                retry_delay(429, Some(refused), 0, budget, 0),
+                None,
+                "{refused}"
+            );
+        }
     }
 
     #[test]

@@ -87,7 +87,10 @@ const FALLBACK_CACHE_REFRESH_SECS: u64 = 300;
 /// `state_dir()/sessions/fallback-{scope}.id` and is reused while its mtime is
 /// under 4 hours. An in-process `Mutex<HashMap>` caches with a 5-minute refresh.
 pub fn fallback_session_id() -> String {
-    let scope = compute_scope();
+    fallback_for_scope(compute_scope())
+}
+
+fn fallback_for_scope(scope: String) -> String {
     let cache = FALLBACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     // Keep the cache lock across a miss's load/create/insert. Releasing it
     // between lookup and publication lets concurrent first callers both miss,
@@ -118,8 +121,19 @@ pub fn fallback_session_id() -> String {
 /// fallback (scoped by integration + cwd). Prefer this over [`session_id`] when
 /// the caller might run outside a shell hook (e.g. agent integrations).
 pub fn resolve_session_id() -> String {
+    resolve_session_id_for_origin(None)
+}
+
+/// Native hooks supply their own agent identity, which can differ from the
+/// inherited integration. Only the fallback is scoped by that identity; an
+/// explicit, valid `TIRITH_SESSION_ID` still wins.
+pub fn resolve_session_id_for_origin(origin: Option<&crate::agent_origin::AgentOrigin>) -> String {
     if let Some(env_id) = env_session_id() {
         return env_id.to_string();
+    }
+    if let Some(crate::agent_origin::AgentOrigin::Agent { tool, .. }) = origin {
+        let cwd = std::env::current_dir().ok();
+        return fallback_for_scope(compute_scope_from(Some(tool), cwd.as_deref()));
     }
     fallback_session_id()
 }

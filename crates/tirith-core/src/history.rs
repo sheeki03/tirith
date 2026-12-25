@@ -11,12 +11,15 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::audit_aggregator::AuditRecord;
+use crate::utc;
 
 const PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const LINE_BYTES: usize = 1024 * 1024;
@@ -51,41 +54,39 @@ pub struct HistoryFilter {
 }
 
 impl HistoryFilter {
-    fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<RangeInclusive<Timestamp>, &'static str> {
         if self.since.as_ref().is_some_and(|value| value.len() > 64)
             || self.until.as_ref().is_some_and(|value| value.len() > 64)
         {
             return Err("history timestamps exceed the 64-byte limit");
         }
-        let parse = |value: &Option<String>| {
-            value
-                .as_deref()
-                .map(chrono::DateTime::parse_from_rfc3339)
-                .transpose()
-        };
-        let since = parse(&self.since).map_err(|_| "since must be an RFC3339 timestamp")?;
-        let until = parse(&self.until).map_err(|_| "until must be an RFC3339 timestamp")?;
-        if since.zip(until).is_some_and(|(since, until)| since > until) {
-            return Err("history window starts after it ends");
-        }
-        Ok(())
-    }
-
-    fn matches(&self, record: &AuditRecord) -> bool {
-        let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(&record.timestamp) else {
-            return false;
-        };
-        if self
+        let since = self
             .since
             .as_deref()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .is_some_and(|since| timestamp < since)
-            || self
-                .until
-                .as_deref()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .is_some_and(|until| timestamp > until)
-        {
+            .map(utc::parse_rfc3339)
+            .transpose()
+            .map_err(|_| "since must be an RFC3339 timestamp")?
+            .unwrap_or(Timestamp::MIN);
+        let until = self
+            .until
+            .as_deref()
+            .map(utc::parse_rfc3339)
+            .transpose()
+            .map_err(|_| "until must be an RFC3339 timestamp")?
+            .unwrap_or(Timestamp::MAX);
+        if since > until {
+            return Err("history window starts after it ends");
+        }
+        Ok(since..=until)
+    }
+
+    fn matches(
+        &self,
+        record: &AuditRecord,
+        timestamp: Timestamp,
+        window: &RangeInclusive<Timestamp>,
+    ) -> bool {
+        if !window.contains(&timestamp) {
             return false;
         }
         if let Some(action) = self.action {
@@ -373,7 +374,7 @@ impl HistoryReader {
         order: ReadOrder,
     ) -> Result<HistoryQueryResult, &'static str> {
         let recent = order != ReadOrder::Forward;
-        filter.validate()?;
+        let window = filter.validate()?;
         let mut result = empty_result(self.unavailable_generation(), filter.clone());
         if !logging_enabled {
             result.availability = Availability::Disabled;
@@ -455,7 +456,7 @@ impl HistoryReader {
         result.inspected_bytes = bytes.len() as u64;
         let read_end = offset + result.inspected_bytes;
         let mut position = if recent {
-            recent_start(&bytes, &filter, limit, discarding_line)
+            recent_start(&bytes, &filter, &window, limit, discarding_line)?
         } else {
             0
         };
@@ -518,16 +519,11 @@ impl HistoryReader {
             if line.is_empty() {
                 continue;
             }
-            let record = match serde_json::from_slice::<AuditRecord>(line) {
-                Ok(record) if chrono::DateTime::parse_from_rfc3339(&record.timestamp).is_ok() => {
-                    record
-                }
-                _ => {
-                    result.malformed_lines += 1;
-                    continue;
-                }
+            let Some((record, timestamp)) = parse_record(line)? else {
+                result.malformed_lines += 1;
+                continue;
             };
-            if !filter.matches(&record) {
+            if !filter.matches(&record, timestamp, &window) {
                 continue;
             }
             let semantics = match record.entry_type.as_str() {
@@ -630,12 +626,34 @@ fn empty_result(generation: String, filter: HistoryFilter) -> HistoryQueryResult
     }
 }
 
+// Malformed lines count against coverage. Valid legacy instants outside the
+// reader's range must instead stop the query, including the aggregate suffix.
+fn parse_record(line: &[u8]) -> Result<Option<(AuditRecord, Timestamp)>, &'static str> {
+    let Ok(record) = serde_json::from_slice::<AuditRecord>(line) else {
+        return Ok(None);
+    };
+    match utc::parse_rfc3339_detailed(&record.timestamp) {
+        Ok(timestamp) => Ok(Some((record, timestamp))),
+        Err(utc::Rfc3339Error::Malformed) => Ok(None),
+        Err(utc::Rfc3339Error::Unsupported) => Err(
+            "history contains an unsupported timestamp (leap second or out-of-range instant); \
+             use 'tirith audit export --format json --entry-type all' without time filters",
+        ),
+    }
+}
+
 // Walk each byte at most once, from complete tail records toward the front.
 // The caller already capped bytes at PAGE_BYTES. Invalid/oversized lines never
 // displace a later matching record, and a cut initial line is never parsed.
-fn recent_start(bytes: &[u8], filter: &HistoryFilter, limit: usize, cut_initial: bool) -> usize {
+fn recent_start(
+    bytes: &[u8],
+    filter: &HistoryFilter,
+    window: &RangeInclusive<Timestamp>,
+    limit: usize,
+    cut_initial: bool,
+) -> Result<usize, &'static str> {
     let Some(last_newline) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-        return 0;
+        return Ok(0);
     };
     let mut end = last_newline + 1;
     let mut matches = 0;
@@ -645,24 +663,22 @@ fn recent_start(bytes: &[u8], filter: &HistoryFilter, limit: usize, cut_initial:
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |position| position + 1);
         if start == 0 && cut_initial {
-            return 0;
+            return Ok(0);
         }
         let line = &bytes[start..end - 1];
         if !line.is_empty() && line.len() <= LINE_BYTES {
-            if let Ok(record) = serde_json::from_slice::<AuditRecord>(line) {
-                if chrono::DateTime::parse_from_rfc3339(&record.timestamp).is_ok()
-                    && filter.matches(&record)
-                {
+            if let Some((record, timestamp)) = parse_record(line)? {
+                if filter.matches(&record, timestamp, window) {
                     matches += 1;
                     if matches == limit {
-                        return start;
+                        return Ok(start);
                     }
                 }
             }
         }
         end = start;
     }
-    0
+    Ok(0)
 }
 
 fn anchor(file: &mut File, length: u64) -> std::io::Result<[u8; 32]> {
@@ -717,6 +733,69 @@ mod tests {
         reader
             .query(cursor, HistoryFilter::default(), limit, true)
             .unwrap()
+    }
+
+    #[test]
+    fn history_window_includes_equal_instants_across_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let bytes = line("at midnight")
+            + &line("later").replace("00:00:00Z", "00:00:00.000000001Z")
+            + &line("missing offset").replace("00:00:00Z", "00:00:00");
+        std::fs::write(&path, bytes).unwrap();
+        let reader = HistoryReader::new(path);
+        let filter = HistoryFilter {
+            since: Some("2026-09-12T02:00:00+02:00".into()),
+            until: Some("2026-09-11T23:00:00-01:00".into()),
+            ..Default::default()
+        };
+        for page in [
+            reader.query(None, filter.clone(), 10, true).unwrap(),
+            reader.recent(filter, 1, true).unwrap(),
+        ] {
+            assert_eq!(page.events.len(), 1);
+            assert_eq!(page.events[0].record.command_redacted, "at midnight");
+            assert_eq!(page.malformed_lines, 1);
+        }
+    }
+
+    #[test]
+    fn unsupported_history_is_not_corrupt_or_an_empty_aggregate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let reader = HistoryReader::new(path.clone());
+        let now = utc::parse_rfc3339("2017-01-01T00:00:00Z").unwrap();
+        let read = || {
+            let status =
+                |page: HistoryQueryResult| (page.availability, page.malformed_lines as u64);
+            [
+                reader
+                    .query(None, HistoryFilter::default(), 10, true)
+                    .map(status),
+                reader
+                    .recent(HistoryFilter::default(), 10, true)
+                    .map(status),
+                reader
+                    .newest_page(None, HistoryFilter::default(), 10, true)
+                    .map(status),
+                crate::history_aggregate::summarize(&reader, now, 2, true)
+                    .map(|report| (report.availability, report.malformed_lines)),
+            ]
+        };
+        for timestamp in ["2016-12-31T23:59:60Z", "9999-12-31T23:59:59Z"] {
+            let log = line("historic").replace("2026-09-12T00:00:00Z", timestamp);
+            std::fs::write(&path, &log).unwrap();
+            for result in read() {
+                assert!(result.unwrap_err().contains("unsupported timestamp"));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+        }
+
+        let invalid = line("malformed").replace("00:00:00Z", "00:00:61Z");
+        std::fs::write(&path, invalid).unwrap();
+        for result in read() {
+            assert_eq!(result.unwrap(), (Availability::Corrupt, 1));
+        }
     }
 
     #[test]

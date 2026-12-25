@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::cell::LazyCell;
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write as _};
 use std::path::Path;
 use std::time::Duration;
@@ -28,40 +31,19 @@ use tirith_core::verdict::{action_from_findings, Action, Verdict};
 fn finding_display_targets(
     finding: &tirith_core::verdict::Finding,
     urls: &[tirith_core::extract::ExtractedUrl],
-) -> Vec<Option<String>> {
+) -> impl Iterator<Item = Option<String>> {
     let domains = tirith_core::session_warnings::extract_domains_from_evidence_with_urls(
         &finding.evidence,
         urls,
     );
-    if domains.is_empty() {
-        vec![None]
-    } else {
-        domains.into_iter().map(Some).collect()
-    }
+    // A domainless warning still has a single rule-wide cooldown.
+    let unscoped = domains.is_empty().then_some(None);
+    domains.into_iter().map(Some).chain(unscoped)
 }
 
-fn display_targets_suppressed(
-    rule_id: &str,
-    targets: &[Option<String>],
-    suppressed: &[(String, Option<String>)],
-) -> bool {
-    !targets.is_empty()
-        && targets.iter().all(|target| {
-            suppressed
-                .iter()
-                .any(|(rule, domain)| rule == rule_id && domain == target)
-        })
-}
-
-/// W6: build a DISPLAY-ONLY clone of `effective` whose repeated Warn / WarnAck
-/// findings (already surfaced earlier this session) are collapsed, and return how
-/// many findings were hidden.
-///
-/// This is strictly an output-layer transform: the caller passes the returned
-/// clone ONLY to `write_human` / `write_human_auto`. The unmodified `effective`
-/// verdict still drives the action, exit code, audit log, ack / approval files,
-/// `last_trigger`, the webhook, and session accounting (`record_*`). Nothing
-/// about the verdict itself changes here.
+/// W6: borrow the enforcement verdict for human output unless repeated warnings
+/// actually need to be hidden. Only the human renderer sees the filtered copy;
+/// decisions, interactions, JSON, audit and session accounting use `effective`.
 ///
 /// Suppression NEVER touches a finding that drives a block: a finding is a
 /// candidate only when, classified ALONE, it maps to [`Action::Warn`] /
@@ -71,120 +53,206 @@ fn display_targets_suppressed(
 /// called EXACTLY once (it mutates session cooldown state and, on a suppressed
 /// hit, emits the `finding_suppressed` audit rollup so a collapsed warning is
 /// never dropped silently).
-fn build_display_verdict(
-    effective: &Verdict,
+fn build_display_verdict<'a>(
+    effective: &'a Verdict,
     session_id: &str,
-    cooldown_secs: u64,
-    urls: &[tirith_core::extract::ExtractedUrl],
-) -> (Verdict, usize) {
-    // Suppression applies ONLY to an overall Warn/WarnAck verdict. If the command
-    // is Blocked (including a Warn escalated to Block by policy override,
-    // correlation, or deferral) the full finding set is always shown so the user
-    // sees WHY it was blocked, even on a repeat. This also keeps suppress_check
-    // (and its cooldown side effect) out of the Block path entirely.
+    command: &str,
+    shell: ShellType,
+) -> (Cow<'a, Verdict>, usize) {
+    // Even a block escalated from warnings must show everything and must
+    // neither start nor consume a cooldown.
     if !matches!(effective.action, Action::Warn | Action::WarnAck) {
-        return (effective.clone(), 0);
+        return (Cow::Borrowed(effective), 0);
     }
-    // Distinct (rule_id, target) pairs whose action-class is Warn/WarnAck only.
-    // Order-preserving so suppress_check is invoked deterministically.
-    let mut pairs: Vec<(String, Option<String>)> = Vec::new();
-    for f in &effective.findings {
-        // Classify the finding ALONE: only Warn/WarnAck-class findings are
-        // candidates. High/Critical (Block) and Info (Allow) are never suppressed.
+
+    let urls = LazyCell::new(|| tirith_core::extract::extract_urls(command, shell));
+    let mut checks = (effective.findings.len() > 1).then(HashMap::new);
+    let mut hidden = Vec::new();
+    for (index, finding) in effective.findings.iter().enumerate() {
         if !matches!(
-            action_from_findings(std::slice::from_ref(f)),
+            action_from_findings(std::slice::from_ref(finding)),
             Action::Warn | Action::WarnAck
         ) {
             continue;
         }
-        let rule_id = f.rule_id.to_string();
-        // Equal raw URLs may have distinct authorities in different clients.
-        // A finding is suppressed only after every contextual target cools down.
-        for target in finding_display_targets(f, urls) {
-            if !pairs.iter().any(|(r, t)| r == &rule_id && t == &target) {
-                pairs.push((rule_id.clone(), target));
-            }
+        // Each skill is a new question, and a question needs its reason.
+        if tirith_core::skills::asks(finding) {
+            continue;
+        }
+
+        // Only URL evidence needs the command's client-specific interpretations.
+        let contextual_urls = if finding
+            .evidence
+            .iter()
+            .any(|e| matches!(e, tirith_core::verdict::Evidence::Url { .. }))
+        {
+            urls.as_slice()
+        } else {
+            &[]
+        };
+        let rule = LazyCell::new(|| finding.rule_id.to_string());
+        let check = |target: Option<&str>| {
+            tirith_core::session_warnings::suppress_check(
+                session_id,
+                rule.as_str(),
+                target,
+                tirith_core::suppression::DEFAULT_COOLDOWN_SECS,
+            )
+        };
+        // Never short-circuit: each distinct authority must be observed even
+        // when a fresh one already makes this finding visible. Domains within
+        // one finding are distinct, so a lone finding needs no lookup table.
+        let mut suppressed = true;
+        for target in finding_display_targets(finding, contextual_urls) {
+            suppressed &= if let Some(checks) = &mut checks {
+                *checks
+                    .entry((finding.rule_id, target))
+                    .or_insert_with_key(|(_, target)| check(target.as_deref()))
+            } else {
+                check(target.as_deref())
+            };
+        }
+        if suppressed {
+            hidden.push(index);
         }
     }
 
-    // Call suppress_check ONCE per distinct pair (it mutates session state), and
-    // remember which pairs are now suppressed.
-    let mut suppressed: Vec<(String, Option<String>)> = Vec::new();
-    for (rule_id, target) in &pairs {
-        if tirith_core::session_warnings::suppress_check(
-            session_id,
-            rule_id,
-            target.as_deref(),
-            cooldown_secs,
-        ) {
-            suppressed.push((rule_id.clone(), target.clone()));
-        }
+    if hidden.is_empty() {
+        return (Cow::Borrowed(effective), 0);
     }
-
-    // Fast path: nothing suppressed, so hand back a clone unchanged.
-    if suppressed.is_empty() {
-        return (effective.clone(), 0);
-    }
-
     let mut display = effective.clone();
-    let before = display.findings.len();
-    display.findings.retain(|f| {
-        // Keep everything that is not a suppressed Warn/WarnAck candidate. A
-        // Block/Critical/Info finding is never in `suppressed`, so it always stays.
-        if !matches!(
-            action_from_findings(std::slice::from_ref(f)),
-            Action::Warn | Action::WarnAck
-        ) {
-            return true;
-        }
-        let rule_id = f.rule_id.to_string();
-        !display_targets_suppressed(&rule_id, &finding_display_targets(f, urls), &suppressed)
+    let mut omitted = hidden.iter().copied().peekable();
+    let mut index = 0;
+    display.findings.retain(|_| {
+        let keep = omitted.next_if_eq(&index).is_none();
+        index += 1;
+        keep
     });
-    let hidden = before - display.findings.len();
-    (display, hidden)
+    (Cow::Owned(display), hidden.len())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    cmd: &str,
-    shell_type: ShellType,
-    json: bool,
-    json_schema: u8,
-    non_interactive: bool,
-    interactive_flag: bool,
-    interactive_comments: bool,
-    approval_check: bool,
-    execution_receipt: Option<ShellReceiptChannel>,
-    strict_warn: bool,
-    no_daemon: bool,
-    warn_only: bool,
-    defer: bool,
-    offline: bool,
-    suggest_safe_command: bool,
-    card: Option<String>,
-) -> i32 {
-    let _policy_diagnostic_capture = tirith_core::policy::PolicyDiagnosticCapture::start();
+/// Keep the policy acquisition boundary and provider mode in lockstep for
+/// the whole synchronous operation, including preparation of a receipt.
+fn with_check_network<T>(offline: bool, check: impl FnOnce(RuntimeThreatNetwork) -> T) -> T {
     let offline = offline || crate::cli::offline_env_active();
+    let network = if offline {
+        RuntimeThreatNetwork::CacheOnly
+    } else {
+        RuntimeThreatNetwork::Online
+    };
+    tirith_core::policy::with_check_offline(offline, || check(network))
+}
+
+pub(crate) struct Request {
+    pub cmd: String,
+    pub shell_type: ShellType,
+    pub json_schema: Option<u8>,
+    pub interactive: Option<bool>,
+    pub interactive_comments: bool,
+    pub approval_check: bool,
+    pub execution_receipt: Option<ShellReceiptChannel>,
+    pub strict_warn: bool,
+    pub no_daemon: bool,
+    pub warn_only: bool,
+    pub defer: bool,
+    pub offline: bool,
+    pub suggest_safe_command: bool,
+    pub card: Option<String>,
+}
+
+impl Request {
+    /// Local preflight shared by `commands check` and native agent hooks.
+    pub(super) fn local(cmd: String, shell_type: ShellType, json_schema: Option<u8>) -> Self {
+        Self {
+            cmd,
+            shell_type,
+            json_schema,
+            interactive: None,
+            interactive_comments: true,
+            approval_check: false,
+            execution_receipt: None,
+            strict_warn: false,
+            no_daemon: true,
+            warn_only: false,
+            defer: false,
+            offline: false,
+            suggest_safe_command: false,
+            card: None,
+        }
+    }
+
+    pub(crate) fn run(self) -> i32 {
+        self.dispatch(None)
+    }
+
+    fn dispatch(self, hook: Option<AgentHook<'_>>) -> i32 {
+        with_check_network(self.offline, |network| run_inner(self, network, hook))
+    }
+}
+
+struct AgentHook<'a> {
+    origin: tirith_core::agent_origin::AgentOrigin,
+    response: &'a mut Vec<u8>,
+    observe: &'a dyn Fn(&Verdict, bool),
+}
+
+/// The same non-interactive POSIX preflight as `check --json --no-daemon
+/// --offline`. The host gets neither the command nor the checker's full JSON.
+/// Publish obligations before session I/O, audit, presentation and deferral:
+/// a timeout there must not turn an established refusal into an error fallback.
+pub(super) fn agent_preflight(
+    cmd: String,
+    json_schema: u8,
+    origin: tirith_core::agent_origin::AgentOrigin,
+    observe: &dyn Fn(&Verdict, bool),
+) -> (i32, Vec<u8>) {
+    let request = Request {
+        interactive: Some(false),
+        offline: true,
+        ..Request::local(cmd, ShellType::Posix, Some(json_schema))
+    };
+    let mut response = Vec::new();
+    let status = request.dispatch(Some(AgentHook {
+        origin,
+        response: &mut response,
+        observe,
+    }));
+    (status, response)
+}
+
+fn run_inner(request: Request, network: RuntimeThreatNetwork, hook: Option<AgentHook<'_>>) -> i32 {
+    let Request {
+        mut cmd,
+        shell_type,
+        json_schema,
+        interactive,
+        interactive_comments,
+        approval_check,
+        execution_receipt,
+        strict_warn,
+        no_daemon,
+        warn_only,
+        defer,
+        suggest_safe_command,
+        card,
+        ..
+    } = request;
+    let _policy_diagnostic_capture = tirith_core::policy::PolicyDiagnosticCapture::start();
+    let json = json_schema.is_some();
+    let offline = network == RuntimeThreatNetwork::CacheOnly;
     // `--offline` covers the audit upload too: the entry is queued and a later
     // online run uploads it.
     tirith_core::audit_upload::set_offline(offline);
-    let shell_name = match shell_type {
-        ShellType::Posix => "posix",
-        ShellType::Fish => "fish",
-        ShellType::PowerShell => "powershell",
-        ShellType::Cmd => "cmd",
-    };
     // When clap left the positional empty and this is NOT the `--approval-check`
     // path (which has its own no-input contract below), accept the command from
     // piped stdin so `echo 'curl x | bash' | tirith check` works. Only read when
     // stdin is NOT a terminal, so an interactive `tirith check` with no argv still
     // returns silently rather than blocking on a TTY. Mirrors paste.rs's 1 MiB cap.
-    let stdin_cmd: String;
-    let cmd: &str = if cmd.trim().is_empty() && !approval_check && !std::io::stdin().is_terminal() {
+    if cmd.trim().is_empty() && !approval_check && !std::io::stdin().is_terminal() {
         match crate::cli::read_stdin_capped(1024 * 1024) {
             Ok(bytes) => {
-                stdin_cmd = String::from_utf8_lossy(&bytes).into_owned();
-                &stdin_cmd
+                cmd = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             }
             Err(e) => {
                 // Fail CLOSED: an unreadable or OVER-LIMIT stream must never fall
@@ -193,9 +261,7 @@ pub fn run(
                 return 1;
             }
         }
-    } else {
-        cmd
-    };
+    }
 
     if cmd.trim().is_empty() {
         if approval_check && execution_receipt.is_none() {
@@ -211,35 +277,36 @@ pub fn run(
             }
         }
         if execution_receipt.is_some() {
-            eprintln!("tirith: shell execution receipt command is empty; command blocked");
+            receipt_diagnostic(format_args!(
+                "shell execution receipt command is empty; command blocked"
+            ));
             return 1;
         }
         return 0;
     }
 
     if let Some(channel) = execution_receipt {
-        match super::shell_verification::observe_check(cmd, channel) {
+        match super::shell_verification::observe_check(&cmd, channel) {
             Ok(execution_state::ShellVerificationHookDecision::ForceDiagnosticBlock) => {
-                eprintln!("tirith: diagnostic command blocked; its inert body must not execute");
+                receipt_diagnostic(format_args!(
+                    "diagnostic command blocked; its inert body must not execute"
+                ));
                 return 1;
             }
             Ok(_) => {} // Allowed/status probes retain ordinary policy and receipts.
             Err(error) => {
-                eprintln!("tirith: shell verification check failed; command blocked: {error}");
+                receipt_diagnostic(format_args!(
+                    "shell verification check failed; command blocked: {error}"
+                ));
                 return 1;
             }
         }
     }
 
-    let interactive = if interactive_flag {
-        true
-    } else if non_interactive {
-        false
-    } else if let Ok(val) = std::env::var("TIRITH_INTERACTIVE") {
-        val == "1"
-    } else {
-        is_terminal::is_terminal(std::io::stderr())
-    };
+    let interactive = interactive.unwrap_or_else(|| match std::env::var("TIRITH_INTERACTIVE") {
+        Ok(val) => val == "1",
+        Err(_) => is_terminal::is_terminal(std::io::stderr()),
+    });
 
     let cwd = shell_directory();
 
@@ -256,169 +323,203 @@ pub fn run(
     // sync child; this command never waits for the team server.
     crate::cli::team_enrollment::maybe_background_refresh(offline);
 
-    let session_id = tirith_core::session::resolve_session_id();
+    let agent = hook.is_some();
+    let session_id =
+        tirith_core::session::resolve_session_id_for_origin(hook.as_ref().map(|h| &h.origin));
 
     // M4 item 8: best-effort origin attribution, stamped on the verdict so
     // post-processing and audit agree. Consulted via `apply_agent_rules` against
     // `agent_rules.deny`. NOTE: the `TIRITH=0` bypass branch below skips
     // `post_process_verdict`, so `agent_rules.deny` does not enforce under bypass.
-    let origin = tirith_core::agent_origin::resolve_cli_origin(interactive);
+    let (origin, hook_response, observe) = match hook {
+        Some(hook) => (hook.origin, Some(hook.response), Some(hook.observe)),
+        None => (
+            tirith_core::agent_origin::resolve_cli_origin(interactive),
+            None,
+            None,
+        ),
+    };
 
     // M11 ch1 — a `--card <path>` sidecar is daemon-unsupported (v1), so it forces
     // the local analysis path just like `--no-daemon`. Safe-command suggestions
     // also force local analysis: candidate verification must reuse the exact
     // policy snapshot returned with the original verdict, never combine a daemon
     // verdict with a separately discovered client policy.
-    let use_daemon = !approval_check && !no_daemon && card.is_none() && !suggest_safe_command;
-
-    // Local paths return the engine's policy to avoid a redundant
-    // Policy::discover(); the daemon path returns None (analysis was server-side).
-    let (mut raw_verdict, engine_policy) = if use_daemon {
-        if let Some(resp) = crate::cli::daemon::try_daemon_check(
-            cmd,
+    let delegated = if !approval_check && !no_daemon && card.is_none() && !suggest_safe_command {
+        let shell_name = match shell_type {
+            ShellType::Posix => "posix",
+            ShellType::Fish => "fish",
+            ShellType::PowerShell => "powershell",
+            ShellType::Cmd => "cmd",
+        };
+        super::daemon::try_daemon_check(
+            &cmd,
             shell_name,
             cwd.as_deref(),
             interactive,
             interactive_comments,
             offline,
-        ) {
-            // A daemon that predates `interactive_comments` ignores it; its
-            // verdict lacks that reading, so analyze locally instead.
-            let reading_supported = interactive_comments || resp.interactive_comments_read;
-            if let Some(raw_findings) = resp.raw_findings.as_ref().filter(|_| reading_supported) {
-                let raw_action_parsed = resp
+        )
+        // Older daemons ignore a non-default comment reading.
+        .filter(|resp| interactive_comments || resp.interactive_comments_read)
+        .and_then(|resp| {
+            let Some(findings) = resp.raw_findings else {
+                eprintln!(
+                    "tirith: daemon does not support raw findings — falling back to local analysis"
+                );
+                return None;
+            };
+            Some(Verdict {
+                action: resp
                     .raw_action
                     .as_deref()
                     .and_then(parse_action)
-                    .unwrap_or(resp.action);
-                (
-                    tirith_core::verdict::Verdict {
-                        action: raw_action_parsed,
-                        findings: raw_findings.clone(),
-                        tier_reached: resp.tier_reached,
-                        bypass_requested,
-                        bypass_honored: resp.bypass_honored,
-                        bypass_available: resp.bypass_available,
-                        interactive_detected: interactive,
-                        policy_path_used: resp.policy_path_used,
-                        timings_ms: resp.timings_ms,
-                        urls_extracted_count: resp.urls_extracted_count,
-                        requires_approval: resp.requires_approval,
-                        approval_timeout_secs: resp.approval_timeout_secs,
-                        approval_fallback: resp.approval_fallback,
-                        approval_rule: resp.approval_rule,
-                        approval_description: resp.approval_description,
-                        escalation_reason: None,
-                        agent_origin: None,
-                        // M11 ch2 — matched `allowed[]` name carried across the
-                        // daemon boundary so the audit annotation survives. A
-                        // pre-upgrade daemon omits it; serde defaults to None.
-                        manifest_allowed_match: resp.manifest_allowed_match.clone(),
-                    },
-                    None,
-                )
-            } else {
-                // Pre-upgrade daemon without raw-findings support (or without
-                // the `--no-interactive-comments` reading) — run locally.
-                if reading_supported {
-                    eprintln!(
-                        "tirith: daemon does not support raw findings — falling back to local analysis"
-                    );
-                }
-                let ctx = AnalysisContext {
-                    input: cmd.to_string(),
-                    shell: shell_type,
-                    scan_context: ScanContext::Exec,
-                    raw_bytes: None,
-                    interactive,
-                    cwd: cwd.clone(),
-                    file_path: None,
-                    repo_root: None,
-                    is_config_override: false,
-                    clipboard_html: None,
-                    card_ref: card.clone(),
-                    clipboard_source: tirith_core::clipboard::ClipboardSourceState::Unread,
-                    python_inspect_inherited: tirith_core::engine::python_inspect_env_active(),
-                    cdpath_inherited: tirith_core::engine::cdpath_env_active(),
-                    interactive_comments,
-                };
-                let (v, p) = engine::analyze_returning_policy(&ctx);
-                (v, Some(p))
-            }
-        } else {
-            let ctx = AnalysisContext {
-                input: cmd.to_string(),
-                shell: shell_type,
-                scan_context: ScanContext::Exec,
-                raw_bytes: None,
-                interactive,
-                cwd: cwd.clone(),
-                file_path: None,
-                repo_root: None,
-                is_config_override: false,
-                clipboard_html: None,
-                card_ref: card.clone(),
-                clipboard_source: tirith_core::clipboard::ClipboardSourceState::Unread,
-                python_inspect_inherited: tirith_core::engine::python_inspect_env_active(),
-                cdpath_inherited: tirith_core::engine::cdpath_env_active(),
-                interactive_comments,
-            };
-            let (v, p) = engine::analyze_returning_policy(&ctx);
-            (v, Some(p))
-        }
+                    .unwrap_or(resp.action),
+                findings,
+                tier_reached: resp.tier_reached,
+                bypass_requested,
+                bypass_honored: resp.bypass_honored,
+                bypass_available: resp.bypass_available,
+                interactive_detected: interactive,
+                policy_path_used: resp.policy_path_used,
+                timings_ms: resp.timings_ms,
+                urls_extracted_count: resp.urls_extracted_count,
+                requires_approval: resp.requires_approval,
+                approval_timeout_secs: resp.approval_timeout_secs,
+                approval_fallback: resp.approval_fallback,
+                approval_rule: resp.approval_rule,
+                approval_description: resp.approval_description,
+                escalation_reason: None,
+                agent_origin: None,
+                manifest_allowed_match: resp.manifest_allowed_match,
+            })
+        })
     } else {
-        let ctx = AnalysisContext {
-            input: cmd.to_string(),
+        None
+    };
+
+    // Only local analysis needs a context. Keep it for enrichment and verified
+    // suggestions, moving the input, cwd and card into it just once.
+    let context;
+    let (mut raw_verdict, mut policy);
+    let (cmd, cwd, local) = if let Some(verdict) = delegated {
+        raw_verdict = verdict;
+        policy = tirith_core::policy::Policy::discover(cwd.as_deref());
+        (cmd.as_str(), cwd.as_deref(), None)
+    } else {
+        context = AnalysisContext {
+            input: cmd,
             shell: shell_type,
             scan_context: ScanContext::Exec,
             raw_bytes: None,
             interactive,
-            cwd: cwd.clone(),
+            cwd,
             file_path: None,
             repo_root: None,
             is_config_override: false,
             clipboard_html: None,
-            card_ref: card.clone(),
+            card_ref: card,
             clipboard_source: tirith_core::clipboard::ClipboardSourceState::Unread,
-            python_inspect_inherited: tirith_core::engine::python_inspect_env_active(),
-            cdpath_inherited: tirith_core::engine::cdpath_env_active(),
+            python_inspect_inherited: engine::python_inspect_env_active(),
+            cdpath_inherited: engine::cdpath_env_active(),
             interactive_comments,
         };
-        let (v, p) = if execution_receipt.is_some() {
-            // A durable receipt must freeze every effective policy overlay even
-            // for a clean command that the ordinary hot path could return at
-            // tier 1. Consumption performs the same complete re-analysis.
-            engine::analyze_force_full_returning_policy(&ctx)
+        (raw_verdict, policy) = if execution_receipt.is_some() {
+            // Receipts freeze every effective overlay even for a tier-1 Allow.
+            engine::analyze_force_full_returning_policy(&context)
         } else {
-            engine::analyze_returning_policy(&ctx)
+            engine::analyze_returning_policy(&context)
         };
-        (v, Some(p))
+        (
+            context.input.as_str(),
+            context.cwd.as_deref(),
+            Some(&context),
+        )
     };
+
+    let refused_delegation = local.is_none() && policy.effective_unavailable();
+    // A daemon may have a different policy root. Retain its evidence and
+    // attribution, but never persist a command under another authority's DLP.
+    let withhold_delegated =
+        local.is_none() && (refused_delegation || raw_verdict.policy_path_used != policy.path);
+    let recorded_cmd = if agent {
+        "[agent command withheld]"
+    } else if withhold_delegated {
+        "[command withheld]"
+    } else {
+        cmd
+    };
+
+    if refused_delegation {
+        // The server may predate a migration refusal or lack the caller's
+        // offline policy settings. Enforce the local all-input refusal rule
+        // from this exact snapshot, without fetching or granting a bypass
+        // on a second discovery. No stale server decision fields survive.
+        let rules = tirith_core::rules::custom::compile_rules(&policy.custom_rules);
+        let findings = tirith_core::rules::custom::check(cmd, ScanContext::Exec, &rules);
+        raw_verdict = Verdict {
+            action: Action::Block,
+            bypass_requested,
+            interactive_detected: interactive,
+            policy_path_used: policy.path.clone(),
+            ..Verdict::from_findings(findings, 3, Default::default())
+        };
+    }
 
     // Stamp the resolved origin so every later step sees it; `engine::analyze`
     // does not know the caller's identity by design, the CLI does.
     raw_verdict.agent_origin = Some(origin);
-
-    let ran_locally = engine_policy.is_some();
-    let policy =
-        engine_policy.unwrap_or_else(|| tirith_core::policy::Policy::discover(cwd.as_deref()));
     tirith_core::policy::freeze_captured_policy_dlp_patterns(&policy.dlp_custom_patterns);
     // Invalid custom seed diagnostics are an unconditional policy-health
     // contract. Emit the indexed categorical warning before every honored
     // bypass return, without ever rendering the raw regex/compiler error.
     crate::cli::warn_bad_injection_seeds(&policy);
 
+    let write_json = |verdict: &Verdict,
+                      suggestions: Option<&[tirith_core::safe_command::SafeSuggestion]>,
+                      recovery: Option<&tirith_core::recovery::RecoveryAdvice>,
+                      warn_ack: bool| {
+        let mut stdout;
+        let writer: &mut dyn std::io::Write = match hook_response {
+            Some(response) => response,
+            None => {
+                stdout = std::io::stdout().lock();
+                &mut stdout
+            }
+        };
+        output::write_json_with_recovery(
+            verdict,
+            &policy.dlp_custom_patterns,
+            suggestions,
+            recovery,
+            warn_ack,
+            writer,
+        )
+    };
+
     // Bypass path audits and returns without post-processing.
     if raw_verdict.bypass_honored && execution_receipt.is_none() {
-        let event_id = uuid::Uuid::new_v4().to_string();
         // Best-effort audit: a write failure must not change the exit code.
-        let _ = tirith_core::audit::log_verdict(
+        let _ = tirith_core::audit::log_preflight_verdict(
             &raw_verdict,
-            cmd,
-            None,
-            Some(event_id),
+            recorded_cmd,
+            &session_id,
             &policy.dlp_custom_patterns,
+            None,
         );
+        // An honored bypass has no findings. The ordinary human renderer
+        // still drains and sanitizes policy diagnostics on stderr, leaving
+        // stdout exclusively for the legacy metadata path or JSON below.
+        if (approval_check || !json)
+            && output::write_human_auto_with_patterns(
+                &raw_verdict,
+                warn_only,
+                &policy.dlp_custom_patterns,
+            )
+            .is_err()
+        {
+            eprintln!("tirith: failed to write policy diagnostics");
+        }
         // Machine callers require the ordinary channel output for an honored
         // bypass. The approval-check channel (the zshenv guard, legacy shell
         // hooks) expects a no-approval metadata file path on stdout, exactly
@@ -439,15 +540,13 @@ pub fn run(
         // `bypass_honored: true` and no approval requirement.
         if json {
             let empty: [tirith_core::safe_command::SafeSuggestion; 0] = [];
-            let recovery = (json_schema == 4)
+            let recovery = (json_schema == Some(4))
                 .then(|| tirith_core::recovery::for_command(&raw_verdict, cmd, shell_type));
-            if output::write_json_with_recovery(
+            if write_json(
                 &raw_verdict,
-                &policy.dlp_custom_patterns,
                 suggest_safe_command.then_some(empty.as_slice()),
                 recovery.as_ref(),
                 false,
-                std::io::stdout().lock(),
             )
             .is_err()
             {
@@ -461,51 +560,29 @@ pub fn run(
 
     // An honored bypass reaches here only on the receipt path. It skipped
     // analysis, so it also skips the runtime lookups (#284).
-    if ran_locally && !raw_verdict.bypass_honored {
-        let comment_reading = tirith_core::engine::interactive_comments_reading(
+    if let Some(ctx) = local.filter(|_| !raw_verdict.bypass_honored) {
+        let runtime_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             cmd,
+            ctx.interactive_comments_reading().as_deref(),
             shell_type,
-            ScanContext::Exec,
-            interactive,
-            interactive_comments,
-        );
-        let runtime_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
-            cmd,
-            comment_reading.as_deref(),
-            shell_type,
-            &policy.threat_intel,
+            &policy,
             RuntimeThreatMode::Inline,
-            if offline {
-                RuntimeThreatNetwork::CacheOnly
-            } else {
-                RuntimeThreatNetwork::Online
-            },
+            network,
         );
         tirith_core::escalation::merge_late_findings(&mut raw_verdict, runtime_findings, &policy);
     }
 
-    // Snapshot raw action + rule ids before post-processing so the audit log
-    // can record both raw and effective verdicts (for policy-override visibility).
-    let raw_action_str = format!("{:?}", raw_verdict.action);
-    let raw_rule_ids: Vec<String> = raw_verdict
-        .findings
-        .iter()
-        .map(|f| f.rule_id.to_string())
-        .collect();
-
-    let mut receipt_prepared: Option<PreparedExecution> = None;
-    let effective = if execution_receipt.is_some() {
-        // The receipt path must retain a proof-carrying draft rather than the
-        // diagnostic compatibility wrapper. A CLI --strict-warn override is
-        // folded into this exact policy snapshot so the receipt independently
-        // freezes and later requires the acknowledgement.
-        let mut execution_policy = policy.clone();
-        if strict_warn {
-            execution_policy.strict_warn = true;
-        }
-        let prepared = match execution_state::prepare_execution(
+    let strict = strict_warn || policy.strict_warn;
+    let requires_strict_ack = |verdict: &Verdict| verdict.action == Action::Warn && strict;
+    let prepared;
+    let preflight;
+    let (effective, receipt) = if let Some(channel) = execution_receipt {
+        // This snapshot belongs to the receipt path. Freeze the effective
+        // strictness here; bind the CLI override separately on publication.
+        policy.strict_warn = strict;
+        prepared = match execution_state::prepare_execution(
             &raw_verdict,
-            &execution_policy,
+            &policy,
             cmd,
             &session_id,
             CallerContext::Cli,
@@ -515,40 +592,44 @@ pub fn run(
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                eprintln!("tirith: failed to prepare shell execution receipt: {error}");
+                receipt_diagnostic(format_args!(
+                    "failed to prepare shell execution receipt: {error}"
+                ));
                 return 1;
             }
         };
-        let effective = prepared.verdict().clone();
-        receipt_prepared = Some(prepared);
-        effective
+        (prepared.verdict(), Some((channel, &prepared)))
     } else {
-        tirith_core::escalation::post_process_verdict_for_shell(
+        preflight = tirith_core::escalation::post_process_cli_preflight(
             &raw_verdict,
             &policy,
             cmd,
             &session_id,
-            CallerContext::Cli,
             shell_type,
-        )
+            recorded_cmd,
+            |verdict| {
+                if let Some(observe) = observe {
+                    observe(verdict, requires_strict_ack(verdict));
+                }
+            },
+        );
+        (&preflight, None)
     };
     // `tirith check` is a preflight/diagnostic boundary: a zero exit only permits
     // the shell or caller to execute later, and this process never observes that
     // outcome. Do not call `record_executed_verdict_events` here.
+    let strict_ack = requires_strict_ack(effective);
 
-    let event_id = uuid::Uuid::new_v4().to_string();
     // Best-effort audit: a write failure must not change the exit code.
-    let _ = tirith_core::audit::log_verdict_with_raw(
-        &effective,
-        cmd,
-        None,
-        Some(event_id),
+    let _ = tirith_core::audit::log_preflight_verdict(
+        effective,
+        recorded_cmd,
+        &session_id,
         &policy.dlp_custom_patterns,
-        Some(raw_action_str),
-        Some(raw_rule_ids),
+        Some(&raw_verdict),
     );
 
-    let receipt_token = if let Some(channel) = execution_receipt {
+    let receipt_token = if let Some((channel, prepared)) = receipt {
         let approval_wait = effective.approval_timeout_secs.unwrap_or(0);
         // Zero means an indefinite approval prompt in the legacy metadata. The
         // durable receipt remains bounded: ten minutes for an indefinite/no
@@ -559,16 +640,6 @@ pub fn run(
         } else {
             approval_wait.saturating_add(60).clamp(5 * 60, 60 * 60)
         };
-        let prepared = receipt_prepared
-            .as_ref()
-            .ok_or_else(|| "shell receipt draft was not retained".to_string());
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                eprintln!("tirith: failed to prepare shell execution receipt: {error}");
-                return 1;
-            }
-        };
         match execution_state::create_shell_execution_receipt_with_comment_reading(
             prepared,
             channel,
@@ -577,9 +648,11 @@ pub fn run(
             strict_warn,
             Duration::from_secs(ttl_secs),
         ) {
-            Ok(token) => Some(token),
+            Ok(token) => Some((channel, token)),
             Err(error) => {
-                eprintln!("tirith: failed to create shell execution receipt: {error}");
+                receipt_diagnostic(format_args!(
+                    "failed to create shell execution receipt: {error}"
+                ));
                 return 1;
             }
         }
@@ -627,6 +700,16 @@ pub fn run(
         }
     }
 
+    // Agent preflights do not own the CLI's trust target. A withheld CLI
+    // trigger must still retire the previous target, even during a checkpoint.
+    if !agent && effective.action != Action::Allow {
+        if withhold_delegated {
+            last_trigger::clear_last_trigger();
+        } else {
+            last_trigger::write_last_trigger(effective, cmd, &policy.dlp_custom_patterns);
+        }
+    }
+
     // Skip auto-checkpoint when non-interactive: checkpoint::create() synchronously
     // traverses the whole cwd (seconds on large dirs) and hooks need fast responses.
     if interactive
@@ -635,9 +718,9 @@ pub fn run(
             || tirith_core::extract::posix_variable_command_literal_view(cmd, shell_type)
                 .is_some_and(|view| tirith_core::checkpoint::should_auto_checkpoint(&view)))
     {
-        if let Some(cwd_val) = &cwd {
-            let cwd_owned = cwd_val.clone();
-            let cmd_owned = cmd.to_string();
+        if let Some(cwd_val) = cwd {
+            let cwd_owned = cwd_val.to_owned();
+            let cmd_owned = recorded_cmd.to_owned();
             // repo-0214: keep the handle — a detached snapshot is killed at
             // process exit, so a destructive command could run with NO usable
             // checkpoint. Joined (bounded) before the command returns.
@@ -668,14 +751,10 @@ pub fn run(
         }
     }
 
-    if effective.action != Action::Allow {
-        last_trigger::write_last_trigger(&effective, cmd, &policy.dlp_custom_patterns);
-    }
-
     if should_dispatch_webhooks(offline, &policy.webhooks) {
         tirith_core::webhook::dispatch(
-            &effective,
-            cmd,
+            effective,
+            recorded_cmd,
             &policy.webhooks,
             &policy.dlp_custom_patterns,
         );
@@ -685,14 +764,13 @@ pub fn run(
     // The shell receives only an already-armed receipt token; it never reports a
     // human decision back to Tirith. Legacy --approval-check callers without an
     // execution receipt keep the temp-file stdout contract below unchanged.
-    if let (Some(channel), Some(token)) = (execution_receipt, receipt_token.as_deref()) {
-        let recovery = tirith_core::recovery::for_command(&effective, cmd, shell_type);
-        let requires_warn_ack = effective.action == Action::WarnAck
-            || (effective.action == Action::Warn && (strict_warn || policy.strict_warn));
+    if let Some((channel, token)) = receipt_token {
+        let recovery = tirith_core::recovery::for_command(effective, cmd, shell_type);
+        let requires_warn_ack = effective.action == Action::WarnAck || strict_ack;
         return complete_owned_receipt_check(
-            &effective,
+            effective,
             &session_id,
-            token,
+            &token,
             channel,
             ReceiptCheckOptions {
                 requires_warn_ack,
@@ -706,18 +784,14 @@ pub fn run(
     }
 
     if approval_check {
-        let recovery = tirith_core::recovery::for_command(&effective, cmd, shell_type);
+        let recovery = tirith_core::recovery::for_command(effective, cmd, shell_type);
         // W6: collapse repeated Warn/WarnAck findings in the DISPLAY only. The
         // full `effective` verdict above already drove the action, exit code,
         // audit log, ack file, last_trigger, and webhook; only this rendering is
         // filtered. No per-rule cooldown field exists on Policy, so all rules use
         // the default window.
-        let (display, suppressed_count) = build_display_verdict(
-            &effective,
-            &session_id,
-            tirith_core::suppression::DEFAULT_COOLDOWN_SECS,
-            &tirith_core::extract::extract_urls(cmd, shell_type),
-        );
+        let (display, suppressed_count) =
+            build_display_verdict(effective, &session_id, cmd, shell_type);
         let mut human = output::HumanInvocationWriter::new(
             std::io::stderr().lock(),
             tirith_core::style::use_color_for(tirith_core::style::Stream::Stderr),
@@ -746,7 +820,7 @@ pub fn run(
 
         // Mode B (hook-driven strict_warn): write warn-ack temp file and exit 3.
         // Old hooks without warn-ack support treat rc=3 as "unexpected" → fail open.
-        if effective.action == Action::Warn && (strict_warn || policy.strict_warn) {
+        if strict_ack {
             let max_sev = effective
                 .findings
                 .iter()
@@ -772,82 +846,33 @@ pub fn run(
 
     // Safe-command suggestions are advisory only: computed when opted-in AND the
     // verdict flagged something; they never influence the action or exit code.
-    let safe_suggestions: Vec<tirith_core::safe_command::SafeSuggestion> = if suggest_safe_command
-        && effective.action != Action::Allow
+    let safe_suggestions = if let Some(ctx) =
+        local.filter(|_| suggest_safe_command && effective.action != Action::Allow)
     {
-        let suggestion_ctx = AnalysisContext {
-            input: cmd.to_string(),
-            shell: shell_type,
-            scan_context: ScanContext::Exec,
-            raw_bytes: None,
-            interactive,
-            cwd: cwd.clone(),
-            file_path: None,
-            repo_root: None,
-            is_config_override: false,
-            clipboard_html: None,
-            card_ref: card.clone(),
-            clipboard_source: tirith_core::clipboard::ClipboardSourceState::Unread,
-            python_inspect_inherited: tirith_core::engine::python_inspect_env_active(),
-            cdpath_inherited: tirith_core::engine::cdpath_env_active(),
-            interactive_comments,
-        };
-        if ran_locally {
-            tirith_core::safe_command::suggest_verified_for_cli_inline_with_policy_session_and_network(
-                    &suggestion_ctx,
-                    &policy,
-                    &session_id,
-                    if offline {
-                        RuntimeThreatNetwork::CacheOnly
-                    } else {
-                        RuntimeThreatNetwork::Online
-                    },
-                )
-        } else {
-            // A daemon verdict may include its longer-budget/private-network
-            // enrichment. Never replace that producer profile with a local
-            // Inline re-analysis at an executable-output boundary.
-            tirith_core::safe_command::suggest_verified_with_policy(
-                &suggestion_ctx,
-                &effective,
-                &policy,
-            )
-        }
+        tirith_core::safe_command::suggest_verified_for_cli_inline_with_policy_session_and_network(
+            ctx,
+            &policy,
+            &session_id,
+            network,
+        )
     } else {
         Vec::new()
     };
 
     if json {
-        let suggestions_opt = if suggest_safe_command {
-            Some(safe_suggestions.as_slice())
-        } else {
-            None
-        };
-        let recovery = (json_schema == 4)
-            .then(|| tirith_core::recovery::for_command(&effective, cmd, shell_type));
-        if output::write_json_with_recovery(
-            &effective,
-            &policy.dlp_custom_patterns,
-            suggestions_opt,
-            recovery.as_ref(),
-            effective.action == Action::Warn && (strict_warn || policy.strict_warn),
-            std::io::stdout().lock(),
-        )
-        .is_err()
-        {
+        let suggestions_opt = suggest_safe_command.then_some(safe_suggestions.as_slice());
+        let recovery = (json_schema == Some(4))
+            .then(|| tirith_core::recovery::for_command(effective, cmd, shell_type));
+        if write_json(effective, suggestions_opt, recovery.as_ref(), strict_ack).is_err() {
             eprintln!("tirith: failed to write JSON output");
         }
     } else {
-        let recovery = tirith_core::recovery::for_command(&effective, cmd, shell_type);
+        let recovery = tirith_core::recovery::for_command(effective, cmd, shell_type);
         // W6: collapse repeated Warn/WarnAck findings in the DISPLAY only; the
         // full `effective` verdict already drove every enforcement side effect
         // above. `write_human_auto` writes the human verdict to stderr.
-        let (display, suppressed_count) = build_display_verdict(
-            &effective,
-            &session_id,
-            tirith_core::suppression::DEFAULT_COOLDOWN_SECS,
-            &tirith_core::extract::extract_urls(cmd, shell_type),
-        );
+        let (display, suppressed_count) =
+            build_display_verdict(effective, &session_id, cmd, shell_type);
         let mut human = output::HumanInvocationWriter::new(
             std::io::stderr().lock(),
             tirith_core::style::use_color_for(tirith_core::style::Stream::Stderr),
@@ -908,7 +933,7 @@ pub fn run(
         if max_sev != Some(tirith_core::verdict::Severity::Critical) {
             let decision = tirith_core::pending::PendingDecision {
                 id: String::new(),
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: tirith_core::utc::rfc3339(jiff::Timestamp::now()),
                 source: tirith_core::pending::PendingSource::Deferred,
                 rule_ids: effective
                     .findings
@@ -927,7 +952,10 @@ pub fn run(
                 // policy custom patterns) on the FULL command, THEN truncate, so a
                 // secret straddling the 120-char boundary is still scrubbed.
                 command_redacted: tirith_core::util::truncate_bytes(
-                    &tirith_core::redact::redact_command_text(cmd, &policy.dlp_custom_patterns),
+                    &tirith_core::redact::redact_command_text(
+                        recorded_cmd,
+                        &policy.dlp_custom_patterns,
+                    ),
                     120,
                 ),
                 status: tirith_core::pending::PendingStatus::Pending,
@@ -943,7 +971,8 @@ pub fn run(
             // user at a pending entry that was never recorded.
             match tirith_core::pending::register(decision) {
                 Ok(_) => {
-                    tirith_core::audit::log_hook_event(
+                    tirith_core::audit::log_hook_event_for_session(
+                        &session_id,
                         "check",
                         "defer",
                         "deferred_block",
@@ -958,7 +987,8 @@ pub fn run(
                     return 4;
                 }
                 Err(e) => {
-                    tirith_core::audit::log_hook_event(
+                    tirith_core::audit::log_hook_event_for_session(
+                        &session_id,
                         "check",
                         "defer",
                         "deferred_block_failed",
@@ -974,7 +1004,7 @@ pub fn run(
 
     // Mode A (direct CLI strict_warn): prompt interactively. In non-interactive
     // mode we fall through to exit code 2 for backward compatibility.
-    if exit_code == 2 && (strict_warn || policy.strict_warn) && interactive {
+    if strict_ack && interactive {
         eprint!(
             "tirith: proceed with {} warning(s)? [y/N] ",
             effective.findings.len()
@@ -1164,14 +1194,10 @@ fn render_receipt_display(
     warn_only: bool,
     compiled: &tirith_core::redact::CompiledCustomPatterns,
     writer: impl std::io::Write,
-    urls: &[tirith_core::extract::ExtractedUrl],
+    command: &str,
+    shell: ShellType,
 ) -> Result<(), String> {
-    let (display, suppressed_count) = build_display_verdict(
-        effective,
-        session_id,
-        tirith_core::suppression::DEFAULT_COOLDOWN_SECS,
-        urls,
-    );
+    let (display, suppressed_count) = build_display_verdict(effective, session_id, command, shell);
     let mut writer = output::HumanInvocationWriter::new(
         writer,
         tirith_core::style::use_color_for(tirith_core::style::Stream::Stderr),
@@ -1190,10 +1216,81 @@ fn render_receipt_display(
         .map_err(|error| format!("flush shell receipt verdict: {error}"))
 }
 
-fn discard_receipt_best_effort(token: &str, channel: ShellReceiptChannel) {
-    if let Err(error) = execution_state::discard_shell_execution_receipt(token, channel) {
-        eprintln!("tirith: failed to discard shell execution receipt: {error}");
+// Rust's standard stderr writer can treat EBADF as successful output. A
+// read-only descriptor must instead fail the receipt display. Keep the normal
+// stderr lock, but return the actual write result, including short writes.
+#[cfg(unix)]
+struct ReceiptStderr {
+    lock: std::io::StderrLock<'static>,
+    sigpipe: Option<SigpipePublicationGuard>,
+}
+
+#[cfg(unix)]
+impl ReceiptStderr {
+    fn restore_sigpipe(&mut self) -> std::io::Result<()> {
+        if let Some(mut guard) = self.sigpipe.take() {
+            guard.finish().map_err(std::io::Error::other)?;
+        }
+        Ok(())
     }
+}
+
+#[cfg(unix)]
+impl Drop for ReceiptStderr {
+    fn drop(&mut self) {
+        // A failed write can return before flush. Consume its pending SIGPIPE
+        // before restoring the thread mask, including for best-effort diagnostics.
+        let _ = self.restore_sigpipe();
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Write for ReceiptStderr {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let fd = self.lock.as_raw_fd();
+        // Start at the first write, not before build_display_verdict: even a
+        // bad descriptor must not skip cooldown accounting or its audit rollup.
+        if self.sigpipe.is_none() {
+            self.sigpipe = Some(SigpipePublicationGuard::begin(fd).map_err(std::io::Error::other)?);
+        }
+        // SAFETY: the lock borrows stderr and the slice stays live for the call.
+        let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.lock.flush().and(self.restore_sigpipe())
+    }
+}
+
+fn receipt_stderr() -> impl std::io::Write {
+    let lock = std::io::stderr().lock();
+    #[cfg(unix)]
+    let lock = ReceiptStderr {
+        lock,
+        sigpipe: None,
+    };
+    lock
+}
+
+fn receipt_diagnostic(message: std::fmt::Arguments<'_>) {
+    // One write, so another process cannot put its text inside the line.
+    let line = format!("tirith: {message}\n");
+    let _ = receipt_stderr().write_all(line.as_bytes());
+}
+
+fn discard_receipt_best_effort(token: &str, channel: ShellReceiptChannel) -> bool {
+    if let Err(error) = execution_state::discard_shell_execution_receipt(token, channel) {
+        receipt_diagnostic(format_args!(
+            "failed to discard shell execution receipt: {error}"
+        ));
+        return false;
+    }
+    true
 }
 
 fn armed_receipt_exit_code(
@@ -1216,36 +1313,107 @@ fn armed_receipt_exit_code(
     }
 }
 
+/// Whether this check may consume its own receipt, so that the hook does not
+/// have to start Tirith again for it. Only for a plainly allowed command, and
+/// only when the hook `asked` and the check stayed `silent`.
+///
+/// zsh and fish accept the line right after this check. Bash enter mode runs it
+/// at the next prompt and compares the command and the directory again there.
+/// Bash preexec writes straight to the terminal, so it keeps two starts.
+fn commits_its_own_receipt(
+    exit_code: i32,
+    approval: Option<ShellApprovalOutcome>,
+    warn_acknowledged: bool,
+    channel: ShellReceiptChannel,
+    asked: bool,
+    silent: bool,
+) -> bool {
+    let line_follows = matches!(
+        channel,
+        ShellReceiptChannel::Zsh | ShellReceiptChannel::Fish | ShellReceiptChannel::BashEnter
+    );
+    exit_code == 0 && approval.is_none() && !warn_acknowledged && line_follows && asked && silent
+}
+
+/// Whether the hook captures stderr in a file and this check wrote nothing to
+/// it. Then whatever the hook finds there later comes from the commit, and the
+/// hook shows it. What happens to a check's own message stays the business of
+/// the way with two starts.
+fn captured_stderr_is_empty() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `fstat` fills the zeroed structure, which is plain data.
+        unsafe {
+            let mut stderr: libc::stat = std::mem::zeroed();
+            libc::fstat(libc::STDERR_FILENO, &mut stderr) == 0
+                && stderr.st_mode & libc::S_IFMT == libc::S_IFREG
+                && stderr.st_size == 0
+        }
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 fn publish_armed_receipt(
     effective: &Verdict,
     token: &str,
     channel: ShellReceiptChannel,
+    command: &str,
     requires_warn_ack: bool,
     approval: Option<ShellApprovalOutcome>,
     warn_acknowledged: bool,
 ) -> i32 {
     let exit_code = armed_receipt_exit_code(effective, requires_warn_ack, approval);
     if !matches!(exit_code, 0 | 2) {
-        eprintln!("tirith: shell execution receipt reached an inconsistent executable decision");
         discard_receipt_best_effort(token, channel);
+        receipt_diagnostic(format_args!(
+            "shell execution receipt reached an inconsistent executable decision"
+        ));
         return 1;
     }
     if let Err(error) =
         execution_state::arm_shell_execution_receipt(token, channel, approval, warn_acknowledged)
     {
-        eprintln!("tirith: failed to arm shell execution receipt: {error}");
         discard_receipt_best_effort(token, channel);
+        receipt_diagnostic(format_args!(
+            "failed to arm shell execution receipt: {error}"
+        ));
         return 1;
     }
 
-    let frame = format!("TIRITH_EXECUTION_RECEIPT={token}");
-    if let Err(error) = write_stdout_line_with_rollback(&frame, || {
+    // The same consumption the hook would start next, with its fresh decision
+    // and every durable step. If it fails, the hook gets the receipt as usual:
+    // its own attempt then recovers, reports and refuses exactly as before.
+    let asked =
+        std::env::var_os("_TIRITH_RECEIPT_COMMIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let committed = commits_its_own_receipt(
+        exit_code,
+        approval,
+        warn_acknowledged,
+        channel,
+        asked,
+        captured_stderr_is_empty(),
+    ) && commit_receipt(token, channel, command).is_ok();
+
+    // Both frames have the same length, which the hooks check.
+    let kind = if committed {
+        "TIRITH_COMMITTED_RECEIPT"
+    } else {
+        "TIRITH_EXECUTION_RECEIPT"
+    };
+    if let Err(error) = write_stdout_line_with_rollback(&format!("{kind}={token}"), || {
+        if committed {
+            // Spent already. Without its frame the hook runs nothing.
+            return Ok(());
+        }
         execution_state::discard_shell_execution_receipt(token, channel)
     }) {
         // An armed bearer that the hook did not receive must not remain live.
         // The helper rolls it back while SIGPIPE is still blocked, before this
         // diagnostic can encounter the same closed output pipe.
-        eprintln!("tirith: failed to publish armed shell execution receipt: {error}");
+        receipt_diagnostic(format_args!(
+            "failed to publish armed shell execution receipt: {error}"
+        ));
         return 1;
     }
     exit_code
@@ -1273,57 +1441,53 @@ fn complete_owned_receipt_check(
         command,
         shell,
     } = options;
-    let urls = tirith_core::extract::extract_urls(command, shell);
     let interaction_dlp = tirith_core::redact::CompiledCustomPatterns::new_silent(custom_patterns);
-    if effective.action == Action::Block && !effective.bypass_honored {
-        if let Err(error) = render_receipt_display(
-            effective,
-            session_id,
-            warn_only,
-            &interaction_dlp,
-            std::io::stderr().lock(),
-            &urls,
-        ) {
-            eprintln!("tirith: {error}");
-        }
-        let _ = recovery.write_human(std::io::stderr().lock());
-        discard_receipt_best_effort(token, channel);
-        return 1;
-    }
-
+    let blocked = effective.action == Action::Block && !effective.bypass_honored;
     let requirements = receipt_interaction_requirements(effective, requires_warn_ack);
-    if !channel_can_own_interactions(channel) && !requirements.is_empty() {
-        if let Err(error) = render_receipt_display(
+    if blocked || requirements.is_empty() || !channel_can_own_interactions(channel) {
+        // Move the writer into the renderer. Its SIGPIPE scope must end before
+        // stdout publication or diagnostics can take Darwin's descriptor lock.
+        let rendered = render_receipt_display(
             effective,
             session_id,
             warn_only,
             &interaction_dlp,
-            std::io::stderr().lock(),
-            &urls,
-        ) {
-            eprintln!("tirith: {error}");
-        }
-        eprintln!(
-            "tirith: Bash preexec cannot safely own approval or warning acknowledgement; command blocked"
+            receipt_stderr(),
+            command,
+            shell,
         );
-        discard_receipt_best_effort(token, channel);
-        return 1;
-    }
-
-    if requirements.is_empty() {
-        if let Err(error) = render_receipt_display(
-            effective,
-            session_id,
-            warn_only,
-            &interaction_dlp,
-            std::io::stderr().lock(),
-            &urls,
-        ) {
-            eprintln!("tirith: {error}");
-            discard_receipt_best_effort(token, channel);
-            return 1;
+        if rendered.is_ok() && !blocked && requirements.is_empty() {
+            return publish_armed_receipt(effective, token, channel, command, false, None, false);
         }
-        return publish_armed_receipt(effective, token, channel, false, None, false);
+
+        // The failed display and the diagnostic can share a broken sink.
+        // Make the receipt terminal before trying to explain the refusal.
+        let discarded = discard_receipt_best_effort(token, channel);
+        let mut stderr = receipt_stderr();
+        if let Err(error) = &rendered {
+            let _ = writeln!(stderr, "tirith: {error}");
+        }
+        if blocked {
+            let explained = recovery.write_human(stderr).is_ok();
+            // An opted-in warn-only preexec hook must distinguish a completed
+            // refusal from a preflight error without parsing human diagnostics.
+            // Neither case publishes a token or grants execution.
+            if warn_only
+                && channel == ShellReceiptChannel::BashPreexec
+                && rendered.is_ok()
+                && discarded
+                && explained
+                && std::env::var_os("_TIRITH_WARN_ONLY_RESULT").as_deref() == Some("1".as_ref())
+            {
+                return 5;
+            }
+        } else if !requirements.is_empty() {
+            let _ = writeln!(
+                stderr,
+                "tirith: Bash preexec cannot safely own approval or warning acknowledgement; command blocked"
+            );
+        }
+        return 1;
     }
 
     #[cfg(unix)]
@@ -1334,7 +1498,8 @@ fn complete_owned_receipt_check(
             warn_only,
             &interaction_dlp,
             &mut *tty,
-            &urls,
+            command,
+            shell,
         )?;
         resolve_owned_interactions(&requirements, &interaction_dlp, tty)
     });
@@ -1351,6 +1516,7 @@ fn complete_owned_receipt_check(
             effective,
             token,
             channel,
+            command,
             requires_warn_ack,
             approval,
             warn_acknowledged,
@@ -1360,8 +1526,10 @@ fn complete_owned_receipt_check(
             1
         }
         Err(error) => {
-            eprintln!("tirith: shell receipt interaction failed: {error}; command blocked");
             discard_receipt_best_effort(token, channel);
+            receipt_diagnostic(format_args!(
+                "shell receipt interaction failed: {error}; command blocked"
+            ));
             1
         }
     }
@@ -1646,7 +1814,7 @@ fn signal_is_pending(signal: libc::c_int) -> Result<bool, String> {
     }
 }
 
-/// Linux/Unix thread-local SIGPIPE suppression for one stdout publication.
+/// Linux/Unix thread-local SIGPIPE suppression for one receipt output operation.
 /// Blocking makes a closed pipe surface as EPIPE instead of terminating between
 /// arming state and rollback. Darwin can deliver pipe SIGPIPE to another
 /// unblocked thread, so macOS uses the descriptor-scoped guard below instead.
@@ -2019,6 +2187,37 @@ impl ScopedPromptSignals {
 impl Drop for ScopedPromptSignals {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+/// Holds back Ctrl-C and the other terminal signals during a few durable
+/// writes, then lets them act as usual. The mask keeps them away from this
+/// thread. The handlers catch one that reaches another thread, and a child
+/// started meanwhile does not inherit them.
+#[cfg(unix)]
+struct DeferredSignals {
+    // Drop order: first the dispositions, then the mask.
+    caught: ScopedPromptSignals,
+    mask: ThreadSignalMask,
+}
+
+#[cfg(unix)]
+impl DeferredSignals {
+    fn begin() -> Result<Self, String> {
+        Ok(Self {
+            caught: ScopedPromptSignals::install()?,
+            mask: ThreadSignalMask::block(&OWNED_PROMPT_SIGNALS)?,
+        })
+    }
+
+    /// Does not return if a held signal ends the process.
+    fn deliver(mut self) -> Result<(), String> {
+        let caught = self.caught.finish()?;
+        self.mask.restore()?;
+        match caught {
+            Some(signal) => ScopedPromptSignals::propagate(signal),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2532,9 +2731,14 @@ fn parse_receipt_consume_frame(bytes: &[u8]) -> Result<(&str, &str), String> {
     Ok((token, command))
 }
 
-pub fn receipt_capability() -> i32 {
+pub fn receipt_capability(new_session: bool) -> i32 {
     if cfg!(any(target_os = "linux", target_os = "macos")) {
-        println!("TIRITH_EXECUTION_RECEIPT_PROTOCOL=3");
+        const PROTOCOL: &str = "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3";
+        if new_session {
+            println!("{PROTOCOL} {}", tirith_core::session::new_session_id());
+        } else {
+            println!("{PROTOCOL}");
+        }
         0
     } else {
         eprintln!("tirith: strict shell execution receipts are unsupported on this platform");
@@ -2688,19 +2892,17 @@ pub fn reconcile_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i3
     }
 }
 
-fn prepare_receipt_consumption(
+/// An offline preflight cannot be relaxed by the consuming shell. Either
+/// the current environment or the fixed-command route can tighten it.
+pub(super) fn prepare_receipt_consumption_with_network(
     command: &str,
     context: &ShellReceiptContext,
+    network: RuntimeThreatNetwork,
 ) -> Result<PreparedExecution, String> {
-    prepare_receipt_consumption_with_network(
-        command,
-        context,
-        if crate::cli::offline_env_active() {
-            RuntimeThreatNetwork::CacheOnly
-        } else {
-            RuntimeThreatNetwork::Online
-        },
-    )
+    let offline = context.offline() || network == RuntimeThreatNetwork::CacheOnly;
+    with_check_network(offline, |network| {
+        prepare_receipt_consumption(command, context, network)
+    })
 }
 
 /// The path of the shell's directory. A deleted one has none, but the name that
@@ -2712,9 +2914,7 @@ pub(super) fn shell_directory() -> Option<String> {
         .map(|path| path.display().to_string())
 }
 
-/// The automatic fixed-command route forces cache-only threat enrichment while
-/// retaining the same full policy/receipt preparation as ordinary consumption.
-pub(super) fn prepare_receipt_consumption_with_network(
+fn prepare_receipt_consumption(
     command: &str,
     context: &ShellReceiptContext,
     network: RuntimeThreatNetwork,
@@ -2741,11 +2941,11 @@ pub(super) fn prepare_receipt_consumption_with_network(
     raw_verdict.agent_origin = Some(tirith_core::agent_origin::resolve_cli_origin(true));
     // An honored bypass skipped analysis, so it skips the runtime lookups too.
     if !raw_verdict.bypass_honored {
-        let runtime_findings = tirith_core::threatdb_api::enrich_command_readings_with_network(
+        let runtime_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             command,
             analysis.interactive_comments_reading().as_deref(),
             context.shell(),
-            &policy.threat_intel,
+            &policy,
             RuntimeThreatMode::Inline,
             network,
         );
@@ -2784,36 +2984,44 @@ pub fn consume_receipt(channel: ShellReceiptChannel, cwd: Option<&Path>) -> i32 
             return 1;
         }
     };
-    let context = match execution_state::shell_execution_receipt_context(token, channel) {
-        Ok(context) => context,
+    match commit_receipt(token, channel, command) {
+        Ok(()) => 0,
         Err(error) => {
-            eprintln!("tirith: failed to open shell execution receipt: {error}");
-            return 1;
+            eprintln!("tirith: {error}");
+            1
         }
-    };
-    let prepared = match prepare_receipt_consumption(command, &context) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            eprintln!("tirith: failed to refresh shell execution decision: {error}");
-            return 1;
-        }
-    };
-    match execution_state::consume_shell_execution_receipt(
+    }
+}
+
+/// Decide about `command` again, consume its armed receipt and retire it.
+fn commit_receipt(token: &str, channel: ShellReceiptChannel, command: &str) -> Result<(), String> {
+    // In the check's own process, look again at what the first decision may
+    // keep for a while. A separate process has nothing to forget.
+    tirith_core::threatdb::ThreatDb::recheck_cache();
+    tirith_core::context_detect::invalidate_cache();
+    let context = execution_state::shell_execution_receipt_context(token, channel)
+        .map_err(|error| format!("failed to open shell execution receipt: {error}"))?;
+    let prepared =
+        prepare_receipt_consumption_with_network(command, &context, RuntimeThreatNetwork::Online)
+            .map_err(|error| format!("failed to refresh shell execution decision: {error}"))?;
+    // Ctrl-C between two of these writes would leave a receipt that nobody can
+    // finish: the hook may not even know its token yet.
+    #[cfg(unix)]
+    let signals = DeferredSignals::begin()?;
+    let consumed = execution_state::consume_shell_execution_receipt(
         token,
         channel,
         command,
         prepared,
         execution_state::DEFAULT_GATE_LOCK_TIMEOUT,
-    ) {
-        Ok(_) => {
-            retire_receipt_best_effort(token, channel);
-            0
-        }
-        Err(error) => {
-            eprintln!("tirith: failed to consume shell execution receipt: {error}");
-            1
-        }
+    );
+    if consumed.is_ok() {
+        retire_receipt_best_effort(token, channel);
     }
+    #[cfg(unix)]
+    signals.deliver()?;
+    consumed.map_err(|error| format!("failed to consume shell execution receipt: {error}"))?;
+    Ok(())
 }
 
 /// Parse a debug-formatted Action string back into an Action.
@@ -2856,6 +3064,45 @@ mod webhook_dispatch_tests {
 mod receipt_interaction_tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn only_a_plainly_allowed_line_commits_its_own_receipt() {
+        use ShellReceiptChannel::{BashEnter, BashPreexec, Fish, PowerShell, Zsh};
+        for channel in [Zsh, Fish, BashEnter] {
+            assert!(commits_its_own_receipt(0, None, false, channel, true, true));
+            for exit_code in [1, 2, 3] {
+                assert!(!commits_its_own_receipt(
+                    exit_code, None, false, channel, true, true
+                ));
+            }
+            for approval in [
+                ShellApprovalOutcome::Granted,
+                ShellApprovalOutcome::Rejected,
+                ShellApprovalOutcome::TimedOut,
+            ] {
+                assert!(!commits_its_own_receipt(
+                    0,
+                    Some(approval),
+                    false,
+                    channel,
+                    true,
+                    true
+                ));
+            }
+            assert!(!commits_its_own_receipt(0, None, true, channel, true, true));
+            assert!(!commits_its_own_receipt(
+                0, None, false, channel, false, true
+            ));
+            assert!(!commits_its_own_receipt(
+                0, None, false, channel, true, false
+            ));
+        }
+        for channel in [BashPreexec, PowerShell] {
+            assert!(!commits_its_own_receipt(
+                0, None, false, channel, true, true
+            ));
+        }
+    }
 
     fn dlp(patterns: &[String]) -> tirith_core::redact::CompiledCustomPatterns {
         tirith_core::redact::CompiledCustomPatterns::new_silent(patterns)
@@ -2909,6 +3156,297 @@ mod receipt_interaction_tests {
             }),
             warn_ack_findings,
         }
+    }
+
+    #[test]
+    fn owned_approval_and_acknowledgement_matrix() {
+        use OwnedInteractionResolution::{Authorized, Blocked};
+        use PromptAnswer::{Accepted, Rejected, TimedOut};
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let compiled = dlp(&[]);
+        let mut verdict = Verdict::from_findings(
+            vec![super::contextual_display_tests::finding()],
+            3,
+            Default::default(),
+        );
+        verdict.requires_approval = Some(true);
+        verdict.approval_rule = Some("plain_http_to_sink".into());
+
+        // INV-04: 5 fallback encodings x (3 + 3 + 4) approval events x 5 ack cases.
+        // Only a bounded wait can actually expire. The last column is the
+        // independent permission/evidence expected on that event, not a grant.
+        let expired = Some(ShellApprovalOutcome::TimedOut);
+        let mut scripts = 0;
+        let mut mandatory = [0; 5];
+        let mut denials = [0; 3];
+        for (raw, fallback, on_timeout) in [
+            (None, ApprovalFallback::Block, None),
+            (Some("unknown"), ApprovalFallback::Block, None),
+            (Some("block"), ApprovalFallback::Block, None),
+            (Some("allow"), ApprovalFallback::Allow, expired),
+            (Some("warn"), ApprovalFallback::Warn, expired),
+        ] {
+            verdict.approval_fallback = raw.map(str::to_owned);
+            for (seconds, wait) in [
+                (None, None),
+                (Some(0), None),
+                (Some(7), Some(Duration::from_secs(7))),
+            ] {
+                verdict.approval_timeout_secs = seconds;
+                for (answer, permission) in [
+                    (Ok(Accepted), Some(ShellApprovalOutcome::Granted)),
+                    (Ok(Rejected), None),
+                    (Err("approval read failed"), None),
+                    (Ok(TimedOut), on_timeout),
+                ] {
+                    if answer == Ok(TimedOut) && wait.is_none() {
+                        continue;
+                    }
+                    for (required, ack) in [
+                        (false, None),
+                        (true, Some(Ok(Accepted))),
+                        (true, Some(Ok(Rejected))),
+                        (true, None),
+                        (true, Some(Err("ack read failed"))),
+                    ] {
+                        let requirements = receipt_interaction_requirements(&verdict, required);
+                        assert_eq!(requirements.approval.as_ref().unwrap().fallback, fallback);
+                        let answers = std::iter::once(answer).chain(ack);
+                        let mut io = FakeInteractionIo::answering(
+                            answers.map(|result| result.map_err(str::to_owned)),
+                        );
+                        let actual = resolve_owned_interactions(&requirements, &compiled, &mut io);
+                        let asks_ack = required && permission.is_some();
+                        assert_eq!(io.prompts.len(), 1 + usize::from(asks_ack));
+                        assert_eq!(io.answers.len(), usize::from(!asks_ack && ack.is_some()));
+                        assert_eq!(
+                            io.notifications
+                                .iter()
+                                .any(|line| line.contains("fallback:")),
+                            answer == Ok(TimedOut)
+                        );
+                        assert!(io.prompts[0].0.starts_with("Approve?"));
+                        assert_eq!(io.prompts[0].1, wait);
+                        if asks_ack {
+                            assert!(io.prompts[1].0.contains("1 warning(s)"));
+                            assert_eq!(io.prompts[1].1, None);
+                        }
+
+                        scripts += 1;
+                        // Strict ACK accepted/rejected/missing, explicit zero or finite wait.
+                        // Count the observed resolutions, including missing-input errors.
+                        if seconds.is_some() && required && !matches!(ack, Some(Err(_))) {
+                            let witness = match &actual {
+                                Ok(Authorized {
+                                    approval: Some(ShellApprovalOutcome::Granted),
+                                    warn_acknowledged: true,
+                                }) => 0,
+                                Ok(Authorized {
+                                    approval: Some(ShellApprovalOutcome::TimedOut),
+                                    warn_acknowledged: true,
+                                }) => 1,
+                                Ok(Blocked) => {
+                                    let notice = io.notifications.last().unwrap();
+                                    let cause = if notice.contains("approval rejected") {
+                                        assert_eq!(answer, Ok(Rejected));
+                                        0
+                                    } else if notice.ends_with("fallback: block") {
+                                        assert_eq!(answer, Ok(TimedOut));
+                                        1
+                                    } else {
+                                        assert!(notice.contains("warnings not acknowledged"));
+                                        assert_eq!(ack, Some(Ok(Rejected)));
+                                        assert_eq!(io.prompts.len(), 2);
+                                        2
+                                    };
+                                    denials[cause] += 1;
+                                    2
+                                }
+                                Err(_) if asks_ack => 3,
+                                Err(_) => 4,
+                                _ => panic!("mandatory interaction lacks an independent proof"),
+                            };
+                            mandatory[witness] += 1;
+                        }
+                        let expected = match (answer, permission, ack) {
+                            (Err(e), _, _) | (_, Some(_), Some(Err(e))) => Err(e.to_owned()),
+                            (_, None, _) | (_, _, Some(Ok(Rejected))) => Ok(Blocked),
+                            (_, Some(_), None) if required => {
+                                Err("test prompt had no response".to_owned())
+                            }
+                            (_, Some(approval), _) => Ok(Authorized {
+                                approval: Some(approval),
+                                warn_acknowledged: required,
+                            }),
+                        };
+                        assert_eq!(
+                            actual, expected,
+                            "{raw:?} {seconds:?} {answer:?} required={required} ack={ack:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(scripts, 250);
+        // 105 reachable scripts: grant + ACK, timeout + ACK, denial, missing
+        // ACK, approval read error. The other 15 stop at the wait boundary.
+        assert_eq!(mandatory, [10, 2, 51, 12, 30]);
+        // Approval rejection, finite timeout denial, explicit ACK rejection.
+        assert_eq!(denials, [30, 9, 12]);
+        let [granted, timed_out, blocked, missing_ack, read_error] = mandatory;
+        let exercised: i32 = mandatory.iter().sum();
+        println!(
+            "TIRITH_MATRIX mandatory_ack_scripts {exercised} {granted} {timed_out} {blocked} {missing_ack} {read_error}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn indefinite_wait_cannot_arm_on_timeout_even_with_ack() {
+        use execution_state::{arm_shell_execution_receipt, shell_execution_receipt_context};
+        use PromptAnswer::{Accepted, Rejected};
+
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let session = tirith_core::session::resolve_session_id();
+        let pid = unsafe { libc::getppid() } as u32;
+        let instance = execution_state::register_shell_hook_instance(
+            pid,
+            execution_state::ShellHookFamily::Zsh,
+            &session,
+        )
+        .unwrap();
+        state.set_env("_TIRITH_RECEIPT_INSTANCE", instance);
+        state.set_env("_TIRITH_RECEIPT_SHELL_PID", pid.to_string());
+        state.set_env("_TIRITH_RECEIPT_FAMILY", "zsh");
+        let channel = ShellReceiptChannel::Zsh;
+        let mut raw = Verdict::from_findings(
+            vec![super::contextual_display_tests::finding()],
+            3,
+            Default::default(),
+        );
+        raw.action = Action::WarnAck;
+        raw.requires_approval = Some(true);
+        raw.approval_timeout_secs = Some(0);
+        let compiled = dlp(&[]);
+        let mut attempts = 0;
+        let mut refused_arms = 0;
+        let mut admission_refusals = 0;
+        let mut grants = 0;
+        for fallback in [
+            None,
+            Some("unknown"),
+            Some("block"),
+            Some("allow"),
+            Some("warn"),
+        ] {
+            raw.approval_fallback = fallback.map(str::to_owned);
+            let prepared = execution_state::prepare_execution(
+                &raw,
+                &Default::default(),
+                "printf approval",
+                &session,
+                CallerContext::Cli,
+                ShellType::Posix,
+                execution_state::DEFAULT_DRAFT_TTL,
+                execution_state::DEFAULT_GATE_LOCK_TIMEOUT,
+            )
+            .unwrap();
+            let requirements =
+                receipt_interaction_requirements(prepared.verdict(), prepared.requires_warn_ack());
+            assert_eq!(requirements.warn_ack_findings, Some(1));
+            let timeout = requirements.approval.as_ref().unwrap().timeout;
+            assert_eq!(timeout, None);
+            let receipt = execution_state::create_shell_execution_receipt(
+                &prepared,
+                channel,
+                true,
+                false,
+                Duration::from_secs(60),
+            );
+            let token = match receipt {
+                Err(error) if fallback == Some("unknown") => {
+                    assert!(error.contains("approval fallback is invalid"));
+                    admission_refusals += 1;
+                    None
+                }
+                Ok(token) if fallback != Some("unknown") => Some(token),
+                _ => panic!("unexpected receipt admission"),
+            };
+            for ack in [Some(Accepted), Some(Rejected), None] {
+                // A spurious poll timeout must keep waiting. Close on the next
+                // poll; no fallback or ACK suffix may turn that into a grant.
+                let mut polls = 0;
+                let deadline = timeout.map(|wait| Instant::now() + wait);
+                let error = wait_for_prompt_input_with(deadline, |millis| {
+                    assert_eq!(millis, -1);
+                    polls += 1;
+                    match polls {
+                        1 => Ok(PromptWaitOutcome::TimedOut),
+                        2 => Err(std::io::ErrorKind::BrokenPipe.into()),
+                        _ => panic!("wait continued after terminal failure"),
+                    }
+                })
+                .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+                assert_eq!(polls, 2);
+                let mut io = FakeInteractionIo::answering(
+                    std::iter::once(Err(error.to_string())).chain(ack.map(Ok)),
+                );
+                assert_eq!(
+                    resolve_owned_interactions(&requirements, &compiled, &mut io),
+                    Err(error.to_string())
+                );
+                assert_eq!(io.prompts.len(), 1);
+                assert_eq!(io.answers.len(), usize::from(ack.is_some()));
+                assert!(!io
+                    .notifications
+                    .iter()
+                    .any(|line| line.contains("fallback:")));
+                attempts += 1;
+
+                // Independently submit the impossible outcome to storage.
+                if let Some(token) = &token {
+                    let error = arm_shell_execution_receipt(
+                        token,
+                        channel,
+                        Some(ShellApprovalOutcome::TimedOut),
+                        ack == Some(Accepted),
+                    )
+                    .unwrap_err();
+                    assert!(error.contains("approval fallback blocks"));
+                    assert!(matches!(
+                        shell_execution_receipt_context(token, channel),
+                        Err(error) if error.contains("not armed")
+                    ));
+                    refused_arms += 1;
+                }
+            }
+            if let Some(token) = token {
+                let mut io = FakeInteractionIo::answering([Ok(Accepted), Ok(Accepted)]);
+                let Ok(OwnedInteractionResolution::Authorized {
+                    approval,
+                    warn_acknowledged,
+                }) = resolve_owned_interactions(&requirements, &compiled, &mut io)
+                else {
+                    panic!("explicit approval and ACK must still permit arming");
+                };
+                assert_eq!(approval, Some(ShellApprovalOutcome::Granted));
+                assert!(warn_acknowledged);
+                arm_shell_execution_receipt(&token, channel, approval, warn_acknowledged).unwrap();
+                assert!(shell_execution_receipt_context(&token, channel).is_ok());
+                execution_state::discard_shell_execution_receipt(&token, channel).unwrap();
+                grants += 1;
+            }
+        }
+        assert_eq!(
+            (attempts, refused_arms, admission_refusals, grants),
+            (15, 12, 1, 4)
+        );
+        // Schedules at the wait boundary, not additional timeout resolutions.
+        println!(
+            "TIRITH_OBS independent_ack indefinite_wait {attempts} {refused_arms} {admission_refusals} {grants}"
+        );
     }
 
     #[test]
@@ -3884,7 +4422,7 @@ mod contextual_display_tests {
     use super::*;
     use tirith_core::verdict::{Evidence, Finding, RuleId, Severity};
 
-    fn finding() -> Finding {
+    pub(super) fn finding() -> Finding {
         Finding {
             rule_id: RuleId::PlainHttpToSink,
             severity: Severity::Medium,
@@ -3901,25 +4439,355 @@ mod contextual_display_tests {
     }
 
     #[test]
-    fn display_cooldown_requires_every_client_authority() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let finding = finding();
-        let urls = tirith_core::extract::extract_urls(
-            "curl http://0x7f.0x/path; wget http://0x7f.0x/path",
-            ShellType::Posix,
+    fn receipt_display_waits_for_both_authorities_and_audits_each_pair_once() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.set_env("TIRITH_LOG", "1");
+        // The audit writer resolves the process-cached session ID itself.
+        let session = tirith_core::session::resolve_session_id();
+        let mut verdict = Verdict::from_findings(vec![finding(), finding()], 3, Default::default());
+        verdict.action = Action::WarnAck;
+        let compiled = tirith_core::redact::CompiledCustomPatterns::new_silent(&[]);
+        let curl = "curl http://0x7f.0x/path";
+        let both = "curl http://0x7f.0x/path; wget http://0x7f.0x/path";
+
+        // Duplicate findings must not cool one another. On the second call
+        // one authority is old but the other is new, so both remain visible.
+        for (command, hidden) in [(curl, false), (both, false), (both, true)] {
+            let mut out = Vec::new();
+            render_receipt_display(
+                &verdict,
+                &session,
+                false,
+                &compiled,
+                &mut out,
+                command,
+                ShellType::Posix,
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let visible = if hidden { 0 } else { 2 };
+            assert_eq!(text.matches("network warning").count(), visible);
+            assert_eq!(text.contains("2 repeated warning(s) suppressed"), hidden);
+        }
+
+        let log = std::fs::read_to_string(tirith_core::audit::audit_log_path().unwrap()).unwrap();
+        // Zero cooled pairs, then one, then two. Not one rollup per duplicate.
+        assert_eq!(log.lines().count(), 3);
+        for line in log.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["session_id"], session);
+            assert_eq!(row["event"], "finding_suppressed");
+            assert_eq!(row["detail"], "rule_id=plain_http_to_sink");
+        }
+    }
+
+    #[test]
+    fn display_cooldown_preserves_decisions_and_independent_obligations() {
+        use tirith_core::escalation::{
+            post_process_verdict_for_shell, EscalationAction, EscalationRule,
+        };
+        use tirith_core::policy::{ApprovalRule, Policy};
+        use tirith_core::session_warnings::load;
+
+        const WARN: (Action, i32, &str) = (Action::Warn, 2, "WARNING");
+        const ACK: (Action, i32, &str) = (Action::WarnAck, 3, "CONFIRMATION REQUIRED");
+        const BLOCK: (Action, i32, &str) = (Action::Block, 1, "BLOCKED");
+        let mut classes = 0;
+        let mut first_visible = 0;
+        let mut hidden = 0;
+        let mut blocks = 0;
+        let mut acks = 0;
+        let mut approvals = 0;
+        let mut rollups = 0;
+        let compiled = tirith_core::redact::CompiledCustomPatterns::new_silent(&[]);
+        for (command, authorities) in [
+            ("curl http://0x7f.0x/path", 1),
+            ("curl http://0x7f.0x/path; wget http://0x7f.0x/path", 2),
+        ] {
+            for approval in [false, true] {
+                // The two ACK displays prime the cooldown AND the repeat
+                // threshold. Both subsequent blocks must still show the cause.
+                for stages in [&[WARN][..], &[ACK, BLOCK][..]] {
+                    let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+                    state.set_env("TIRITH_LOG", "1");
+                    let session = tirith_core::session::resolve_session_id();
+                    let mut policy = Policy::default();
+                    if approval {
+                        policy.approval_rules.push(ApprovalRule {
+                            rule_ids: vec!["plain_http_to_sink".into()],
+                            timeout_secs: 7,
+                            fallback: "warn".into(),
+                        });
+                    }
+                    policy.escalation.push(EscalationRule::RepeatCount {
+                        rule_ids: vec!["plain_http_to_sink".into()],
+                        threshold: 3,
+                        window_minutes: 60,
+                        action: EscalationAction::Block,
+                        domain_scoped: true,
+                        cooldown_minutes: 0,
+                    });
+                    let mut raw = Verdict::from_findings(vec![finding()], 3, Default::default());
+                    raw.action = stages[0].0;
+                    for &(expected, exit, label) in stages {
+                        let blocked = expected == Action::Block;
+                        for repeat in [false, true] {
+                            let effective = post_process_verdict_for_shell(
+                                &raw,
+                                &policy,
+                                command,
+                                &session,
+                                CallerContext::Cli,
+                                ShellType::Posix,
+                            );
+                            let before = load(&session);
+                            let mut out = Vec::new();
+                            render_receipt_display(
+                                &effective,
+                                &session,
+                                false,
+                                &compiled,
+                                &mut out,
+                                command,
+                                ShellType::Posix,
+                            )
+                            .unwrap();
+                            let text = std::str::from_utf8(&out).unwrap();
+                            let collapsed = text.contains("1 repeated warning(s) suppressed");
+                            assert_eq!(collapsed, repeat && !blocked);
+                            assert_eq!(text.contains(label), !collapsed);
+                            assert_eq!(text.contains("network warning"), !collapsed);
+                            assert_eq!(text.contains("(escalated:"), blocked);
+                            first_visible += usize::from(
+                                !repeat && !blocked && text.contains("network warning"),
+                            );
+                            hidden += usize::from(collapsed);
+                            blocks += usize::from(text.contains("BLOCKED"));
+
+                            assert_eq!(effective.action, expected);
+                            assert_eq!(effective.action.exit_code(), exit);
+                            assert_eq!(effective.findings.len(), 1);
+                            assert_eq!(effective.findings[0].severity, Severity::Medium);
+                            let requirements = receipt_interaction_requirements(
+                                &effective,
+                                effective.action == Action::WarnAck,
+                            );
+                            assert_eq!(
+                                requirements.approval,
+                                (approval && !blocked).then_some(ApprovalPrompt {
+                                    timeout: Some(Duration::from_secs(7)),
+                                    fallback: ApprovalFallback::Warn,
+                                    rule: "plain_http_to_sink",
+                                    description: "context fixture",
+                                })
+                            );
+                            assert_eq!(
+                                requirements.warn_ack_findings,
+                                (expected == Action::WarnAck).then_some(1)
+                            );
+                            acks += usize::from(requirements.warn_ack_findings.is_some());
+                            approvals += usize::from(requirements.approval.is_some());
+
+                            let after = load(&session);
+                            assert_eq!(after.cooldowns.len(), authorities);
+                            if repeat || blocked {
+                                assert!(after.cooldowns == before.cooldowns);
+                            } else {
+                                assert!(before.cooldowns.is_empty());
+                            }
+                            let warnings = if blocked || repeat { 2 } else { 1 };
+                            assert_eq!(after.total_warnings, warnings);
+                            assert_eq!(after.events.len(), warnings as usize);
+                            assert!(after.events == before.events);
+                            assert!(after.events.iter().all(|event| {
+                                event.rule_id == "plain_http_to_sink"
+                                    && event.domains.len() == authorities
+                            }));
+                            assert_eq!(
+                                after.escalation_events.len(),
+                                if blocked { 1 + usize::from(repeat) } else { 0 }
+                            );
+                            assert!(after.typed_events.is_empty());
+                        }
+                        classes += 1;
+                    }
+
+                    // One suppressed warning per session, never a block rollup.
+                    let log = tirith_core::audit::audit_log_path().unwrap();
+                    let audit = std::fs::read_to_string(&log).unwrap();
+                    assert!(tirith_core::audit::verify_audit_log(&log, None).ok);
+                    assert_eq!(audit.lines().count(), authorities);
+                    for line in audit.lines() {
+                        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                        assert!(row["session_id"] == session);
+                        assert_eq!(row["event"], "finding_suppressed");
+                        assert_eq!(row["detail"], "rule_id=plain_http_to_sink");
+                        rollups += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((classes, first_visible, hidden, blocks), (12, 8, 8, 8));
+        assert_eq!((acks, approvals, rollups), (8, 8, 12));
+        println!(
+            "TIRITH_OBS suppression_is_display_only display {classes} {first_visible} {hidden} {blocks} {acks} {approvals} {rollups}"
         );
-        let targets = finding_display_targets(&finding, &urls);
+    }
+
+    #[test]
+    fn receipt_display_propagates_failed_warning_and_suppression_writes() {
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        state.set_env("TIRITH_LOG", "1");
+        let session = tirith_core::session::resolve_session_id();
+        let path = state.roots().cwd.join("read-only-sink");
+        std::fs::write(&path, []).unwrap();
+        let mut verdict = Verdict::from_findings(vec![finding()], 3, Default::default());
+        verdict.action = Action::WarnAck;
+        let compiled = tirith_core::redact::CompiledCustomPatterns::new_silent(&[]);
+        let command = "curl http://0x7f.0x/path";
+        for failure in [
+            "write shell receipt verdict",
+            "write shell receipt suppression notice",
+        ] {
+            let file = std::fs::File::open(&path).unwrap();
+            let error = render_receipt_display(
+                &verdict,
+                &session,
+                false,
+                &compiled,
+                file,
+                command,
+                ShellType::Posix,
+            )
+            .unwrap_err();
+            assert!(error.starts_with(failure));
+        }
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+        let history = tirith_core::session_warnings::load(&session);
+        assert_eq!(history.cooldowns.len(), 1);
+        let log = std::fs::read_to_string(tirith_core::audit::audit_log_path().unwrap()).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        let row: serde_json::Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(row["event"], "finding_suppressed");
+    }
+
+    #[test]
+    fn display_cooldown_requires_every_client_authority() {
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let session = "display-authorities";
+        let command = "curl http://0x7f.0x/path; wget http://0x7f.0x/path";
+        let urls = tirith_core::extract::extract_urls(command, ShellType::Posix);
+        let finding = finding();
+        let targets: Vec<_> = finding_display_targets(&finding, &urls).collect();
         assert_eq!(targets, [Some("0x7f.0x".into()), Some("127.0.0.0".into())]);
-        let rule = finding.rule_id.to_string();
-        let mut suppressed = vec![(rule.clone(), Some("127.0.0.0".into()))];
-        assert!(!display_targets_suppressed(&rule, &targets, &suppressed));
-        suppressed.push((rule.clone(), Some("0x7f.0x".into())));
-        assert!(display_targets_suppressed(&rule, &targets, &suppressed));
-        assert!(!display_targets_suppressed(
-            "other_rule",
-            &targets,
-            &suppressed
+
+        let mut verdict = Verdict::from_findings(vec![finding], 3, Default::default());
+        assert!(!tirith_core::session_warnings::suppress_check(
+            session,
+            "plain_http_to_sink",
+            Some("127.0.0.0"),
+            tirith_core::suppression::DEFAULT_COOLDOWN_SECS,
         ));
-        assert!(!display_targets_suppressed(&rule, &[], &suppressed));
+        let display = build_display_verdict(&verdict, session, command, ShellType::Posix);
+        assert!(matches!(display, (Cow::Borrowed(_), 0)));
+        let (display, count) = build_display_verdict(&verdict, session, command, ShellType::Posix);
+        assert_eq!(count, 1);
+        assert!(display.findings.is_empty());
+        assert_eq!(verdict.findings.len(), 1);
+
+        verdict.findings[0].rule_id = RuleId::AnalysisIncomplete;
+        let other = build_display_verdict(&verdict, session, command, ShellType::Posix);
+        assert!(matches!(other, (Cow::Borrowed(_), 0)));
+        assert_eq!(
+            tirith_core::session_warnings::load(session).cooldowns.len(),
+            4
+        );
+    }
+
+    #[test]
+    fn unscoped_repeats_filter_only_warning_indices_and_keep_ack_count() {
+        let _state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let session = "display-unscoped";
+        let mut warning = finding();
+        warning.evidence.clear();
+        let mut verdict = Verdict::from_findings(vec![warning.clone()], 3, Default::default());
+        for action in [Action::Allow, Action::Block, Action::Warn] {
+            verdict.action = action;
+            let display =
+                build_display_verdict(&verdict, session, "printf ready", ShellType::Posix);
+            assert!(matches!(display, (Cow::Borrowed(_), 0)));
+        }
+
+        let mut info = warning.clone();
+        info.severity = Severity::Info;
+        let mut high = warning.clone();
+        high.severity = Severity::High;
+        verdict.findings.extend([info, warning, high]);
+        verdict.action = Action::WarnAck;
+        let (display, count) =
+            build_display_verdict(&verdict, session, "printf ready", ShellType::Posix);
+        assert_eq!(count, 2);
+        assert_eq!(display.findings.len(), 2);
+        assert_eq!(display.findings[0].severity, Severity::Info);
+        assert_eq!(display.findings[1].severity, Severity::High);
+        let requirements = receipt_interaction_requirements(&verdict, true);
+        assert_eq!(requirements.warn_ack_findings, Some(4));
+    }
+
+    #[test]
+    fn clean_receipt_drains_frozen_diagnostics_and_propagates_writer_failures() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let dir = state.roots().policy.join(".tirith");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("policy.yaml"), "strict_warn: [\n").unwrap();
+        let capture = tirith_core::policy::PolicyDiagnosticCapture::start();
+        tirith_core::policy::Policy::discover_local_only(state.roots().cwd.to_str());
+        tirith_core::policy::freeze_captured_policy_dlp_patterns(&["policy load failed".into()]);
+        let compiled = tirith_core::redact::CompiledCustomPatterns::new_silent(&[]);
+        let render = |verdict: &Verdict, writer: &mut dyn std::io::Write| {
+            render_receipt_display(
+                verdict,
+                "display-writer",
+                false,
+                &compiled,
+                writer,
+                "printf ready",
+                ShellType::Posix,
+            )
+        };
+        let clean = Verdict::allow_fast(0, Default::default());
+        let mut out = Vec::new();
+        render(&clean, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("tirith: policy diagnostic:"), "{text}");
+        assert!(text.contains("[REDACTED:custom]"), "{text}");
+        assert!(!text.contains("policy load failed"));
+        assert!(capture.drain().is_empty());
+
+        let mut silent = Vec::new();
+        render(&clean, &mut silent).unwrap();
+        assert!(silent.is_empty());
+        let error = render(&clean, &mut Broken).unwrap_err();
+        assert!(error.starts_with("flush shell receipt verdict:"), "{error}");
+
+        let warning = Verdict::from_findings(vec![finding()], 3, Default::default());
+        let error = render(&warning, &mut Broken).unwrap_err();
+        assert!(error.starts_with("write shell receipt verdict:"), "{error}");
+        let error = render(&warning, &mut Broken).unwrap_err();
+        assert!(
+            error.starts_with("write shell receipt suppression notice:"),
+            "{error}"
+        );
     }
 }

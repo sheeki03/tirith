@@ -85,19 +85,32 @@ before another publication.
 | Operation journal | Schema 1 with the exact originating client version | Another client version cannot silently replay or undo an old mutation. |
 | Local control service | Protocol 1, exact binary version and SHA-256 | Reuse requires the full identity; an update must quiesce writes and reconcile pending jobs. |
 | Team connection, enrollment, report and rollout records | Each schema 1; team policy semantics 1 | Candidates must retain team Runtime enforcement and explicit report/rollout recovery. A missing reader or capability refuses update and rollback, even if the old binary has the same package version. |
-| Shell execution receipts | Schema 3 active/unacknowledged records; schema 4 acknowledged terminal records | A receipt is acknowledged only after an observed terminal result: the same `consume`, `discard` or `reconcile` call that succeeds retires it (best effort), and a separate `acknowledge` call from an older hook is accepted as a no-op. Schema 4 is non-authorizing and eligible for the next locked cleanup; schema 3 recovery windows are preserved. Schema 1/2 are authenticated retirement inputs only. Older readers reject schema 4; missing reader declarations refuse update/rollback. Hook capability schema 3 is unchanged. Explicit ACK may end only its own exact clean shell-boundary record's retention at the actual acknowledgment time, advancing the ledger generation without upgrading its unresolved evidence. The observation remains available to normal reads until existing pressure or stale-session cleanup reclaims it; warnings, escalation, typed events and later transitions keep their existing retention. |
+| Shell execution receipts | Online 3 → 4; offline 5 → 6 | The first schema holds active or unacknowledged records, the second acknowledged terminal answers. Schemas 1/2 are authenticated retirement inputs only. Hook capability schema 3 is unchanged. |
 
-One persisted-state contract version (currently 1) covers every row above except
-policy, MCP lock and trust, which keep their own reader lists: the operation
-journal, the local control service, the team records with Runtime enforcement
-and recovery, shell execution receipts, and byte-preserving configuration
-updates. A candidate or rollback point must declare that it reads the current
-contract version; a missing or different declaration means unsupported and is
-not filled from the running client's capabilities. Local team and receipt stores
-are checked against this binary's own contract readers, so a store written by a
-newer contract is refused. Publication checks the actual writer/reader constants
-against the contract and refuses an unreviewed format change; changing any of
-them requires a new contract version.
+**Persisted-state contract 2** covers the journal, control service, team Runtime
+enforcement and recovery, shell receipts and byte-preserving configuration
+updates. Policy, MCP lock and trust keep separate reader lists. This build
+writes under contract 2 and declares `state_contract_versions: [1, 2]` to
+support upgrades from contract 1. The reverse does not follow. Update and
+rollback require the replacement to declare **2**, even if the inventory is
+empty. A missing declaration or a shared older reader is insufficient. Local
+team and receipt formats must also fit this binary's own readers. Publication
+checks the actual writer and reader constants against the reviewed contract;
+changing them requires a new contract version. See
+[persisted state and rollback](compatibility.md#persisted-state-and-rollback).
+
+Online receipts retain their original bytes and seals: `offline` must be absent,
+not `false`. Offline writers must bind `offline: true` through acknowledgement.
+After observing a committed or discarded answer, `consume`, `discard` or
+`reconcile` attempts retirement itself. An older hook's separate `acknowledge`
+is a no-op. Acknowledged receipts grant nothing and are eligible for the next
+locked cleanup. Unacknowledged receipts retain their recovery windows.
+
+Acknowledgement can shorten retention only for the exact clean shell-boundary
+observation, at the actual acknowledgement time. This advances the ledger
+generation without upgrading unresolved evidence. The observation stays
+readable until pressure or stale-session cleanup reclaims it. Warnings,
+escalation, typed events and later transitions keep their original retention.
 
 Inventory reads only fixed private team files, the bounded team rollout directory,
 and shell receipt declarations in the private session receipt directory. Known receipt locks, hook capability
@@ -606,9 +619,22 @@ Acknowledgement and hard Block remain separate. Browser confirmation and
 records a review decision only. Existing shell protocol-v3 receipts own permitted
 approval and acknowledgement at Tirith's execution prompt, bind the exact
 secret-sealed command/CWD/session/hook process/executable/policy/expiry, re-evaluate
-at consumption, and refuse changed commands or replay. Receipt consumption after
-a crash reconciles its durable ledger before any retry can proceed. Ordinary
-operation journals never store those secret-bearing command bytes.
+at consumption, and refuse changed commands or replay. Consumption may tighten
+an online check to offline, never relax an offline check. Ordinary operation
+journals never store those secret-bearing command bytes.
+
+Receipt writers need private storage with locking, atomic same-directory
+rename and working file and directory sync. A successful consume requires
+durable `Consuming`, an anchored ledger commit, then durable `Committed`.
+A failed consume never permits delivery, even if recovery finds the commit:
+that records a shell boundary, not proof the command ran. For zsh and fish, the
+check consumes the receipt of a silent, allowed command itself; if that fails,
+the hook receives the armed receipt and
+[consumes it in a second start](shell-hook-conformance.md#execution-evidence-contract). Only a proven
+missing transition can be retried, before both receipt expiry and 30 seconds
+from the original `Consuming` transition. Explicit reconciliation discards
+a proven missing attempt instead. [Request a fresh check](troubleshooting.md#execution-receipts-unavailable-or-degraded)
+rather than replaying an old receipt.
 
 Missing private scratch storage or helper executables can fail before Tirith
 runs. Bash/Zsh/Fish capture-failure diagnostics therefore describe opening a
@@ -974,6 +1000,12 @@ signed source-integrity contract. Neither observing nor publishing adopts a pin.
 The existing watcher still proposes updates for review. A failed observation
 prevents the publication run from claiming a complete fresh observation.
 
+`--skill-sources` adds the reviewed sources of malicious agent skills. Hosts go
+into both database formats. Repositories and file hashes need v2, which is not
+published yet. The compiler reads the file that the binary also embeds, with the
+same validation. Hosts and repositories reuse the `exfil_endpoint` label, because
+an older client ignores a label it does not know.
+
 The source transaction still exposes inputs only after all required sources
 validate. The compiler retains its signed baseline, unique-record minimums,
 per-source and per-section drop gates, and atomic signed generation commit point.
@@ -1103,7 +1135,7 @@ The six native cases are signed and unsigned variants of:
 
 1. Both versions append and verify; the candidate rotates without replacing the active inode; both verify the retained exact original bytes/head and the new active chain; both append afterward; compensation refuses after append without changing active bytes. Signed cases additionally remove the fixture private key and require rotation and both appenders to refuse audit writes while retaining the Allow check exit code. The candidate must display its audit failure notice.
 2. Six overlapping native writers (three of each version) append before rotation, then another mixed burst appends after rotation. Exact command accounting and both native verifiers check all expected records. This case does not claim forced overlap with truncation.
-3. The real candidate prepares a rotation. The harness watches its private journal enter `applying`, observes the native lock is held, then stops the **lock owner** with SIGSTOP. It observes the stopped process and re-probes the lock, checks the original log/head are still intact, starts the real legacy writer, and records the writer's open audit descriptor using native OS observation. After SIGCONT, it requires completed rotation, unchanged inode, exact original archive, the legacy record in the new active segment, and successful active/archive verification by both versions. No binary is instrumented or replaced; all product log bytes are written by the supplied binaries. Missing the bounded observation window fails the case rather than claiming coverage.
+3. The candidate prepares a rotation. An `applying` journal and a busy lock alone are too early. The harness records the identity of the operation's manifest, published last, sends SIGSTOP to the rotator and waits for the OS to confirm the stop. Before and after identifying the stopped rotator's descriptor, it checks the journal, archive, planned checkpoint, original records, unchanged head and exclusive lock on the original inode. A replaced manifest or a rotator already past the original head fails the case before the legacy writer starts. While the writer's append descriptor is open on that same inode, the harness rechecks the archive, lock, original records and head. macOS uses `lsof` for the stopped rotator and `libproc` for the timed writer; Linux uses `/proc`. Only the rotator receives SIGCONT. A missed observation or append deadline fails the case, even if the check returns Allow. Both binaries must verify the exact retained history and the new active chain, with the legacy append after rotation. Neither binary is instrumented or replaced.
 
 The private signing fixture is the publicly known RFC 8032 section 7.1 test-vector-1 seed. It exists only as an owner-only file in fresh signed case roots and is removed at case completion, including handled failures. It is not an operator credential or a production signing identity. Native verifiers establish the fixture signatures; Python's signature check only enforces framing and count.
 

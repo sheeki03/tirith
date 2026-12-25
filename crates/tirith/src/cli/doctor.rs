@@ -87,16 +87,16 @@ fn run_fix(yes: bool) -> i32 {
         }
     }
 
-    if hooks_stale() {
+    let shell = crate::cli::init::detect_shell();
+    if crate::cli::init::find_hook_dir_readonly(shell).0 == super::init::HookSource::Stale {
         println!("Fix: Re-materialize stale hook assets");
         if confirm("  Re-materialize hooks?", yes) {
-            // find_hook_dir() materializes as a side effect when needed.
-            match crate::cli::init::find_hook_dir() {
-                Some(dir) => {
+            match crate::cli::init::prepare_hook_dir(shell) {
+                (super::init::HookSource::Materialized, Some(dir)) => {
                     println!("  Hooks materialized to {}.", dir.display());
                     fixed += 1;
                 }
-                None => {
+                _ => {
                     eprintln!("  Failed to materialize hooks.");
                     failed += 1;
                 }
@@ -182,7 +182,12 @@ fn run_fix(yes: bool) -> i32 {
         }
     }
 
-    if let Some(tdb) = gather_threat_db_info() {
+    // Resolve after any starter policy or setup changes. As in gather_info,
+    // checking freshness is local; only a confirmed download may go online.
+    let stale_hours = tirith_core::policy::Policy::discover_partial(None)
+        .threat_intel
+        .auto_update_hours;
+    if let Some(tdb) = gather_threat_db_info(stale_hours) {
         if !tdb.installed || tdb.stale || tdb.signature_valid == Some(false) || tdb.error.is_some()
         {
             let reason = if !tdb.installed {
@@ -305,30 +310,6 @@ fn hooks_installed() -> bool {
     configured
 }
 
-/// Check whether materialized hook assets exist but are stale (version mismatch).
-fn hooks_stale() -> bool {
-    let hook_dir = match crate::cli::init::find_hook_dir_readonly() {
-        Some(d) => d,
-        None => return false, // no hooks at all; hooks_installed() handles that
-    };
-
-    // Only materialized (data-dir) hooks can be stale.
-    let data_dir = match tirith_core::policy::data_dir() {
-        Some(d) => d,
-        None => return false,
-    };
-    if !hook_dir.starts_with(&data_dir) {
-        return false; // system/homebrew hooks, not our concern
-    }
-
-    let version_path = hook_dir.join(".hooks-version");
-    let current_version = env!("CARGO_PKG_VERSION");
-    match std::fs::read_to_string(&version_path) {
-        Ok(v) => v.trim() != current_version,
-        Err(_) => true, // no version file means stale
-    }
-}
-
 /// Whether NO policy file can be discovered via the engine's local discovery
 /// (TIRITH_POLICY_ROOT → walk-up to `.git` → user config dir). Existence-based.
 fn policy_missing() -> bool {
@@ -447,15 +428,24 @@ fn detect_ai_tools_with(
         });
     }
 
-    // Copilot CLI: only when the managed file is at the repo root, to avoid
-    // matching on every GitHub repo.
-    if tirith_core::policy::find_repo_root(None)
-        .map(|r| r.join(".github/hooks/tirith-security.json").exists())
-        .unwrap_or(false)
+    // Copilot CLI: only when a managed file is there, to avoid matching on
+    // every GitHub repo. The user's own hook covers every folder.
+    let copilot_scope = if crate::cli::setup::copilot_home(home)
+        .join("hooks/tirith-security.json")
+        .exists()
     {
+        Some("user")
+    } else if tirith_core::policy::find_repo_root(None)
+        .is_some_and(|root| root.join(".github/hooks/tirith-security.json").exists())
+    {
+        Some("project")
+    } else {
+        None
+    };
+    if copilot_scope.is_some() {
         tools.push(DetectedTool {
             name: "copilot-cli",
-            configured_scope: Some("project"),
+            configured_scope: copilot_scope,
             hook_state: HookInstallState::Effective,
         });
     }
@@ -819,6 +809,12 @@ fn agent_adapter_candidates(
             (assets::CURSOR_HOOK_SH, SHELL_HOOK_PLACEHOLDERS),
         ),
         candidate(
+            "copilot-cli",
+            "user",
+            crate::cli::setup::copilot_home(home).join("hooks/copilot-cli-hook.py"),
+            (assets::COPILOT_HOOK_PY, VERBATIM),
+        ),
+        candidate(
             "windsurf",
             "user",
             home.join(".codeium/windsurf/hooks/tirith-hook.sh"),
@@ -1036,12 +1032,16 @@ fn gather_agent_adapters_with(
             template: (template, placeholders),
             setup_dir,
         } = candidate;
-        if std::fs::symlink_metadata(&path).is_err() {
+        // A registration without its script is an install that broke, too.
+        let registrations = registrations_of(tool, &path);
+        let exists = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok();
+        if !exists(&path) && !registrations.iter().any(exists) {
             continue;
         }
         let current = read_hook_text(&path).is_some_and(|installed| {
             rendered_adapter_matches(Some(tool), &installed, template, placeholders)
-        }) && !(tool == "claude-code" && claude_registration_is_partial(&path));
+        }) && !(tool == "claude-code" && claude_registration_is_partial(&path))
+            && registrations.iter().all(|file| names_script(file, &path));
         let path = path.display().to_string();
         let state = if current {
             AdapterState::Current
@@ -1066,6 +1066,30 @@ fn gather_agent_adapters_with(
         }
     }
     reports
+}
+
+/// The files that make a host run this script, where setup owns the whole file.
+/// The script alone cannot show that one of them is gone.
+fn registrations_of(tool: &str, script: &std::path::Path) -> Vec<PathBuf> {
+    let Some(hooks) = script.parent() else {
+        return Vec::new();
+    };
+    match tool {
+        "copilot-cli" => vec![hooks.join("tirith-security.json")],
+        // The hook file is for every agent of Kiro CLI 3, the agent for Kiro CLI 2.
+        "kiro" => vec![
+            hooks.join("tirith-security.json"),
+            hooks.with_file_name("agents").join("tirith-security.json"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn names_script(registration: &std::path::Path, script: &std::path::Path) -> bool {
+    let name = script.file_name().and_then(std::ffi::OsStr::to_str);
+    read_hook_text(registration)
+        .zip(name)
+        .is_some_and(|(text, name)| text.contains(name))
 }
 
 /// Whether the settings beside this Claude Code hook register it for only some
@@ -1507,7 +1531,7 @@ struct DetectionGapInfo {
 /// verdict with `raw_rule_ids`, computes the multiset diff (raw minus effective)
 /// to find rules paranoia filtering suppressed; legacy records lacking
 /// `raw_rule_ids` are counted but skipped in the delta.
-fn check_detection_gaps() -> Option<DetectionGapInfo> {
+fn check_detection_gaps(current_paranoia: u8) -> Option<DetectionGapInfo> {
     let data_dir = tirith_core::policy::data_dir()?;
     let log_path = data_dir.join("log.jsonl");
     if !log_path.exists() {
@@ -1529,15 +1553,24 @@ fn check_detection_gaps() -> Option<DetectionGapInfo> {
         return None;
     }
 
-    let seven_days_ago = chrono::Utc::now() - chrono::Duration::days(7);
-    let since_str = seven_days_ago.to_rfc3339();
+    let seven_days_ago = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(7 * 24))
+        .ok()?;
+    let since_str = tirith_core::utc::rfc3339(seven_days_ago);
 
     let filter = tirith_core::audit_aggregator::AuditFilter {
         since: Some(since_str),
         entry_type: Some("verdict".to_string()),
         ..Default::default()
     };
-    let verdicts = tirith_core::audit_aggregator::filter_records(&read_result.records, &filter);
+    let verdicts =
+        match tirith_core::audit_aggregator::try_filter_records(&read_result.records, &filter) {
+            Ok(records) => records,
+            Err(e) => {
+                eprintln!("tirith: doctor: detection coverage unavailable: {e}");
+                return None;
+            }
+        };
     if verdicts.is_empty() {
         return None;
     }
@@ -1600,12 +1633,6 @@ fn check_detection_gaps() -> Option<DetectionGapInfo> {
     hidden_top_rules.sort_by_key(|r| std::cmp::Reverse(r.1));
     hidden_top_rules.truncate(5);
 
-    // discover_partial is local-only so doctor never triggers a network fetch.
-    let cwd = std::env::current_dir().ok();
-    let cwd_str = cwd.as_ref().and_then(|p| p.to_str());
-    let policy = tirith_core::policy::Policy::discover_partial(cwd_str);
-    let current_paranoia = policy.paranoia;
-
     Some(DetectionGapInfo {
         audit_history_truncated: read_result.truncated,
         total_commands,
@@ -1635,6 +1662,7 @@ struct DoctorInfo {
     detected_shell: String,
     interactive: bool,
     hook_dir: Option<String>,
+    hook_source: super::init::HookSource,
     hooks_materialized: bool,
     shell_profile: Option<String>,
     hook_configured: bool,
@@ -1836,18 +1864,7 @@ fn gather_info() -> DoctorInfo {
     let detected_shell = crate::cli::init::detect_shell().to_string();
     let interactive = is_terminal::is_terminal(std::io::stderr());
 
-    let hook_dir = crate::cli::init::find_hook_dir_readonly();
-    let hooks_materialized = hook_dir
-        .as_ref()
-        .map(|d| {
-            // Inside data_dir means materialized (vs system/homebrew).
-            if let Some(data) = tirith_core::policy::data_dir() {
-                d.starts_with(&data)
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
+    let (hook_source, hook_dir) = crate::cli::init::find_hook_dir_readonly(&detected_shell);
 
     let (shell_profile, hook_configured) = check_shell_profile(&detected_shell, "tirith: doctor:");
 
@@ -1891,9 +1908,12 @@ fn gather_info() -> DoctorInfo {
     let policy_root_env = std::env::var("TIRITH_POLICY_ROOT").ok();
 
     let shadow_binaries = super::find_shadow_binaries();
-    let detection_gaps = check_detection_gaps();
-    let threat_db = gather_threat_db_info();
-    let baseline = gather_baseline_info();
+    // All three readouts describe the same local policy. An installed threat
+    // database must not turn a diagnostic into a remote fetch and cache write.
+    let policy = tirith_core::policy::Policy::discover_partial(None);
+    let detection_gaps = check_detection_gaps(policy.paranoia);
+    let threat_db = gather_threat_db_info(policy.threat_intel.auto_update_hours);
+    let baseline = gather_baseline_info(policy.baseline_enabled);
 
     // Cached bash enter-mode delivery verdict (issue #111). Read-only here —
     // written by the self-test; this just surfaces it.
@@ -1954,7 +1974,8 @@ fn gather_info() -> DoctorInfo {
         detected_shell,
         interactive,
         hook_dir: hook_dir.map(|d| d.display().to_string()),
-        hooks_materialized,
+        hook_source,
+        hooks_materialized: hook_source == super::init::HookSource::Materialized,
         shell_profile: shell_profile.map(|p| p.display().to_string()),
         hook_configured,
         bash_safe_mode,
@@ -1986,8 +2007,7 @@ fn gather_info() -> DoctorInfo {
 
 /// M10 ch5 — read the anomaly-baseline status (store + `baseline_enabled`
 /// flag; no writes, no env mutation).
-fn gather_baseline_info() -> BaselineDoctorInfo {
-    let enabled = tirith_core::policy::Policy::discover_partial(None).baseline_enabled;
+fn gather_baseline_info(enabled: bool) -> BaselineDoctorInfo {
     let total = tirith_core::baseline::entry_count();
     BaselineDoctorInfo {
         enabled,
@@ -1996,7 +2016,7 @@ fn gather_baseline_info() -> BaselineDoctorInfo {
     }
 }
 
-fn gather_threat_db_info() -> Option<ThreatDbDoctorInfo> {
+fn gather_threat_db_info(stale_hours: u64) -> Option<ThreatDbDoctorInfo> {
     use tirith_core::threatdb::ThreatDb;
 
     let db_path = ThreatDb::default_path()?;
@@ -2028,8 +2048,6 @@ fn gather_threat_db_info() -> Option<ThreatDbDoctorInfo> {
                 + stats.typosquat_count
                 + stats.popular_count;
 
-            let policy = tirith_core::policy::Policy::discover(None);
-            let stale_hours = policy.threat_intel.auto_update_hours;
             let is_stale = if stale_hours == 0 {
                 false
             } else {
@@ -2192,8 +2210,9 @@ struct CompatReport {
     bash_enter_capability_fresh: Option<bool>,
     bash_safe_mode: bool,
     hook_dir: Option<String>,
+    hook_source: super::init::HookSource,
     hooks_materialized: bool,
-    /// Materialized hook assets exist but are a stale version.
+    /// A private bundle exists but failed verification.
     hooks_stale: bool,
     shell_profile: Option<String>,
     hook_configured: bool,
@@ -2256,8 +2275,9 @@ fn gather_compat() -> CompatReport {
         bash_enter_capability_fresh: info.bash_enter_capability_fresh,
         bash_safe_mode: info.bash_safe_mode,
         hook_dir: info.hook_dir,
+        hook_source: info.hook_source,
         hooks_materialized: info.hooks_materialized,
-        hooks_stale: hooks_stale(),
+        hooks_stale: info.hook_source == super::init::HookSource::Stale,
         shell_profile: info.shell_profile,
         hook_configured: info.hook_configured,
         shadow_binaries: info.shadow_binaries,
@@ -2573,7 +2593,7 @@ fn looks_like_secret(value: &str) -> bool {
 pub(crate) fn build_bundle_text(home: Option<&std::path::Path>) -> String {
     let info = gather_info();
     let compat = gather_compat();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = tirith_core::utc::rfc3339(jiff::Timestamp::now());
 
     let mut out = String::new();
     let mut line = |s: String| {
@@ -2651,6 +2671,10 @@ pub(crate) fn build_bundle_text(home: Option<&std::path::Path>) -> String {
     line(format!(
         "hook dir:       {}",
         info.hook_dir.as_deref().unwrap_or("not found")
+    ));
+    line(format!(
+        "hook source:    {}",
+        hook_source_label(info.hook_source)
     ));
     line(format!("materialized:   {}", info.hooks_materialized));
     line(format!("hooks stale:    {}", compat.hooks_stale));
@@ -2924,14 +2948,10 @@ fn format_compat_human(r: &CompatReport) -> String {
         "  hook dir:             {}",
         r.hook_dir.as_deref().unwrap_or("not found")
     ));
-    let hook_freshness = if !r.hooks_materialized {
-        "system/packaged hooks (not materialized)"
-    } else if r.hooks_stale {
-        "STALE — re-run tirith init (or tirith doctor --fix)"
-    } else {
-        "materialized, up to date"
-    };
-    line(&format!("  materialized hooks:   {hook_freshness}"));
+    line(&format!(
+        "  hook source:          {}",
+        hook_source_label(r.hook_source)
+    ));
     if r.policy_paths.is_empty() {
         line("  policy discovery:     no policy found (built-in defaults apply)");
     } else {
@@ -3058,6 +3078,21 @@ fn format_protection_status(status: Option<&str>) -> String {
     out
 }
 
+fn hook_source_label(source: super::init::HookSource) -> &'static str {
+    use super::init::HookSource;
+    match source {
+        HookSource::Packaged => "system/packaged hooks (not materialized)",
+        HookSource::Explicit => "explicit TIRITH_SHELL_DIR",
+        HookSource::ExplicitMismatch => {
+            "explicit TIRITH_SHELL_DIR differs from this CLI; version unknown"
+        }
+        HookSource::ExplicitUnavailable => "requested hook unavailable in TIRITH_SHELL_DIR",
+        HookSource::Materialized => "materialized, up to date",
+        HookSource::Stale => "STALE — re-run tirith init (or tirith doctor --fix)",
+        HookSource::Unavailable => "no matching hooks found",
+    }
+}
+
 fn print_human(info: &DoctorInfo) {
     println!("tirith {}", info.version);
     println!("  audit recording: {}", info.audit_recording.summary());
@@ -3083,7 +3118,7 @@ fn print_human(info: &DoctorInfo) {
         "  hook dir:     {}",
         info.hook_dir.as_deref().unwrap_or("not found")
     );
-    println!("  materialized: {}", info.hooks_materialized);
+    println!("  hook source:  {}", hook_source_label(info.hook_source));
     println!(
         "  profile:      {}",
         info.shell_profile.as_deref().unwrap_or("not found")
@@ -4178,6 +4213,58 @@ mod tests {
     }
 
     #[test]
+    fn an_adapter_that_lost_a_registration_or_its_script_is_stale() {
+        with_fake_env(false, |home, _cwd| {
+            let state = |tool: &str| {
+                gather_agent_adapters_with(home, None)
+                    .into_iter()
+                    .find(|report| report.tool == tool)
+                    .map(|report| report.state)
+            };
+            let kiro = home.join(".kiro");
+            let copilot = crate::cli::setup::copilot_home(home);
+            for (tool, script, text, registrations) in [
+                (
+                    "kiro",
+                    kiro.join("hooks/kiro-hook.py"),
+                    crate::assets::KIRO_HOOK_PY,
+                    vec![
+                        kiro.join("hooks/tirith-security.json"),
+                        kiro.join("agents/tirith-security.json"),
+                    ],
+                ),
+                (
+                    "copilot-cli",
+                    copilot.join("hooks/copilot-cli-hook.py"),
+                    crate::assets::COPILOT_HOOK_PY,
+                    vec![copilot.join("hooks/tirith-security.json")],
+                ),
+            ] {
+                assert_eq!(state(tool), None, "{tool}: nothing installed");
+                write_executable(&script, text);
+                let name = script.file_name().unwrap().to_str().unwrap().to_string();
+                let restore = || {
+                    for file in &registrations {
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        std::fs::write(file, format!(r#"{{"command":"python3 {name}"}}"#)).unwrap();
+                    }
+                };
+                restore();
+                assert_eq!(state(tool), Some(AdapterState::Current), "{tool}");
+                for file in &registrations {
+                    std::fs::write(file, "{}").unwrap();
+                    assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: emptied");
+                    std::fs::remove_file(file).unwrap();
+                    assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: removed");
+                    restore();
+                }
+                std::fs::remove_file(&script).unwrap();
+                assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: no script");
+            }
+        });
+    }
+
+    #[test]
     fn a_claude_adapter_registered_for_some_shell_tools_is_stale() {
         with_fake_env(false, |home, _cwd| {
             write_executable(
@@ -5144,6 +5231,7 @@ mod tests {
             bash_enter_capability_fresh: None,
             bash_safe_mode: false,
             hook_dir: None,
+            hook_source: super::super::init::HookSource::Unavailable,
             hooks_materialized: false,
             hooks_stale: false,
             shell_profile: None,
@@ -5676,6 +5764,27 @@ mod tests {
                 info.protection_mode, "guarded",
                 "TIRITH_STATUS=blocks must map to protection_mode=guarded"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detection_coverage_is_unavailable_for_unplaceable_audit_records() {
+        with_fake_env(true, |home, _cwd| {
+            let _xdg_data = EnvGuard::set("XDG_DATA_HOME", home);
+            let data = tirith_core::policy::data_dir().unwrap();
+            assert!(data.starts_with(home));
+            std::fs::create_dir_all(&data).unwrap();
+            let log = data.join("log.jsonl");
+            let current = tirith_core::utc::rfc3339(jiff::Timestamp::now());
+            let record = format!(r#"{{"timestamp":"{current}","action":"Warn"}}"#);
+            std::fs::write(&log, &record).unwrap();
+            let paranoia = 2;
+            assert_eq!(check_detection_gaps(paranoia).unwrap().total_commands, 1);
+
+            let historic = r#"{"timestamp":"9999-12-31T23:59:59Z","action":"Block"}"#;
+            std::fs::write(log, format!("{record}\n{historic}\n")).unwrap();
+            assert!(check_detection_gaps(paranoia).is_none());
         });
     }
 

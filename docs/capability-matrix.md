@@ -14,10 +14,10 @@ Inspected:
 
 | Command | Inspected | Coverage | Policy-complete |
 |---------|-----------|----------|-----------------|
-| `tirith check` | Full | Tokenizes the command and inspects every extracted URL, path, and Docker ref through the full rule pipeline. | Yes |
+| `tirith check` | Full | Tokenizes the command and inspects every extracted URL, path, and Docker ref through the full rule pipeline. Reads an agent skill as data before a recognized installer or one of its own scripts runs, and asks when it cannot read all of it. | Yes |
 | `tirith review` | Partial | Explicit offline review of bounded project-relative dependency declarations, hooks, AI instructions and MCP configuration. Retains file identities and reports uninspected surfaces; never starts tooling, installs packages or establishes runtime safety. | Partial |
 | `tirith paste` | Full | Scans the pasted bytes and rich-text HTML for injection, invisible characters, and homograph attacks. | Yes |
-| `tirith scan` | Full | Walks files, directories, and configs; inspects bytes, embedded URLs, and wheel/native artifact members. | Yes |
+| `tirith scan` | Full | Walks files, directories, and configs; inspects bytes, embedded URLs, wheel/native artifact members, and whole agent-skill folders including their node_modules. | Yes |
 | `tirith run` | Full | Downloads and inspects the script and interpreter shebang. Live execution is Linux-only and uses the exact reviewed bytes from a sealed anonymous descriptor; --no-exec remains inspection-only on Unix. | Yes |
 | `tirith fix` | Full | Re-analyzes the command being rewritten so the suggested safer form is itself checked. | Yes |
 | `tirith view` | Full | Neutralizes terminal-deception escape sequences in the rendered bytes before they reach the terminal. | Yes |
@@ -54,7 +54,7 @@ Inspected:
 | Command | Inspected | Coverage | Policy-complete |
 |---------|-----------|----------|-----------------|
 | `tirith init` | None | Prints the shell hook for the active profile. Configuration surface. | Yes |
-| `tirith onboard` | None | Guided first-run wizard: detects the environment, lists the integrations it found and recommends the personal Balanced protection profile (a legacy policy template only with --team or --ai-agent-heavy). Configuration surface. | Yes |
+| `tirith onboard` | None | Guided first-run wizard: detects the environment, lists the integrations it found and recommends the personal Balanced protection profile (a legacy policy template only with --team or --ai-agent-heavy). Offers the optional block on every agent-skill install, off by default. Configuration surface. | Yes |
 | `tirith setup` | None | Personal recommended setup combines a selected shell and profile in one owned journal; explicit host setup writes selected integration configuration. Configuration does not establish observed interception. Unsupported or uncertified automatic selections refuse. | Yes |
 | `tirith install` | Partial | Records and risk-analyzes an install. npm/pip/cargo get content and registry signals; apt/brew/dnf/yum/pacman/scoop/docker/go are signal-weak (threat-DB name match plus install-command rules) and say so on every run. For npm, --online also reports registry identity facts (origin, registry-bound tarball URL, parsed dist.integrity SRI, legacy shasum status, signature and provenance-attestation state) and, on an unpinned spec, a name-existence probe; those facts are parsed, never verified, and tirith does not download, inspect, or bind the tarball bytes npm installs. | Partial |
 | `tirith verify-self` | Full | Verifies the running binary and its build/install provenance against signed checksums. | Yes |

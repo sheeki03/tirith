@@ -415,7 +415,7 @@ fn parse_tar<'a>(bytes: &'a [u8], limits: &NpmLimits) -> Result<Vec<Member<'a>>,
             "Invalid, truncated or ambiguous tar structure.",
         )
     };
-    if bytes.len() < 1024 || bytes.len() % 512 != 0 {
+    if bytes.len() < 1024 || !bytes.len().is_multiple_of(512) {
         return Err(corrupt());
     }
     let mut offset = 0usize;

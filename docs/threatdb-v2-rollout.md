@@ -32,6 +32,30 @@ Tirith 0.5.0 is in Phase 3. Clients since 0.4.0 carry the v1+v2 reader, the
 feed serves v1 only, and v2 publication is not enabled. One visible effect is
 that [source ages](threatdb-freshness.md) stay unavailable until Phase 4.
 
+## Offline Go interval review (proposal only)
+
+This trial is independent of Phase 4. Neither the updater nor `tirith check`
+selects `.go-review` files. Use a disposable directory, explicit local
+OpenSSF `MAL-*.json` records and a **test key only**. Do not use the release
+key, the production cache or the publisher. To exercise the round trip with
+self-contained fixtures, run `cargo test --locked -p tirith --test go_review`.
+
+For a manual comparison use `tirith-threatdb-compile build-go-review` with
+one `--record PATH` per input, a positive `--sequence`, a `--review-key-file`
+and a new `--output PATH.go-review`. Keep the resulting source digest and
+sequence. Reopen with `tirith-threatdb-compile query-go-review` using `--input`,
+`--source-sha256`, the same `--sequence`, an independently supplied
+`--public-key-file`, a case-sensitive `--module` and a concrete `--version`
+such as `v0.2.0`. Both key files contain base64-encoded 32-byte values:
+a test seed for the builder and its public key for the reader.
+
+Check just below, at and above each boundary. `fixed` and `limit` exclude
+the endpoint; `last_affected` includes it. An unpinned query can be
+`unresolved`. `no_record` means no match in these inputs, not package safety.
+Refuse a wrong key, sequence or source digest. Remove the local artifact to
+end the trial. It must never replace a database, trigger a pin change or be
+published as a v2 asset.
+
 ## Safety properties
 
 These are implemented in DB-B and are what make the staged rollout safe:
@@ -66,18 +90,48 @@ Before publishing, the release operator confirms the v2 floor matches a real
 release: the `min_tirith_version` set on the v2 index (the workflow's
 `V2_MIN_VERSION`) must equal the tag of the release that first carried the v1+v2
 reader, so the index never gates v2 behind a version no client can satisfy. DB-D
-enforces this in the workflow with a preflight check
-(`git tag -l "v${V2_MIN_VERSION}" | grep -q .`); the operator confirms that tag
-exists before flipping the publish gate.
+checks the exact remote ref `refs/tags/v${V2_MIN_VERSION}`. Confirm that tag
+exists before enabling v2.
 
 ## Phase 4 publish and rollback
 
-The v2 publish steps already exist in `.github/workflows/threatdb.yml` and are
-skipped while the gate is off. When the gate is on, the
-compiler builds both immutable assets, signs the generation index over their
-canonical metadata, and stages the index as the final local commit point. The
-workflow uploads the v2 asset first and overwrites `threatdb-index-v2.json` only
-after both assets exist, alongside the unchanged legacy manifest for old clients.
+**Check publication authority first.** The direct publisher in
+`threatdb.yml` requires a positively unprotected `main`, no effective rules
+on `main`, no active push ruleset and a non-admin job token with push access.
+It checks the exact head and live policy at snapshot and again before moving
+discovery. Missing or inconsistent evidence stops the run. These checks also
+apply to v1 refreshes and to **retirement with v2 disabled**.
+
+On protected `main`, use only a separately approved and independently
+[rehearsed checked route](release-checklist.md#release-authority-prerequisites)
+for each exact manifest, index and retirement commit. Neither the direct
+publisher nor an ordinary pull request is that route. If no route is available,
+hold publication and preserve the signed pointers and assets. Do not weaken
+protection, grant a bot bypass or change only the release copy.
+
+**Phase 3 needs no v2 files.** With the gate off, the [publisher](../.github/workflows/threatdb.yml)
+can refresh the signed v1 `threatdb-manifest.json` on `main` and the mutable
+`threatdb-current` prerelease with only the current v1 database on that release.
+Do not create a v2 index or baseline to start publication. If a previous rollout
+left a signed `threatdb-baseline-v2.json`, keep it and both databases it names,
+even when neither discovery surface has a v2 index.
+
+The workflow checks the source commit, release inventory and signed pointers
+before publishing. It reads back the uploaded v1 database before moving
+the fallback manifest, then updates only the primary manifest on the exact
+checked `main` commit. With the gate on, the v2 step separately verifies both
+databases, publishes the retained baseline, and advances the fallback and
+primary indexes in that order. A successful v1 refresh does not enable v2.
+
+**If either surface changes unexpectedly, stop.** A release asset exchange and
+a Git push are not a single atomic operation. Inspect the run's
+`threatdb-transaction-readback.json` when available. Compare the current `main`
+commit, both signed discovery copies, the retained baseline and the immutable
+assets against the checked generation. A missing response is not proof of
+deletion. Preserve all referenced databases, source evidence and any
+`threatdb-transaction-*` staging assets for owner reconciliation. Do not
+rebase, rerun a stale workflow, overwrite a newer pointer or prune after a
+failed or ambiguous change. Resume from the reconciled `main` head.
 
 Rollback does not require a client release, but deleting data first is unsafe:
 both the raw-main index and the rolling-release index are live discovery
@@ -97,53 +151,24 @@ then remove unreferenced data:
    approves it. Filter on "not completed" rather than an allowlist of states, so
    no non-terminal status is missed. List and cancel them first:
    `gh run list --workflow threatdb.yml --limit 100 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId'`, then `gh run cancel <id>` for each.
-3. Dispatch `threatdb.yml` after the variable change and wait for it to complete.
-   A disabled run publishes the next signed v1 generation, preserves the newest
-   authenticated generation as the non-discovery `threatdb-baseline-v2.json`,
-   deletes the fallback `threatdb-index-v2.json` asset from `threatdb-current`, and
-   commits deletion of the primary `threatdb-index-v2.json` on main, in that order.
-   Confirm the release index is absent and the raw-main URL returns 404 before
-   proceeding. If an emergency manual retirement is necessary, preserve the
-   signed baseline first, then delete the exact release index asset and remove
-   the main index in a commit; do not delete either referenced `.dat` asset until
-   both pointer removals are visible.
-4. After both indexes are absent, delete the now-unreferenced rolling-release v2
-   data assets, but retain the exact v2 asset referenced by
-   `threatdb-baseline-v2.json`. The shell does NOT expand `*.dat` against a remote
-   release (no local file matches the glob), and `gh release delete-asset` takes
-   an exact asset name, so resolve the protected name and candidate names first:
-
-   ```sh
-   set -euo pipefail
-   state=$(mktemp -d)
-   trap 'rm -rf -- "$state"' EXIT
-   gh release download threatdb-current --repo <owner>/<repo> \
-     --pattern threatdb-baseline-v2.json --dir "$state"
-   protected=$(jq -er '.assets[] | select(.format == 2) | .filename' \
-     "$state/threatdb-baseline-v2.json")
-   if [[ ! "$protected" =~ ^tirith-threatdb-v2-[0-9]+-[0-9]+\.dat$ ]]; then
-     echo "invalid protected v2 baseline asset: $protected" >&2
-     exit 1
-   fi
-   gh release view threatdb-current --repo <owner>/<repo> --json assets \
-     > "$state/assets.json"
-   jq -e --arg protected "$protected" \
-     '.assets | any(.name == $protected)' "$state/assets.json" >/dev/null
-   jq -r \
-     '.assets[].name | select(test("^tirith-threatdb-v2-[0-9]+-[0-9]+\\.dat$"))' \
-     "$state/assets.json" > "$state/candidates.txt"
-   while IFS= read -r asset; do
-     if [ "$asset" != "$protected" ]; then
-       gh release delete-asset threatdb-current "$asset" --repo <owner>/<repo> --yes
-     fi
-   done < "$state/candidates.txt"
-   ```
-
-   Do not run this deletion step unless step 3 completed successfully: that run
-   authenticates the retained baseline and reads the uploaded bytes back before
-   either discovery index is retired. The commands above also fail closed unless
-   the protected immutable filename is well-formed and present in the captured
-   release asset list.
+3. Confirm all earlier runs have stopped and reconcile any partial exchange.
+   Disabling v2 does **not** retire either index. Only if direct publication
+   is authorized, dispatch `threatdb.yml` on `main` after the variable change
+   and wait for success. On protected `main`, use the approved checked route
+   above. If authority is unknown or the required route is unavailable, stop
+   with v2 publishing disabled and escalate to the release owner. Do not
+   delete the fallback index while waiting for a primary change.
+4. Require the same order on either route: publish the next signed v1
+   generation, retain the newest authenticated index as the non-discovery
+   `threatdb-baseline-v2.json` with both databases, remove the exact fallback
+   `threatdb-index-v2.json` from `threatdb-current`, then commit removal of
+   the primary `threatdb-index-v2.json` on `main`. A refusal after any write
+   requires reconciliation, not a retry or manual deletion.
+5. Before cleanup, require public 404 responses for **both** retired indexes,
+   verified signed v1 pointers and downloads, and a successful cold client.
+   Let the authorized publisher retain the previous generation and both
+   databases named by the signed baseline. Do not delete assets by pattern
+   or bypass a failed cleanup check.
 
 New clients then exhaust both absent v2-index candidates and fall back to the
 legacy manifest. A successful legacy update installs and syncs the authenticated
@@ -154,12 +179,19 @@ fails loudly and does not claim rollback success. Offline clients necessarily
 keep their cached v2 until they next update; the signed v1 channel remains
 available throughout.
 
-Schema migration is fail-safe in both directions. Schema-v2 indexes sign
-`manifest_version`. Older v2-capable clients reject version 2 and use the legacy
-v1 manifest; current clients reject the earlier schema-v1 signature shape and
-also use v1. The workflow allocator can read a valid legacy schema-v1 pointer as
-one-time migration input for monotonic sequence and signed baselines, but every
-new pointer it publishes is signed schema v2.
+**Index schema is not database format.** A schema-v1 *dual-format index*
+omitted `manifest_version` from its signature. This is not the single-asset
+legacy manifest used to serve a format-v1 database. Current clients reject
+that old index signature and fall back to the legacy manifest.
+
+If an old-schema dual-format index or retained record exists, or only the
+sealed release is available, the publisher stops before changing either
+surface. An owner must separately authenticate the old signed state, preserve
+the greatest signed sequence and both assets of any retained generation,
+and establish the mutable `threatdb-current` prerelease with its signed legacy
+manifest. Any migrated dual-format index or retained baseline must use signed
+schema v2, including `manifest_version`. Do not discard the old baseline,
+retag `threatdb-latest` or enable v2 to work around a migration hold.
 
 On reactivation, the workflow authenticates the retained record, verifies and
 downloads its referenced v2 bytes, and supplies them as `--baseline-v2`. If the

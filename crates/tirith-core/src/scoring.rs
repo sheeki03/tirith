@@ -88,7 +88,9 @@ pub fn is_threat_intel_rule(rule_id: RuleId) -> bool {
         | RuleId::ThreatOsvVulnerable
         | RuleId::ThreatCisaKev
         | RuleId::ThreatSuspiciousPackage
-        | RuleId::ThreatSafeBrowsing => true,
+        | RuleId::ThreatSafeBrowsing
+        // A reviewed list of exact malicious skill sources and files.
+        | RuleId::SkillKnownMalicious => true,
 
         RuleId::NonAsciiHostname
         | RuleId::PunycodeDomain
@@ -347,6 +349,12 @@ pub fn is_threat_intel_rule(rule_id: RuleId) -> bool {
         | RuleId::AnalysisIncomplete
         // A runtime package lookup that did not complete is not an indicator.
         | RuleId::PackageLookupIncomplete
+        // Skill structure, policy and coverage, not indicator matches.
+        | RuleId::SkillInstallBlocked
+        | RuleId::SkillUnverified
+        | RuleId::SkillHiddenCode
+        | RuleId::SkillBundledModules
+        | RuleId::SkillRunsOnInstall
         // B5: installed-distribution integrity, correlated from artifact signals,
         // not a threat-DB indicator.
         | RuleId::PythonInstalledIntegrityViolation

@@ -1,0 +1,33 @@
+# Files that decide what passes, what is published, or what a command is allowed
+# to do. This only requests a review. It blocks a merge once a branch rule
+# requires code owner review.
+
+# Checks, workflows and the instructions reviewers follow
+/.github/                                   @sheeki03
+/.claude/                                   @sheeki03
+/REVIEW.md                                  @sheeki03
+/scripts/check.sh                           @sheeki03
+/tests/fixtures/security/                   @sheeki03
+/tools/qualification/                       @sheeki03
+
+# Dependencies and licences
+/Cargo.toml                                 @sheeki03
+/deny.toml                                  @sheeki03
+/.cargo/                                    @sheeki03
+/NOTICE                                     @sheeki03
+
+# Publication, installation and signing keys
+/threatdb-manifest.json                     @sheeki03
+/packaging/                                 @sheeki03
+/npm/                                       @sheeki03
+/scripts/install.sh                         @sheeki03
+/crates/tirith/assets/keys/                 @sheeki03
+
+# Enforcement, one-time approvals and grants
+/crates/tirith/assets/shell/                @sheeki03
+/crates/tirith-core/src/execution_state.rs  @sheeki03
+/crates/tirith-core/src/execution_state/    @sheeki03
+/crates/tirith-core/src/trust_grants.rs     @sheeki03
+/crates/tirith-core/src/policy.rs           @sheeki03
+/crates/tirith-core/src/threatdb.rs         @sheeki03
+/crates/tirith-core/src/threatdb/           @sheeki03

@@ -107,6 +107,14 @@ impl ProjectReview {
         policy: &Policy,
         db: Option<&ThreatDb>,
     ) -> Result<Self, String> {
+        // We call assess_dependency directly, outside the scan entry point.
+        // A refusal policy has no usable package thresholds or privacy rules.
+        if policy.effective_unavailable() {
+            return Err(
+                "effective policy is unavailable; project files were not inspected and dependencies were not scored"
+                    .into(),
+            );
+        }
         if !root.is_absolute()
             || root
                 .components()
@@ -147,7 +155,7 @@ impl ProjectReview {
             witnesses: Vec::new(),
             inspected_bytes: 0,
             read_work_bytes: 0,
-            captured_at: chrono::Utc::now().to_rfc3339(),
+            captured_at: crate::utc::rfc3339(jiff::Timestamp::now()),
             captured: Instant::now(),
             default_selection,
             threat_db_available: db.is_some(),
@@ -515,6 +523,31 @@ fn analyze(
 mod tests {
     use super::*;
 
+    #[test]
+    fn unavailable_policy_refuses_before_retaining_the_project_root() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = ["package.json".into()];
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"review-tool":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let unavailable = Policy::fail_closed_policy();
+        for project in [&root, &root.join("missing")] {
+            let error = ProjectReview::capture(project, &paths, &unavailable, None)
+                .err()
+                .expect("an unavailable policy must not produce a report");
+            assert!(error.contains("effective policy is unavailable"), "{error}");
+        }
+        let closed = Policy::try_parse_yaml("fail_mode: closed\n").unwrap();
+        let report = ProjectReview::capture(&root, &paths, &closed, None)
+            .unwrap()
+            .projection(&[])
+            .unwrap();
+        assert_eq!(report["files"][0]["dependencies"][0]["name"], "review-tool");
+    }
     #[test]
     fn broad_dlp_preserves_typed_protocol_and_whole_row_omission_is_visible() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();

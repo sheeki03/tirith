@@ -771,7 +771,8 @@ pub fn simulate(
         let output = serde_json::json!({
             "schema_version": 1, "preview_only": true, "execution_permitted": false,
             "snapshot_identity": frozen.identity, "policy_identity": snapshot.identity,
-            "captured_at": frozen.captured_at, "policy_changed_during_capture": stale,
+            "captured_at": tirith_core::utc::rfc3339_z(frozen.captured_at),
+            "policy_changed_during_capture": stale,
             "context": { "shell": shell, "interactive": interactive, "caller": "cli", "origin": "unspecified",
                 "cwd": cwd.map(|v| tirith_core::redact::redact_with_compiled(&v, &compiled)), "session_evidence": session_availability },
             "command": tirith_core::redact::redact_command_text_with_compiled(command, &compiled),
@@ -1080,6 +1081,8 @@ const PERSONAL_CONTROL_FIELDS: &[&str] = &[
     "context_guard_enabled",
     "exec_guard_enabled",
     "hooks_guard_enabled",
+    "block_skill_installs",
+    "audit_flush_to_disk",
     "baseline_enabled",
     "mcp_redact_injection",
     "fail_mode",

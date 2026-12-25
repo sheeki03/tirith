@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+
+use crate::utc;
 
 /// Product tier levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -135,7 +137,7 @@ fn license_info_from_payload(payload: &serde_json::Value, tier: Tier) -> License
 }
 
 /// Decode a legacy unsigned base64 JSON payload, checking expiry against `now`.
-fn decode_legacy_payload(key: &str, now: DateTime<Utc>) -> Option<serde_json::Value> {
+fn decode_legacy_payload(key: &str, now: Timestamp) -> Option<serde_json::Value> {
     use base64::Engine;
 
     let trimmed = key.trim();
@@ -154,9 +156,9 @@ fn decode_legacy_payload(key: &str, now: DateTime<Utc>) -> Option<serde_json::Va
 
     // Legacy `exp` is an ISO 8601 date; comparison is inclusive (valid on the exp date).
     match payload.get("exp").and_then(|v| v.as_str()) {
-        Some(exp_str) => match chrono::NaiveDate::parse_from_str(exp_str, "%Y-%m-%d") {
+        Some(exp_str) => match utc::parse_date(exp_str) {
             Ok(exp_date) => {
-                let today = now.date_naive();
+                let today = utc::date(now);
                 if today > exp_date {
                     return None;
                 }
@@ -178,7 +180,7 @@ fn decode_legacy_payload(key: &str, now: DateTime<Utc>) -> Option<serde_json::Va
 }
 
 /// Decode tier from a legacy unsigned key.
-fn decode_tier_legacy(key: &str, now: DateTime<Utc>) -> Option<Tier> {
+fn decode_tier_legacy(key: &str, now: Timestamp) -> Option<Tier> {
     let payload = decode_legacy_payload(key, now)?;
     let tier = tier_from_payload(&payload)?;
     // Unsigned tokens are capped at Pro; Team/Enterprise require signed tokens.
@@ -189,7 +191,7 @@ fn decode_tier_legacy(key: &str, now: DateTime<Utc>) -> Option<Tier> {
 }
 
 /// Decode full license info from a legacy unsigned key.
-fn decode_license_info_legacy(key: &str, now: DateTime<Utc>) -> Option<LicenseInfo> {
+fn decode_license_info_legacy(key: &str, now: Timestamp) -> Option<LicenseInfo> {
     let payload = decode_legacy_payload(key, now)?;
     let tier = tier_from_payload(&payload)?;
     // Unsigned tokens are capped at Pro.
@@ -206,7 +208,7 @@ fn decode_license_info_legacy(key: &str, now: DateTime<Utc>) -> Option<LicenseIn
 fn decode_signed_token(
     token: &str,
     keyring: &[KeyEntry],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<serde_json::Value> {
     use base64::Engine;
     use ed25519_dalek::{Signature, VerifyingKey};
@@ -232,7 +234,7 @@ fn decode_signed_token(
         .decode(sig_b64)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(sig_b64))
         .ok()?;
-    let signature = Signature::from_slice(&sig_bytes).ok()?;
+    let signature = Signature::try_from(sig_bytes.as_slice()).ok()?;
 
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
 
@@ -266,7 +268,8 @@ fn decode_signed_token(
         let v = payload.get("exp")?;
         v.as_i64()?
     };
-    if now.timestamp() >= exp {
+    let now_seconds = utc::unix_seconds(now);
+    if now_seconds >= exp {
         return None;
     }
 
@@ -274,7 +277,7 @@ fn decode_signed_token(
     // and the comparison is inclusive.
     if let Some(nbf_val) = payload.get("nbf") {
         let nbf = nbf_val.as_i64()?;
-        if now.timestamp() < nbf {
+        if now_seconds < nbf {
             return None;
         }
     }
@@ -287,7 +290,7 @@ fn decode_signed_token(
 /// subject to `mode`.
 fn decode_tier_at_with_mode(
     key: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     mode: EnforcementMode,
     keyring: &[KeyEntry],
 ) -> Option<Tier> {
@@ -305,7 +308,7 @@ fn decode_tier_at_with_mode(
 /// Core dispatch for license info.
 fn decode_license_info_at_with_mode(
     key: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     mode: EnforcementMode,
     keyring: &[KeyEntry],
 ) -> Option<LicenseInfo> {
@@ -322,12 +325,12 @@ fn decode_license_info_at_with_mode(
 }
 
 /// Decode tier at a specific time (uses compile-time ENFORCEMENT_MODE and KEYRING).
-fn decode_tier_at(key: &str, now: DateTime<Utc>) -> Option<Tier> {
+fn decode_tier_at(key: &str, now: Timestamp) -> Option<Tier> {
     decode_tier_at_with_mode(key, now, ENFORCEMENT_MODE, KEYRING)
 }
 
 /// Decode license info at a specific time.
-fn decode_license_info_at(key: &str, now: DateTime<Utc>) -> Option<LicenseInfo> {
+fn decode_license_info_at(key: &str, now: Timestamp) -> Option<LicenseInfo> {
     decode_license_info_at_with_mode(key, now, ENFORCEMENT_MODE, KEYRING)
 }
 
@@ -340,7 +343,7 @@ fn decode_license_info_at(key: &str, now: DateTime<Utc>) -> Option<LicenseInfo> 
 /// remains for token compatibility.
 pub fn current_tier() -> Tier {
     match read_license_key() {
-        Some(k) => decode_tier_at(&k, Utc::now()).unwrap_or_else(|| {
+        Some(k) => decode_tier_at(&k, Timestamp::now()).unwrap_or_else(|| {
             crate::audit::audit_diagnostic(
                 "tirith: warning: license key present but decode failed, falling back to Pro",
             );
@@ -353,7 +356,7 @@ pub fn current_tier() -> Tier {
 /// Get extended license information including org_id and SSO provider.
 pub fn license_info() -> LicenseInfo {
     match read_license_key() {
-        Some(k) => decode_license_info_at(&k, Utc::now()).unwrap_or_else(|| {
+        Some(k) => decode_license_info_at(&k, Timestamp::now()).unwrap_or_else(|| {
             crate::audit::audit_diagnostic(
                 "tirith: warning: license key present but decode failed for license info",
             );
@@ -486,7 +489,7 @@ pub fn validate_key_structure(token: &str) -> bool {
 /// Decode a signed token using the compile-time KEYRING and ENFORCEMENT_MODE.
 /// Returns the LicenseInfo on success (valid signature, claims, and not expired).
 pub fn decode_and_validate_token(token: &str) -> Option<LicenseInfo> {
-    decode_license_info_at_with_mode(token, Utc::now(), ENFORCEMENT_MODE, KEYRING)
+    decode_license_info_at_with_mode(token, Timestamp::now(), ENFORCEMENT_MODE, KEYRING)
 }
 
 /// Refresh the license token from a remote policy server.
@@ -558,11 +561,12 @@ fn refresh_status_error(status: reqwest::StatusCode) -> String {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
     use tirith_test_support::GlobalStateGuard;
 
     fn test_keypair() -> (SigningKey, [u8; 32]) {
-        let sk = SigningKey::generate(&mut OsRng);
+        let mut seed = ed25519_dalek::SecretKey::default();
+        getrandom::fill(&mut seed).expect("obtain OS randomness for a test signing key");
+        let sk = SigningKey::from_bytes(&seed);
         let pk_bytes = sk.verifying_key().to_bytes();
         (sk, pk_bytes)
     }
@@ -617,8 +621,8 @@ mod tests {
         1577836800 // 2020-01-01 00:00:00 UTC
     }
 
-    fn now() -> DateTime<Utc> {
-        Utc::now()
+    fn now() -> Timestamp {
+        Timestamp::now()
     }
 
     fn make_key(tier: &str, exp: &str) -> String {
@@ -677,6 +681,17 @@ mod tests {
             decode_tier_at_with_mode(&key, now(), EnforcementMode::Legacy, KEYRING),
             None
         );
+    }
+
+    #[test]
+    fn legacy_expiry_includes_the_entire_utc_date_only() {
+        let key = make_key("pro", "2026-01-02");
+        let last = utc::parse_rfc3339("2026-01-03T00:59:59.999999999+01:00").unwrap();
+        let next = utc::parse_rfc3339("2026-01-03T00:00:00Z").unwrap();
+        assert_eq!(decode_tier_legacy(&key, last), Some(Tier::Pro));
+        assert_eq!(decode_tier_legacy(&key, next), None);
+        let malformed = make_key("pro", "2026-01-02T23:59:59");
+        assert_eq!(decode_tier_legacy(&malformed, last), None);
     }
 
     #[test]
@@ -1126,10 +1141,11 @@ mod tests {
         let (sk, pk) = test_keypair();
         let kr = test_keyring(pk);
         // exp comparison is exclusive, so exp == now means expired.
-        let ts = now().timestamp();
+        let at = now();
+        let ts = utc::unix_seconds(at);
         let token = make_signed_token(&make_payload("pro", ts), &sk);
         assert_eq!(
-            decode_tier_at_with_mode(&token, now(), EnforcementMode::SignedPreferred, &kr),
+            decode_tier_at_with_mode(&token, at, EnforcementMode::SignedPreferred, &kr),
             None
         );
     }
@@ -1139,7 +1155,8 @@ mod tests {
         let (sk, pk) = test_keypair();
         let kr = test_keyring(pk);
         // nbf comparison is inclusive, so nbf == now is valid.
-        let ts = now().timestamp();
+        let at = now();
+        let ts = utc::unix_seconds(at);
         let payload = format!(
             r#"{{"iss":"tirith.dev","aud":"tirith-cli","kid":"k1","tier":"pro","exp":{},"nbf":{}}}"#,
             future_ts(),
@@ -1147,7 +1164,7 @@ mod tests {
         );
         let token = make_signed_token(&payload, &sk);
         assert_eq!(
-            decode_tier_at_with_mode(&token, now(), EnforcementMode::SignedPreferred, &kr),
+            decode_tier_at_with_mode(&token, at, EnforcementMode::SignedPreferred, &kr),
             Some(Tier::Pro)
         );
     }

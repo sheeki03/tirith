@@ -11,9 +11,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
+use jiff::{SignedDuration, Timestamp};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::execution_state::SessionTimes;
+use crate::utc;
 use crate::verdict::{Evidence, Finding};
 
 /// Maximum warning events retained per session.
@@ -705,7 +708,7 @@ impl SessionWarnings {
     pub(crate) fn new(session_id: &str) -> Self {
         Self {
             session_id: session_id.to_string(),
-            session_start: chrono::Utc::now().to_rfc3339(),
+            session_start: utc::rfc3339(Timestamp::now()),
             total_warnings: 0,
             hidden_findings: 0,
             hidden_low: 0,
@@ -722,11 +725,7 @@ impl SessionWarnings {
 
     /// Count events matching `rule_id` within the last `window_minutes`.
     pub fn count_by_rule(&self, rule_id: &str, window_minutes: u64) -> u32 {
-        let cutoff = cutoff_time(window_minutes);
-        self.events
-            .iter()
-            .filter(|e| e.rule_id == rule_id && e.timestamp.as_str() >= cutoff.as_str())
-            .count() as u32
+        self.count_matching_at(Timestamp::now(), window_minutes, |e| e.rule_id == rule_id)
     }
 
     /// Count events matching both `rule_id` and `domain` within the window.
@@ -736,25 +735,46 @@ impl SessionWarnings {
         domain: &str,
         window_minutes: u64,
     ) -> u32 {
-        let cutoff = cutoff_time(window_minutes);
         let domain_lower = domain.to_lowercase();
-        self.events
-            .iter()
-            .filter(|e| {
-                e.rule_id == rule_id
-                    && e.timestamp.as_str() >= cutoff.as_str()
-                    && e.domains.iter().any(|d| d.to_lowercase() == domain_lower)
-            })
-            .count() as u32
+        self.count_matching_at(Timestamp::now(), window_minutes, |e| {
+            e.rule_id == rule_id && e.domains.iter().any(|d| d.to_lowercase() == domain_lower)
+        })
     }
 
     /// Count all events within the window.
     pub fn count_all(&self, window_minutes: u64) -> u32 {
-        let cutoff = cutoff_time(window_minutes);
+        self.count_matching_at(Timestamp::now(), window_minutes, |_| true)
+    }
+
+    /// The session reader preserves stored labels. Offsets and fractional
+    /// precision can differ even when two labels denote the same instant.
+    pub(crate) fn count_matching_at(
+        &self,
+        now: Timestamp,
+        window_minutes: u64,
+        matches: impl Fn(&WarningEvent) -> bool,
+    ) -> u32 {
+        let cutoff = cutoff_time(now, window_minutes);
+        let mut legacy_cutoff = None;
         self.events
             .iter()
-            .filter(|e| e.timestamp.as_str() >= cutoff.as_str())
-            .count() as u32
+            .filter(|event| matches(event))
+            .filter(|event| {
+                if cutoff == Timestamp::MIN {
+                    return true;
+                }
+                match utc::parse_rfc3339(&event.timestamp) {
+                    Ok(time) => time >= cutoff,
+                    // Best-effort history previously compared even undatable
+                    // labels. Strict execution rejects them in session_times.
+                    Err(_) => {
+                        let label = legacy_cutoff.get_or_insert_with(|| utc::rfc3339(cutoff));
+                        event.timestamp.as_str() >= label.as_str()
+                    }
+                }
+            })
+            .count()
+            .min(u32::MAX as usize) as u32
     }
 
     /// Top rules by frequency (descending).
@@ -769,11 +789,10 @@ impl SessionWarnings {
     }
 }
 
-/// Compute the RFC 3339 cutoff timestamp for windowed queries.
-fn cutoff_time(window_minutes: u64) -> String {
-    let cutoff =
-        chrono::Utc::now() - chrono::Duration::minutes(window_minutes.min(u32::MAX as u64) as i64);
-    cutoff.to_rfc3339()
+/// Inclusive lower bound; a window extending before the time range excludes nothing.
+fn cutoff_time(now: Timestamp, window_minutes: u64) -> Timestamp {
+    let window = SignedDuration::from_mins(window_minutes.min(u32::MAX as u64) as i64);
+    now.checked_sub(window).unwrap_or(Timestamp::MIN)
 }
 
 /// Validate session_id and return the state file path.
@@ -1115,27 +1134,10 @@ pub fn suppress_check(
     cooldown_secs: u64,
 ) -> bool {
     let key = crate::suppression::cooldown_key(rule_id, target);
-    let now = chrono::Utc::now().to_rfc3339();
-    // Clamp before the i64 cast: a raw `cooldown_secs as i64` above i64::MAX wraps
-    // NEGATIVE, placing the expiry in the PAST and instantly expiring the cooldown.
-    // Clamp to u32::MAX seconds (~136 years), the same idiom `cutoff_time` /
-    // `is_within_minutes` use, which is far beyond any real cooldown and keeps
-    // both `Duration::seconds` (no internal-ms overflow) and the `Utc::now() + dur`
-    // addition (no DateTime-range overflow) well-defined and panic-free.
-    let cooldown_secs = cooldown_secs.min(u32::MAX as u64) as i64;
-    let expires = (chrono::Utc::now() + chrono::Duration::seconds(cooldown_secs)).to_rfc3339();
+    let now = Timestamp::now();
     let mut suppressed = false;
     with_session_locked(session_id, |sw| {
-        // Prune ALL expired cooldown entries (not only `key`) so `cooldowns` cannot
-        // grow unbounded across many distinct rule/target keys in a long-lived
-        // session, which would inflate the lock-held parse/serialize cost on every
-        // update. RFC3339 UTC timestamps compare correctly as strings.
-        sw.cooldowns.retain(|_, exp| exp.as_str() > now.as_str());
-        if crate::suppression::is_suppressed(&mut sw.cooldowns, &key, &now) {
-            suppressed = true;
-        } else {
-            crate::suppression::record(&mut sw.cooldowns, &key, expires.clone());
-        }
+        suppressed = check_cooldown(&mut sw.cooldowns, &key, now, cooldown_secs);
     });
     if suppressed {
         crate::audit::log_hook_event(
@@ -1147,6 +1149,28 @@ pub fn suppress_check(
         );
     }
     suppressed
+}
+
+fn check_cooldown(
+    cooldowns: &mut BTreeMap<String, String>,
+    key: &str,
+    now: Timestamp,
+    cooldown_secs: u64,
+) -> bool {
+    let now_text = utc::rfc3339(now);
+    // Prune every expired key to bound the cost of long-lived sessions.
+    // An expiry equal to the current instant starts a fresh cooldown.
+    cooldowns.retain(|_, exp| exp.as_str() > now_text.as_str());
+    if crate::suppression::is_suppressed(cooldowns, key, &now_text) {
+        return true;
+    }
+
+    // Clamp to the existing ~136-year limit before casting so large inputs
+    // cannot wrap negative and put the expiry in the past.
+    let cooldown = SignedDuration::from_secs(cooldown_secs.min(u32::MAX as u64) as i64);
+    let expires = now.checked_add(cooldown).unwrap_or(Timestamp::MAX);
+    crate::suppression::record(cooldowns, key, utc::rfc3339(expires));
+    false
 }
 
 /// Record warning findings (thin wrapper around `record_outcome`, no hidden
@@ -1207,7 +1231,7 @@ pub(crate) fn record_outcome_with_urls(
     // content BEFORE persisting.
     let command_redacted = crate::mcp::output_filter::sanitize_for_display(&command_redacted);
     let command_redacted = crate::util::truncate_bytes(&command_redacted, 120);
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = utc::rfc3339(Timestamp::now());
 
     // Collect finding data we need so the closure does not borrow the slices.
     struct FindingData {
@@ -1289,7 +1313,7 @@ pub fn record_escalation_event(session_id: &str, hits: &[crate::escalation::Esca
         return;
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = utc::rfc3339(Timestamp::now());
 
     with_session_locked(session_id, |session| {
         for hit in hits {
@@ -1326,11 +1350,13 @@ pub fn record_typed_event(session_id: &str, mut event: crate::event_buffer::Type
 /// those events or changing presentation de-duplication state.
 ///
 /// This is the enforcement-time view used before a caller knows whether the
-/// current command will execute. Every matching hit is returned, including one
-/// whose signature was already surfaced: [`SessionWarnings::surfaced_correlations`]
+/// current command will execute. Every match involving that command is returned,
+/// even on a retry: [`SessionWarnings::surfaced_correlations`]
 /// is a presentation/accounting de-duplication mechanism and must never suppress
 /// a blocking decision. The session lock keeps this read consistent with a
-/// concurrent confirmed-execution append.
+/// concurrent confirmed-execution append. A legacy timestamp outside the
+/// supported range adds an `AnalysisIncomplete` refusal alongside any
+/// independently established correlations; it never supplies a window time.
 pub fn correlate_session_with_provisional(
     session_id: &str,
     provisional_events: &[crate::event_buffer::TypedEvent],
@@ -1339,12 +1365,17 @@ pub fn correlate_session_with_provisional(
         return Vec::new();
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
-    with_session_locked_result(session_id, false, |session| {
-        let mut events: Vec<crate::event_buffer::TypedEvent> =
-            session.typed_events.iter().cloned().collect();
-        events.extend_from_slice(provisional_events);
-        crate::event_buffer::correlate(&events, &now)
+    let now = Timestamp::now();
+    with_session_locked_result(session_id, false, |session, times| {
+        let mut hits = crate::event_buffer::correlate_with_history(
+            session.typed_events.iter(),
+            provisional_events,
+            now,
+        );
+        if times == SessionTimes::Unsupported {
+            hits.push(crate::event_buffer::CorrelationHit::unsupported_session_time());
+        }
+        hits
     })
     .unwrap_or_default()
 }
@@ -1368,7 +1399,7 @@ pub(crate) fn record_executed_typed_events(
         return;
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = utc::rfc3339(Timestamp::now());
     let command_redacted = crate::redact::redact_command_text(cmd, dlp_patterns);
     // repo-0340: strip terminal controls before persisting.
     let command_redacted = crate::mcp::output_filter::sanitize_for_display(&command_redacted);
@@ -1420,14 +1451,14 @@ pub fn correlate_session(
     policy: &crate::policy::Policy,
     dlp_patterns: &[String],
 ) -> Vec<crate::event_buffer::CorrelationHit> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = utc::rfc3339(Timestamp::now());
     // Redact + truncate the command once, outside the lock, to minimise hold time
     // (mirrors `record_outcome`); it is identical for every hit this call surfaces.
     let command_redacted = crate::redact::redact_command_text(cmd, dlp_patterns);
     // repo-0340: strip terminal controls before persisting.
     let command_redacted = crate::mcp::output_filter::sanitize_for_display(&command_redacted);
     let command_redacted = crate::util::truncate_bytes(&command_redacted, 120);
-    with_session_locked_result(session_id, true, |session| {
+    with_session_locked_result(session_id, true, |session, _| {
         record_fresh_correlation_warnings(session, &now, &command_redacted, policy)
     })
     .unwrap_or_default()
@@ -1518,7 +1549,7 @@ fn with_session_locked<F>(session_id: &str, mutate: F)
 where
     F: FnOnce(&mut SessionWarnings),
 {
-    let _ = with_session_locked_result(session_id, true, mutate);
+    let _ = with_session_locked_result(session_id, true, |session, _| mutate(session));
 }
 
 /// Locked session access shared by mutations and the provisional read. When
@@ -1527,7 +1558,7 @@ where
 /// creating persisted execution history.
 fn with_session_locked_result<R, F>(session_id: &str, persist: bool, access: F) -> Option<R>
 where
-    F: FnOnce(&mut SessionWarnings) -> R,
+    F: FnOnce(&mut SessionWarnings, SessionTimes) -> R,
 {
     if privacy_project_session_id(session_id) != session_id {
         crate::audit::audit_diagnostic(PRIVACY_UNSAFE_SESSION_DIAGNOSTIC);
@@ -1666,14 +1697,28 @@ where
     // particular, duplicate non-zero event sequences/IDs must remain a durable
     // fail-closed signal; migrating them here first would launder semantically
     // corrupt security history into an apparently clean future import.
-    if let Err(error) = crate::execution_state::validate_session_state(&mut session, session_id) {
+    let times = match crate::execution_state::validate_session_state(&mut session, session_id) {
+        Ok(times) => times,
+        Err(error) => {
+            crate::audit::audit_diagnostic(format!(
+                "tirith: session: refusing to normalize invalid legacy security state for '{session_id}': {error}"
+            ));
+            return None;
+        }
+    };
+    if !persist {
+        // Read only the validated snapshot. The correlator projects its own
+        // results; do not normalize or publish an incomplete history.
+        return Some(access(&mut session, times));
+    }
+    if let Err(error) = times.require_supported() {
         crate::audit::audit_diagnostic(format!(
-            "tirith: session: refusing to normalize invalid legacy security state for '{session_id}': {error}"
+            "tirith: session: refusing to rewrite security state for '{session_id}': {error}"
         ));
         return None;
     }
 
-    let result = access(&mut session);
+    let result = access(&mut session, times);
     // The loaded record was projected during deserialization/strict validation,
     // but mutation closures can append fresh attacker-controlled titles,
     // domains, paths, metadata keys/values, and stable ids. Reproject the entire
@@ -1682,11 +1727,6 @@ where
     privacy_project_session_state(&mut session);
     if session.session_id != session_id {
         crate::audit::audit_diagnostic(PRIVACY_UNSAFE_SESSION_DIAGNOSTIC);
-        let _ = fs2::FileExt::unlock(&lock_file);
-        return Some(result);
-    }
-
-    if !persist {
         let _ = fs2::FileExt::unlock(&lock_file);
         return Some(result);
     }
@@ -2732,11 +2772,44 @@ mod tests {
     }
 
     #[test]
+    fn warning_window_caps_minutes_and_saturates_at_timestamp_min() {
+        let earliest = Timestamp::MAX - SignedDuration::from_secs(i64::from(u32::MAX) * 60);
+        assert_eq!(cutoff_time(Timestamp::MAX, u64::MAX), earliest);
+
+        let near_min = Timestamp::MIN + SignedDuration::from_secs(1);
+        assert_eq!(cutoff_time(near_min, 1), Timestamp::MIN);
+    }
+
+    #[test]
+    fn warning_window_counts_equivalent_legacy_labels_at_the_inclusive_cutoff() {
+        let now = utc::parse_rfc3339("2026-12-20T12:00:00Z").unwrap();
+        let mut session = SessionWarnings::new("window");
+        for label in [
+            "2026-12-20T11:00:00+00:00",
+            "2026-12-20T11:00:00Z",
+            "2026-12-20T06:00:00-05:00",
+            "2026-12-20T13:00:00.000+02:00",
+        ] {
+            session.events.push_back(WarningEvent {
+                timestamp: label.into(),
+                rule_id: "shortened_url".into(),
+                severity: "MEDIUM".into(),
+                title: "warning".into(),
+                command_redacted: "cmd".into(),
+                domains: vec![],
+            });
+        }
+        assert_eq!(session.count_matching_at(now, 60, |_| true), 4);
+        let next = now + SignedDuration::from_nanos(1);
+        assert_eq!(session.count_matching_at(next, 60, |_| true), 0);
+    }
+
+    #[test]
     fn test_count_by_rule_with_window() {
         let mut session = SessionWarnings::new("test");
         // Add an event with a recent timestamp
         session.events.push_back(WarningEvent {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: utc::rfc3339(Timestamp::now()),
             rule_id: "curl_pipe_shell".to_string(),
             severity: "HIGH".to_string(),
             title: "test".to_string(),
@@ -2744,7 +2817,7 @@ mod tests {
             domains: vec![],
         });
         // Add an event with an old timestamp (2 hours ago)
-        let old_time = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let old_time = utc::rfc3339(Timestamp::now() - SignedDuration::from_hours(2));
         session.events.push_back(WarningEvent {
             timestamp: old_time,
             rule_id: "curl_pipe_shell".to_string(),
@@ -2766,7 +2839,7 @@ mod tests {
     fn test_count_by_rule_and_domain() {
         let mut session = SessionWarnings::new("test");
         session.events.push_back(WarningEvent {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: utc::rfc3339(Timestamp::now()),
             rule_id: "non_ascii_hostname".to_string(),
             severity: "MEDIUM".to_string(),
             title: "test".to_string(),
@@ -2774,7 +2847,7 @@ mod tests {
             domains: vec!["evil.com".to_string()],
         });
         session.events.push_back(WarningEvent {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: utc::rfc3339(Timestamp::now()),
             rule_id: "non_ascii_hostname".to_string(),
             severity: "MEDIUM".to_string(),
             title: "test".to_string(),
@@ -2801,7 +2874,7 @@ mod tests {
         let mut session = SessionWarnings::new("test");
         for _ in 0..5 {
             session.events.push_back(WarningEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "any_rule".to_string(),
                 severity: "LOW".to_string(),
                 title: "test".to_string(),
@@ -2817,7 +2890,7 @@ mod tests {
         let mut session = SessionWarnings::new("test");
         for _ in 0..3 {
             session.events.push_back(WarningEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "rule_a".to_string(),
                 severity: "LOW".to_string(),
                 title: "test".to_string(),
@@ -2826,7 +2899,7 @@ mod tests {
             });
         }
         session.events.push_back(WarningEvent {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: utc::rfc3339(Timestamp::now()),
             rule_id: "rule_b".to_string(),
             severity: "LOW".to_string(),
             title: "test".to_string(),
@@ -2844,7 +2917,7 @@ mod tests {
         let mut session = SessionWarnings::new("test");
         for i in 0..150 {
             session.events.push_back(WarningEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: format!("rule_{i}"),
                 severity: "LOW".to_string(),
                 title: "test".to_string(),
@@ -2904,6 +2977,23 @@ mod tests {
     }
 
     #[test]
+    fn cooldown_expires_exactly_at_the_capped_second() {
+        let mut cooldowns = BTreeMap::new();
+        let tick = SignedDuration::from_nanos(1);
+        let start = Timestamp::UNIX_EPOCH + tick;
+        let expiry = start + SignedDuration::from_secs(i64::from(u32::MAX));
+
+        assert!(!check_cooldown(&mut cooldowns, "rule", start, u64::MAX));
+        assert_eq!(cooldowns["rule"], "2106-02-07T06:28:15.000000001+00:00");
+        assert!(check_cooldown(&mut cooldowns, "rule", expiry - tick, 1));
+        assert!(!check_cooldown(&mut cooldowns, "rule", expiry, 1));
+
+        let near_max = Timestamp::MAX - tick;
+        assert!(!check_cooldown(&mut cooldowns, "rule", near_max, 1));
+        assert_eq!(cooldowns["rule"], utc::rfc3339(Timestamp::MAX));
+    }
+
+    #[test]
     fn suppress_check_clamps_overflowing_cooldown() {
         // A `cooldown_secs` above i64::MAX must NOT wrap negative (which would
         // place the expiry in the past and instantly expire the cooldown). After
@@ -2927,9 +3017,9 @@ mod tests {
             .cooldowns
             .get("curl_pipe_shell")
             .expect("cooldown persisted");
-        let parsed = chrono::DateTime::parse_from_rfc3339(expiry).expect("expiry is valid RFC3339");
+        let parsed = utc::parse_rfc3339(expiry).expect("expiry is valid RFC3339");
         assert!(
-            parsed > chrono::Utc::now(),
+            parsed > Timestamp::now(),
             "clamped expiry must be in the future, got {expiry}"
         );
         global_state.remove_env("XDG_STATE_HOME");
@@ -3100,7 +3190,7 @@ mod tests {
             record_typed_event(
                 sid,
                 TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     EventKind::Network,
                     "network_egress",
                 ),
@@ -3217,7 +3307,7 @@ mod tests {
             record_typed_event(
                 sid,
                 TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     EventKind::Network,
                     "network_egress",
                 ),
@@ -3382,7 +3472,7 @@ mod tests {
             record_typed_event(
                 sid,
                 TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     EventKind::Network,
                     "network_egress",
                 ),
@@ -3457,7 +3547,7 @@ mod tests {
             record_typed_event(
                 sid,
                 TypedEvent::new(
-                    &chrono::Utc::now().to_rfc3339(),
+                    &utc::rfc3339(Timestamp::now()),
                     EventKind::Network,
                     "network_egress",
                 ),
@@ -3510,9 +3600,9 @@ mod tests {
             let session_id = "w7-atomic-correlation";
             // Seed a SecretWrite THEN a strictly-later Network, both inside the
             // 30s window, so `correlate` yields a SecretWriteThenNetwork hit.
-            let base = chrono::Utc::now();
-            let t_secret = (base - chrono::Duration::seconds(10)).to_rfc3339();
-            let t_net = (base - chrono::Duration::seconds(5)).to_rfc3339();
+            let base = Timestamp::now();
+            let t_secret = utc::rfc3339(base - SignedDuration::from_secs(10));
+            let t_net = utc::rfc3339(base - SignedDuration::from_secs(5));
             record_typed_event(
                 session_id,
                 TypedEvent::new(&t_secret, EventKind::SecretWrite, "secret_file_write"),
@@ -3617,9 +3707,9 @@ mod tests {
             // and can take several minutes under load; a five-minute margin made
             // later events age out for wall-clock reasons unrelated to the
             // de-duplication invariant under test.
-            let base = chrono::Utc::now() + chrono::Duration::days(1);
+            let base = Timestamp::now() + SignedDuration::from_hours(24);
             let stamp =
-                |ms_before: i64| (base - chrono::Duration::milliseconds(ms_before)).to_rfc3339();
+                |ms_before: i64| utc::rfc3339(base - SignedDuration::from_millis(ms_before));
 
             // 1) Seed and surface the PROTECTED correlation: SecretWrite then a
             //    strictly-later Network, both in-window.

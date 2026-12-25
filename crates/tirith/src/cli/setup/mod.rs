@@ -33,8 +33,8 @@ pub(crate) use shell_profile::shell_quote;
 #[cfg(unix)]
 pub(crate) use tools::pre_tool_use_wrapper;
 pub(crate) use tools::{
-    cline_hooks_dir, omp_user_guard_path, openclaw_state_dir_override, pi_cli_user_guard_path,
-    prime_agent_user_guard_path,
+    cline_hooks_dir, copilot_home, omp_user_guard_path, openclaw_state_dir_override,
+    pi_cli_user_guard_path, prime_agent_user_guard_path,
 };
 
 #[cfg(unix)]
@@ -81,7 +81,7 @@ mod run_impl {
         HostSpec { name: "claude-code", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_claude_code },
         HostSpec { name: "cline", scopes: ScopeSupport::UserOnly("Cline's documented MCP registry and global hooks directory are user-global — omit --scope or use --scope user"), needs_python: true, shell_guard: false, setup: setup_cline },
         HostSpec { name: "codex", scopes: ScopeSupport::UserOnly("Codex is always user-global — omit --scope or use --scope user"), needs_python: false, shell_guard: true, setup: setup_codex },
-        HostSpec { name: "copilot-cli", scopes: ScopeSupport::ProjectOnly("Copilot CLI loads hooks from the repo root — project-only. Omit --scope or use --scope project"), needs_python: true, shell_guard: true, setup: setup_copilot_cli },
+        HostSpec { name: "copilot-cli", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_copilot_cli },
         HostSpec { name: "continue", scopes: ScopeSupport::ProjectOnly("Continue user config is shared YAML; Tirith safely owns only a workspace .continue/mcpServers block — omit --scope or use --scope project"), needs_python: false, shell_guard: false, setup: setup_continue },
         HostSpec { name: "cursor", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_cursor },
         HostSpec { name: "fx", scopes: ScopeSupport::UserOnly("Vercel Labs fx loads native MCP servers from its trusted user profile only — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_fx },
@@ -1274,18 +1274,11 @@ mod run_impl {
         }
 
         #[test]
-        fn resolve_scope_rejects_user_for_copilot_cli() {
-            let result = resolve_scope("copilot-cli", Some("user"));
-            assert!(result.is_err(), "expected Err");
-            let msg = result.unwrap_err();
-            assert!(
-                msg.contains("project") && msg.contains("repo root"),
-                "expected project-only/repo-root message, got: {msg}"
+        fn resolve_scope_accepts_both_scopes_for_copilot_cli() {
+            assert_eq!(
+                resolve_scope("copilot-cli", Some("user")).unwrap(),
+                Scope::User
             );
-        }
-
-        #[test]
-        fn resolve_scope_accepts_project_for_copilot_cli() {
             assert_eq!(
                 resolve_scope("copilot-cli", Some("project")).unwrap(),
                 Scope::Project

@@ -10,7 +10,7 @@
     }
   },
   "bin": "tirith.exe",
-  "notes": "Activate tirith by adding to your PowerShell profile ($PROFILE):\n\n  Invoke-Expression (& tirith init)\n\nThen restart your terminal. Verify: tirith doctor",
+  "notes": "Scoop installed the binary only. No profile was changed. Verify the release and the absolute path to apps\\tirith\\current\\tirith.exe in this Scoop installation. Use that executable, not a PATH shim, for every command below. Check that --version matches the exact package version you intended to install.\n\nTo switch from manual setup, review and remove the old init line first. Use --shell powershell instead of --shell pwsh for Windows PowerShell 5.1.\n\n  Activate:             setup shell --shell pwsh\n  Check a fresh shell:  doctor\n  Before uninstall:     setup shell --shell pwsh --remove\n\nAfter an upgrade, downgrade or replacement, verify the new image before approving it with setup shell --shell pwsh --force. Do not use --force to bypass a manual activation conflict. To undo a setup change, use its reported ID with policy operation <id> --action undo. Removal leaves manual entries alone.",
   "checkver": "github",
   "autoupdate": {
     "architecture": {

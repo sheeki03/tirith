@@ -74,7 +74,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use thiserror::Error;
 
 use crate::effects::{BoundaryCapability, CommandEffectKind};
@@ -391,7 +391,7 @@ impl<'a> BoundaryAuthorizationProjectionContext<'a> {
 /// consulted.
 pub struct TrustedBoundaryReceiptContext<'a> {
     trusted_keys: &'a BTreeMap<String, [u8; 32]>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     sources: &'a [TrustedReceiptSourceContext],
     action_identities: &'a [String],
     enforcement: &'a EnforcementProjectionV1,
@@ -400,7 +400,7 @@ pub struct TrustedBoundaryReceiptContext<'a> {
 impl<'a> TrustedBoundaryReceiptContext<'a> {
     pub fn new(
         trusted_keys: &'a BTreeMap<String, [u8; 32]>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         sources: &'a [TrustedReceiptSourceContext],
         action_identities: &'a [String],
         enforcement: &'a EnforcementProjectionV1,
@@ -476,7 +476,7 @@ struct BoundaryApprovalEvidence<B: ApprovalCapableBoundary> {
     operation_binding_sha256: String,
     channel_binding_sha256: String,
     nonce: String,
-    not_after: Option<DateTime<Utc>>,
+    not_after: Option<Timestamp>,
     marker: PhantomData<fn() -> B>,
 }
 
@@ -577,7 +577,7 @@ fn confirm_package_manager_tty(prompt: &str) -> Result<(), BoundaryAuthorization
 fn approval_evidence_for<B: ApprovalCapableBoundary>(
     operation: &BoundaryOperation<'_>,
     channel_binding_sha256: String,
-    not_after: Option<DateTime<Utc>>,
+    not_after: Option<Timestamp>,
 ) -> Result<BoundaryApprovalEvidence<B>, BoundaryAuthorizationError> {
     if operation.boundary != B::BOUNDARY {
         return Err(BoundaryAuthorizationError::BoundaryMismatch);
@@ -595,10 +595,7 @@ fn approval_channel_binding(projection: &serde_json::Value) -> String {
     crate::command_card::sha256_hex(crate::audit::canonical_json_for_hash(projection).as_bytes())
 }
 
-fn earliest_deadline(
-    first: Option<DateTime<Utc>>,
-    second: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
+fn earliest_deadline(first: Option<Timestamp>, second: Option<Timestamp>) -> Option<Timestamp> {
     match (first, second) {
         (Some(first), Some(second)) => Some(first.min(second)),
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
@@ -659,7 +656,7 @@ pub struct PendingBoundaryAuthorization<B: BoundaryMarker> {
     replay: PendingReplayAuthorization,
     approval_required: bool,
     approval_satisfied: bool,
-    approval_not_after: Option<DateTime<Utc>>,
+    approval_not_after: Option<Timestamp>,
     operation_binding_sha256: String,
     marker: PhantomData<fn() -> B>,
 }
@@ -691,7 +688,7 @@ impl<B: BoundaryMarker> PendingBoundaryAuthorization<B> {
     pub fn consume(
         self,
         replay_store: &dyn ReplayStore,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryPermit<B>, BoundaryAuthorizationError> {
         self.consume_inner(Some(replay_store), now)
     }
@@ -703,7 +700,7 @@ impl<B: BoundaryMarker> PendingBoundaryAuthorization<B> {
         self,
         operation: &BoundaryOperation<'_>,
         replay_store: &dyn ReplayStore,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryPermit<B>, BoundaryAuthorizationError> {
         if !self.binds_operation(operation) {
             return Err(BoundaryAuthorizationError::EnvelopeMismatch);
@@ -717,7 +714,7 @@ impl<B: BoundaryMarker> PendingBoundaryAuthorization<B> {
     /// replay-store availability.
     pub fn consume_default(
         self,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryPermit<B>, BoundaryAuthorizationError> {
         if self.requires_approval() {
             return Err(BoundaryAuthorizationError::ApprovalRequired);
@@ -734,7 +731,7 @@ impl<B: BoundaryMarker> PendingBoundaryAuthorization<B> {
     pub fn consume_default_for_operation(
         self,
         operation: &BoundaryOperation<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryPermit<B>, BoundaryAuthorizationError> {
         if !self.binds_operation(operation) {
             return Err(BoundaryAuthorizationError::EnvelopeMismatch);
@@ -749,7 +746,7 @@ impl<B: BoundaryMarker> PendingBoundaryAuthorization<B> {
     pub fn reserve_default_for_operation(
         self,
         operation: &BoundaryOperation<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ReservedBoundaryAuthorization<B>, BoundaryAuthorizationError> {
         if !self.binds_operation(operation) {
             return Err(BoundaryAuthorizationError::EnvelopeMismatch);
@@ -819,7 +816,7 @@ impl<B: BoundaryMarker> PendingBoundaryAuthorization<B> {
     fn consume_inner(
         self,
         replay_store: Option<&dyn ReplayStore>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryPermit<B>, BoundaryAuthorizationError> {
         if self.approval_required && !self.approval_satisfied {
             return Err(BoundaryAuthorizationError::ApprovalRequired);
@@ -882,7 +879,7 @@ pub struct ReservedBoundaryAuthorization<B: BoundaryMarker> {
     operation_binding_sha256: String,
     boundary_operation_sha256: BTreeSet<String>,
     verified_receipts: usize,
-    not_after: Option<DateTime<Utc>>,
+    not_after: Option<Timestamp>,
     replay: ReservedReplayAuthorization,
     marker: PhantomData<fn() -> B>,
 }
@@ -978,7 +975,7 @@ impl<B: BoundaryMarker> ReservedBoundaryAuthorization<B> {
     pub fn commit_at_effect(
         self,
         operation: &BoundaryOperation<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryPermit<B>, BoundaryEffectCommitError> {
         if !self.binds_operation(operation) {
             return Err(match self.replay {
@@ -1086,7 +1083,7 @@ pub struct TaskBoundaryPermit<B: BoundaryMarker> {
     operation_binding_sha256: String,
     boundary_operation_sha256: BTreeSet<String>,
     verified_receipts: usize,
-    not_after: Option<DateTime<Utc>>,
+    not_after: Option<Timestamp>,
     marker: PhantomData<fn() -> B>,
 }
 
@@ -1098,7 +1095,7 @@ pub struct TaskBoundaryEffectLease<B: BoundaryMarker> {
     operation_binding_sha256: String,
     _boundary_operation_sha256: BTreeSet<String>,
     _verified_receipts: usize,
-    not_after: Option<DateTime<Utc>>,
+    not_after: Option<Timestamp>,
     marker: PhantomData<fn() -> B>,
 }
 
@@ -1106,7 +1103,7 @@ impl<B: BoundaryMarker> TaskBoundaryEffectLease<B> {
     pub fn authorize_effect_at(
         &self,
         operation: &BoundaryOperation<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), BoundaryAuthorizationError> {
         if operation.boundary != B::BOUNDARY
             || self.operation_binding_sha256 != operation_binding_digest(operation)
@@ -1137,7 +1134,7 @@ impl<B: BoundaryMarker> TaskBoundaryPermit<B> {
     #[cfg(test)]
     pub(crate) fn for_test_with_deadline(
         operation: &BoundaryOperation<'_>,
-        not_after: DateTime<Utc>,
+        not_after: Timestamp,
     ) -> Self {
         Self {
             operation_binding_sha256: operation_binding_digest(operation),
@@ -1153,7 +1150,7 @@ impl<B: BoundaryMarker> TaskBoundaryPermit<B> {
     pub fn authorize_effect_at(
         self,
         operation: &BoundaryOperation<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), BoundaryAuthorizationError> {
         self.into_effect_lease_at(operation, now).map(|_| ())
     }
@@ -1161,7 +1158,7 @@ impl<B: BoundaryMarker> TaskBoundaryPermit<B> {
     pub fn into_effect_lease_at(
         self,
         operation: &BoundaryOperation<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TaskBoundaryEffectLease<B>, BoundaryAuthorizationError> {
         let lease = TaskBoundaryEffectLease {
             operation_binding_sha256: self.operation_binding_sha256,
@@ -1214,7 +1211,7 @@ impl<B: BoundaryMarker> BoundaryAuthorizationChallenge<B> {
         self,
         receipts: &[ProvenanceReceiptV2],
         trusted_keys: &BTreeMap<String, [u8; 32]>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<PendingBoundaryAuthorization<B>, BoundaryAuthorizationError> {
         if let Some(assessment) = self.receiptless_assessment {
             return pending_from_assessment::<B>(
@@ -1264,7 +1261,7 @@ impl<B: BoundaryMarker> BoundaryAuthorizationChallenge<B> {
         if self.receiptless_assessment.is_none() {
             return Err(BoundaryAuthorizationError::MissingTrustedContext);
         }
-        self.verify_receipts(&[], &BTreeMap::new(), Utc::now())
+        self.verify_receipts(&[], &BTreeMap::new(), Timestamp::now())
     }
 }
 
@@ -1917,8 +1914,8 @@ pub fn ceiling_binding(decision: &TaskDecision) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
     use ed25519_dalek::Signer as _;
+    use jiff::SignedDuration;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn enforcing() -> TaskGatePolicy {
@@ -1940,10 +1937,8 @@ mod tests {
         }
     }
 
-    fn authorization_now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-08-17T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn authorization_now() -> Timestamp {
+        crate::utc::parse_rfc3339("2026-08-17T12:00:00Z").unwrap()
     }
 
     fn provenance_gate() -> TaskGatePolicy {
@@ -2069,8 +2064,8 @@ mod tests {
                     &format!("receipt-{action_index}"),
                     &key_id,
                     &projection,
-                    authorization_now() - TimeDelta::minutes(1),
-                    authorization_now() + TimeDelta::minutes(59),
+                    authorization_now() - SignedDuration::from_mins(1),
+                    authorization_now() + SignedDuration::from_mins(59),
                     &format!("nonce-{action_index}"),
                 )
                 .unwrap();
@@ -2099,7 +2094,7 @@ mod tests {
         fn consume(
             &self,
             _receipt: &crate::task::ValidatedReceiptV2,
-            _now: DateTime<Utc>,
+            _now: Timestamp,
         ) -> Result<ReplayOutcome, ReplayStoreError> {
             self.single_receipts.fetch_add(1, Ordering::SeqCst);
             Ok(ReplayOutcome::Recorded)
@@ -2108,7 +2103,7 @@ mod tests {
         fn consume_batch(
             &self,
             receipts: &[crate::task::ValidatedReceiptV2],
-            _now: DateTime<Utc>,
+            _now: Timestamp,
         ) -> Result<ReplayOutcome, ReplayStoreError> {
             assert_eq!(receipts.len(), 2);
             let previous = self.batches.fetch_add(1, Ordering::SeqCst);
@@ -2126,7 +2121,7 @@ mod tests {
         fn consume(
             &self,
             _receipt: &crate::task::ValidatedReceiptV2,
-            _now: DateTime<Utc>,
+            _now: Timestamp,
         ) -> Result<ReplayOutcome, ReplayStoreError> {
             Err(ReplayStoreError::Unavailable("test".to_string()))
         }
@@ -2134,7 +2129,7 @@ mod tests {
         fn consume_batch(
             &self,
             _receipts: &[crate::task::ValidatedReceiptV2],
-            _now: DateTime<Utc>,
+            _now: Timestamp,
         ) -> Result<ReplayOutcome, ReplayStoreError> {
             Err(ReplayStoreError::Unavailable("test".to_string()))
         }
@@ -2586,7 +2581,7 @@ mod tests {
         )
         .unwrap();
         let now = authorization_now();
-        let deadline = now + TimeDelta::minutes(1);
+        let deadline = now + SignedDuration::from_mins(1);
         let approval = PackageManagerApprovalChannel {
             evidence: approval_evidence_for::<PackageManagerExecutionBoundary>(
                 &operation,
@@ -3001,7 +2996,10 @@ mod tests {
         .consume(&AtomicRecordingStore::default(), authorization_now())
         .unwrap();
         assert!(matches!(
-            permit.authorize_effect_at(&operation, authorization_now() + TimeDelta::hours(1)),
+            permit.authorize_effect_at(
+                &operation,
+                authorization_now() + SignedDuration::from_hours(1)
+            ),
             Err(BoundaryAuthorizationError::ReplayStore(
                 ReplayStoreError::Expired
             ))

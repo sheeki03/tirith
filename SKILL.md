@@ -59,7 +59,7 @@ tirith uses a three-tier analysis pipeline:
 | **transport** | Plain HTTP, insecure TLS flags (`--no-check-certificate`), shortened URLs |
 | **command** | Pipe-to-shell (`curl \| bash`), dotfile overwrite, archive extract to sensitive paths |
 | **terminal** | ANSI escape injection, bidi overrides, zero-width chars, hidden multiline, hangul filler |
-| **ecosystem** | Git typosquat, Docker untrusted registry, npm/PyPI lookalike packages |
+| **ecosystem** | Git typosquat, Docker untrusted registry, npm/PyPI lookalike packages, agent skills that hide code |
 | **path** | Non-ASCII paths, homoglyph filenames, double-encoding attacks |
 | **credential** | Exposed tokens, API keys in command arguments |
 
@@ -99,6 +99,19 @@ echo "$CLIPBOARD" | tirith scan --stdin
 ```
 
 Use `--profile` to load a named scan profile from your policy file.
+
+### Check an agent skill
+
+tirith reads a skill as data before an installer runs and never executes it:
+
+```bash
+tirith check -- npx skills add example-org/skills
+tirith scan ./path/to/skill
+tirith policy setting block_skill_installs true   # optional: refuse every skill install
+```
+
+A result that requires approval is refused in an agent. Ask the user to look at
+the skill and run the command in their own terminal. Do not work around it.
 
 ### Score a URL
 
@@ -146,7 +159,7 @@ and malicious tool calls:
 tirith setup claude-code --with-mcp   # blocking PreToolUse; project/user
 tirith setup cline                    # POSIX/Windows PreToolUse + MCP; user
 tirith setup codex                    # MCP gateway; optional --install-zshenv
-tirith setup copilot-cli              # blocking hook; project/repo root
+tirith setup copilot-cli --scope user # blocking hook; project/user
 tirith setup continue                 # MCP only; project
 tirith setup cursor                   # hook + gateway; project/user
 tirith setup fx                       # MCP only; trusted user profile

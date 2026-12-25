@@ -13,6 +13,7 @@ use tirith_core::command_card::{
     CARD_SCHEMA_V3, SECRET_KEY_LEN,
 };
 use tirith_core::tokenize::ShellType;
+use tirith_core::utc;
 use tirith_core::util::{read_regular_capped, OpenRegularError};
 
 /// Read cap for a card JSON file in `sign`/`verify`. Matches the engine
@@ -233,26 +234,35 @@ pub fn create(
         return 1;
     }
 
-    // Default expiry: 90 days out (usable but not forever).
-    let expires = expires.unwrap_or_else(|| {
-        let in_90 = chrono::Utc::now().date_naive() + chrono::Duration::days(90);
-        in_90.format("%Y-%m-%d").to_string()
-    });
-
-    // Validate the expiry now (fail fast). Store the TRIMMED value: a padded
-    // `--expires "2026-12-01 "` passes this `.trim()` check but the STRICT
-    // verify-time parse (which does not trim) would reject it — a card that
-    // creates but never verifies.
-    let expires = expires.trim().to_string();
-    if chrono::NaiveDate::parse_from_str(&expires, "%Y-%m-%d").is_err() {
-        // JSON-aware error (exit 2; broken-pipe write is also 2).
-        let _ = emit_error(
-            json,
-            "tirith command-card create",
-            &format!("--expires must be YYYY-MM-DD (got '{expires}')"),
-        );
-        return 2;
-    }
+    let expires = if let Some(expires) = expires {
+        // Store exactly the spelling we validated: verification does not trim.
+        let trimmed = expires.trim();
+        if utc::parse_date(trimmed).is_err() {
+            let _ = emit_error(
+                json,
+                "tirith command-card create",
+                &format!("--expires must be YYYY-MM-DD (got '{trimmed}')"),
+            );
+            return 2;
+        }
+        if trimmed.len() == expires.len() {
+            expires
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        // Default expiry: 90 calendar days from today in UTC.
+        let today = utc::date(jiff::Timestamp::now());
+        let Ok(in_90) = today.checked_add(jiff::Span::new().days(90)) else {
+            let _ = emit_error(
+                json,
+                "tirith command-card create",
+                "default expiry date is out of range",
+            );
+            return 2;
+        };
+        in_90.to_string()
+    };
 
     let mut card = match Card::new_privacy_preserving(
         &command,
@@ -568,7 +578,7 @@ pub fn verify(card_path: &str, json: bool) -> i32 {
             return 1;
         }
     };
-    let today = chrono::Utc::now().date_naive();
+    let today = utc::date(jiff::Timestamp::now());
     let result = card.verify_against_trusted(&trusted_dir, today);
 
     let verified = result.is_ok();

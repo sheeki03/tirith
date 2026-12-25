@@ -2652,8 +2652,8 @@ fn missing_python_exit_2() -> String {
 
 /// Copilot CLI's hook command. Copilot reads the decision from stdout JSON,
 /// not from the exit code, so a missing interpreter answers with a deny.
-fn copilot_hook_command(quoted_python: &str) -> String {
-    python_hook_command(quoted_python, ".github/hooks/copilot-cli-hook.py", || {
+fn copilot_hook_command(quoted_python: &str, quoted_script: &str) -> String {
+    python_hook_command(quoted_python, quoted_script, || {
         format!(
             "printf '%s\\n' {}; exit 0",
             super::shell_profile::shell_quote(
@@ -2671,16 +2671,25 @@ fn copilot_hook_command(quoted_python: &str) -> String {
 /// Copilot CLI's hook entry. It runs the `bash` command on Unix and the
 /// `powershell` command on Windows, and ignores the other one. A crash or any
 /// nonzero exit is a deny there, so a missing interpreter still blocks.
-fn copilot_hook_entry(python: &str, windows: bool) -> Value {
-    let (key, command) = if windows {
-        let python = super::shell_profile::shell_quote(python, "powershell");
-        (
-            "powershell",
-            format!("& {python} .github/hooks/copilot-cli-hook.py"),
-        )
+///
+/// `script` is the adapter as Copilot reaches it: relative to the repository
+/// root, where Copilot runs a hook, or absolute for the user's own hooks.
+fn copilot_hook_entry(python: &str, script: &str, windows: bool) -> Value {
+    let (key, shell) = if windows {
+        ("powershell", "powershell")
     } else {
-        let python = super::shell_profile::shell_quote(python, "bash");
-        ("bash", copilot_hook_command(&python))
+        ("bash", "bash")
+    };
+    let python = super::shell_profile::shell_quote(python, shell);
+    let script = if script == COPILOT_PROJECT_SCRIPT {
+        script.to_string()
+    } else {
+        super::shell_profile::shell_quote(script, shell)
+    };
+    let command = if windows {
+        format!("& {python} {script}")
+    } else {
+        copilot_hook_command(&python, &script)
     };
     json!({"type": "command", key: command, "timeoutSec": 30})
 }
@@ -3504,23 +3513,59 @@ pub fn setup_windsurf(opts: &SetupOpts) -> Result<(), String> {
     Ok(())
 }
 
+/// The project adapter as its hook command names it.
+const COPILOT_PROJECT_SCRIPT: &str = ".github/hooks/copilot-cli-hook.py";
+
+/// Copilot CLI's own directory: `$COPILOT_HOME`, or `~/.copilot`.
+pub(crate) fn copilot_home(home: &Path) -> PathBuf {
+    std::env::var_os("COPILOT_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".copilot"))
+}
+
 pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
-    // Copilot CLI loads .github/hooks/*.json from the cwd with no walk-up;
-    // require a git repo so doctor detection has a stable root.
-    let repo_root = tirith_core::policy::find_repo_root(None).ok_or_else(|| {
-        "tirith setup copilot-cli requires being run inside a git repository — \
-         Copilot CLI loads hooks from the repo root"
-            .to_string()
-    })?;
+    // A repository's hooks run only in a folder the user trusts. The hooks in
+    // Copilot's own directory run everywhere.
+    let (root, hooks_dir) = match opts.scope {
+        Scope::Project => {
+            let root = tirith_core::policy::find_repo_root(None).ok_or_else(|| {
+                "tirith setup copilot-cli requires being run inside a git repository, because \
+                 Copilot CLI loads a project's hooks from the repo root. To protect every \
+                 folder, use --scope user"
+                    .to_string()
+            })?;
+            let hooks_dir = root.join(".github").join("hooks");
+            (root, hooks_dir)
+        }
+        Scope::User => {
+            let home =
+                home::home_dir().ok_or_else(|| "could not determine home directory".to_string())?;
+            let copilot = copilot_home(&home);
+            // The folder may not exist yet, so start at the nearest one that does.
+            let root = if copilot.starts_with(&home) {
+                home
+            } else {
+                copilot
+                    .ancestors()
+                    .find(|folder| folder.is_dir())
+                    .unwrap_or(&copilot)
+                    .to_path_buf()
+            };
+            (root, copilot.join("hooks"))
+        }
+    };
 
-    fs_helpers::validate_target_dir(&repo_root, Some(&repo_root))?;
-
-    let hooks_dir = repo_root.join(".github").join("hooks");
+    fs_helpers::validate_target_dir(&root, Some(&root))?;
 
     let hook_path = hooks_dir.join("copilot-cli-hook.py");
+    let script = match opts.scope {
+        Scope::Project => COPILOT_PROJECT_SCRIPT.to_string(),
+        Scope::User => path_to_utf8(&hook_path, "Copilot CLI hook")?,
+    };
     fs_helpers::write_hook_script(
         &hook_path,
-        &repo_root,
+        &root,
         crate::assets::COPILOT_HOOK_PY,
         opts.force,
         opts.dry_run,
@@ -3528,17 +3573,11 @@ pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
 
     // Tirith owns this file entirely (no merge) — we rewrite on every setup.
     let config_path = hooks_dir.join("tirith-security.json");
-    let entry = copilot_hook_entry(require_absolute_python_bin(opts)?, cfg!(windows));
+    let entry = copilot_hook_entry(require_absolute_python_bin(opts)?, &script, cfg!(windows));
     let config = json!({"version": 1, "hooks": {"preToolUse": [entry]}});
     let config_str =
         serde_json::to_string_pretty(&config).map_err(|e| format!("serialize: {e}"))?;
-    write_owned_config(
-        &config_path,
-        &repo_root,
-        &config_str,
-        opts.force,
-        opts.dry_run,
-    )?;
+    write_owned_config(&config_path, &root, &config_str, opts.force, opts.dry_run)?;
 
     if opts.update_configs {
         eprintln!();
@@ -3555,13 +3594,56 @@ pub fn setup_copilot_cli(opts: &SetupOpts) -> Result<(), String> {
     eprintln!();
     eprintln!("tirith: Copilot CLI setup complete");
     eprintln!("  Hook config: {}", config_path.display());
-    eprintln!("  IMPORTANT: Copilot CLI loads hooks from the current working directory.");
-    eprintln!(
-        "  Always launch `copilot` from the repository root ({}) so the hook is loaded.",
-        repo_root.display()
-    );
+    match opts.scope {
+        Scope::Project => {
+            eprintln!(
+                "  IMPORTANT: Copilot CLI skips this hook until you trust the folder ({}).",
+                root.display()
+            );
+            eprintln!(
+                "  With `copilot -p` it runs commands there without asking about trust. To protect"
+            );
+            eprintln!("  every folder, run: tirith setup copilot-cli --scope user");
+        }
+        Scope::User => eprintln!("  Copilot CLI runs this hook in every folder."),
+    }
     eprintln!("  Run `tirith doctor` to verify your configuration.");
     Ok(())
+}
+
+/// Windows can report a folder in its long form, `\\?\C:\dir`. Drop that prefix
+/// where the ordinary form names the same file: on a drive, within the ordinary
+/// length limit, and with no part ending in a dot, which Windows would remove.
+fn ordinary_windows_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.as_bytes().get(1..3) == Some(br":\")
+                && rest.len() < 260
+                && !rest.split('\\').any(|part| part.ends_with('.')) =>
+        {
+            rest
+        }
+        _ => path,
+    }
+}
+
+/// One command line that `cmd.exe` and PowerShell both run as written. Kiro does
+/// not say which of them runs a hook on Windows, and lets the tool run when the
+/// hook cannot start. No form of a path with a space or a quote suits both.
+fn kiro_windows_command(python: &str, script: &str) -> Result<String, String> {
+    let [python, script] = [python, script].map(ordinary_windows_path);
+    let plain = |path: &str| {
+        path.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ':' | '\\' | '/' | '.' | '_' | '-' | '~'))
+    };
+    match [python, script].into_iter().find(|path| !plain(path)) {
+        None => Ok(format!("{python} {script}")),
+        Some(path) => Err(format!(
+            "Kiro on Windows needs paths without spaces or special characters, or it cannot \
+             start the hook and runs commands unchecked: {path}. Use a Python and a project \
+             (--scope project) in such folders"
+        )),
+    }
 }
 
 pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
@@ -3587,6 +3669,16 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
     let write_root = scope_root.as_deref().expect("all Kiro scopes have a root");
 
     let hook_path = hooks_dir.join("kiro-hook.py");
+    // Absolute hook paths in both scopes (Kiro doesn't document agent-relative
+    // resolution). Before the first write: on Windows this can refuse.
+    let hook_path_text = path_to_utf8(&hook_path, "Kiro hook")?;
+    let command = if cfg!(windows) {
+        kiro_windows_command(require_absolute_python_bin(opts)?, &hook_path_text)?
+    } else {
+        // Kiro blocks on exit 2 and relays stderr to the agent as the reason.
+        let quoted = super::shell_profile::shell_quote(&hook_path_text, "bash");
+        python_hook_command(&quoted_python_bin(opts)?, &quoted, missing_python_exit_2)
+    };
     fs_helpers::write_hook_script(
         &hook_path,
         write_root,
@@ -3595,22 +3687,19 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
         opts.dry_run,
     )?;
 
-    // Absolute hook paths in both scopes (Kiro doesn't document agent-relative
-    // resolution). tools=["*"] keeps default tool access; includeMcpJson keeps
-    // the user's MCP servers.
+    // tools=["*"] keeps default tool access; includeMcpJson keeps the user's MCP
+    // servers.
     let agent_path = agents_dir.join("tirith-security.json");
-    let hook_path_text = path_to_utf8(&hook_path, "Kiro hook")?;
-    let quoted = super::shell_profile::shell_quote(&hook_path_text, "bash");
-    // Kiro blocks on exit 2 and relays stderr to the agent as the reason.
-    let command = python_hook_command(&quoted_python_bin(opts)?, &quoted, missing_python_exit_2);
+    // The name of the shell tool differs by Kiro version and platform. Match
+    // every tool, and let the hook pick out the shell ones.
     let agent = serde_json::json!({
-        "description": "Tirith security guard: intercepts execute_bash tool calls and blocks dangerous commands.",
+        "description": "Tirith security guard: checks shell commands and blocks dangerous ones.",
         "tools": ["*"],
         "includeMcpJson": true,
         "hooks": {
             "preToolUse": [
                 {
-                    "matcher": "execute_bash",
+                    "matcher": "*",
                     "command": command
                 }
             ]
@@ -3621,6 +3710,28 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
         &agent_path,
         write_root,
         &agent_str,
+        opts.force,
+        opts.dry_run,
+    )?;
+
+    // Kiro CLI 3 also runs the hooks of this directory, for every agent.
+    let every_agent = serde_json::json!({
+        "version": "v1",
+        "hooks": [
+            {
+                "name": "tirith-security",
+                "description": "Tirith security guard: checks shell commands and blocks dangerous ones.",
+                "trigger": "PreToolUse",
+                "action": {"type": "command", "command": command},
+                "timeout": 30
+            }
+        ]
+    });
+    let every_agent_path = hooks_dir.join("tirith-security.json");
+    write_owned_config(
+        &every_agent_path,
+        write_root,
+        &serde_json::to_string_pretty(&every_agent).map_err(|e| format!("serialize: {e}"))?,
         opts.force,
         opts.dry_run,
     )?;
@@ -3640,6 +3751,7 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
     eprintln!();
     eprintln!("tirith: Kiro CLI setup complete");
     eprintln!("  Agent file: {}", agent_path.display());
+    eprintln!("  Hook file: {}", every_agent_path.display());
     if created_new_workspace {
         eprintln!(
             "  Note: created a new Kiro workspace rooted at {} (no ancestor .kiro/ found).",
@@ -3652,12 +3764,14 @@ pub fn setup_kiro(opts: &SetupOpts) -> Result<(), String> {
     if matches!(opts.scope, Scope::Project) {
         eprintln!("  Note: project-scope agent uses an absolute hook path (machine-specific).");
         eprintln!(
-            "  Add {} and {} to .gitignore for shared repos, or prefer --scope user.",
+            "  Add {}, {} and {} to .gitignore for shared repos, or prefer --scope user.",
             agent_path.display(),
+            every_agent_path.display(),
             hook_path.display()
         );
     }
-    eprintln!("  To use: kiro-cli --agent tirith-security  (or merge the hooks block from");
+    eprintln!("  Kiro CLI 3 or later: the hook file covers every agent.");
+    eprintln!("  Kiro CLI 2: kiro-cli --agent tirith-security  (or merge the hooks block from");
     eprintln!(
         "  {} into your existing custom agent).",
         agent_path.display()
@@ -6497,7 +6611,10 @@ mod tests {
                 "kiro",
                 python_hook_command(&quoted_gone, "adapter.py", missing_python_exit_2),
             ),
-            ("copilot-cli", copilot_hook_command(&quoted_gone)),
+            (
+                "copilot-cli",
+                copilot_hook_command(&quoted_gone, COPILOT_PROJECT_SCRIPT),
+            ),
         ] {
             let (code, stdout, stderr) =
                 run_generated_hook(&["/bin/sh", "-c", &command], root.path(), false, "{}");
@@ -7935,6 +8052,16 @@ mod tests {
         &rest[..end]
     }
 
+    /// How a Kiro command names Python: quoted on Unix, plain on Windows, where
+    /// a quoted program is not a command in PowerShell.
+    fn kiro_python(opts: &SetupOpts) -> String {
+        if cfg!(windows) {
+            test_python_bin().to_string()
+        } else {
+            quoted_python_bin(opts).unwrap()
+        }
+    }
+
     fn unquote_posix(s: &str) -> String {
         let trimmed = s.trim();
         if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
@@ -7994,9 +8121,13 @@ mod tests {
 
     #[test]
     fn copilot_runs_the_hook_with_the_shell_of_each_platform() {
-        let unix = copilot_hook_entry("/usr/bin/python3", false);
+        let unix = copilot_hook_entry("/usr/bin/python3", COPILOT_PROJECT_SCRIPT, false);
         assert!(unix["bash"].is_string() && unix.get("powershell").is_none());
-        let windows = copilot_hook_entry(r"C:\Program Files\Python\python.exe", true);
+        let windows = copilot_hook_entry(
+            r"C:\Program Files\Python\python.exe",
+            COPILOT_PROJECT_SCRIPT,
+            true,
+        );
         assert_eq!(
             windows,
             json!({
@@ -8037,7 +8168,7 @@ mod tests {
             assert_eq!(entry["type"], "command");
             assert_eq!(
                 *entry,
-                copilot_hook_entry(test_python_bin(), cfg!(windows)),
+                copilot_hook_entry(test_python_bin(), COPILOT_PROJECT_SCRIPT, cfg!(windows)),
                 "the interpreter is pinned while Copilot's hook path stays repo-relative"
             );
             #[cfg(unix)]
@@ -8051,9 +8182,82 @@ mod tests {
             assert_eq!(entry["timeoutSec"], 30);
             assert!(
                 entry.get("cwd").is_none(),
-                "no cwd field — Copilot loads relative to its own cwd"
+                "no cwd field: Copilot runs a hook in the repository root"
             );
         });
+    }
+
+    #[test]
+    fn setup_copilot_cli_user_scope_covers_every_folder() {
+        with_fake_env(false, |home, _cwd| {
+            setup_copilot_cli(&opts_for(Scope::User)).unwrap();
+
+            // One `join` per part, so that the separators match on Windows.
+            let hook = home
+                .join(".copilot")
+                .join("hooks")
+                .join("copilot-cli-hook.py");
+            assert!(hook.exists());
+            let raw =
+                std::fs::read_to_string(home.join(".copilot/hooks/tirith-security.json")).unwrap();
+            let config: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                config["hooks"]["preToolUse"],
+                json!([copilot_hook_entry(
+                    test_python_bin(),
+                    hook.to_str().unwrap(),
+                    cfg!(windows)
+                )]),
+                "the hook names its script by its full path"
+            );
+        });
+    }
+
+    #[test]
+    fn setup_copilot_cli_creates_a_configured_home_that_does_not_exist_yet() {
+        with_fake_env(false, |home, _cwd| {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let copilot = elsewhere.path().canonicalize().unwrap().join("new/copilot");
+            assert!(!copilot.starts_with(home));
+            let _home = EnvGuard::set("COPILOT_HOME", &copilot);
+            setup_copilot_cli(&opts_for(Scope::User)).unwrap();
+            assert!(copilot.join("hooks/tirith-security.json").is_file());
+            assert!(copilot.join("hooks/copilot-cli-hook.py").is_file());
+        });
+    }
+
+    #[test]
+    fn kiro_gets_a_windows_command_that_every_shell_runs_or_none() {
+        let script = r"C:\Users\dev~1\.kiro\hooks\kiro-hook.py";
+        assert_eq!(
+            kiro_windows_command(r"C:\Python313\python.exe", script).unwrap(),
+            r"C:\Python313\python.exe C:\Users\dev~1\.kiro\hooks\kiro-hook.py"
+        );
+        assert_eq!(
+            kiro_windows_command(r"\\?\C:\py\python.exe", r"\\?\D:\work\.kiro\kiro-hook.py")
+                .unwrap(),
+            r"C:\py\python.exe D:\work\.kiro\kiro-hook.py"
+        );
+        let long = format!(r"\\?\C:\{}\kiro-hook.py", "a".repeat(260));
+        for (python, script) in [
+            (r"C:\py\python.exe", long.as_str()),
+            (r"C:\py\python.exe", r"\\?\C:\a.\kiro-hook.py"),
+            (r"C:\py\python.exe", r"\\?\UNC\server\share\kiro-hook.py"),
+            (r"C:\Program Files\Python\python.exe", script),
+            (
+                r"C:\py\python.exe",
+                r"C:\Users\A B\.kiro\hooks\kiro-hook.py",
+            ),
+            (r"C:\py\python.exe", r"C:\a&b\kiro-hook.py"),
+            (r"C:\py\python.exe", r"C:\a'b\kiro-hook.py"),
+            (r"C:\py\python.exe", r"C:\%a%\kiro-hook.py"),
+            (r"C:\py\python.exe", r"C:\$a\kiro-hook.py"),
+        ] {
+            assert!(
+                kiro_windows_command(python, script).is_err(),
+                "{python} {script}"
+            );
+        }
     }
 
     #[test]
@@ -8090,13 +8294,25 @@ mod tests {
             assert_eq!(v["tools"], serde_json::json!(["*"]));
             assert_eq!(v["includeMcpJson"], true);
             let entry = &v["hooks"]["preToolUse"][0];
-            assert_eq!(entry["matcher"], "execute_bash");
+            assert_eq!(entry["matcher"], "*");
 
             let cmd = entry["command"].as_str().expect("command is string");
-            let path_part = unquote_posix(hook_command_adapter(
-                cmd,
-                &quoted_python_bin(&opts).unwrap(),
-            ));
+            let raw = std::fs::read_to_string(
+                home.join(".kiro")
+                    .join("hooks")
+                    .join("tirith-security.json"),
+            )
+            .unwrap();
+            let every_agent: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(every_agent["version"], "v1");
+            let every_agent = &every_agent["hooks"][0];
+            assert_eq!(every_agent["trigger"], "PreToolUse");
+            assert_eq!(
+                every_agent["action"],
+                json!({"type": "command", "command": cmd})
+            );
+            assert!(every_agent.get("matcher").is_none(), "it sees every tool");
+            let path_part = unquote_posix(hook_command_adapter(cmd, &kiro_python(&opts)));
             let expected = hook.display().to_string();
             assert_eq!(
                 path_part, expected,
@@ -8119,10 +8335,7 @@ mod tests {
             let cmd = v["hooks"]["preToolUse"][0]["command"]
                 .as_str()
                 .expect("command is string");
-            let path_part = unquote_posix(hook_command_adapter(
-                cmd,
-                &quoted_python_bin(&opts).unwrap(),
-            ));
+            let path_part = unquote_posix(hook_command_adapter(cmd, &kiro_python(&opts)));
             let path = std::path::Path::new(&path_part);
             assert!(
                 path.is_absolute(),

@@ -1,6 +1,6 @@
 # Native ARM MSRV builder. This is CI infrastructure, not an installed Tirith
 # dependency or an elevation requirement for containment.
-FROM rust:1.83-slim-bookworm@sha256:200f14b0b84ac302774ef5963119f7d949fcf72bd24b365f5ddb829b254c9594
+FROM rust:1.89-slim-bookworm@sha256:d7fc7de78bb8c1469933aeecbf801314d30d7d6e9f0578bba4cfa285bfa37fe6
 RUN apt-get update \
     && apt-get install --no-install-recommends -y musl-tools \
     && rm -rf /var/lib/apt/lists/* \

@@ -4,8 +4,17 @@ use tirith_core::clipboard::ClipboardSourceState;
 use tirith_core::engine::{self, AnalysisContext};
 use tirith_core::extract::ScanContext;
 use tirith_core::tokenize::ShellType;
-use tirith_core::verdict::{Evidence, Finding, RuleId, Severity, Verdict};
+use tirith_core::verdict::{Action, Evidence, Finding, RuleId, Severity, Verdict};
 use tirith_test_support::GlobalStateGuard;
+
+fn isolated() -> GlobalStateGuard {
+    let mut state = GlobalStateGuard::new().unwrap();
+    for key in ["TIRITH", "TIRITH_SERVER_URL", "TIRITH_API_KEY"] {
+        state.remove_env(key);
+    }
+    std::fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+    state
+}
 
 fn analyze(input: &str) -> Verdict {
     engine::analyze(&AnalysisContext {
@@ -44,7 +53,7 @@ fn assert_raw_evidence(finding: &Finding, expected: &str) {
 
 #[test]
 fn numeric_destinations_show_original_host_and_canonical_address() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     // curl accepts every non-option operand as a URL, including values in the
     // port range. These normalizations also match libcurl's offline URL API.
     for (raw, canonical) in [
@@ -90,7 +99,7 @@ fn numeric_destinations_show_original_host_and_canonical_address() {
 
 #[test]
 fn separate_numeric_operand_is_not_a_port_for_the_previous_url() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     for (raw, canonical) in [("8080", "0.0.31.144"), ("8082", "0.0.31.146")] {
         let verdict = analyze(&format!("curl -sv 203.0.113.10 {raw}"));
         let findings = raw_ip_findings(&verdict);
@@ -113,8 +122,102 @@ fn separate_numeric_operand_is_not_a_port_for_the_previous_url() {
 }
 
 #[test]
+fn numeric_curl_diagnostics_do_not_replace_independent_policy_findings() {
+    let state = isolated();
+    let dir = state.roots().policy.join(".tirith");
+    std::fs::create_dir(&dir).unwrap();
+    // The network deny uses the canonical address. The blocklist matches
+    // original text, including the *other* operand of the second command.
+    std::fs::write(
+        dir.join("policy.yaml"),
+        "network_deny: [8.8.8.8, 0.0.31.144]\nblocklist: ['134744072', example.com]\n",
+    )
+    .unwrap();
+
+    for (input, raw, address, blocked, operands) in [
+        (
+            "curl -sv 134744072",
+            "134744072",
+            "8.8.8.8",
+            "134744072",
+            &["134744072"][..],
+        ),
+        (
+            "curl -sv example.com 8080",
+            "8080",
+            "0.0.31.144",
+            "example.com",
+            &["example.com", "8080"][..],
+        ),
+    ] {
+        let verdict = analyze(input);
+        assert_eq!(verdict.action, Action::Block, "{input}: {verdict:?}");
+        assert_eq!(verdict.tier_reached, 3);
+        let ips = raw_ip_findings(&verdict);
+        assert_eq!(ips.len(), 1, "{input}: {verdict:?}");
+        assert_raw_evidence(ips[0], raw);
+        assert_eq!(
+            ips[0].description,
+            format!(
+                "URL host '{raw}' is interpreted as IP address {address} instead of a domain name"
+            )
+        );
+        for (rule, operand) in [
+            (RuleId::CommandNetworkDeny, raw),
+            (RuleId::PolicyBlocklisted, blocked),
+        ] {
+            let mut matches = verdict.findings.iter().filter(|f| f.rule_id == rule);
+            let finding = matches
+                .next()
+                .unwrap_or_else(|| panic!("{input}: missing {rule}: {verdict:?}"));
+            assert_eq!(finding.severity, Severity::Critical);
+            assert_raw_evidence(finding, operand);
+            assert!(matches.next().is_none(), "{input}: {verdict:?}");
+        }
+        let schemeless = verdict
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == RuleId::SchemelessToSink);
+        assert_eq!(schemeless.clone().count(), operands.len(), "{input}");
+        for operand in operands {
+            assert!(
+                schemeless.clone().any(|f| matches!(
+                    f.evidence.as_slice(), [Evidence::Url { raw }] if raw == *operand
+                )),
+                "{input}: missing schemeless evidence {operand}: {verdict:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn numeric_option_values_do_not_add_diagnostics_to_a_later_destination() {
+    let _state = isolated();
+    for input in [
+        "git clone --depth 1 https://134744072/repo",
+        "git clone --depth=1 --jobs 2 https://134744072/repo",
+        "wget -t 3 https://134744072/repo",
+        "wget -qt3 --base=https://134744072/repo",
+        "wget --tries 3 https://134744072/repo",
+    ] {
+        let verdict = analyze(input);
+        let ips = raw_ip_findings(&verdict);
+        assert_eq!(ips.len(), 1, "{input}: {verdict:?}");
+        assert_raw_evidence(ips[0], "134744072");
+        assert!(ips[0].description.contains("8.8.8.8"));
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .all(|finding| finding.rule_id != RuleId::SchemelessToSink),
+            "{input}: {verdict:?}"
+        );
+    }
+}
+
+#[test]
 fn actual_option_values_are_consumed_but_following_urls_remain_visible() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     for options in [
         "--local-port 8080",
         "--local-port=8080",
@@ -145,7 +248,7 @@ fn actual_option_values_are_consumed_but_following_urls_remain_visible() {
 
 #[test]
 fn explicit_port_stays_attached_to_its_host() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     let verdict = analyze("curl -sv http://203.0.113.10:8080/");
     let findings = raw_ip_findings(&verdict);
     assert_eq!(findings.len(), 1, "{verdict:?}");
@@ -158,7 +261,7 @@ fn explicit_port_stays_attached_to_its_host() {
 
 #[test]
 fn schemeless_host_evidence_excludes_userinfo_port_and_path() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     for operand in [
         "0x08080808:8081/payload?x=1#part",
         "user@0x08080808/payload?x=1#part",
@@ -179,7 +282,7 @@ fn schemeless_host_evidence_excludes_userinfo_port_and_path() {
 
 #[test]
 fn ipv6_spelling_is_preserved_and_loopback_exemptions_are_unchanged() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     let raw = "[2001:0db8:0000:0000:0000:0000:0000:0001]";
     for operand in [format!("{raw}:8080/"), format!("http://{raw}/")] {
         let verdict = analyze(&format!("curl -sv '{operand}'"));
@@ -203,7 +306,7 @@ fn ipv6_spelling_is_preserved_and_loopback_exemptions_are_unchanged() {
 
 #[test]
 fn malformed_percent_userinfo_never_enters_raw_ip_diagnostics() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     let canary = "q7z9canary";
     for userinfo in [
         "user:q7z9canary%",
@@ -234,7 +337,7 @@ fn malformed_percent_userinfo_never_enters_raw_ip_diagnostics() {
 
 #[test]
 fn explicit_curl_non_special_schemes_keep_numeric_ip_detection() {
-    let _state = GlobalStateGuard::new().unwrap();
+    let _state = isolated();
     for scheme in ["sftp", "scp", "ftps", "smtp"] {
         for raw in ["134744072", "0x08080808", "010.010.010.010", "8.526344"] {
             let operand = format!("{scheme}://user:password@{raw}:8022/path");

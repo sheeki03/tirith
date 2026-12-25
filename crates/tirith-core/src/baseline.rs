@@ -36,9 +36,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::utc;
 use crate::verdict::RuleId;
 
 /// Sliding-window length. Observations older than this are pruned and never
@@ -115,7 +117,7 @@ impl PatternKey {
             ecosystem: self.ecosystem,
             sudo_flag: self.sudo_flag,
             cwd_repo_hash: self.cwd_repo_hash,
-            seen_at: chrono::Utc::now().to_rfc3339(),
+            seen_at: utc::rfc3339(Timestamp::now()),
         }
     }
 }
@@ -464,41 +466,46 @@ fn parse_store(path: &Path) -> Vec<Observation> {
         .collect()
 }
 
-/// Parse `seen_at` to a UTC timestamp; `None` when unparseable.
-fn parse_seen_at(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
+/// Age is measured in whole 24-hour days, truncated toward zero.
+fn timestamp_in_window(ts: Timestamp, now: Timestamp) -> bool {
+    let age_days = now.duration_since(ts).as_secs() / 86_400;
+    (0..WINDOW_DAYS).contains(&age_days)
 }
 
-/// `true` when `seen_at` is within `WINDOW_DAYS` of `now`. Unparseable or
-/// FUTURE-dated rows (clock skew / tampered store — negative age) are dropped so
-/// a corrupt row can't stay permanently in-window and crowd out real entries.
-fn in_window(seen_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    match parse_seen_at(seen_at) {
-        Some(ts) => {
-            let age_days = now.signed_duration_since(ts).num_days();
-            (0..WINDOW_DAYS).contains(&age_days)
+/// Only observations with a usable timestamp count as evidence.
+fn in_window(seen_at: &str, now: Timestamp) -> bool {
+    utc::parse_rfc3339(seen_at).is_ok_and(|ts| timestamp_in_window(ts, now))
+}
+
+/// Preserve unsupported historic instants (e.g. leap seconds) outside the LRU.
+/// A malformed `seen_at` on a known observation is still pruned; unreadable
+/// records of unknown shape still pass through verbatim.
+fn compact(lines: Vec<String>, now: Timestamp, limit: usize) -> std::io::Result<Vec<String>> {
+    let mut parsed = Vec::new();
+    let mut preserved = Vec::new();
+    for line in lines {
+        let Ok(obs) = serde_json::from_str::<Observation>(&line) else {
+            preserved.push(line);
+            continue;
+        };
+        match utc::parse_rfc3339_detailed(&obs.seen_at) {
+            Ok(ts) if timestamp_in_window(ts, now) => parsed.push((ts, obs)),
+            Err(utc::Rfc3339Error::Unsupported) => preserved.push(line),
+            Ok(_) | Err(utc::Rfc3339Error::Malformed) => {}
         }
-        None => false,
     }
-}
 
-/// Apply the window-prune and the LRU cap to a parsed observation list.
-/// Returns the retained observations in chronological order (oldest first).
-fn compact(mut obs: Vec<Observation>, now: chrono::DateTime<chrono::Utc>) -> Vec<Observation> {
-    obs.retain(|o| in_window(&o.seen_at, now));
-    // LRU cap: keep the newest MAX_ENTRIES (sort oldest→newest by seen_at).
-    if obs.len() > MAX_ENTRIES {
-        obs.sort_by(|a, b| {
-            let ta = parse_seen_at(&a.seen_at);
-            let tb = parse_seen_at(&b.seen_at);
-            ta.cmp(&tb)
-        });
-        let drop_count = obs.len() - MAX_ENTRIES;
-        obs.drain(0..drop_count);
+    // Keep the newest observations by instant, retaining append order on ties.
+    let drop_count = parsed.len().saturating_sub(limit);
+    if drop_count > 0 {
+        parsed.sort_by_key(|(ts, _)| *ts);
     }
-    obs
+    let mut out = Vec::with_capacity(parsed.len() - drop_count + preserved.len());
+    for (_, obs) in parsed.into_iter().skip(drop_count) {
+        out.push(serde_json::to_string(&obs).map_err(std::io::Error::other)?);
+    }
+    out.extend(preserved);
+    Ok(out)
 }
 
 /// Append `obs` to the JSONL store, creating parent dirs + the file (`0600`).
@@ -561,7 +568,7 @@ fn line_count(store: &Path) -> usize {
 /// Look up how many times `key`'s pattern appears in the window of the store at
 /// `store`. A near-noop when the store is absent (one failed `open`).
 pub fn lookup_at(store: &Path, key: &PatternKey) -> SeenCount {
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let count = parse_store(store)
         .into_iter()
         .filter(|o| in_window(&o.seen_at, now) && key.matches(o))
@@ -582,7 +589,7 @@ pub fn record_at(store: &Path, key: PatternKey) -> std::io::Result<()> {
     let obs = key.into_observation();
     append_observation(store, &obs)?;
     if line_count(store) > COMPACT_TRIGGER {
-        compact_store_at(store, chrono::Utc::now())?;
+        compact_store_at(store, Timestamp::now())?;
     }
     Ok(())
 }
@@ -595,7 +602,7 @@ pub fn record_at(store: &Path, key: PatternKey) -> std::io::Result<()> {
 /// schema field, transient hiccup) is carried THROUGH the rewrite VERBATIM
 /// (R12 #F) — strictly safer than deleting a real observation that failed to
 /// parse once.
-fn compact_store_at(store: &Path, now: chrono::DateTime<chrono::Utc>) -> std::io::Result<()> {
+fn compact_store_at(store: &Path, now: Timestamp) -> std::io::Result<()> {
     // PARTIAL-READ GUARD (R13 #1): compaction rewrites from the lines just read,
     // so an incomplete read (a real mid-file I/O fault) would PERMANENTLY DROP
     // the unread tail — skip compaction and leave the store intact; the append
@@ -605,27 +612,13 @@ fn compact_store_at(store: &Path, now: chrono::DateTime<chrono::Utc>) -> std::io
     if !complete {
         return Ok(());
     }
-    let mut parsed: Vec<Observation> = Vec::new();
-    let mut preserved: Vec<String> = Vec::new();
-    for line in lines {
-        match serde_json::from_str::<Observation>(&line) {
-            Ok(o) => parsed.push(o),
-            Err(_) => preserved.push(line),
-        }
-    }
-    let compacted = compact(parsed, now);
-    let mut out_lines: Vec<String> = Vec::with_capacity(compacted.len() + preserved.len());
-    for o in &compacted {
-        out_lines.push(serde_json::to_string(o).map_err(std::io::Error::other)?);
-    }
-    out_lines.extend(preserved);
-    rewrite_store_lines(store, &out_lines)
+    rewrite_store_lines(store, &compact(lines, now, MAX_ENTRIES)?)
 }
 
 /// Top `limit` patterns by in-window count, descending. Ties broken by rule_id
 /// then the hashes for a deterministic order.
 pub fn status_at(store: &Path, limit: usize) -> Vec<TopPattern> {
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let mut counts: std::collections::HashMap<PatternKey, u32> = std::collections::HashMap::new();
     for o in parse_store(store) {
         if !in_window(&o.seen_at, now) {
@@ -667,7 +660,7 @@ pub fn status_at(store: &Path, limit: usize) -> Vec<TopPattern> {
 /// Total in-window observation count for the store at `store`. Drives the
 /// `doctor` early-baseline-mode threshold.
 pub fn entry_count_at(store: &Path) -> usize {
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     parse_store(store)
         .into_iter()
         .filter(|o| in_window(&o.seen_at, now))
@@ -769,6 +762,7 @@ pub fn anomaly_rule(seen: SeenCount) -> Option<RuleId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use tempfile::tempdir;
 
     fn key(rule: &str) -> PatternKey {
@@ -797,7 +791,7 @@ mod tests {
             return;
         }
         // Must be a no-op and must NOT rewrite the FIFO into a regular file.
-        compact_store_at(&store, chrono::Utc::now()).expect("incomplete read skips, returns Ok");
+        compact_store_at(&store, Timestamp::now()).expect("incomplete read skips, returns Ok");
         assert!(
             std::fs::symlink_metadata(&store)
                 .unwrap()
@@ -866,18 +860,31 @@ mod tests {
     }
 
     #[test]
+    fn observation_window_uses_whole_elapsed_days_and_requires_an_offset() {
+        let epoch = Timestamp::UNIX_EPOCH;
+        let now = epoch + SignedDuration::from_hours(WINDOW_DAYS * 24);
+        assert!(!in_window("1969-12-31T19:00:00-05:00", now));
+        assert!(in_window("1969-12-31T19:00:00.000000001-05:00", now));
+        assert!(!in_window("1970-01-01T00:00:01", now));
+
+        assert!(in_window("1970-01-01T23:59:59.999999999Z", epoch));
+        assert!(!in_window("1970-01-02T00:00:00Z", epoch));
+    }
+
+    #[test]
     fn out_of_window_observations_are_not_counted() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let dir = tempdir().unwrap();
         let store = store_in(dir.path());
         // One old (out-of-window) observation by hand.
+        let old_time = Timestamp::now() - SignedDuration::from_hours((WINDOW_DAYS + 5) * 24);
         let old = Observation {
             rule_id: "curl_pipe_shell".to_string(),
             host_hash: Some("abc123".to_string()),
             ecosystem: None,
             sudo_flag: false,
             cwd_repo_hash: Some("deadbeef".to_string()),
-            seen_at: (chrono::Utc::now() - chrono::Duration::days(WINDOW_DAYS + 5)).to_rfc3339(),
+            seen_at: utc::rfc3339(old_time),
         };
         rewrite_store_lines(&store, &[serde_json::to_string(&old).unwrap()]).unwrap();
         // Out of window → first time again.
@@ -936,6 +943,38 @@ mod tests {
     }
 
     #[test]
+    fn compact_legacy_timestamp() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        let now = utc::parse_rfc3339("2017-01-01T00:01:00Z").unwrap();
+        let leap =
+            r#"{"seen_at":"2016-12-31T23:59:60Z", "rule_id":"leap", "sudo_flag":false, "v":1}"#;
+        let end = r#"{"rule_id":"end","sudo_flag":false,"seen_at":"9999-12-31T23:59:59Z"}"#;
+        let bad = r#"{"rule_id":"bad","sudo_flag":false,"seen_at":"2017-01-01T00:00:00"}"#;
+        let old = r#"{"rule_id":"old","sudo_flag":false,"seen_at":"2016-01-01T00:00:00Z"}"#;
+        let opaque = format!("  {leap}\t\n{end}\n");
+        std::fs::write(&store, format!("{old}\n{bad}\n{opaque}")).unwrap();
+
+        compact_store_at(&store, now).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), opaque);
+        let rows = parse_store(&store);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !in_window(&row.seen_at, now)));
+    }
+
+    #[test]
+    fn compact_applies_lru_only_to_usable_observations() {
+        let now = utc::parse_rfc3339("2017-01-01T00:01:00Z").unwrap();
+        let newer = r#"{"rule_id":"a","sudo_flag":false,"seen_at":"2016-12-31T23:00:00-01:00"}"#;
+        let older = r#"{"rule_id":"b","sudo_flag":false,"seen_at":"2016-12-31T23:59:59Z"}"#;
+        let future = r#"{"rule_id":"c","sudo_flag":false,"seen_at":"2017-01-02T00:01:00Z"}"#;
+        let leap = r#"{"rule_id":"d","sudo_flag":false,"seen_at":"2016-12-31T23:59:60Z"}"#;
+        let lines = vec![newer.into(), older.into(), future.into(), leap.into()];
+        assert_eq!(compact(lines, now, 1).unwrap(), [newer, leap]);
+    }
+
+    #[test]
     fn compaction_preserves_unparseable_lines_and_prunes_parsed() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // R12 #F: compaction window-prunes PARSED rows without dropping an
@@ -943,7 +982,7 @@ mod tests {
         // out-of-window (pruned), and one unparseable line (preserved verbatim).
         let dir = tempdir().unwrap();
         let store = store_in(dir.path());
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
 
         let in_window_obs = Observation {
             rule_id: "rule_keep".to_string(),
@@ -951,15 +990,16 @@ mod tests {
             ecosystem: None,
             sudo_flag: false,
             cwd_repo_hash: None,
-            seen_at: now.to_rfc3339(),
+            seen_at: utc::rfc3339(now),
         };
+        let old_time = now - SignedDuration::from_hours((WINDOW_DAYS + 5) * 24);
         let old_obs = Observation {
             rule_id: "rule_old".to_string(),
             host_hash: None,
             ecosystem: None,
             sudo_flag: false,
             cwd_repo_hash: None,
-            seen_at: (now - chrono::Duration::days(WINDOW_DAYS + 5)).to_rfc3339(),
+            seen_at: utc::rfc3339(old_time),
         };
         let unknown =
             r#"{"schema":"v2","rule_id":"future","seen_at":"2026-01-01T00:00:00Z","extra":true}"#;
@@ -1256,7 +1296,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = store_in(dir.path());
         // A valid recent observation alongside a junk line and a blank line.
-        let recent = chrono::Utc::now().to_rfc3339();
+        let recent = utc::rfc3339(Timestamp::now());
         std::fs::write(
             &store,
             format!(
@@ -1282,7 +1322,7 @@ mod tests {
         // must NOT count as in-window forever.
         let dir = tempdir().unwrap();
         let store = store_in(dir.path());
-        let future = (chrono::Utc::now() + chrono::Duration::days(10)).to_rfc3339();
+        let future = utc::rfc3339(Timestamp::now() + SignedDuration::from_hours(10 * 24));
         std::fs::write(
             &store,
             format!(

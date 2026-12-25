@@ -1,11 +1,12 @@
 # Rollout and rollback: the Web3 and untrusted-task boundary
 
-> **Historical record.** This runbook was written for the release that first
-> shipped these features (0.4.0) and predates 0.5.0. Statements here about what
-> is pending, "before merge", unreachable, or not yet wired describe that
-> moment. It is kept as the staging and rollback reference. For what each
-> capability does today, read [enforcement coverage](enforcement-coverage.md)
-> and the [Web3 command guard](security/web3-command-guard.md).
+> **Use [Stage 0](#stage-0-before-merge-release-owner) for the current
+> ThreatDB change window.** The feature rollout, measurements and
+> [original evidence](release-evidence-web3-task-boundary.md) describe the
+> 0.4.0 integration, not qualification of [published v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0)
+> or a successor. See the [active decision register](implementation-plan.md#current-checkpoint)
+> for open holds, [enforcement coverage](enforcement-coverage.md) and the
+> [Web3 command guard](security/web3-command-guard.md) for current behavior.
 
 This is the operator runbook for the release that adds the Web3 command guard,
 the untrusted-task boundary, and the explicit audit and receipt commands. It
@@ -93,28 +94,69 @@ repo-policy sanitation, and the Web3 detection findings themselves.
 
 ## Stage 0: before merge (release owner)
 
-1. **Pause both scheduled ThreatDB workflows** and independently verify the
-   disabled state. They are `.github/workflows/threatdb.yml` on a `15 4 * * *`
-   cron and `.github/workflows/threatdb-source-pins.yml` on a `37 2 * * *`
-   cron. Neither may run against the corrected compiler until the shadow build
-   has been reviewed: the pin watcher builds `tirith-threatdb-compile` from the
-   tree and compiles candidate snapshots, and it opens or refreshes a pin-bump
-   PR against `.github/threatdb-source-pins.json` whenever an upstream revision
-   moves.
-2. **Keep the signed last-known-good database active** for clients throughout.
-3. **Run one full shadow ThreatDB build** against pinned live-shape snapshots.
-   Record per-source accepted, rejected, withdrawn, and unresolved counts, and
-   the pinned source revisions.
+**Identify the deployed workflows before acting.** A branch checkout does not
+change the schedules on `main`. At the reviewed upstream base
+`6f406e88267e0b658eae5820fcc6a7bd73b6a6ee`, the pin watcher is still a
+scheduled writer. Read back the live head, workflow definitions, enabled
+states and outstanding runs; stop and reconcile any change to that baseline.
+
+| Workflow | Trigger and authority | During the window |
+|---|---|---|
+| [Upstream pin watcher](https://github.com/sheeki03/tirith/blob/6f406e88267e0b658eae5820fcc6a7bd73b6a6ee/.github/workflows/threatdb-source-pins.yml) | Daily `37 2 * * *` UTC. Builds `tirith-threatdb-compile` and can push a branch and open or refresh a pin PR. | Pause the deployed writer. Never dispatch it as a read-only test or reuse an existing proposal. |
+| [This branch's replacement](../.github/workflows/threatdb-source-pins.yml) | Same filename, **manual only**, `main` only, `contents: read`. Produces test-key review artifacts, not a PR, accepted pins or a database for clients. | No schedule to resume. A branch dispatch cannot exercise the `main` job. |
+| [Production publisher](../.github/workflows/threatdb.yml) | Daily `15 4 * * *` UTC or manual on `main`. Fetches again, signs and can change `threatdb-current` and `main`. | Pause separately. A manual run is a production write, not a dry run. |
+| [Source health](../.github/workflows/threatdb-source-health.yml) | This branch defines daily `23 6 * * *` UTC and manual monitoring on `main`, read-only. | Leave monitoring in place where deployed. Neither a health report nor a new signature proves source adoption. |
+
+1. **Obtain explicit release-owner authorization** for the named workflows,
+   exact revision, operator, pause, drain and merge window. Record the prior
+   states, signed generation and both discovery pointers. Have a second
+   reviewer confirm them. Candidate review alone authorizes no workflow or
+   settings change, merge, signer use, PR write or publication.
+2. **Stop writes before draining runs.** Disable the publisher and the
+   deployed write-capable watcher before the merge. Independently read back
+   both disabled states. Account for every non-completed run, including
+   queued and waiting runs; cancel under the approved procedure and confirm
+   termination. Recheck the head, pointers and any proposal changes after
+   drain. Hold on ambiguity. Keep the signed last-known-good database,
+   snapshots and immutable assets available throughout.
+3. **Shadow the exact compiler in isolation** with a test key, no production
+   credentials and pinned live-shape snapshots. Record source revisions,
+   compiler and lockfile identity, attribution, snapshot digests and per-source
+   accepted, rejected, withdrawn and unresolved counts. Compare against the
+   signed baseline. Test proposed pins individually and recompile the exact
+   combined selection; keep accepted pins and `NOTICE` unchanged pending
+   separate review. A stale head must yield no proposal.
 4. **Run the `@solana/web3.js` boundary regression.** `1.95.5` clear, `1.95.6`
    malicious, `1.95.7` malicious, `1.95.8` clear. A patched version falsely
-   blocked is a release stop, not a bug report.
-5. **Verify backward compatibility loads:** a pre-existing policy, a v1 command
-   card, a v1 and a v2 database, the frozen default MCP tool list, and legacy
-   receipts.
-6. **Confirm PR CI needs no new external network.**
-7. **Re-enable the workflow only after** source revision, count, and signing
-   verification, then trigger and monitor one deliberate verification run.
-   Disable again on drift.
+   blocked is a release stop. Verify backward compatibility loads: a
+   pre-existing policy, a v1 command card, v1 and v2 databases, the frozen
+   default MCP tool list and legacy receipts. Confirm PR CI needs no new
+   external network.
+5. **Keep the writers paused through review and any authorized merge.**
+   Recheck the deployed workflow bytes and effective permissions at the new
+   head. If the scheduled writer is still deployed, leave it disabled.
+   Only after confirming the manual replacement has no schedule, write
+   job, signing credentials or PR action may the owner authorize enabling
+   that replacement and dispatching it on `main` while publication stays
+   paused. Require artifact-only output for a valid proposal and no proposal
+   for a stale one. Do not restore the old PR writer or add a schedule.
+6. **Resume publication only by separate owner decision.** Require reviewed
+   revisions, counts, signing configuration and an independently rehearsed
+   [publication and rollback route](release-checklist.md#release-authority-prerequisites).
+   This branch's direct publisher refuses protected or unknown `main`;
+   do not weaken protection or exempt a bot to resume it. If the route is
+   unavailable, hold. Otherwise, outside the cron window, re-enable only
+   the authorized publisher and monitor one deliberate run before leaving
+   it scheduled. Enabling it also restores its cron.
+7. **Verify what clients receive.** Revalidate the new fetch, including
+   rolling inputs, and check the higher signed sequence, format, sizes and
+   hashes against both public discovery surfaces and a cold client. Record
+   the new head. On drift or partial writes, pause again, retain evidence
+   and [reconcile both pointers](threatdb-v2-rollout.md#phase-4-publish-and-rollback)
+   before any retry. Never assume cancellation undid a write. A v1 refresh
+   does not authorize v2 activation.
+
+### Original feature scope (0.4.0)
 
 **No new live feed and no new database format is enabled by this release.** No
 Polkadot, MISP, PhishTank, ScamSniffer, or Chainabuse channel is activated, and

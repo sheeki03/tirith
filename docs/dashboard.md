@@ -35,7 +35,8 @@ again. The service stops on its own after 30 minutes without activity.
   metadata and never grants trust.
 - **Protection:** compare the Comfortable, Balanced and Strict profiles and
   change personal settings. Every change shows a preview first. See
-  [profiles and settings](profiles-and-settings.md).
+  [profiles and settings](profiles-and-settings.md). An optional switch, off by
+  default, blocks every [agent skill](troubleshooting.md#agent-skills) install.
 - **Exceptions:** list, explain, shorten and revoke [trust grants](trust-grants.md).
 - **Integrations:** shell and agent integrations and their state.
 - **Settings:**

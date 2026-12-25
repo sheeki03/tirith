@@ -1,4 +1,5 @@
-use tirith_core::license;
+use jiff::{SignedDuration, Timestamp};
+use tirith_core::{license, utc};
 
 const LICENSE_FILE_READ_CAP: u64 = 1024 * 1024;
 
@@ -318,7 +319,7 @@ fn print_license_info(info: &license::LicenseInfo) {
     }
     if let Some(ref exp) = info.expires {
         eprintln!("  Expires:    {}", format_expiry(exp));
-        if let Some(days) = days_remaining(exp) {
+        if let Some(days) = days_remaining(exp, Timestamp::now()) {
             if days <= 30 {
                 eprintln!("  Remaining:  {days} day(s)");
             }
@@ -346,7 +347,7 @@ fn print_license_json(info: &license::LicenseInfo) {
             "expires".to_string(),
             serde_json::Value::String(exp.clone()),
         );
-        if let Some(days) = days_remaining(exp) {
+        if let Some(days) = days_remaining(exp, Timestamp::now()) {
             map.insert(
                 "days_remaining".to_string(),
                 serde_json::Value::Number(days.into()),
@@ -363,26 +364,26 @@ fn print_license_json(info: &license::LicenseInfo) {
 /// Format an expiry string (Unix timestamp or ISO 8601) for display.
 fn format_expiry(exp: &str) -> String {
     if let Ok(ts) = exp.parse::<i64>() {
-        if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
-            return dt.format("%Y-%m-%d %H:%M UTC").to_string();
+        if let Ok(dt) = Timestamp::from_second(ts) {
+            return dt.strftime("%Y-%m-%d %H:%M UTC").to_string();
         }
     }
     exp.to_string()
 }
 
-/// Calculate days remaining from an expiry string.
-fn days_remaining(exp: &str) -> Option<i64> {
-    let now = chrono::Utc::now();
+/// Unix expiries count whole elapsed days; legacy dates count UTC calendar days.
+fn days_remaining(exp: &str, now: Timestamp) -> Option<i64> {
     if let Ok(ts) = exp.parse::<i64>() {
-        let exp_dt = chrono::DateTime::from_timestamp(ts, 0)?;
-        let delta = exp_dt.signed_duration_since(now);
-        return Some(delta.num_days());
+        // Preserve the reporting range (-262143-01-01 through +262142-12-31)
+        // even for seconds outside the calendar formatter's narrower range.
+        if !(-8_334_601_228_800..8_210_266_876_800).contains(&ts) {
+            return None;
+        }
+        let delta = SignedDuration::from_secs(ts).checked_sub(now.as_duration())?;
+        return Some(delta.as_secs() / 86_400);
     }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(exp, "%Y-%m-%d") {
-        let today = now.date_naive();
-        return Some((date - today).num_days());
-    }
-    None
+    let date = utc::parse_date(exp).ok()?;
+    Some(i64::from((date - utc::date(now)).get_days()))
 }
 
 #[cfg(all(test, unix))]
@@ -391,6 +392,27 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn expiry_distinguishes_elapsed_days_from_utc_calendar_days() {
+        let now = Timestamp::new(0, 1).unwrap();
+        assert_eq!(days_remaining("86400", now), Some(0));
+        assert_eq!(days_remaining("-86399", now), Some(0));
+        assert_eq!(days_remaining("1970-01-02", now), Some(1));
+        assert_eq!(days_remaining("1969-12-31", now), Some(-1));
+        assert_eq!(days_remaining("1970-02-29", now), None);
+        assert_eq!(format_expiry("86400"), "1970-01-02 00:00 UTC");
+    }
+
+    #[test]
+    fn expiry_keeps_day_counts_beyond_the_calendar_display_range() {
+        let now = Timestamp::UNIX_EPOCH;
+        assert_eq!(format_expiry("8210266876799"), "8210266876799");
+        assert_eq!(days_remaining("8210266876799", now), Some(95_026_236));
+        assert_eq!(days_remaining("8210266876800", now), None);
+        assert_eq!(days_remaining("-8334601228800", now), Some(-96_465_292));
+        assert_eq!(days_remaining("-8334601228801", now), None);
+    }
 
     fn denied_license_write_policy() -> tirith_core::policy::Policy {
         let mut policy = tirith_core::policy::Policy::default();

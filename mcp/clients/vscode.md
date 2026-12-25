@@ -55,8 +55,15 @@ one of them. If you used one of those releases, run `tirith setup vscode --force
 
 **Until you have seen the hook refuse a command in your editor, assume that it is
 not loaded.** Ask the agent, not the integrated terminal, to run the command
-under [Verification](#verification). This registration is tested without an
-editor; it has not been qualified on a live VS Code host, and a fork can differ.
+under [Verification](#verification). We ran this registration in Copilot CLI
+1.0.129, whose hook format VS Code's Copilot sessions share: it refused a command
+that downloads and runs a script. It has not been qualified on a live VS Code
+host, and a fork can differ.
+
+**Trust the folder.** VS Code runs a repository's hooks in Copilot sessions only
+in a trusted folder. It [also reads](https://code.visualstudio.com/docs/copilot/customization/hooks)
+your own hooks in `~/.copilot/hooks/`, for every folder. `tirith setup copilot-cli
+--scope user` writes one there. See the [Copilot guide](copilot-cli.md#user-or-project).
 
 Copilot CLI reads the same folder. If you also use `tirith setup copilot-cli`,
 its commands are checked twice.
@@ -67,7 +74,7 @@ everyone who uses the repository runs setup.
 
 The hook is a POSIX shell script. It works on Linux, on macOS and in a remote or
 WSL window. It does not run natively on Windows, so there the agent's commands
-are not checked. Use WSL or a dev container.
+are not checked. Use the Copilot user hook above, WSL or a dev container.
 
 ## Manual Setup
 

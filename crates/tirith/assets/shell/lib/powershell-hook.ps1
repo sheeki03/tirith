@@ -1,6 +1,7 @@
 # tirith PowerShell hook
 # Overrides Enter key via PSReadLine to check commands before execution.
 # Overrides Ctrl+V to check pasted content.
+param([string]$TirithExecutable)
 
 # Guard against double-loading (session-local only).
 # If inherited from environment (exported by attacker/parent), ignore it.
@@ -65,32 +66,46 @@ $_tirithInteractive = & {
 } ([Environment]::GetCommandLineArgs())
 if (-not $_tirithInteractive) { return }
 
+# Managed profiles load the embedded hook with the approved physical checker.
+# Manual init supplies the executable that generated the script. A bare
+# dot-source supplies neither: never infer identity from PATH or an old variable.
+$_tirithShell = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh' } else { 'powershell' }
+$global:_TIRITH_BIN = $null
+if ($PSBoundParameters.ContainsKey('TirithExecutable') -and [IO.File]::Exists($TirithExecutable)) {
+    # IsPathFullyQualified isn't available in Windows PowerShell 5.1. Exclude
+    # drive-relative and current-drive-rooted names as well as relative paths.
+    $_tirithAbsolute = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+        $TirithExecutable -match '^(?:[a-z]:[\\/]|\\\\[^\\/]+\\[^\\/]+\\)' -and
+            [IO.Path]::GetExtension($TirithExecutable) -eq '.exe'
+    } else {
+        $TirithExecutable.StartsWith('/')
+    }
+    if ($_tirithAbsolute) {
+        $_tirithPath = [IO.Path]::GetFullPath($TirithExecutable)
+        $_tirithApp = $ExecutionContext.InvokeCommand.GetCommand($_tirithPath, [System.Management.Automation.CommandTypes]::Application)
+        if ($null -ne $_tirithApp -and $_tirithApp.Path -ceq $_tirithPath) {
+            $global:_TIRITH_BIN = $_tirithPath
+        }
+    }
+}
+if (-not $global:_TIRITH_BIN) {
+    Write-Host 'tirith: PowerShell hooks disabled: missing or invalid -TirithExecutable. Start with -NoProfile and use the verified native Tirith executable by absolute path.' -ForegroundColor Yellow
+    Write-Host "Managed repair: preview 'setup shell --shell $_tirithShell --force --dry-run'. Review before applying without --dry-run, then reopen the console." -ForegroundColor Yellow
+    Write-Host "Manual activation instead: run 'init --shell $_tirithShell'. Only on success, review and load the complete, nonempty stdout as one script." -ForegroundColor Yellow
+    return
+}
+
 # Give each freshly loaded shell its own correlation session, even when its
 # parent exported an ID. The double-source guard above preserves this value in
 # the same live shell. PowerShell has no strict receipt channel. This value is
-# the fallback; once the executable is resolved below, `tirith __session-id`
-# replaces its time-based part with an unpredictable one.
+# the fallback; the selected checker's `__session-id` replaces its time-based
+# part with an unpredictable one.
 $env:TIRITH_SESSION_ID = '{0:x}-{1:x}' -f $PID, [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-# M8 ch2 — surface "this shell is on the remote side of an SSH session" to
-# `tirith prompt-status` (planned for M8 ch6) and any other downstream
-# consumer. Set NOW so chunk 6 can read it without a follow-up hook patch.
-# Standard SSH env vars: SSH_CONNECTION, SSH_CLIENT, SSH_TTY. PowerShell on
-# Windows rarely sees these but PowerShell 7+ via OpenSSH does.
+# Let `tirith prompt-status` recognize the remote side of an SSH session.
 if ((-not $env:TIRITH_SSH_REMOTE) -and ($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY)) {
     $env:TIRITH_SSH_REMOTE = '1'
 }
 
-# Resolve the trusted executable once while the interactive hook is loaded.
-# Repository-local PATH changes made by a later command must not redirect the
-# security hook into an attacker-controlled `tirith` shim.
-$tirithCommand = Get-Command tirith -CommandType Application -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-if ($null -eq $tirithCommand -or [string]::IsNullOrWhiteSpace($tirithCommand.Source)) {
-    Write-Host 'tirith: executable not found; PowerShell hooks disabled' -ForegroundColor Yellow
-    $global:TIRITH_STATUS = 'off'
-    return
-}
-$global:_TIRITH_BIN = [System.IO.Path]::GetFullPath($tirithCommand.Source)
 try {
     $tirithSessionSuffix = [string](& $global:_TIRITH_BIN __session-id 2>$null)
     if ($LASTEXITCODE -eq 0 -and $tirithSessionSuffix -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
@@ -140,338 +155,360 @@ function global:_tirith_escape_preview {
 }
 
 
-function global:_tirith_parse_approval {
-    param($FilePath)
-    $script:_tirith_ap_required = "no"
-    $script:_tirith_ap_timeout = 0
-    $script:_tirith_ap_fallback = "block"
-    $script:_tirith_ap_rule = ""
-    $script:_tirith_ap_desc = ""
-
-    if (-not (Test-Path $FilePath -ErrorAction SilentlyContinue)) {
-        [Console]::Error.WriteLine("tirith: warning: approval file missing or unreadable, failing closed")
-        Remove-Item $FilePath -Force -ErrorAction SilentlyContinue  # delete on all paths
-        $script:_tirith_ap_required = "yes"
-        $script:_tirith_ap_fallback = "block"
-        return $false
-    }
-
-    $validKeys = 0
+# Use only the native application's result, never a previous command's exit
+# code. Keep the preference changes local to this invocation.
+function global:_tirith_check_input {
+    param([string]$Text, [switch]$Paste)
+    $previousExit = $global:LASTEXITCODE
+    $previousHook = $env:_TIRITH_HOOK
+    $PSNativeCommandUseErrorActionPreference = $false
+    $ErrorActionPreference = 'Continue'
+    $log = $null
+    $paths = $null
     try {
-        foreach ($rawLine in [System.IO.File]::ReadAllLines($FilePath)) {
-            $parts = $rawLine -split '=', 2
-            if ($parts.Count -ge 2) {
-                switch ($parts[0]) {
-                    "TIRITH_REQUIRES_APPROVAL" { $script:_tirith_ap_required = $parts[1]; $validKeys++ }
-                    "TIRITH_APPROVAL_TIMEOUT" {
-                        $parsed = 0
-                        if ([int]::TryParse($parts[1], [ref]$parsed)) {
-                            $script:_tirith_ap_timeout = $parsed
-                        } else {
-                            [Console]::Error.WriteLine("tirith: warning: invalid approval timeout '$($parts[1])', using 0")
-                        }
-                    }
-                    "TIRITH_APPROVAL_FALLBACK" { $script:_tirith_ap_fallback = $parts[1] }
-                    "TIRITH_APPROVAL_RULE" { $script:_tirith_ap_rule = $parts[1] }
-                    "TIRITH_APPROVAL_DESCRIPTION" { $script:_tirith_ap_desc = $parts[1] }
-                }
+        if (-not [IO.File]::Exists($global:_TIRITH_BIN)) { throw 'checker unavailable' }
+        $log = [IO.Path]::GetTempFileName()
+        $env:_TIRITH_HOOK = '1'
+        $global:LASTEXITCODE = $null
+        if ($Paste) {
+            $Text | & $global:_TIRITH_BIN paste --shell powershell --interactive > $log 2>&1
+        } else {
+            # The checker prints tempfile's path verbatim. Give it the same
+            # spelling we validate: .NET can expand a Windows short name, and
+            # the Unix runtimes need not agree on a default without TMPDIR.
+            $windowsTemp = [IO.Path]::DirectorySeparatorChar -eq '\'
+            $previousTemp = if ($windowsTemp) { $env:TMP } else { $env:TMPDIR }
+            try {
+                if ($windowsTemp) { $env:TMP = [IO.Path]::GetTempPath() }
+                elseif (-not $previousTemp) { $env:TMPDIR = [IO.Path]::GetTempPath() }
+                $paths = @(& $global:_TIRITH_BIN check --approval-check --non-interactive --interactive --shell powershell -- $Text 2>$log)
+            } finally {
+                if ($windowsTemp) { $env:TMP = $previousTemp }
+                elseif (-not $previousTemp) { $env:TMPDIR = $previousTemp }
             }
         }
-    } catch {
-        [Console]::Error.WriteLine("tirith: warning: approval file read failed: $_")
-        $script:_tirith_ap_required = "yes"
-        $script:_tirith_ap_fallback = "block"
-        $validKeys = 0
+        if ($null -eq $LASTEXITCODE) { throw 'checker did not return an exit code' }
+        return @{ Code = $LASTEXITCODE; Output = [IO.File]::ReadAllText($log); Paths = $paths }
+    } finally {
+        $global:LASTEXITCODE = $previousExit
+        $env:_TIRITH_HOOK = $previousHook
+        if ($null -ne $log) { [IO.File]::Delete($log) }
     }
-
-    Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
-
-    if ($validKeys -eq 0) {
-        [Console]::Error.WriteLine("tirith: warning: approval file corrupt, failing closed")
-        $script:_tirith_ap_required = "yes"
-        $script:_tirith_ap_fallback = "block"
-        return $false
-    }
-    return $true
 }
 
-# Read a single line with timeout using Console.KeyAvailable polling.
-# Returns the user's input, or empty string on timeout.
-function global:_tirith_read_with_timeout {
-    param([int]$TimeoutSecs, [string]$Prompt)
-    Write-Host -NoNewline $Prompt
-    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSecs)
-    $buffer = ""
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if ([Console]::KeyAvailable) {
+# Read the legacy --approval-check protocol as data, not shell expressions.
+# Consume both records before prompting. Never turn a missing or malformed
+# approval into "no", or a missing acknowledgement into an optional question.
+function global:_tirith_read_requirements {
+    param([int]$Code, [string[]]$Paths)
+    if ($Paths.Count -gt 2) { throw 'too many metadata paths' }
+    $files = @()
+    try {
+        foreach ($path in $Paths) {
+            $name = [IO.Path]::GetFileName($path)
+            if ($name -cnotmatch '\Atirith-(approval|warnack)-[a-zA-Z0-9]+\.env\z' -or
+                -not [string]::Equals($path, [IO.Path]::Combine([IO.Path]::GetTempPath(), $name), [StringComparison]::Ordinal)) {
+                throw 'unexpected metadata path'
+            }
+            $files += $path
+        }
+        # A block is final even if the checker also published an approval.
+        if ($Code -in @(1, 4)) { return }
+        if ($Code -notin @(0, 2, 3)) {
+            if ($files.Count) { throw 'incomplete checker response' }
+            return
+        }
+        $expected = if ($Code -eq 3) { 2 } else { 1 }
+        if ($files.Count -ne $expected) { throw 'incorrect metadata count' }
+
+        $fields = @{}
+        for ($index = 0; $index -lt $expected; $index++) {
+            $file = [IO.FileInfo]::new($files[$index])
+            $prefix = if ($index -eq 0) { 'tirith-approval-' } else { 'tirith-warnack-' }
+            if (-not $file.Name.StartsWith($prefix) -or -not $file.Exists -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $file.Length -eq 0 -or $file.Length -gt 1024) {
+                throw 'invalid metadata file'
+            }
+            $previousCount = $fields.Count
+            foreach ($entry in [IO.File]::ReadAllLines($file.FullName)) {
+                if ($entry -cnotmatch '\A(TIRITH_[A-Z_]+)=(.*)\z' -or $fields.ContainsKey($Matches[1])) {
+                    throw 'invalid or duplicate metadata key'
+                }
+                $fields[$Matches[1]] = $Matches[2]
+            }
+            if ($index -eq 0) {
+                if ($fields.TIRITH_REQUIRES_APPROVAL -ceq 'no' -and $fields.Count -eq 1) { continue }
+                if ($fields.TIRITH_REQUIRES_APPROVAL -cne 'yes' -or $fields.Count -ne 5 -or
+                    $fields.TIRITH_APPROVAL_TIMEOUT -cnotmatch '\A[0-9]{1,20}\z' -or
+                    $fields.TIRITH_APPROVAL_FALLBACK -cnotin @('allow', 'warn', 'block') -or
+                    $fields.TIRITH_APPROVAL_RULE -cnotmatch '\A[a-z_]{1,64}\z' -or
+                    -not $fields.ContainsKey('TIRITH_APPROVAL_DESCRIPTION') -or
+                    $fields.TIRITH_APPROVAL_DESCRIPTION -cnotmatch "\A[A-Za-z0-9 .,_:/()'-]{0,200}\z") {
+                    throw 'invalid approval'
+                }
+                $fields.TIRITH_APPROVAL_TIMEOUT = [uint64]::Parse($fields.TIRITH_APPROVAL_TIMEOUT)
+            } else {
+                # Filtering can hide every finding without removing a live
+                # approval. Exit 3 still requires an independent acknowledgement.
+                $count = $fields.TIRITH_WARN_ACK_FINDINGS
+                if ($fields.TIRITH_WARN_ACK_REQUIRED -cne 'yes' -or
+                    $count -cnotmatch '\A(?:0|[1-9][0-9]{0,19})\z' -or
+                    ($count -ceq '0' -and $fields.TIRITH_REQUIRES_APPROVAL -cne 'yes') -or
+                    $fields.TIRITH_WARN_ACK_MAX_SEVERITY -cnotmatch '\A(?:INFO|LOW|MEDIUM|HIGH|CRITICAL)\z' -or
+                    $fields.Count -ne ($previousCount + 3)) {
+                    throw 'invalid acknowledgement'
+                }
+                $fields.TIRITH_WARN_ACK_FINDINGS = [uint64]::Parse($count)
+            }
+        }
+        return $fields
+    } finally {
+        foreach ($path in $files) { [IO.File]::Delete($path) }
+    }
+}
+
+# Only expiry of an unanswered, finite prompt can select a timeout fallback.
+# A partial answer, cancellation, explicit rejection or console failure cannot.
+function global:_tirith_read_answer {
+    param([string]$Prompt, [uint64]$TimeoutSecs = 0)
+    if ([Console]::IsInputRedirected) { throw 'approval needs terminal input' }
+    [Console]::Write($Prompt)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $answer = ''
+    $started = $false
+    try {
+        while ($true) {
+            if ($TimeoutSecs -gt 0) {
+                $available = [Console]::KeyAvailable
+                if ($clock.Elapsed.TotalSeconds -ge $TimeoutSecs) {
+                    if ($started -or $available) { return 'rejected' }
+                    return 'timeout'
+                }
+                if (-not $available) {
+                    [Threading.Thread]::Sleep(20)
+                    continue
+                }
+            }
             $key = [Console]::ReadKey($true)
-            if ($key.Key -eq 'Enter') { break }
-            if ($key.Key -eq 'Backspace') {
-                if ($buffer.Length -gt 0) {
-                    $buffer = $buffer.Substring(0, $buffer.Length - 1)
-                    Write-Host -NoNewline "`b `b"
-                }
-                continue
+            $started = $true
+            if ($key.Key -eq 'Enter') {
+                if ($answer -cmatch '\A[yY](?:[eE][sS])?\z') { return 'granted' }
+                return 'rejected'
             }
-            $buffer += $key.KeyChar
-            Write-Host -NoNewline $key.KeyChar
+            if ($key.Key -eq 'Backspace') {
+                if ($answer.Length -gt 0) {
+                    $answer = $answer.Substring(0, $answer.Length - 1)
+                    [Console]::Write("`b `b")
+                }
+            } elseif ([char]::IsControl($key.KeyChar) -or $answer.Length -ge 64) {
+                return 'rejected'
+            } else {
+                $answer += $key.KeyChar
+                [Console]::Write($key.KeyChar)
+            }
         }
-        Start-Sleep -Milliseconds 50
+    } finally {
+        [Console]::WriteLine()
     }
-    Write-Host ""  # newline after input
-    return $buffer
 }
 
-
-function global:_tirith_parse_warn_ack {
-    param($FilePath)
-    $script:_tirith_wa_findings = 0
-    $script:_tirith_wa_max_severity = ""
-
-    if (-not (Test-Path $FilePath -ErrorAction SilentlyContinue)) {
-        Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
-        return $false
-    }
-
-    try {
-        foreach ($rawLine in [System.IO.File]::ReadAllLines($FilePath)) {
-            $parts = $rawLine -split '=', 2
-            if ($parts.Count -ge 2) {
-                switch ($parts[0]) {
-                    "TIRITH_WARN_ACK_FINDINGS" {
-                        $parsed = 0
-                        if ([int]::TryParse($parts[1], [ref]$parsed)) {
-                            $script:_tirith_wa_findings = $parsed
-                        }
-                    }
-                    "TIRITH_WARN_ACK_MAX_SEVERITY" { $script:_tirith_wa_max_severity = $parts[1] }
-                }
-            }
+function global:_tirith_confirm {
+    param($Requirements, [bool]$WarnAck)
+    if ($Requirements.TIRITH_REQUIRES_APPROVAL -ceq 'yes') {
+        Write-Host "tirith: approval required for $($Requirements.TIRITH_APPROVAL_RULE)"
+        if ($Requirements.TIRITH_APPROVAL_DESCRIPTION) {
+            Write-Host "  $($Requirements.TIRITH_APPROVAL_DESCRIPTION)"
         }
-    } catch {
-        $script:_tirith_wa_findings = 0
-        $script:_tirith_wa_max_severity = ""
+        $timeout = $Requirements.TIRITH_APPROVAL_TIMEOUT
+        $prompt = if ($timeout) { "Approve? ($timeout sec timeout) [y/N] " } else { 'Approve? [y/N] ' }
+        $answer = _tirith_read_answer $prompt $timeout
+        if ($answer -ceq 'timeout') {
+            $fallback = $Requirements.TIRITH_APPROVAL_FALLBACK
+            Write-Host "tirith: approval timed out - fallback: $fallback"
+            if ($fallback -cnotin @('allow', 'warn')) { return $false }
+        } elseif ($answer -cne 'granted') {
+            Write-Host 'tirith: approval rejected - command blocked'
+            return $false
+        }
     }
-
-    Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
+    if ($WarnAck) {
+        $answer = _tirith_read_answer "tirith: proceed with $($Requirements.TIRITH_WARN_ACK_FINDINGS) warning(s)? [y/N] "
+        if ($answer -cne 'granted') {
+            Write-Host 'tirith: warnings not acknowledged - command blocked'
+            return $false
+        }
+    }
     return $true
 }
 
-# Override Enter key
+function global:_tirith_same_edit {
+    param([string]$Line, [int]$Cursor, [int]$Start, [int]$Length)
+    $text = $null
+    $position = $selectionStart = $selectionLength = 0
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$text, [ref]$position)
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetSelectionState([ref]$selectionStart, [ref]$selectionLength)
+    return ([string]::Equals($text, $Line, [StringComparison]::Ordinal) -and $position -eq $Cursor -and
+        (($Length -le 0 -and $selectionLength -le 0) -or
+         ($Length -eq $selectionLength -and $Start -eq $selectionStart)))
+}
+
+# Output can scroll the entire old editing area off a narrow screen. Finish
+# the input row first; after the message, give PSReadLine the *new* prompt
+# origin rather than trying to infer terminal cells from UTF-16 offsets.
+function global:_tirith_restore_editor {
+    param([string]$Line, [int]$Cursor, [int]$Start, [int]$Length, [switch]$Redraw)
+    $expectedCursor = $Cursor
+    $expectedStart = $Start
+    $expectedLength = $Length
+    if ($Redraw) {
+        # Moving to the last row for output can move the selection endpoint.
+        # InvokePrompt runs user code: never restore offsets over a new edit.
+        $expectedCursor = $Line.Length
+        [Microsoft.PowerShell.PSConsoleReadLine]::GetSelectionState([ref]$expectedStart, [ref]$expectedLength)
+        [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [Console]::CursorTop)
+    }
+    if (-not (_tirith_same_edit $Line $expectedCursor $expectedStart $expectedLength)) { return $false }
+    if ($Length -gt 0) {
+        # A non-selection key normally ends visual selection. Reestablish
+        # the original anchor as well as the moving end, in either direction.
+        $backward = $Cursor -eq $Start
+        $anchor = if ($backward) { $Start + $Length } else { $Start }
+        [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($anchor)
+        [Microsoft.PowerShell.PSConsoleReadLine]::SetMark($null, $null)
+        if ($backward) {
+            [Microsoft.PowerShell.PSConsoleReadLine]::SelectBackwardChar($null, $Length)
+        } else {
+            [Microsoft.PowerShell.PSConsoleReadLine]::SelectForwardChar($null, $Length)
+        }
+    } else {
+        [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($Cursor)
+    }
+    return $true
+}
+
 Set-PSReadLineKeyHandler -Key Enter -ErrorAction Stop -ScriptBlock {
     $line = $null
-    $cursor = $null
+    $cursor = $length = 0
+    $start = -1
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
-
-    # Empty input: pass through
     if ([string]::IsNullOrWhiteSpace($line)) {
         [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
         return
     }
 
-    # Preserve the previous native result and never reuse it if invocation fails.
-    $errfile = $null
-    $approvalPath = $null
-    $rc = -1
-    $invocationFailed = $false
-    $prevExitCode = $global:LASTEXITCODE
-    $prevHook = $env:_TIRITH_HOOK
-    $prevNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    $prevErrorPreference = $ErrorActionPreference
-    $PSNativeCommandUseErrorActionPreference = $false
-    $ErrorActionPreference = 'Continue'
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetSelectionState([ref]$start, [ref]$length)
+    # A failed invocation has no exit code. Keep it distinct from the legacy
+    # unknown-exit fallback, even under Set-StrictMode.
+    $failure = $code = $output = $null
     try {
-        $errfile = [System.IO.Path]::GetTempFileName()
-        $env:_TIRITH_HOOK = '1'
-        $approvalPath = & $global:_TIRITH_BIN check --approval-check --non-interactive --interactive --shell powershell -- $line 2>$errfile
-        $rc = $LASTEXITCODE
+        $check = _tirith_check_input $line
+        if ($null -eq $check) { throw 'missing checker response' }
+        $code = $check.Code
+        $output = $check.Output
+        $requirements = _tirith_read_requirements $code $check.Paths
     } catch {
-        $invocationFailed = $true
-    } finally {
-        $global:LASTEXITCODE = $prevExitCode
-        $PSNativeCommandUseErrorActionPreference = $prevNativeErrorPreference
-        $ErrorActionPreference = $prevErrorPreference
-        if ($null -eq $prevHook) { Remove-Item Env:\_TIRITH_HOOK -ErrorAction SilentlyContinue } else { $env:_TIRITH_HOOK = $prevHook }
-    }
-    $output = ''
-    if ($null -ne $errfile) {
-        $output = Get-Content $errfile -Raw -ErrorAction SilentlyContinue
-        Remove-Item $errfile -Force -ErrorAction SilentlyContinue
-    }
-    if ($invocationFailed) {
-        $global:TIRITH_STATUS = 'degraded'
-        Write-Host 'tirith: checker or temporary storage unavailable; command was not run. Restore the checker/storage and retry.' -ForegroundColor Yellow
-        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-        return
-    }
-    if ($rc -in @(0, 1, 2, 3)) { $global:TIRITH_STATUS = 'blocks' }
-
-    # Exit code 3 (WarnAck): stdout has two lines — approval path + warn-ack path.
-    $warnAckPath = ""
-    if ($rc -eq 3 -and $approvalPath -is [array]) {
-        $warnAckPath = $approvalPath[1]
-        $approvalPath = $approvalPath[0]
-    } elseif ($rc -eq 3 -and -not [string]::IsNullOrWhiteSpace($approvalPath)) {
-        $lines = $approvalPath -split "`n"
-        if ($lines.Count -ge 2) {
-            $approvalPath = $lines[0].Trim()
-            $warnAckPath = $lines[1].Trim()
+        $failure = if ($null -eq $code) {
+            'tirith: checker or temporary storage unavailable; command was not run. Restore the checker/storage and retry.'
+        } else {
+            'tirith: invalid or unavailable approval or acknowledgement metadata; command was not run.'
         }
     }
-
-    if ($rc -eq 0) {
-        # Allow: no output
-    } elseif ($rc -eq 2 -or $rc -eq 3) {
-        Write-Host "command> $(_tirith_escape_preview $line)"
-        if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
-    } elseif ($rc -eq 1) {
-        Write-Host "command> $(_tirith_escape_preview $line)"
-        if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
-    } else {
-        # Preserve this surface's existing unexpected-exit fallback, and make
-        # the reduced protection visible until a subsequent check succeeds.
-        $global:TIRITH_STATUS = 'degraded'
-        if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
-        Write-Host "tirith: unexpected exit code $rc - running unprotected"
-        if (-not [string]::IsNullOrWhiteSpace($approvalPath)) {
-            Remove-Item $approvalPath.Trim() -Force -ErrorAction SilentlyContinue
-        }
-        if (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
-            Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
-        }
+    $known = $code -in @(0, 1, 2, 3, 4)
+    $global:TIRITH_STATUS = if ($known -and -not $failure) { 'blocks' } else { 'degraded' }
+    if (-not (_tirith_same_edit $line $cursor $start $length)) { return }
+    $clean = -not $failure -and $code -eq 0 -and $requirements.TIRITH_REQUIRES_APPROVAL -ceq 'no'
+    $diagnostic = -not [string]::IsNullOrWhiteSpace($output)
+    if ($clean -and -not $diagnostic) {
         [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
         return
     }
 
-    # Approval workflow: runs for ALL exit codes (0, 1, 2, 3).
-    # For rc=1 (block), approval gives user a chance to override.
-    if (-not [string]::IsNullOrWhiteSpace($approvalPath)) {
-        _tirith_parse_approval $approvalPath.Trim()
-        if ($script:_tirith_ap_required -eq "yes") {
-            Write-Host "tirith: approval required for $($script:_tirith_ap_rule)"
-            if (-not [string]::IsNullOrWhiteSpace($script:_tirith_ap_desc)) {
-                Write-Host "  $($script:_tirith_ap_desc)"
-            }
-            if ($script:_tirith_ap_timeout -gt 0) {
-                $response = _tirith_read_with_timeout -TimeoutSecs $script:_tirith_ap_timeout -Prompt "Approve? ($($script:_tirith_ap_timeout) sec timeout) [y/N] "
-            } else {
-                Write-Host -NoNewline "Approve? [y/N] "
-                $response = Read-Host
-            }
-            if ($response -match '^[yY]') {
-                # Approved: fall through to execute
-            } else {
-                switch ($script:_tirith_ap_fallback) {
-                    "allow" {
-                        Write-Host "tirith: approval not granted - fallback: allow"
-                    }
-                    "warn" {
-                        Write-Host "tirith: approval not granted - fallback: warn"
-                    }
-                    default {
-                        Write-Host "tirith: approval not granted - fallback: block"
-                        if (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
-                            Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
-                        }
-                        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-                        return
-                    }
-                }
-            }
-        } elseif ($rc -eq 1) {
-            # Approval not required but command was blocked: honor block
-            if (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
-                Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
-            }
-            [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-            return
-        }
-    } elseif ($rc -eq 1) {
-        # No approval file: honor block
+    $refused = $failure -or $code -in @(1, 4)
+    if ($refused) {
         [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-        return
+    } else {
+        [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($line.Length)
     }
-
-    # Warn-ack workflow (exit code 3): strict_warn requires explicit acknowledgement
-    if ($rc -eq 3 -and -not [string]::IsNullOrWhiteSpace($warnAckPath)) {
-        _tirith_parse_warn_ack $warnAckPath.Trim()
-        Write-Host -NoNewline "tirith: proceed with $($script:_tirith_wa_findings) warning(s)? [y/N] "
-        $response = Read-Host
-        if ($response -match '^[yY]') {
-            # Acknowledged: fall through to execute
-        } else {
-            Write-Host "tirith: warnings not acknowledged - command blocked"
-            [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-            return
+    $accepted = $false
+    try {
+        [Console]::WriteLine()
+        if ($known -and -not $clean) { Write-Host "command> $(_tirith_escape_preview $line)" }
+        if ($diagnostic) { Write-Host $output }
+        if ($failure) {
+            Write-Host $failure -ForegroundColor Yellow
+        } elseif (-not $known) {
+            # Preserve the documented legacy fallback for unknown exits only.
+            Write-Host "tirith: unexpected exit code $code - running unprotected"
+            $accepted = $true
+        } elseif (-not $refused) {
+            $accepted = _tirith_confirm $requirements ($code -eq 3)
         }
-    } elseif (-not [string]::IsNullOrWhiteSpace($warnAckPath)) {
-        Remove-Item $warnAckPath.Trim() -Force -ErrorAction SilentlyContinue
+    } catch {
+        $global:TIRITH_STATUS = 'degraded'
+        Write-Host 'tirith: approval or acknowledgement unavailable; command was not run.' -ForegroundColor Yellow
+    } finally {
+        if ($refused) {
+            [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [Console]::CursorTop)
+        } else {
+            $restored = _tirith_restore_editor $line $cursor $start $length -Redraw
+        }
     }
-
-    [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+    # A rejection must not erase an edit made by the prompt either.
+    if ($refused -or -not $restored -or -not (_tirith_same_edit $line $cursor $start $length)) { return }
+    if ($accepted) {
+        [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+    } else {
+        [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
+    }
 }
 
-# Override Ctrl+V for paste interception
 Set-PSReadLineKeyHandler -Key Ctrl+v -ErrorAction Stop -ScriptBlock {
-    # Get clipboard content
-    $pasted = Get-Clipboard -Raw -ErrorAction SilentlyContinue
-
-    if ([string]::IsNullOrEmpty($pasted)) {
-        return
-    }
-
-    # Capture failures without leaving a stale blocking or native-exit claim.
-    $tmpfile = $null
-    $rc = -1
-    $invocationFailed = $false
-    $prevExitCode = $global:LASTEXITCODE
-    $prevHook = $env:_TIRITH_HOOK
-    $prevNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    $prevErrorPreference = $ErrorActionPreference
-    $PSNativeCommandUseErrorActionPreference = $false
-    $ErrorActionPreference = 'Continue'
+    $line = $null
+    $cursor = $length = 0
+    $start = -1
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetSelectionState([ref]$start, [ref]$length)
+    $output = $null
     try {
-        $tmpfile = [System.IO.Path]::GetTempFileName()
-        $env:_TIRITH_HOOK = '1'
-        $pasted | & $global:_TIRITH_BIN paste --shell powershell --interactive > $tmpfile 2>&1
-        $rc = $LASTEXITCODE
-    } catch {
-        $invocationFailed = $true
-    } finally {
-        $global:LASTEXITCODE = $prevExitCode
-        $PSNativeCommandUseErrorActionPreference = $prevNativeErrorPreference
-        $ErrorActionPreference = $prevErrorPreference
-        if ($null -eq $prevHook) { Remove-Item Env:\_TIRITH_HOOK -ErrorAction SilentlyContinue } else { $env:_TIRITH_HOOK = $prevHook }
-    }
-    $output = ''
-    if ($null -ne $tmpfile) {
-        $output = Get-Content $tmpfile -Raw -ErrorAction SilentlyContinue
-        Remove-Item $tmpfile -Force -ErrorAction SilentlyContinue
-    }
-    if ($invocationFailed) {
-        $global:TIRITH_STATUS = 'degraded'
-        Write-Host 'tirith: checker or temporary storage unavailable; paste was not inserted. Restore the checker/storage and retry.' -ForegroundColor Yellow
-        return
-    }
-    if ($rc -in @(0, 1, 2)) { $global:TIRITH_STATUS = 'blocks' }
-
-    if ($rc -eq 0) {
-        # Allow: fall through to insert
-    } elseif ($rc -eq 2) {
-        if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
-        # Warn: fall through to insert
-    } else {
-        # Block or unexpected: discard paste
-        Write-Host "paste> $(_tirith_escape_preview $pasted)"
-        if (-not [string]::IsNullOrWhiteSpace($output)) { Write-Host $output }
-        if ($rc -ne 1) {
-            $global:TIRITH_STATUS = 'degraded'
-            Write-Host "tirith: unexpected exit code $rc - paste blocked for safety"
+        $pasted = Get-Clipboard -Raw -ErrorAction Stop
+        if ([string]::IsNullOrEmpty($pasted)) {
+            if ($length -gt 0) { $null = _tirith_restore_editor $line $cursor $start $length }
+            return
         }
-        return
+        $check = _tirith_check_input $pasted -Paste
+        if ($null -eq $check) { throw 'missing checker response' }
+        $code = $check.Code
+        $output = $check.Output
+    } catch {
+        $code = $null
     }
-
-    [Microsoft.PowerShell.PSConsoleReadLine]::Insert($pasted)
+    $known = $code -in @(0, 1, 2)
+    $global:TIRITH_STATUS = if ($known) { 'blocks' } else { 'degraded' }
+    $diagnostic = -not [string]::IsNullOrWhiteSpace($output)
+    if ($code -ne 0 -or $diagnostic) {
+        if (-not (_tirith_same_edit $line $cursor $start $length)) { return }
+        [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($line.Length)
+        try {
+            [Console]::WriteLine()
+            if ($null -eq $code) {
+                Write-Host 'tirith: clipboard, checker or temporary storage unavailable; paste was not inserted. Restore the clipboard/checker/storage and retry.' -ForegroundColor Yellow
+            } else {
+                if ($code -notin @(0, 2)) { Write-Host "paste> $(_tirith_escape_preview $pasted)" }
+                if ($diagnostic) { Write-Host $output }
+                if (-not $known) { Write-Host "tirith: unexpected exit code $code - paste blocked for safety" }
+            }
+        } finally {
+            $restored = _tirith_restore_editor $line $cursor $start $length -Redraw
+        }
+        if (-not $restored -or $code -notin @(0, 2)) { return }
+    }
+    if (-not (_tirith_same_edit $line $cursor $start $length)) { return }
+    if ($length -gt 0) {
+        [Microsoft.PowerShell.PSConsoleReadLine]::Replace($start, $length, $pasted)
+    } else {
+        [Microsoft.PowerShell.PSConsoleReadLine]::Insert($pasted)
+    }
 }
 
 # TIRITH_STATUS: a small public contract a user can reference in their prompt
@@ -494,7 +531,7 @@ $global:TIRITH_STATUS = 'blocks'
 # Report loaded code only after this fresh initialization reaches installation.
 $env:TIRITH_INTEGRATION_VERSION = 'unknown'
 if ($global:_TIRITH_INIT_VERSION) { $env:TIRITH_INTEGRATION_VERSION = $global:_TIRITH_INIT_VERSION }
-$env:TIRITH_INTEGRATION_SHELL = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh' } else { 'powershell' }
+$env:TIRITH_INTEGRATION_SHELL = $_tirithShell
 
 # Record that this hook loaded, so `tirith status` and `tirith doctor` can say
 # whether this terminal runs the hook of the current Tirith executable. The
@@ -514,21 +551,5 @@ if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
     Remove-Variable _tirithPresenceExit -ErrorAction SilentlyContinue
 }
 
-# ── tirith output wrap (M7 ch1) ─────────────────────────────────────────────
-# Opt-in output-direction wrapper. Commented out by default in this embedded
-# hook copy; `tirith output wrap on` writes an active copy of the function
-# into the user's shell-profile separately. This block is kept here as the
-# canonical source so a user reading the hook understands the surface area.
-#
-# Scope honesty: this wraps INDIVIDUAL commands invoked via `tirith-out
-# <cmd>`. It does NOT intercept output from anything run outside the wrapper.
-#
-# function tirith-output-guard-wrap {
-#     param([Parameter(ValueFromRemainingArguments=$true)]$Args)
-#     if ($Args.Count -eq 0) {
-#         Write-Error 'tirith-output-guard-wrap: usage: tirith-out <cmd> [args...]'
-#         return
-#     }
-#     & $Args[0] $Args[1..($Args.Count-1)] 2>&1 | & tirith view --max-bytes 16777216 -
-# }
-# Set-Alias tirith-out tirith-output-guard-wrap
+# `tirith output wrap on` installs a separate profile function. Only commands
+# run through `tirith-out` have their output filtered, not every accepted line.

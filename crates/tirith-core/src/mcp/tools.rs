@@ -542,6 +542,19 @@ fn call_check_command(args: &Value) -> ToolCallResult {
     };
 
     let (mut raw_verdict, policy) = engine::analyze_returning_policy(&ctx);
+    if !raw_verdict.bypass_honored {
+        let skills = crate::skills::late_findings(
+            command,
+            ctx.interactive_comments_reading().as_deref(),
+            shell,
+            &policy,
+            crate::threatdb_api::RuntimeThreatNetwork::from_offline(
+                crate::network::offline_env_active(),
+            ),
+            crate::skills::INSTALL_BUDGET,
+        );
+        crate::escalation::merge_late_findings(&mut raw_verdict, skills, &policy);
+    }
 
     // Stamp the MCP client origin; post-processing enforces `agent_rules.deny`
     // against it and carries it through to the effective verdict + audit. The

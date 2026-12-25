@@ -16,7 +16,30 @@ If hooks are not found:
 1. Ensure `tirith` is in your PATH when the hook is sourced. Bash, zsh, and
    fish resolve and pin that executable for the lifetime of the shell session.
 2. Run `eval "$(tirith init)"` and check for error messages (if you use multiple shells, prefer `tirith init --shell bash|zsh|fish`)
-3. Set `TIRITH_SHELL_DIR` to point to your shell hooks directory explicitly
+3. For Bash, zsh and fish, `tirith init` uses the requested packaged script
+   only when it matches the running CLI. Otherwise it uses a verified private
+   copy without changing the package. If that copy cannot be written, fix the
+   data directory or reinstall the matching package before trying again.
+4. `TIRITH_SHELL_DIR` explicitly selects an external bundle. If `init` warns
+   that it differs, unset the override or install the matching scripts. Open
+   a new terminal; do not rely on re-sourcing an already loaded hook.
+
+`doctor --compat --json` reports the on-disk `hook_source`. `packaged` and
+`materialized` distinguish the installed directory from a verified private
+copy. `stale` means the private copy failed verification; `unavailable`
+means no matching directory was selected. `explicit` and `explicit_mismatch`
+identify an override, even under the data directory. For Bash, Fish and
+zsh, `explicit_unavailable` means the override lacks a readable regular
+script for that shell. `init` fails without printing activation code. Unset
+the override or install the missing script.
+
+If `shell` or `shell/lib` in the data directory shares either directory
+with a package, `init` uses `bundled/shell` instead. This also protects a
+packaged `tirith.sh` whose `lib` directory is missing. If neither location
+is separate, or the data root itself is a package directory, `init` stops.
+Reinstall matching scripts or choose a separate user data directory.
+These reports describe files on disk, not the running terminal.
+Diagnosis never repairs files.
 
 ## Filing a bug report: `tirith doctor --bundle`
 
@@ -99,20 +122,37 @@ proven missing one is discarded without the old 30-second delay. Unreadable,
 unauthenticated, or conflicting state still refuses; do not clear private
 receipt variables to bypass it.
 
-If the hook reports that receipts are unavailable, and a line is printed
-directly under the legacy-mode or degraded-evidence warning, read that line
-first: it is the first line of the registration rejection and it usually names
-the cause. Then start a fresh shell after fixing PATH or upgrading/replacing
-Tirith. Re-sourcing into the same live shell
-process is not a recovery path: duplicate process registration deliberately
-returns no bearer. In particular, an `exec`-replacement shell keeps the same
-PID/start identity but loses the deliberately non-exported bearer, so start a
-fresh terminal or child shell to recover strict receipts; `exec "$SHELL"` is
-not a receipt-protocol restart. PowerShell remains a PSReadLine preflight gate
-and intentionally has no
-strict receipt channel. Even when a bash/zsh/fish receipt commits, it records a
-conservative shell-boundary observation, not proof that every component of a
-compound command executed.
+If you see `already has a protocol-v3 registration` after `exec`, **open a new
+terminal or start a child shell** (`bash`, `zsh`, or `fish` without `exec`).
+`exec` keeps the process ID and start time but loses the private capability.
+Tirith won't issue it twice. Neither re-sourcing the hook nor another `exec`
+can restore receipts in that process.
+
+The replacement can still run legacy checks. Zsh and Fish show `degraded`;
+Bash reports the loss of evidence separately from its interception mode.
+Do not delete a registration or copy a credential between shells. In the
+fresh interactive shell, run `tirith doctor --verify-shell` and follow its
+instructions to check blocking there. A registration alone does not prove it.
+
+For other registration failures, read the reason below the warning, fix the
+cause, then start a new shell process. Legacy checks aren't execution evidence
+or a guarantee of blocking. PowerShell provides PSReadLine preflight only.
+Even a committed receipt records a shell-boundary observation, not proof that
+every component of a compound command executed.
+
+### The current directory was deleted, renamed or replaced
+
+Tirith up to 0.5.0 refuses every command in such a shell, with `resolve shell
+receipt working directory: No such file or directory` or `execution receipt
+remains unresolved`. `cd` and `TIRITH=0` are refused too. Open a new terminal.
+
+Later versions go on checking. A deleted directory has no path, so Tirith finds
+the project's `.tirith/policy.yaml` by the name in `$PWD`. Run `cd` to leave, and
+`cd "$PWD"` if the directory was created again.
+
+A directory that you may no longer enter is different: Tirith cannot see whether
+a policy is in it, so it refuses and names the file it could not read. Give the
+access back from another terminal, or open a new one.
 
 ### The current directory was deleted, renamed or replaced
 
@@ -156,9 +196,10 @@ additional variant on its preflight path:
 tirith: secure preflight capture unavailable; command blocked
 ```
 
-**Cause.** The hook creates a scratch capture file through `mktemp` BEFORE it
-runs the tirith binary, and fails closed when that fails. A full or read-only
-`TMPDIR` makes `mktemp` fail, so the block happens without the binary ever being
+**Cause.** The hook creates a scratch capture file BEFORE it runs the tirith
+binary, and fails closed when that fails. zsh creates it itself and falls back to
+`mktemp`, Bash creates it itself, and fish uses `mktemp`. With a full or read-only
+`TMPDIR` none of them works, so the block happens without the binary ever being
 consulted.
 
 - zsh: `_tirith_accept_line` (the accept-line widget) and `_tirith_bracketed_paste`
@@ -208,12 +249,9 @@ brew info tirith
 hash -r
 ```
 
-Then refresh materialized hooks and open a new terminal:
-
-```bash
-rm -rf ~/.local/share/tirith/shell
-```
-
+Open a new terminal whose startup file runs the intended `tirith init`.
+When Tirith uses embedded hooks, `init` checks and refreshes the materialized
+files. Use `tirith doctor` to check which hook directory actually won.
 Do not use `exec zsh` or `exec bash` for this: the replaced shell keeps the
 old shell's receipt registration and runs in legacy mode (#281).
 
@@ -415,10 +453,60 @@ This avoids enter-mode readline interception in environments where PTY handling 
 
 ## PowerShell: PSReadLine conflicts
 
-If using PSReadLine, ensure the tirith hook loads after PSReadLine initialization. The hook registers PSReadLine key handlers (`Set-PSReadLineKeyHandler`) for Enter, to check the command, and for Ctrl+V, to check pasted content.
-This is preflight interception only. Tirith does not claim a strict PowerShell
-execution receipt because mutable PSReadLine history is not accepted as proof
-that the command executed.
+Load PSReadLine before Tirith. In the interactive window you use, check
+the loaded version, bindings and status. This also works with PSReadLine
+2.0 on Windows PowerShell 5.1:
+
+```powershell
+Get-Module PSReadLine
+Get-PSReadLineKeyHandler | Where-Object { $_.Key -in 'Enter', 'Ctrl+v' }
+$global:TIRITH_STATUS
+```
+
+A profile on disk, `doctor --compat` or a non-interactive script is not
+evidence those handlers are active. PowerShell provides preflight only,
+not strict execution receipts.
+
+**Activation refused or duplicated (unreleased, #296).** Close hooked
+consoles, start a trusted console with `-NoProfile` and [save a private
+profile copy](user-journeys.md#before-changing-a-powershell-profile). Inspect
+the startup text without running it:
+
+- A legacy bare dot-source of `powershell-hook.ps1` supplies no checker.
+  On a fresh load the current hook stays off. [Current manual `init`](user-journeys.md#protect-a-powershell-console)
+  supplies `-TirithExecutable`; it does not install managed activation.
+- The published 0.5.0 managed block runs `init` without checking a replacement.
+  Do not load it against a changed installation.
+- Current managed startup checks the selected path, physical executable and
+  its digest. A move, changed bytes or a different Scoop `current` target
+  can require repair. Failure does not select another `tirith` on `PATH`.
+
+[Verify the installation before invoking it](user-journeys.md#refresh-a-managed-powershell-profile),
+even for a preview. Set `$TirithExe` to the verified absolute path. Preview
+the repair for PowerShell 7 (`pwsh`), or substitute `powershell` for Windows
+PowerShell 5.1:
+
+```powershell
+& $TirithExe setup shell --shell pwsh --force --dry-run
+```
+
+An exact manual activation is left alone, not certified. If setup reports
+a conflicting or ambiguous manual `init`, review the profile and choose one
+activation. `--force` repairs managed blocks, not user commands. To keep a
+manual activation, preview removal of just the managed blocks with
+`--remove --dry-run` instead of `--force --dry-run`. Once satisfied, repeat
+the chosen command without `--dry-run`. Save the operation ID and inspect
+the profile before opening a normal interactive window. [Undo](user-journeys.md#undo-a-powershell-profile-change)
+can restore a legacy command, not the binary it used.
+
+**Input moves after a message (unreleased, #294).** A refused Ctrl+V should
+leave the buffer, cursor and selection intact. An accepted paste replaces a
+selection or inserts at the cursor. A blocked command is cleared, not run.
+If the prompt edits the command during redraw, Tirith does not accept the
+changed text. For a display problem, report the PowerShell, PSReadLine and
+terminal versions, window width, wrapping and selection direction using
+harmless sample text. These details matter even when `check` alone gives the
+right verdict.
 
 ## Fish: clipboard paste scope
 
@@ -426,11 +514,119 @@ The fish hook intercepts pastes through `fish_clipboard_paste` (covering Ctrl+V 
 
 ## Latency
 
-tirith's Tier 1 fast path (no URLs detected) targets <2ms. If you notice latency:
+If Enter feels slow (#285), `timings_ms` in `tirith check --json -- 'printf ok'`
+shows engine time, not the wait for the terminal to deliver or refuse the
+line. A hook can also spend time starting the checker, consulting configured
+services, recording the audit entry and committing a receipt.
 
-1. Run `tirith check --format json -- "your command"` and check `timings_ms`
-2. If Tier 1 is slow, check for extremely long command strings
-3. Policy file loading (Tier 2) adds ~1ms. Use `tirith doctor` to see policy paths
+Report the shell and mode from `tirith doctor`, the first and subsequent
+commands separately, and whether other terminals were active. Compare
+allowed and refused input with the same policy, database, network mode,
+logging and receipt support. A warn-only session, an offline run or a check
+with logging disabled is not a comparison of the same protection.
+
+## Offline checks and incomplete package lookups
+
+The following describes unreleased `check` behavior (#289). A
+`package_lookup_incomplete` warning means a configured check could not
+finish. It is neither a malware finding nor a clean bill of health. Read
+the reason and any independent findings. Policy can make this warning block.
+
+- The inline lookup budget is **500 ms in total**, not per package or
+  provider. A successful standalone request can still be too slow. Repeated
+  requests share results within a check, including across shell readings,
+  but each version constraint still needs its own proof. A precise version
+  can avoid default-version resolution. Split long lists if a limit was hit.
+- `threat_intel.osv_enabled` and `threat_intel.deps_dev_enabled` default to
+  true. `auto_update_hours: 0` turns off scheduled ThreatDB updates, not
+  these lookups. Updating the signed database does not populate the live
+  providers' caches. Safe Browsing needs a separately configured key.
+- `tirith check --offline` or `TIRITH_OFFLINE=1` uses existing runtime
+  caches, not DNS or HTTP, for these checks. A missing or expired package
+  answer remains incomplete. If the warning also says `local cache deadline
+  had elapsed`, the lookup was out of time when Tirith ruled out a network
+  request. It does not establish whether a usable entry existed. Check fewer
+  packages at once and keep any independent findings.
+  When Safe Browsing is configured, eligible
+  URLs still produce `analysis_incomplete` offline, even on a cache hit.
+  Loopback and private addresses are excluded locally and do not, by
+  themselves, trigger that gap. Other URL rules and lookup caps still apply.
+  Neither offline mode nor a timeout changes the saved settings.
+- A configured legacy policy server is not contacted. `policy_fetch_fail_mode`
+  determines the result: `open` (default) uses local policy, `cached` tries
+  the cache for the same endpoint and credential then falls back to local
+  policy, and `closed` refuses. [Team enrollment](team-policy.md) keeps its
+  own cache and grace rules; it does not fall back to personal policy.
+- Offline checks skip background ThreatDB and team refreshes, webhook posts
+  and audit uploads. Local logging still follows your configuration. With
+  upload configured, logged records can be sent on a later online run;
+  skipped webhooks are not queued.
+
+## Agent skills
+
+An agent skill is a folder of instructions and scripts that a coding agent
+follows. Tirith checks one at three moments: before an installer such as
+`npx skills add` or `gh skill install` runs, when `tirith scan` finds a folder
+with a `SKILL.md`, and when a command is about to run a file inside one.
+
+| Rule | Meaning | Default result |
+| --- | --- | --- |
+| `skill_known_malicious` | The site, GitHub repository or file is on the reviewed list of malicious sources, or the skill's instructions or scripts hold an address of one | Block |
+| `skill_hidden_code` | A script unpacks a long encoded string and runs it as code | Block. Ask when the string is short, or when nothing visible runs it |
+| `skill_bundled_modules` | The skill ships its own `node_modules`, where a reader rarely looks | Ask |
+| `skill_runs_on_install` | The instructions tell the agent to run a script on installation | Ask |
+| `skill_unverified` | Tirith could not read all of the skill | Ask |
+| `skill_install_blocked` | `block_skill_installs` is on | Block |
+
+**"Skill could not be checked".** The message says why: Tirith is offline, the
+repository is private, the skill is too large or slow to download, the source is
+not one Tirith can read, part of it comes from another repository, its archive
+is built in a way that installers read differently, or the command
+(`npx skills update`) does not name one.
+Look at the skill yourself before you continue. An agent that cannot show you
+the question refuses the command. A scan has nobody to ask and reports a
+warning. To accept every unread skill without a question, set the rule's
+severity to `LOW`:
+`tirith policy setting rule_severity LOW --rule skill_unverified`.
+
+**Accept a listed source.** An `allowlist` entry excuses a source on the list of
+malicious ones only when the entry names that site or repository itself. An
+entry for `github.com` does not.
+
+**Block every install.** `tirith policy setting block_skill_installs true`, also
+offered by `tirith onboard --apply` and the dashboard's Protection page. It is
+off by default, and `false` turns it off again.
+
+**Check that it works.**
+`tirith check -- npx skills add https://malicious-skill-test.invalid` must be
+blocked. The name is reserved for this test and cannot exist.
+
+The check downloads from the source in the command, as the installer would, with
+a five-second limit, and never runs what it receives. Its limits:
+
+- No finding does not mean that a skill is safe. A script that downloads its
+  payload when it runs contains nothing to recognize.
+- A site can send Tirith one file and the installer another. Run
+  `tirith scan` on the installed folder when you do not trust the site.
+- GitHub answers sixty questions an hour without a token. After that Tirith
+  reads a repository's archive without the file list to compare it with. It
+  still sees what the top folder's `.gitattributes` leaves out of the archive,
+  but not what one in a lower folder leaves out.
+- Encoded text is recognized by the ways that scripts usually unpack it. Code
+  with its own decoder, or in a compiled program, can pass.
+- A folder that you copy or clone into place is not an install command. The scan
+  and the check before a script runs still apply.
+- Before a run, Tirith reads the script and the local files that it loads. It
+  reads the rest of the skill only when the skill is inside a folder named
+  `skills`, for at most one second, 1,500 files and 20,000 folder entries, the
+  skill's own scripts first and installed packages (`node_modules`, `.venv`)
+  last. It asks when it could not read all of the skill's own scripts, for
+  example in a folder without read permission. It asks about unread packages or
+  data only when the script names a file in a package folder, or is JavaScript
+  that picks the code it loads while it runs. A command that builds the script's
+  name while it runs is not followed.
+- Every skill that a site or repository offers is read, also when you install
+  one of them, so a question can concern a skill you did not name.
 
 ## Long scripts and analysis limits
 
@@ -458,8 +654,23 @@ and its canonical address when they differ. Values consumed by options such as
 `--local-port 8080` or `--output 8080` are not additional destinations. Netcat's
 separate `HOST PORT` grammar is different.
 
+For example, `curl -sv 134744072` names `8.8.8.8` (#255). The unreleased
+checker distinguishes numeric option values such as `git clone --depth 1`
+and `wget -t 3` from destinations. A later URL or a URL-valued option such
+as `wget --base` is still checked.
+
 See curl's [URL operand rules](https://curl.se/docs/manpage.html#URL) and
 [numeric address syntax](https://curl.se/docs/url-syntax.html#numerical-ipv4-addresses).
+
+## Clearing a library search path
+
+In the unreleased POSIX checker, `export LD_LIBRARY_PATH=`,
+`env LD_LIBRARY_PATH='' printf ok` and `LD_LIBRARY_PATH="" printf ok` set
+a provably empty value (#302). These alone do not trigger
+`code_injection_env`. `:` contains empty search components, not an empty
+value. Quoted whitespace and expansions such as `"$LIBS"` are not literal
+clears either. Tirith does not run a substitution to find out what it
+returns. Other assignments, including `LD_PRELOAD`, are checked separately.
 
 ## False positives
 
@@ -488,29 +699,46 @@ unset TIRITH_OUTPUT
 
 `tty` is the only value the hooks recognize; any other value, or none, keeps the stderr default, which Warp displays correctly.
 
-## Codex: MCP protected, but direct shell commands still run
+## Codex: MCP works, but direct shell commands still run
 
-Symptom: MCP tool calls are blocked correctly, but a direct command like
-`curl ... | bash` still executes in Codex.
+`tirith setup codex` puts Tirith's cooperative MCP tools behind a gateway.
+It does not install a native Codex `PreToolUse` hook. An explicit check can
+return Block while the agent's own shell tool still runs the command.
 
-Cause: Codex has two execution paths. MCP gateway covers MCP `tools/call`, but
-native `/bin/zsh -lc` execution does not pass through MCP.
+- **Terminal:** `tirith doctor --verify-shell` tests only that interactive
+  shell. Launching Codex from it does not transfer the hook to child tools.
+- **Native tool:** identify the actual launcher. `--install-zshenv` helps
+  only when zsh reads the managed `.zshenv` and checks its command string.
+  A profile-free `bash --noprofile --norc -c` with `BASH_ENV` unset does
+  neither. The unreleased `tirith agent codex-pre-tool-use` adapter requires
+  a separate, trusted, synchronous Bash hook (#288). It changes no settings.
+  Verify that managed policy allows the hook and the matcher covers this tool.
+  It always checks [offline](#offline-checks-and-incomplete-package-lookups):
+  it cannot fetch a new server rule, and `policy_fetch_fail_mode: closed`
+  refuses even with a reachable, fully configured legacy policy server.
+- **Routed MCP:** check `codex mcp get tirith-gateway` in the intended
+  workspace. Use the registered `--config` path, not an assumed `gateway.yaml`.
+  Other servers need their own gateway route and matching command fields.
+  Gateway startup requires valid local policy, not a successful legacy
+  server fetch. A running gateway does not prove the native hook ran.
 
-Fix: Follow `mcp/clients/codex.md` and ensure both are configured:
-1. Codex MCP gateway registration (`codex mcp add ...`)
-2. `~/.zshenv` guard for all non-interactive `zsh -lc` runs (`ZSH_EXECUTION_STRING`)
+An ordinary warning defers by default. The adapter sends a JSON
+`systemMessage` on stdout and a notice on stderr, not a permission decision.
+Whether your host displays the notice is a separate question.
 
-The recommended Codex guard is intentionally fail-closed: if `tirith check`
-returns an unexpected non-zero code, the command is blocked for safety.
+Separate **adapter errors** from **host failures**. Tirith denies malformed
+input and checker timeouts by default. `TIRITH_FAIL_OPEN=1` defers on errors
+without a verdict; it cannot reverse a known refusal. In the
+[Codex CLI 0.177.4 trial](../mcp/clients/codex.md#native-host-trial), the
+host ran the tool by default when the handler executable was missing, its
+output was malformed or the host timed out. Explicit `"onFailure": "block"`
+stopped those attempts. It cannot cover an absent or skipped hook or turn a
+successful deferral into a denial.
 
-Then run:
-
-```bash
-scripts/codex-upgrade-smoke.sh --config ~/.config/tirith/gateway.yaml
-```
-
-If it reports unguarded tool names, add those names to `guarded_tools.pattern`
-in your gateway YAML and rerun the script.
+Follow the [Codex verification steps](../mcp/clients/codex.md#verify-each-path-separately)
+with the harmless print control and local pipe probe. Require a successful
+control, a refusal from the intended layer and no execution output or
+upstream delivery for the probe. A local smoke pass is not a Codex result.
 
 ## Unexpected tirith exit codes
 
@@ -524,9 +752,11 @@ Tirith uses a **mixed fail-safe policy** for unexpected exit codes (crashes, OOM
 - **Zsh / Fish, legacy protocol-off fallback**: Warns and executes on an
   unexpected preflight exit code to preserve the historical terminal behavior.
   Expected legacy results still honor allow, block, warn, and warn-ack flows.
-- **PowerShell**: Warns and executes on an unexpected preflight exit code. It
-  has no strict receipt channel, so this behavior makes no post-execution proof
-  claim.
+- **PowerShell (unreleased handler)**: An unknown preflight exit code with
+  no approval metadata still warns and runs unprotected. A missing checker,
+  temporary storage failure or invalid required metadata instead stops the
+  command. Restore the executable or storage and retry. An explicit block or
+  deferred block is never permission.
 - **All paste paths**: Fail-closed — discards paste on any unexpected exit code. Safe because you can re-paste.
 
 Negotiated protocol v3 expects `0` (allow), `1` (block), or `2` (warn), plus

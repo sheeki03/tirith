@@ -65,7 +65,13 @@ pub fn export(
         entry_type: Some(entry_type.to_string()),
     };
 
-    let filtered = audit_aggregator::filter_records(&records, &filter);
+    let filtered = match audit_aggregator::try_filter_records(&records, &filter) {
+        Ok(filtered) => filtered,
+        Err(e) => {
+            eprintln!("tirith: {e}");
+            return 1;
+        }
+    };
 
     match format {
         "csv" => print!("{}", audit_aggregator::export_csv(&filtered)),
@@ -119,19 +125,17 @@ pub fn stats(session: Option<&str>, json: bool, entry_type: &str) -> i32 {
     }
     let records = result.records;
 
-    let filtered = if let Some(sid) = session {
-        let filter = AuditFilter {
-            session_id: Some(sid.to_string()),
-            entry_type: Some(entry_type.to_string()),
-            ..Default::default()
-        };
-        audit_aggregator::filter_records(&records, &filter)
-    } else {
-        let filter = AuditFilter {
-            entry_type: Some(entry_type.to_string()),
-            ..Default::default()
-        };
-        audit_aggregator::filter_records(&records, &filter)
+    let filter = AuditFilter {
+        session_id: session.map(str::to_string),
+        entry_type: Some(entry_type.to_string()),
+        ..Default::default()
+    };
+    let filtered = match audit_aggregator::try_filter_records(&records, &filter) {
+        Ok(filtered) => filtered,
+        Err(e) => {
+            eprintln!("tirith: audit stats: {e}");
+            return 1;
+        }
     };
 
     if entry_type == "hook_telemetry" {
@@ -370,19 +374,16 @@ pub fn report(format: &str, since: Option<&str>, entry_type: &str) -> i32 {
     }
     let records = result.records;
 
-    let filtered = if let Some(since_date) = since {
-        let filter = AuditFilter {
-            since: Some(since_date.to_string()),
-            entry_type: Some("verdict".to_string()),
-            ..Default::default()
-        };
-        audit_aggregator::filter_records(&records, &filter)
-    } else {
-        let filter = AuditFilter {
-            entry_type: Some("verdict".to_string()),
-            ..Default::default()
-        };
-        audit_aggregator::filter_records(&records, &filter)
+    let filter = AuditFilter {
+        since: since.map(String::from),
+        ..Default::default()
+    };
+    let filtered = match audit_aggregator::try_filter_records(&records, &filter) {
+        Ok(filtered) => filtered,
+        Err(e) => {
+            eprintln!("tirith: {e}");
+            return 1;
+        }
     };
 
     let stats = audit_aggregator::compute_stats(&filtered);
@@ -425,6 +426,68 @@ mod tests {
     // doctor.rs) that also touch HOME/XDG_DATA_HOME. A module-local lock would let
     // those race this test on the same process-global env vars.
     use crate::cli::test_harness::{EnvGuard, ENV_LOCK};
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_export_and_report_reject_unsupported_instant_bounds() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("HOME", tmp.path());
+        let _xdg = EnvGuard::set("XDG_DATA_HOME", tmp.path());
+        let data = tirith_core::policy::data_dir().unwrap();
+        assert!(data.starts_with(tmp.path()));
+        std::fs::create_dir_all(&data).unwrap();
+        let log = data.join("log.jsonl");
+        std::fs::write(
+            &log,
+            concat!(
+                "{\"timestamp\":\"2016-12-31T20:00:00+00:00\",\"action\":\"Warn\"}\n",
+                "{\"timestamp\":\"2017-01-01T00:15:00+01:00\",\"action\":\"Block\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let export = |since, until| super::export("json", since, until, None, None, &[], "verdict");
+        let report = |since| super::report("json", Some(since), "verdict");
+        assert_eq!(export(None, Some("2016-12-31T18:59:60-05:00")), 1);
+        assert_eq!(export(Some("2016-12-31T23:59:60Z"), None), 1);
+        assert_eq!(report("2016-12-31T23:59:60Z"), 1);
+        assert_eq!(report("9999-12-31T23:59:59Z"), 1);
+        assert_eq!(
+            export(Some("2016-12-31"), Some("2016-12-31T18:59:59-05:00")),
+            0
+        );
+        assert_eq!(report("2016-12-31"), 0);
+
+        std::fs::write(
+            &log,
+            r#"{"timestamp":"2016-12-31T18:59:60-05:00","action":"Block"}"#,
+        )
+        .unwrap();
+        assert_eq!(export(Some("2016-12-31T23:30:00Z"), None), 1);
+        assert_eq!(report("2016-12-31T23:30:00Z"), 1);
+        assert_eq!(export(None, None), 0);
+        assert_eq!(report("2016-12-31"), 0);
+
+        // An unsupported observation outside the verdict selection must
+        // neither invalidate the report nor disappear from an all-types query.
+        std::fs::write(
+            &log,
+            concat!(
+                "{\"timestamp\":\"2016-12-31T23:59:59Z\",\"action\":\"Allow\"}\n",
+                "{\"timestamp\":\"2016-12-31T18:59:60-05:00\",\"action\":\"Warn\",",
+                "\"entry_type\":\"hook_telemetry\"}\n",
+            ),
+        )
+        .unwrap();
+        let since = "2016-12-31T23:30:00Z";
+        assert_eq!(report(since), 0);
+        assert_eq!(export(Some(since), None), 0);
+        assert_eq!(
+            super::export("json", Some(since), None, None, None, &[], "all"),
+            1
+        );
+    }
 
     /// F8: `tirith audit verify --expected-head <hash>` must FAIL (non-zero) when
     /// the log is missing — an asserted tail hash cannot be satisfied by an absent

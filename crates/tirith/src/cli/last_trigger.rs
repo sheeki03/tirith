@@ -51,6 +51,21 @@ pub(crate) fn load_last_trigger_from(
     })
 }
 
+/// A delegated trigger can supersede the last CLI trigger without providing
+/// any evidence safe to persist here. Unlink the record atomically so neither
+/// `why` nor `trust from-last-trigger` can act on the previous command.
+pub(super) fn clear_last_trigger() {
+    if let Some(dir) = tirith_core::policy::data_dir() {
+        if let Err(error) = std::fs::remove_file(dir.join("last_trigger.json")) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tirith_core::audit::audit_diagnostic(format!(
+                    "tirith: warning: failed to clear last trigger: {error}"
+                ));
+            }
+        }
+    }
+}
+
 pub fn write_last_trigger(
     verdict: &tirith_core::verdict::Verdict,
     cmd: &str,
@@ -103,7 +118,7 @@ pub fn write_last_trigger(
                 .unwrap_or_default(),
             command_redacted: redact_command(cmd, custom_patterns),
             findings,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: tirith_core::utc::rfc3339(jiff::Timestamp::now()),
             extra: serde_json::Map::new(),
         };
 

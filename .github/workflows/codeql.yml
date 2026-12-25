@@ -1,0 +1,106 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main, "qualification/rust-*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Only the protected main revision and ordinary same-repository PRs can
+  # submit analyses. Analyze the event commit, never a caller-selected ref.
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    if: >-
+      github.repository == 'sheeki03/tirith' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && !github.event.deleted) ||
+      (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))
+    permissions:
+      contents: read
+      security-events: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          upload: always
+          upload-database: false
+          wait-for-processing: true
+
+  # A qualification branch never gets the reporting job's token, even if a
+  # ruleset protects that branch. Fork and Dependabot PRs also stay read-only.
+  local:
+    name: Local CodeQL (${{ matrix.language }}, no upload)
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted &&
+      (startsWith(github.ref, 'refs/heads/qualification/rust-') ||
+      (github.ref == 'refs/heads/main' && (!github.ref_protected || github.repository != 'sheeki03/tirith')))) ||
+      (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      (github.repository != 'sheeki03/tirith' || github.event.pull_request.head.repo.full_name != github.repository ||
+      github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        id: analysis
+        with:
+          category: /local/language:${{ matrix.language }}
+          output: ${{ runner.temp }}/codeql-local
+          upload: never
+          upload-database: false
+      - name: Retain only the analysis status and result count in the run summary
+        if: always()
+        env:
+          LANGUAGE: ${{ matrix.language }}
+          ANALYSIS: ${{ steps.analysis.outcome }}
+        run: |
+          set -euo pipefail
+          status=$ANALYSIS results=unknown
+          if [[ "$status" == success ]]; then
+            shopt -s nullglob
+            files=("$RUNNER_TEMP"/codeql-local/*.sarif)
+            if (( ${#files[@]} != 1 )) || ! jq -e '
+              .version == "2.1.0" and (.runs | length > 0) and
+              all(.runs[]; .tool.driver.name == "CodeQL" and (.results | type == "array"))
+            ' "${files[0]}" >/dev/null 2>&1; then
+              status=invalid-output
+            else
+              results=$(jq '[.runs[].results[]] | length' "${files[0]}")
+              if (( results > 0 )); then
+                echo "::warning::Local CodeQL ($LANGUAGE) reported $results result(s). Nothing was uploaded; run the same query pack locally to read them."
+              fi
+            fi
+          fi
+          printf "Local CodeQL (%s): **%s** for \`%s\`, run %s, attempt %s. Results: %s. No upload; not main analysis evidence.\n" \
+            "$LANGUAGE" "$status" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$results" >> "$GITHUB_STEP_SUMMARY"
+          test "$status" = success

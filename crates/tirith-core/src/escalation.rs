@@ -5,11 +5,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::event_buffer::{EventKind, EventPrototype, TypedEvent};
 use crate::session_warnings::SessionWarnings;
 use crate::tokenize::{self, ShellType};
+use crate::utc;
 use crate::verdict::{Action, Evidence, Finding, RuleId, Severity, Verdict};
 
 /// Merge findings produced after the engine pass under the same policy as the
@@ -24,6 +26,11 @@ use crate::verdict::{Action, Evidence, Finding, RuleId, Severity, Verdict};
 /// discarded rather than merged: they would re-raise the action of a command
 /// the policy let the user run unchecked, which then prompts or blocks on the
 /// receipt path (#284).
+///
+/// Trust the engine's resolved bypass, not a request or availability alone.
+/// Otherwise consume each late finding once, override only its severity, append
+/// in order and upgrade over the full set. Only findings and action can change;
+/// approval normalization belongs to post-processing, not enrichment.
 pub fn merge_late_findings(
     verdict: &mut Verdict,
     mut findings: Vec<Finding>,
@@ -112,7 +119,7 @@ pub fn apply_escalation(
     session: &SessionWarnings,
     rules: &[EscalationRule],
 ) -> (Action, HashSet<String>, Vec<EscalationHit>, Option<String>) {
-    apply_escalation_at(current_action, findings, session, rules, chrono::Utc::now())
+    apply_escalation_at(current_action, findings, session, rules, Timestamp::now())
 }
 
 /// Evaluate escalation against an explicit clock and immutable session evidence.
@@ -121,18 +128,24 @@ pub(crate) fn apply_escalation_at(
     findings: &[Finding],
     session: &SessionWarnings,
     rules: &[EscalationRule],
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> (Action, HashSet<String>, Vec<EscalationHit>, Option<String>) {
     apply_escalation_at_with_urls(current_action, findings, session, rules, now, &[])
 }
 
 /// Contextual equivalent retaining every authority in the analyzed command.
+/// The caller supplies a frozen session, RFC 3339 warning timestamps,
+/// and a clock. Windows are capped at `u32::MAX` minutes. Combined per-key
+/// and aggregate counts must fit `u32`.
+/// Each rule consumes finite evidence; only a transition to Block can add a
+/// cause. No clock reads or session writes; cooldown hits are returned to the
+/// caller, not persisted here.
 pub(crate) fn apply_escalation_at_with_urls(
     current_action: Action,
     findings: &[Finding],
     session: &SessionWarnings,
     rules: &[EscalationRule],
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
     urls: &[crate::extract::ExtractedUrl],
 ) -> (Action, HashSet<String>, Vec<EscalationHit>, Option<String>) {
     let mut action = current_action;
@@ -211,26 +224,12 @@ pub(crate) fn apply_escalation_at_with_urls(
                         }
                     }
 
-                    let session_count = if *domain_scoped {
-                        match domain {
-                            Some(d) => count_session_events_at(
-                                session,
-                                Some(fid),
-                                Some(d),
-                                *window_minutes,
-                                now,
-                            ),
-                            None => count_session_events_at(
-                                session,
-                                Some(fid),
-                                None,
-                                *window_minutes,
-                                now,
-                            ),
-                        }
-                    } else {
-                        count_session_events_at(session, Some(fid), None, *window_minutes, now)
-                    };
+                    let session_count = session.count_matching_at(now, *window_minutes, |event| {
+                        event.rule_id == *fid
+                            && domain.as_deref().is_none_or(|domain| {
+                                event.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
+                            })
+                    });
 
                     let total = session_count + current_count;
                     if total >= *threshold {
@@ -268,7 +267,7 @@ pub(crate) fn apply_escalation_at_with_urls(
                         }
                     }
 
-                    let total = count_session_events_at(session, None, None, *window_minutes, now)
+                    let total = session.count_matching_at(now, *window_minutes, |_| true)
                         + findings.len() as u32;
                     if total >= *threshold {
                         action = target;
@@ -320,36 +319,18 @@ pub(crate) fn apply_escalation_at_with_urls(
     (action, causal, hits, reason)
 }
 
-/// Is an RFC 3339 timestamp within `minutes` of now? Fail-safe: an unparseable
-/// timestamp counts as within-window so cooldown stays active.
-fn is_within_minutes_at(timestamp: &str, minutes: u64, now: chrono::DateTime<chrono::Utc>) -> bool {
-    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
-        return true;
-    };
-    ts >= now - chrono::Duration::minutes(minutes.min(u32::MAX as u64) as i64)
+fn escalation_window(minutes: u64) -> SignedDuration {
+    SignedDuration::from_mins(minutes.min(u32::MAX as u64) as i64)
 }
 
-fn count_session_events_at(
-    session: &SessionWarnings,
-    rule: Option<&str>,
-    domain: Option<&str>,
-    minutes: u64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> u32 {
-    let cutoff =
-        (now - chrono::Duration::minutes(minutes.min(u32::MAX as u64) as i64)).to_rfc3339();
-    session
-        .events
-        .iter()
-        .filter(|event| {
-            rule.is_none_or(|rule| event.rule_id == rule)
-                && event.timestamp.as_str() >= cutoff.as_str()
-                && domain.is_none_or(|domain| {
-                    event.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
-                })
-        })
-        .count()
-        .min(u32::MAX as usize) as u32
+/// Preserve the historical fallback for malformed markers, but never grant
+/// cooldown credit for an instant the old reader could date and we cannot.
+fn is_within_minutes_at(timestamp: &str, minutes: u64, now: Timestamp) -> bool {
+    match utc::parse_rfc3339_detailed(timestamp) {
+        Ok(ts) => now.duration_since(ts) <= escalation_window(minutes),
+        Err(utc::Rfc3339Error::Unsupported) => false,
+        Err(utc::Rfc3339Error::Malformed) => true,
+    }
 }
 
 /// Apply per-rule action overrides (only "block" is valid). Returns the
@@ -546,6 +527,21 @@ pub(crate) fn apply_stateless_policy_effects(
     policy: &crate::policy::Policy,
     caller: CallerContext,
 ) -> Verdict {
+    stateless_policy_decision(raw_verdict, policy, caller).effective
+}
+
+/// A Block has no prompt metadata. Retain the underlying approval obligation
+/// separately so neither preview nor strict execution can offer a bypass.
+pub(crate) struct PolicyDecision {
+    pub(crate) effective: Verdict,
+    pub(crate) runner_approval_required: bool,
+}
+
+pub(crate) fn stateless_policy_decision(
+    raw_verdict: &Verdict,
+    policy: &crate::policy::Policy,
+    caller: CallerContext,
+) -> PolicyDecision {
     let mut effective = raw_verdict.clone();
     let mut causal_rule_ids: HashSet<String> = HashSet::new();
 
@@ -566,14 +562,8 @@ pub(crate) fn apply_stateless_policy_effects(
     // rules only upgrade to Block, so escalation later still has nothing to weaken.
     apply_agent_rules(&mut effective, policy);
 
-    // Approval runs before warning recording (so it isn't booked as a vanilla
-    // warning) and only when not already Block (a denied verdict has no approval contract).
-    if effective.action != Action::Block {
-        if let Some(meta) = crate::approval::check_approval(&effective, policy) {
-            crate::approval::apply_approval(&mut effective, &meta);
-            causal_rule_ids.insert(meta.rule_id.clone());
-        }
-    }
+    let runner_approval_required =
+        apply_approval_rules(&mut effective, policy, &mut causal_rule_ids);
 
     // Save the pre-paranoia action to enforce "never downgrade" after paranoia
     // recalculates the action from what's left.
@@ -589,9 +579,10 @@ pub(crate) fn apply_stateless_policy_effects(
 
     crate::engine::filter_findings_by_paranoia(&mut effective, policy.paranoia);
 
-    // Paranoia must not downgrade an action set by an override/approval, but
-    // engine-natural verdicts (no causal rules) CAN be downgraded.
-    if !causal_rule_ids.is_empty()
+    // Filtering can dismiss an ordinary Low warning, not discharge an
+    // existing denial or acknowledgement that severity alone cannot express.
+    if (!causal_rule_ids.is_empty()
+        || matches!(pre_paranoia_action, Action::Block | Action::WarnAck))
         && action_rank(pre_paranoia_action) > action_rank(effective.action)
     {
         effective.action = pre_paranoia_action;
@@ -628,7 +619,37 @@ pub(crate) fn apply_stateless_policy_effects(
     }
 
     normalize_approval_contract(&mut effective, caller);
-    effective
+    PolicyDecision {
+        effective,
+        runner_approval_required,
+    }
+}
+
+/// Run on unfiltered evidence in both passes. A denial must remain
+/// unapprovable, even when it coincides with a native or policy gate.
+fn apply_approval_rules(
+    effective: &mut Verdict,
+    policy: &crate::policy::Policy,
+    causal_rule_ids: &mut HashSet<String>,
+) -> bool {
+    if effective.action == Action::Block {
+        return effective.requires_approval == Some(true)
+            || (!policy.approval_rules.is_empty()
+                && crate::approval::matching_rules(effective, policy)
+                    .next()
+                    .is_some())
+            || crate::skills::confirmation(effective).is_some();
+    }
+    if let Some(meta) = crate::approval::check_approval(effective, policy) {
+        crate::approval::apply_approval(effective, &meta);
+        causal_rule_ids.insert(meta.rule_id);
+    }
+    // A doubt about a skill holds the command with no policy written for it.
+    if let Some(meta) = crate::skills::confirmation(effective) {
+        crate::approval::apply_approval(effective, &meta);
+        causal_rule_ids.insert(meta.rule_id);
+    }
+    effective.requires_approval == Some(true)
 }
 
 fn clear_approval_metadata(verdict: &mut Verdict) {
@@ -642,6 +663,9 @@ fn clear_approval_metadata(verdict: &mut Verdict) {
 /// Keep the action and approval channel as one invariant at every return seam:
 /// a Block is never approvable, and a caller without a prompt channel must turn
 /// a live approval requirement into an unambiguous Block.
+/// `Some(true)` is pending even without descriptive or timeout metadata.
+/// The caller supplies the channel. Never prompt, grant or clear WarnAck in
+/// lieu of acknowledgement; a denial clears all approval fields.
 pub(crate) fn normalize_approval_contract(verdict: &mut Verdict, caller: CallerContext) {
     if verdict.action == Action::Block {
         clear_approval_metadata(verdict);
@@ -659,18 +683,41 @@ pub(crate) fn normalize_approval_contract(verdict: &mut Verdict, caller: CallerC
     }
 }
 
-pub(crate) fn apply_correlation_findings(
+/// Finish the session decision for both preflight and execution. Keep the
+/// boundary between already-enforced evidence and newly filterable findings.
+/// Return the approval obligation seen before filtering and normalization.
+pub(crate) fn apply_correlation_effects(
+    effective: &mut Verdict,
+    policy: &crate::policy::Policy,
+    correlation_hits: &[crate::event_buffer::CorrelationHit],
+    caller: CallerContext,
+) -> bool {
+    let approval_required = if correlation_hits.is_empty() {
+        effective.requires_approval == Some(true)
+    } else {
+        let prior = (effective.findings.len(), effective.action);
+        apply_correlation_findings(effective, policy, correlation_hits);
+        reapply_monotonic_policy_effects(effective, policy, prior)
+    };
+    // Escalation may have blocked a pending approval even without any hits.
+    normalize_approval_contract(effective, caller);
+    approval_required
+}
+
+fn apply_correlation_findings(
     effective: &mut Verdict,
     policy: &crate::policy::Policy,
     correlation_hits: &[crate::event_buffer::CorrelationHit],
 ) {
-    if correlation_hits.is_empty() {
-        return;
-    }
+    let start = effective.findings.len();
     for hit in correlation_hits {
-        let mut severity = hit.severity;
-        if let Some(override_sev) = policy.severity_override(&hit.rule_id) {
-            severity = override_sev;
+        let mut severity = policy
+            .severity_override(&hit.rule_id)
+            .unwrap_or(hit.severity);
+        // An incomplete session read is a refusal, not a tunable detection.
+        // Keep the ordinary policy behavior for every independent hit.
+        if hit.rule_id == RuleId::AnalysisIncomplete {
+            severity = severity.max(Severity::High);
         }
         effective.findings.push(Finding {
             rule_id: hit.rule_id,
@@ -686,8 +733,10 @@ pub(crate) fn apply_correlation_findings(
             custom_rule_id: None,
         });
     }
-    effective.action =
-        crate::verdict::upgraded_action_from_findings(&effective.findings, effective.action);
+    effective.action = crate::verdict::upgraded_action_from_findings(
+        &effective.findings[start..],
+        effective.action,
+    );
 }
 
 /// Read-only equivalent of [`post_process_verdict`] for candidate verification.
@@ -701,15 +750,7 @@ pub fn post_process_verdict_for_verification(
     session_id: &str,
     caller: CallerContext,
 ) -> Verdict {
-    post_process_verdict_for_verification_with_urls(
-        raw_verdict,
-        policy,
-        cmd,
-        session_id,
-        caller,
-        ShellType::Posix,
-        &[],
-    )
+    verification_decision(raw_verdict, policy, cmd, session_id, caller, None).effective
 }
 
 /// Shell-aware counterpart for callers holding the actual analyzed command.
@@ -721,36 +762,29 @@ pub fn post_process_verdict_for_verification_for_shell(
     caller: CallerContext,
     shell: ShellType,
 ) -> Verdict {
-    let urls = crate::extract::extract_urls(cmd, shell);
-    post_process_verdict_for_verification_with_urls(
-        raw_verdict,
-        policy,
-        cmd,
-        session_id,
-        caller,
-        shell,
-        &urls,
-    )
+    verification_decision(raw_verdict, policy, cmd, session_id, caller, Some(shell)).effective
 }
 
-fn post_process_verdict_for_verification_with_urls(
+pub(crate) fn verification_decision(
     raw_verdict: &Verdict,
     policy: &crate::policy::Policy,
     cmd: &str,
     session_id: &str,
     caller: CallerContext,
-    shell: ShellType,
-    urls: &[crate::extract::ExtractedUrl],
-) -> Verdict {
-    let mut effective = apply_stateless_policy_effects(raw_verdict, policy, caller);
+    shell: Option<ShellType>,
+) -> PolicyDecision {
+    let urls = shell
+        .map(|shell| crate::extract::extract_urls(cmd, shell))
+        .unwrap_or_default();
+    let mut decision = stateless_policy_decision(raw_verdict, policy, caller);
     let session = crate::session_warnings::load(session_id);
-    apply_read_only_session_effects(
-        &mut effective,
+    decision.runner_approval_required |= apply_read_only_session_effects(
+        &mut decision.effective,
         policy,
         caller,
         &session,
-        chrono::Utc::now(),
-        (cmd, shell, urls),
+        Timestamp::now(),
+        (cmd, shell.unwrap_or(ShellType::Posix), &urls),
         |provisional_events| {
             crate::session_warnings::correlate_session_with_provisional(
                 session_id,
@@ -758,7 +792,7 @@ fn post_process_verdict_for_verification_with_urls(
             )
         },
     );
-    effective
+    decision
 }
 
 /// The read-only session stages that follow [`apply_stateless_policy_effects`]:
@@ -774,10 +808,10 @@ pub(crate) fn apply_read_only_session_effects(
     policy: &crate::policy::Policy,
     caller: CallerContext,
     session: &SessionWarnings,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
     (cmd, shell, urls): (&str, ShellType, &[crate::extract::ExtractedUrl]),
     correlate: impl FnOnce(&[TypedEvent]) -> Vec<crate::event_buffer::CorrelationHit>,
-) {
+) -> bool {
     if !policy.escalation.is_empty() && matches!(effective.action, Action::Warn | Action::WarnAck) {
         let (new_action, _caused_by, _hits, reason) = apply_escalation_at_with_urls(
             effective.action,
@@ -793,30 +827,28 @@ pub(crate) fn apply_read_only_session_effects(
         effective.action = new_action;
     }
 
-    let timestamp = now.to_rfc3339();
-    let provisional_events: Vec<TypedEvent> =
-        derive_event_prototypes_with_urls(cmd, effective, shell, urls)
-            .into_iter()
-            .map(|prototype| {
-                prototype.materialize(
-                    String::new(),
-                    0,
-                    timestamp.clone(),
-                    crate::event_buffer::EventProvenance::Confirmed,
-                )
-            })
-            .collect();
+    let provisional_events = materialize_diagnostic_events(
+        derive_event_prototypes_with_urls(cmd, effective, shell, urls),
+        now,
+        crate::event_buffer::EventProvenance::Provisional,
+    );
     let correlation_hits = if provisional_events.is_empty() {
         Vec::new()
     } else {
-        correlate(&provisional_events)
+        let mut hits = correlate(&provisional_events);
+        // Frozen previews correlate an in-memory ring, without the locked
+        // reader's validation. Include the same evidence gap exactly once.
+        if !hits
+            .iter()
+            .any(|hit| hit.rule_id == RuleId::AnalysisIncomplete)
+            && crate::execution_state::session_times(session)
+                == Ok(crate::execution_state::SessionTimes::Unsupported)
+        {
+            hits.push(crate::event_buffer::CorrelationHit::unsupported_session_time());
+        }
+        hits
     };
-    apply_correlation_findings(effective, policy, &correlation_hits);
-    if !correlation_hits.is_empty() {
-        reapply_monotonic_policy_effects(effective, policy, caller);
-    }
-
-    normalize_approval_contract(effective, caller);
+    apply_correlation_effects(effective, policy, &correlation_hits, caller)
 }
 
 /// Re-run the monotonic policy controls (action overrides, approval, paranoia
@@ -829,22 +861,22 @@ pub(crate) fn apply_read_only_session_effects(
 /// rule (e.g. `DependencyChangeThenNetwork`) or an approval rule targeting it
 /// was silently ignored, and paranoia never evaluated the appended finding.
 ///
-/// Only correlation findings can change the outcome here: every control below
-/// is idempotent over the findings the first pass already processed
-/// (`apply_action_overrides` only upgrades, approval matching is stable for an
-/// unchanged finding set, and paranoia filtering removes nothing twice).
+/// Match overrides and approval rules over the augmented set, but apply
+/// paranoia only to new findings. The earlier pass may have deliberately
+/// retained an otherwise hidden cause of a denial or approval.
 /// `apply_agent_rules` is deliberately NOT re-run: it keys on the caller
 /// origin, not findings, and re-running would duplicate its denial finding.
 /// Escalation is likewise not re-run: it is session-stateful (repeat-density
 /// recording), not a monotonic pure function of the finding set.
-pub(crate) fn reapply_monotonic_policy_effects(
+///
+/// The incoming action includes decisions not derivable from severity. In
+/// particular, filtering the augmented findings must not reopen a prior Block
+/// just because the original override no longer needs to raise the action.
+fn reapply_monotonic_policy_effects(
     effective: &mut Verdict,
     policy: &crate::policy::Policy,
-    caller: CallerContext,
-) {
-    // Snapshot for the causal re-add lookups below (paranoia must never leave a
-    // causal action without its explaining finding, mirroring the first pass).
-    let baseline_findings = effective.findings.clone();
+    (start, prior_action): (usize, Action),
+) -> bool {
     let mut causal_rule_ids: HashSet<String> = HashSet::new();
 
     // Action overrides over the AUGMENTED finding set: an operator override
@@ -859,28 +891,35 @@ pub(crate) fn reapply_monotonic_policy_effects(
         causal_rule_ids.extend(caused_by);
     }
 
-    // Approval rules over the augmented set: an approval rule targeting a
-    // correlation finding can now match (and, for non-CLI callers, blocks).
-    if effective.action != Action::Block {
-        if let Some(meta) = crate::approval::check_approval(effective, policy) {
-            crate::approval::apply_approval(effective, &meta);
-            causal_rule_ids.insert(meta.rule_id.clone());
-        }
-    }
+    let approval_required = apply_approval_rules(effective, policy, &mut causal_rule_ids);
 
-    // Paranoia filtering evaluates the correlation findings too, with the same
-    // "never downgrade a causal action" protection as the first pass.
-    let pre_paranoia_action = effective.action;
-    crate::engine::filter_findings_by_paranoia(effective, policy.paranoia);
-    if !causal_rule_ids.is_empty()
-        && action_rank(pre_paranoia_action) > action_rank(effective.action)
+    // Medium and above survive every paranoia level. Do not copy or
+    // recompute the already-finalized prefix when a Low/Info hit can hide.
+    if effective.findings[start..]
+        .iter()
+        .all(|f| f.severity >= Severity::Medium)
     {
-        effective.action = pre_paranoia_action;
+        return approval_required;
     }
-    for causal in &baseline_findings {
-        if !causal_rule_ids.contains(&causal.rule_id.to_string()) {
-            continue;
-        }
+    let floor = if causal_rule_ids.is_empty() {
+        prior_action
+    } else {
+        effective.action
+    };
+    let mut late = effective.findings.split_off(start);
+    let causes: Vec<_> = late
+        .iter()
+        .filter(|f| {
+            f.severity < Severity::Medium
+                && !causal_rule_ids.is_empty()
+                && causal_rule_ids.contains(&f.rule_id.to_string())
+        })
+        .cloned()
+        .collect();
+    crate::engine::filter_findings_by_paranoia_vec(&mut late, policy.paranoia);
+    effective.action = crate::verdict::upgraded_action_from_findings(&late, floor);
+    effective.findings.extend(late);
+    for causal in causes {
         let already_present = effective.findings.iter().any(|ef| {
             ef.rule_id == causal.rule_id
                 && ef.severity == causal.severity
@@ -888,10 +927,10 @@ pub(crate) fn reapply_monotonic_policy_effects(
                 && ef.description == causal.description
         });
         if !already_present {
-            effective.findings.push(causal.clone());
+            effective.findings.push(causal);
         }
     }
-    normalize_approval_contract(effective, caller);
+    approval_required
 }
 
 /// Post-processing pipeline applied after the engine produces a raw verdict:
@@ -907,11 +946,11 @@ pub fn post_process_verdict(
     post_process_verdict_with_urls(
         raw_verdict,
         policy,
-        cmd,
+        (cmd, ShellType::Posix, &[]),
         session_id,
         caller,
-        ShellType::Posix,
-        &[],
+        cmd,
+        None,
     )
 }
 
@@ -925,19 +964,57 @@ pub fn post_process_verdict_for_shell(
     shell: ShellType,
 ) -> Verdict {
     let urls = crate::extract::extract_urls(cmd, shell);
-    post_process_verdict_with_urls(raw_verdict, policy, cmd, session_id, caller, shell, &urls)
+    post_process_verdict_with_urls(
+        raw_verdict,
+        policy,
+        (cmd, shell, &urls),
+        session_id,
+        caller,
+        cmd,
+        None,
+    )
+}
+
+/// CLI preflight with a separately disclosable command preview. Only the
+/// preview reaches warning/hidden history; extraction and correlation always
+/// use `cmd`. The observer may latch refusals, never grant permission: later
+/// session evidence can still tighten a decision.
+pub fn post_process_cli_preflight(
+    raw_verdict: &Verdict,
+    policy: &crate::policy::Policy,
+    cmd: &str,
+    session_id: &str,
+    shell: ShellType,
+    command_preview: &str,
+    observe: impl Fn(&Verdict),
+) -> Verdict {
+    let urls = crate::extract::extract_urls(cmd, shell);
+    post_process_verdict_with_urls(
+        raw_verdict,
+        policy,
+        (cmd, shell, &urls),
+        session_id,
+        CallerContext::Cli,
+        command_preview,
+        Some(&observe),
+    )
 }
 
 fn post_process_verdict_with_urls(
     raw_verdict: &Verdict,
     policy: &crate::policy::Policy,
-    cmd: &str,
+    (cmd, shell, urls): (&str, ShellType, &[crate::extract::ExtractedUrl]),
     session_id: &str,
     caller: CallerContext,
-    shell: ShellType,
-    urls: &[crate::extract::ExtractedUrl],
+    command_preview: &str,
+    observe: Option<&dyn Fn(&Verdict)>,
 ) -> Verdict {
     let mut effective = apply_stateless_policy_effects(raw_verdict, policy, caller);
+    // Only now have paranoia and policy decided which obligations survive.
+    // Even the provisional correlation read can wait on the session lock.
+    if let Some(observe) = observe {
+        observe(&effective);
+    }
 
     // Escalation runs BEFORE warning recording so the escalated action wins.
     if !policy.escalation.is_empty() && matches!(effective.action, Action::Warn | Action::WarnAck) {
@@ -947,16 +1024,20 @@ fn post_process_verdict_with_urls(
             &effective.findings,
             &session,
             &policy.escalation,
-            chrono::Utc::now(),
+            Timestamp::now(),
             urls,
         );
         if new_action != effective.action {
+            effective.action = new_action;
             effective.escalation_reason = reason;
+            normalize_approval_contract(&mut effective, caller);
+            if let Some(observe) = observe {
+                observe(&effective);
+            }
             // Escalation upgrades to Block, which skips the Warn/WarnAck recording
             // below — so record the escalation events separately.
             crate::session_warnings::record_escalation_event(session_id, &escalation_hits);
         }
-        effective.action = new_action;
     }
 
     // (`apply_agent_rules` used to be called HERE; PR #121 item 9 moved it above
@@ -1012,7 +1093,7 @@ fn post_process_verdict_with_urls(
             session_id,
             &warn_findings,
             &hidden_findings_vec,
-            cmd,
+            command_preview,
             &policy.dlp_custom_patterns,
             urls,
         );
@@ -1024,21 +1105,24 @@ fn post_process_verdict_with_urls(
     // command executed, and a correlation may itself upgrade the verdict to Block.
     // Persisting first would poison the ring with a denied attempt.
     //
-    // The correlator returns EVERY matching hit, including signatures already
-    // de-duplicated for session-warning presentation. Presentation de-duplication
-    // must never suppress a Critical hit's Block enforcement on a retry.
-    let provisional_events = derive_typed_events_with_urls(cmd, &effective, shell, urls);
+    // Every match involving this command counts, regardless of presentation
+    // de-duplication. Retrying a Critical sequence must still block.
+    let provisional_events = materialize_diagnostic_events(
+        derive_event_prototypes_with_urls(cmd, &effective, shell, urls),
+        Timestamp::now(),
+        crate::event_buffer::EventProvenance::Provisional,
+    );
     let correlation_hits = if provisional_events.is_empty() {
         Vec::new()
     } else {
         crate::session_warnings::correlate_session_with_provisional(session_id, &provisional_events)
     };
-    apply_correlation_findings(&mut effective, policy, &correlation_hits);
+    apply_correlation_effects(&mut effective, policy, &correlation_hits, caller);
     if !correlation_hits.is_empty() {
-        reapply_monotonic_policy_effects(&mut effective, policy, caller);
+        if let Some(observe) = observe {
+            observe(&effective);
+        }
     }
-
-    normalize_approval_contract(&mut effective, caller);
     effective
 }
 
@@ -1372,30 +1456,25 @@ pub(crate) fn derive_event_prototypes_with_urls(
 /// after evidence reaches a trusted boundary.
 #[cfg(test)]
 fn derive_typed_events(cmd: &str, verdict: &Verdict) -> Vec<TypedEvent> {
-    materialize_diagnostic_events(derive_event_prototypes(cmd, verdict))
+    materialize_diagnostic_events(
+        derive_event_prototypes(cmd, verdict),
+        Timestamp::now(),
+        crate::event_buffer::EventProvenance::Confirmed,
+    )
 }
 
-fn derive_typed_events_with_urls(
-    cmd: &str,
-    verdict: &Verdict,
-    shell: ShellType,
-    urls: &[crate::extract::ExtractedUrl],
+fn materialize_diagnostic_events(
+    prototypes: Vec<EventPrototype>,
+    now: Timestamp,
+    provenance: crate::event_buffer::EventProvenance,
 ) -> Vec<TypedEvent> {
-    materialize_diagnostic_events(derive_event_prototypes_with_urls(cmd, verdict, shell, urls))
-}
-
-fn materialize_diagnostic_events(prototypes: Vec<EventPrototype>) -> Vec<TypedEvent> {
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    if prototypes.is_empty() {
+        return Vec::new();
+    }
+    let timestamp = utc::rfc3339(now);
     prototypes
         .into_iter()
-        .map(|prototype| {
-            prototype.materialize(
-                String::new(),
-                0,
-                timestamp.clone(),
-                crate::event_buffer::EventProvenance::Confirmed,
-            )
-        })
+        .map(|prototype| prototype.materialize(String::new(), 0, timestamp.clone(), provenance))
         .collect()
 }
 
@@ -2688,7 +2767,7 @@ mod tests {
     fn empty_session() -> SessionWarnings {
         SessionWarnings {
             session_id: "test".to_string(),
-            session_start: chrono::Utc::now().to_rfc3339(),
+            session_start: utc::rfc3339(Timestamp::now()),
             total_warnings: 0,
             hidden_findings: 0,
             hidden_low: 0,
@@ -2705,7 +2784,7 @@ mod tests {
 
     fn session_with_history(rule_id: &str, count: u32) -> SessionWarnings {
         let mut session = empty_session();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = utc::rfc3339(Timestamp::now());
         for _ in 0..count {
             session
                 .events
@@ -2840,7 +2919,7 @@ mod tests {
         session
             .escalation_events
             .push_back(crate::session_warnings::EscalationEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "shortened_url".to_string(),
                 domain: None,
             });
@@ -2862,13 +2941,140 @@ mod tests {
     }
 
     #[test]
+    fn stored_warning_offsets_use_the_inclusive_repeat_window() {
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let id = "repeat-window";
+        let path = crate::session_warnings::session_state_path(id).unwrap();
+        assert!(path.starts_with(&state.roots().root));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = utc::parse_rfc3339("2026-08-18T12:00:00Z").unwrap();
+        let findings = [make_finding(RuleId::ShortenedUrl, Severity::Medium)];
+        let rules = [EscalationRule::RepeatCount {
+            rule_ids: vec!["shortened_url".into()],
+            threshold: 2,
+            window_minutes: 1,
+            action: EscalationAction::Block,
+            domain_scoped: false,
+            cooldown_minutes: 0,
+        }];
+        for (timestamp, expected) in [
+            ("2026-08-18T11:59:00+00:00", Action::Block),
+            ("2026-08-18T06:59:00-05:00", Action::Block),
+            ("2026-08-18T13:58:59.999999999+02:00", Action::Warn),
+        ] {
+            let stored = serde_json::json!({
+                "session_id": id, "session_start": "2026-08-18T11:55:00Z",
+                "total_warnings": 1,
+                "events": [{
+                    "timestamp": timestamp, "rule_id": "shortened_url",
+                    "severity": "MEDIUM", "title": "warning",
+                    "command_redacted": "cmd", "domains": []
+                }]
+            });
+            std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+            let session = crate::session_warnings::load(id);
+            assert_eq!(session.events[0].timestamp, timestamp);
+            let (action, _, _, _) =
+                apply_escalation_at(Action::Warn, &findings, &session, &rules, now);
+            assert_eq!(action, expected, "{timestamp}");
+        }
+    }
+
+    #[test]
+    fn cooldown_includes_exact_cutoff_and_future_events() {
+        let now = utc::parse_rfc3339("2026-08-18T12:00:00.123456789Z").unwrap();
+        let findings = [make_finding(RuleId::ShortenedUrl, Severity::Medium)];
+        let rules = [EscalationRule::RepeatCount {
+            rule_ids: vec!["shortened_url".into()],
+            threshold: 1,
+            window_minutes: 1,
+            action: EscalationAction::Block,
+            domain_scoped: false,
+            cooldown_minutes: 1,
+        }];
+        for (timestamp, expected) in [
+            ("2026-08-18T12:59:00.123456788+01:00", Action::Block),
+            ("2026-08-18T12:59:00.123456789+01:00", Action::Warn),
+            ("2026-08-18T12:02:00Z", Action::Warn),
+            ("2016-12-31T23:59:60Z", Action::Block),
+            ("2017-01-01t00:59:60.123456789+01:00", Action::Block),
+            ("9999-12-31T23:59:59Z", Action::Block),
+            ("2016-02-31T23:59:60Z", Action::Warn),
+            ("2016-12-31T23:59:60.Z", Action::Warn),
+            ("2016-12-31T23:59:60+24:00", Action::Warn),
+            ("2016-12-31T23:59:61Z", Action::Warn),
+            ("invalid", Action::Warn),
+        ] {
+            let mut session = empty_session();
+            session
+                .escalation_events
+                .push_back(crate::session_warnings::EscalationEvent {
+                    timestamp: timestamp.into(),
+                    rule_id: "shortened_url".into(),
+                    domain: None,
+                });
+            let (action, _, _, _) =
+                apply_escalation_at(Action::Warn, &findings, &session, &rules, now);
+            assert_eq!(action, expected, "{timestamp}");
+        }
+    }
+
+    #[test]
+    fn stored_unsupported_cooldown_cannot_suppress_a_wildcard_escalation() {
+        let now = utc::parse_rfc3339("2017-01-01T00:00:01Z").unwrap();
+        // Even a clamped :59 would be within the window. The stored marker
+        // must not count as evidence for the aggregate cooldown.
+        let mut session: SessionWarnings = serde_json::from_value(serde_json::json!({
+            "session_id": "cooldown-test",
+            "session_start": "2016-12-31T23:55:00Z",
+            "total_warnings": 0,
+            "events": [],
+            "escalation_events": [
+                {"timestamp": "2016-12-31T23:59:60Z", "rule_id": "*"},
+                {"timestamp": "2017-01-01T00:00:00Z", "rule_id": "shortened_url"}
+            ]
+        }))
+        .unwrap();
+        let findings = [
+            make_finding(RuleId::ShortenedUrl, Severity::Medium),
+            make_finding(RuleId::NonAsciiHostname, Severity::Medium),
+        ];
+        let rules = [EscalationRule::RepeatCount {
+            rule_ids: vec!["*".into()],
+            threshold: 2,
+            window_minutes: 1,
+            action: EscalationAction::Block,
+            domain_scoped: false,
+            cooldown_minutes: 1,
+        }];
+        let (action, causal, hits, _) =
+            apply_escalation_at(Action::WarnAck, &findings, &session, &rules, now);
+        assert_eq!(action, Action::Block);
+        assert!(causal.contains("shortened_url") && causal.contains("non_ascii_hostname"));
+        assert!(matches!(hits.as_slice(), [hit] if hit.is_wildcard()));
+
+        // A separate representable marker for the same key still counts.
+        session
+            .escalation_events
+            .push_back(crate::session_warnings::EscalationEvent {
+                timestamp: "2017-01-01T00:00:00Z".into(),
+                rule_id: "*".into(),
+                domain: None,
+            });
+        let (action, causal, hits, _) =
+            apply_escalation_at(Action::WarnAck, &findings, &session, &rules, now);
+        assert_eq!(action, Action::WarnAck);
+        assert!(causal.is_empty() && hits.is_empty());
+    }
+
+    #[test]
     fn test_cooldown_zero_does_not_suppress() {
         // cooldown_minutes=0 disables cooldown entirely.
         let mut session = session_with_history("shortened_url", 4);
         session
             .escalation_events
             .push_back(crate::session_warnings::EscalationEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "shortened_url".to_string(),
                 domain: None,
             });
@@ -2893,7 +3099,7 @@ mod tests {
         session
             .escalation_events
             .push_back(crate::session_warnings::EscalationEvent {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: utc::rfc3339(Timestamp::now()),
                 rule_id: "*".to_string(),
                 domain: None,
             });
@@ -3566,6 +3772,126 @@ mod tests {
         );
     }
 
+    fn assert_unapprovable_block(verdict: &Verdict) {
+        assert_eq!(verdict.action, Action::Block);
+        assert_eq!(verdict.requires_approval, None);
+        assert_eq!(verdict.approval_rule, None);
+        assert_eq!(verdict.approval_description, None);
+        assert_eq!(verdict.approval_fallback, None);
+        assert_eq!(verdict.approval_timeout_secs, None);
+    }
+
+    #[test]
+    fn late_warning_filtering_respects_approval_and_override_authority() {
+        let mut policy = crate::policy::Policy {
+            paranoia: 2,
+            allow_bypass_env: true,
+            ..Default::default()
+        };
+        policy
+            .severity_overrides
+            .insert("raw_ip_url".into(), Severity::Low);
+        let mut raw = Verdict::allow_fast(3, Timings::default());
+        raw.bypass_available = true;
+        merge_late_findings(
+            &mut raw,
+            vec![make_finding(RuleId::RawIpUrl, Severity::High)],
+            &policy,
+        );
+        // Availability alone is not a bypass. The trusted severity override
+        // precedes action derivation; this ordinary Low is then filterable.
+        assert_eq!(raw.action, Action::Warn);
+        assert_eq!(raw.findings[0].severity, Severity::Low);
+        let filtered = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+        assert_eq!(filtered.action, Action::Allow);
+        assert!(filtered.findings.is_empty());
+
+        policy.approval_rules.push(crate::policy::ApprovalRule {
+            rule_ids: vec!["raw_ip_url".into()],
+            timeout_secs: 1,
+            fallback: "allow".into(),
+        });
+        let pending = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+        assert_eq!(pending.action, Action::Warn);
+        assert_eq!(pending.requires_approval, Some(true));
+        assert_eq!(pending.approval_rule.as_deref(), Some("raw_ip_url"));
+        assert_eq!(pending.findings.len(), 1);
+        assert_eq!(pending.findings[0].rule_id, RuleId::RawIpUrl);
+        for caller in [
+            CallerContext::Daemon,
+            CallerContext::Gateway,
+            CallerContext::McpServer,
+        ] {
+            assert_unapprovable_block(&apply_stateless_policy_effects(&raw, &policy, caller));
+        }
+
+        policy
+            .action_overrides
+            .insert("raw_ip_url".into(), "block".into());
+        let denied = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+        assert_unapprovable_block(&denied);
+        assert_eq!(denied.findings[0].rule_id, RuleId::RawIpUrl);
+    }
+
+    #[test]
+    fn repeat_escalation_at_window_boundary_supersedes_both_obligations() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        let mut session = session_with_history("raw_ip_url", 1);
+        let policy = crate::policy::Policy {
+            strict_warn: true,
+            approval_rules: vec![crate::policy::ApprovalRule {
+                rule_ids: vec!["raw_ip_url".into()],
+                timeout_secs: 0,
+                fallback: "allow".into(),
+            }],
+            escalation: vec![EscalationRule::RepeatCount {
+                rule_ids: vec!["raw_ip_url".into()],
+                threshold: 2,
+                window_minutes: 1,
+                action: EscalationAction::Block,
+                domain_scoped: false,
+                cooldown_minutes: 0,
+            }],
+            ..Default::default()
+        };
+        let raw = Verdict::from_findings(
+            vec![make_finding(RuleId::RawIpUrl, Severity::Medium)],
+            3,
+            Timings::default(),
+        );
+        for (age, expected) in [(61, Action::Warn), (60, Action::Block), (59, Action::Block)] {
+            session.events[0].timestamp = utc::rfc3339(now - SignedDuration::from_secs(age));
+            let mut effective = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+            assert_eq!(effective.requires_approval, Some(true));
+            apply_read_only_session_effects(
+                &mut effective,
+                &policy,
+                CallerContext::Cli,
+                &session,
+                now,
+                ("printf reviewed", ShellType::Posix, &[]),
+                |events| crate::event_buffer::correlate(events, &utc::rfc3339(now)),
+            );
+            let decision =
+                crate::execution_state::PreparedDecision::from_frozen_basis(&effective, &policy)
+                    .unwrap();
+            assert_eq!(decision.action(), expected, "age={age}");
+            assert_eq!(decision.requires_warn_ack(), expected == Action::Warn);
+            assert_eq!(decision.requires_approval(), expected == Action::Warn);
+            assert_eq!(
+                effective.escalation_reason.is_some(),
+                expected == Action::Block
+            );
+            if expected == Action::Block {
+                assert_unapprovable_block(&effective);
+            } else {
+                assert_eq!(effective.approval_timeout_secs, Some(0));
+                assert_eq!(effective.approval_fallback.as_deref(), Some("allow"));
+            }
+        }
+    }
+
     #[test]
     fn engine_native_approval_is_preserved_for_cli_and_refused_for_mcp() {
         let mut raw = raw_verdict_with(Action::Warn, vec![], None);
@@ -3593,6 +3919,19 @@ mod tests {
         assert_eq!(later_block.approval_fallback, None);
         assert_eq!(later_block.approval_rule, None);
         assert_eq!(later_block.approval_description, None);
+
+        // A late denial removes the prompt, not the runner's obligation.
+        // No policy approval rule can recreate the native requirement here.
+        raw.action = Action::WarnAck;
+        merge_late_findings(
+            &mut raw,
+            vec![make_finding(RuleId::RawIpUrl, Severity::High)],
+            &policy,
+        );
+        assert_eq!(raw.action, Action::Block);
+        let denied = stateless_policy_decision(&raw, &policy, CallerContext::Cli);
+        assert!(denied.runner_approval_required);
+        assert_unapprovable_block(&denied.effective);
     }
 
     #[test]
@@ -4358,13 +4697,125 @@ mod tests {
     }
 
     #[test]
+    fn correlation_reapply_preserves_an_earlier_override_block() {
+        use crate::event_buffer::{CorrelationHit, EventProvenance};
+        use Action::{Block, Warn};
+
+        let raw = Verdict::from_findings(
+            vec![make_finding(RuleId::RawIpUrl, Severity::Medium)],
+            3,
+            Timings::default(),
+        );
+        // Supply the correlator's output directly: this isolates the two policy
+        // passes and does not assume a particular host produced the events.
+        let hits = [CorrelationHit {
+            rule_id: RuleId::DependencyChangeThenNetwork,
+            severity: Severity::Medium,
+            title: "Dependency change".into(),
+            description: "Manifest write followed by network".into(),
+            provenance: EventProvenance::Provisional,
+            signature: "dependency-change".into(),
+        }];
+        for (override_id, before, after) in [
+            (None, Warn, Warn),
+            (Some("dependency_change_then_network"), Warn, Block),
+            (Some("raw_ip_url"), Block, Block),
+        ] {
+            let mut policy = crate::policy::Policy {
+                paranoia: 2,
+                ..Default::default()
+            };
+            if let Some(id) = override_id {
+                policy.action_overrides.insert(id.into(), "block".into());
+            }
+            let mut effective = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+            assert_eq!(effective.action, before);
+            let prior = (effective.findings.len(), effective.action);
+            apply_correlation_findings(&mut effective, &policy, &hits);
+            assert_eq!(effective.action, before);
+            reapply_monotonic_policy_effects(&mut effective, &policy, prior);
+            assert_eq!(effective.action, after, "override={override_id:?}");
+            assert_eq!(effective.requires_approval, None);
+            assert!(effective
+                .findings
+                .iter()
+                .map(|f| f.rule_id)
+                .eq([RuleId::RawIpUrl, RuleId::DependencyChangeThenNetwork]));
+        }
+    }
+
+    fn correlation_hit(rule_id: RuleId, severity: Severity) -> crate::event_buffer::CorrelationHit {
+        crate::event_buffer::CorrelationHit {
+            rule_id,
+            severity,
+            title: "Correlation".into(),
+            description: "Additional session evidence".into(),
+            provenance: crate::event_buffer::EventProvenance::Provisional,
+            signature: "session-evidence".into(),
+        }
+    }
+
+    #[test]
+    fn correlation_filtering_preserves_prior_decisions_and_hidden_causes() {
+        use Action::{Allow, Block, WarnAck};
+
+        let mut policy = crate::policy::Policy {
+            paranoia: 2,
+            ..Default::default()
+        };
+        policy
+            .severity_overrides
+            .insert("dependency_change_then_network".into(), Severity::Low);
+        let hits = [correlation_hit(
+            RuleId::DependencyChangeThenNetwork,
+            Severity::High,
+        )];
+        for current in [Allow, WarnAck, Block] {
+            let mut effective = raw_verdict_with(current, vec![], None);
+            apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Cli);
+            assert_eq!(effective.action, current);
+            assert!(effective.findings.is_empty());
+        }
+
+        let raw = Verdict::from_findings(
+            vec![make_finding(RuleId::RawIpUrl, Severity::Low)],
+            3,
+            Timings::default(),
+        );
+        policy.approval_rules.push(crate::policy::ApprovalRule {
+            rule_ids: vec!["raw_ip_url".into()],
+            timeout_secs: 5,
+            fallback: "allow".into(),
+        });
+        for caller in [CallerContext::Gateway, CallerContext::Cli] {
+            if caller == CallerContext::Cli {
+                policy
+                    .action_overrides
+                    .insert("raw_ip_url".into(), "block".into());
+            }
+            let mut effective = apply_stateless_policy_effects(&raw, &policy, caller);
+            assert_unapprovable_block(&effective);
+            apply_correlation_effects(&mut effective, &policy, &hits, caller);
+            assert_unapprovable_block(&effective);
+            assert!(effective
+                .findings
+                .iter()
+                .map(|finding| finding.rule_id)
+                .eq([RuleId::RawIpUrl]));
+        }
+    }
+
+    #[test]
     fn correlation_findings_are_subject_to_action_overrides() {
         // repo-0281: a correlation finding appended after the first policy pass
         // must still be evaluated by the operator's action overrides — before
         // the fix, an override blocking `DependencyChangeThenNetwork` was
         // silently ignored and the Medium correlation stayed at Warn.
-        let correlation = make_finding(RuleId::DependencyChangeThenNetwork, Severity::Medium);
-        let mut effective = raw_verdict_with(Action::Warn, vec![correlation], None);
+        let hits = [correlation_hit(
+            RuleId::DependencyChangeThenNetwork,
+            Severity::Medium,
+        )];
+        let mut effective = raw_verdict_with(Action::Warn, vec![], None);
         effective.requires_approval = Some(true);
         effective.approval_timeout_secs = Some(0);
         effective.approval_fallback = Some("block".into());
@@ -4375,7 +4826,7 @@ mod tests {
             RuleId::DependencyChangeThenNetwork.to_string(),
             "block".to_string(),
         );
-        reapply_monotonic_policy_effects(&mut effective, &policy, CallerContext::Cli);
+        apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Cli);
         assert_eq!(
             effective.action,
             Action::Block,
@@ -4398,20 +4849,23 @@ mod tests {
     fn correlation_findings_are_subject_to_approval_rules() {
         // repo-0281: an approval rule targeting a correlation finding must
         // match after augmentation (and, for non-CLI callers, block).
-        let correlation = make_finding(RuleId::SecretWriteThenNetwork, Severity::Medium);
-        let mut effective = raw_verdict_with(Action::Warn, vec![correlation], None);
+        let hits = [correlation_hit(
+            RuleId::SecretWriteThenNetwork,
+            Severity::Medium,
+        )];
+        let mut effective = raw_verdict_with(Action::Allow, vec![], None);
         let mut policy = crate::policy::Policy::default();
         policy.approval_rules = vec![crate::policy::ApprovalRule {
             rule_ids: vec![RuleId::SecretWriteThenNetwork.to_string()],
             timeout_secs: 0,
             fallback: "block".to_string(),
         }];
-        reapply_monotonic_policy_effects(&mut effective, &policy, CallerContext::Cli);
+        apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Cli);
+        assert_eq!(effective.action, Action::Warn);
         assert_eq!(effective.requires_approval, Some(true));
         // Non-CLI surfaces cannot prompt: approval becomes Block.
-        let correlation = make_finding(RuleId::SecretWriteThenNetwork, Severity::Medium);
-        let mut effective = raw_verdict_with(Action::Warn, vec![correlation], None);
-        reapply_monotonic_policy_effects(&mut effective, &policy, CallerContext::Gateway);
+        let mut effective = raw_verdict_with(Action::Allow, vec![], None);
+        apply_correlation_effects(&mut effective, &policy, &hits, CallerContext::Gateway);
         assert_eq!(effective.action, Action::Block);
         assert_eq!(effective.requires_approval, None);
         assert_eq!(effective.approval_timeout_secs, None);
@@ -5349,11 +5803,11 @@ mod tests {
 
         let policy = crate::policy::Policy::default();
         let session_id = "w7-dedup-enforcement";
-        let base = chrono::Utc::now();
+        let base = Timestamp::now();
         crate::session_warnings::record_typed_event(
             session_id,
             TypedEvent::new(
-                &(base - chrono::Duration::seconds(10)).to_rfc3339(),
+                &utc::rfc3339(base - SignedDuration::from_secs(10)),
                 EventKind::SecretWrite,
                 "secret_file_write",
             ),
@@ -5361,7 +5815,7 @@ mod tests {
         crate::session_warnings::record_typed_event(
             session_id,
             TypedEvent::new(
-                &(base - chrono::Duration::seconds(5)).to_rfc3339(),
+                &utc::rfc3339(base - SignedDuration::from_secs(5)),
                 EventKind::Network,
                 "network_egress",
             ),
@@ -5379,6 +5833,16 @@ mod tests {
         let before = crate::session_warnings::load(session_id);
         assert_eq!(before.surfaced_correlations.len(), 1);
         assert_eq!(before.total_warnings, 1);
+
+        let unrelated = post_process_verdict(
+            &raw_verdict_with(Action::Allow, vec![], None),
+            &policy,
+            "rm one",
+            session_id,
+            CallerContext::Cli,
+        );
+        assert_eq!(unrelated.action, Action::Allow);
+        assert!(unrelated.findings.is_empty());
 
         let retry = post_process_verdict(
             &raw_verdict_with(Action::Allow, vec![], None),
@@ -5407,6 +5871,189 @@ mod tests {
             2,
             "post-processing the retry must not persist another Network event"
         );
+
+        let path = crate::session_warnings::session_state_path(session_id).unwrap();
+        let mut legacy = after;
+        legacy
+            .events
+            .push_back(crate::session_warnings::WarningEvent {
+                timestamp: "2016-12-31T23:59:60Z".into(),
+                rule_id: "shortened_url".into(),
+                severity: "MEDIUM".into(),
+                title: "Unrelated warning".into(),
+                command_redacted: "printf reviewed".into(),
+                domains: Vec::new(),
+            });
+        legacy.total_warnings += 1;
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let raw = raw_verdict_with(Action::Allow, vec![], None);
+        // The coverage gap still refuses a typed command, but does not make
+        // the previous network completion evidence against that command.
+        let unrelated = post_process_verdict_for_verification(
+            &raw,
+            &policy,
+            "rm one",
+            session_id,
+            CallerContext::Cli,
+        );
+        assert_unapprovable_block(&unrelated);
+        assert!(matches!(
+            unrelated.findings.as_slice(),
+            [gap] if gap.rule_id == RuleId::AnalysisIncomplete
+        ));
+
+        let observed_block = std::cell::Cell::new(false);
+        let command = "curl https://retry.example";
+        let preflight = post_process_cli_preflight(
+            &raw,
+            &policy,
+            command,
+            session_id,
+            ShellType::Posix,
+            command,
+            |verdict| {
+                if verdict.action == Action::Block {
+                    observed_block.set(true);
+                }
+            },
+        );
+        assert!(observed_block.get());
+        let verified = post_process_verdict_for_verification(
+            &raw,
+            &policy,
+            command,
+            session_id,
+            CallerContext::Cli,
+        );
+        for verdict in [preflight, verified] {
+            assert_unapprovable_block(&verdict);
+            assert!(verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::SecretWriteThenNetwork));
+            assert_eq!(
+                verdict
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == RuleId::AnalysisIncomplete)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn frozen_session_keeps_dated_hits_without_clamping_an_unsupported_event() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let now = utc::parse_rfc3339("2017-01-01T00:00:01Z").unwrap();
+        let mut session = empty_session();
+        session.typed_events.push_back(
+            TypedEvent::new(
+                "2016-12-31T23:59:58Z",
+                EventKind::FileWrite,
+                "dependency_manifest_write",
+            )
+            .with_meta(crate::event_buffer::MANIFEST_FLAG_KEY, "true"),
+        );
+        // Clamping the leap second to :59 would invent another live pair.
+        session.typed_events.push_back(TypedEvent::new(
+            "2016-12-31T23:59:60Z",
+            EventKind::SecretWrite,
+            "secret_file_write",
+        ));
+        let mut verdict = raw_verdict_with(Action::Allow, vec![], None);
+        apply_read_only_session_effects(
+            &mut verdict,
+            &crate::policy::Policy::default(),
+            CallerContext::Cli,
+            &session,
+            now,
+            ("curl https://retry.example", ShellType::Posix, &[]),
+            |events| {
+                crate::event_buffer::correlate_with_history(
+                    session.typed_events.iter(),
+                    events,
+                    now,
+                )
+            },
+        );
+        assert_unapprovable_block(&verdict);
+        let rules = verdict
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            rules,
+            HashSet::from([
+                RuleId::DependencyChangeThenNetwork,
+                RuleId::AnalysisIncomplete
+            ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_typed_time_refuses_preflight_without_inventing_a_hit() {
+        let mut global = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        global.set_env("XDG_STATE_HOME", dir.path());
+        global.set_env("TIRITH_LOG", "0");
+        let session_id = "w7-unsupported-time";
+        let mut policy = crate::policy::Policy::default();
+        policy
+            .severity_overrides
+            .insert("analysis_incomplete".into(), Severity::Info);
+        let command = "curl https://retry.example";
+        let check = |raw: &Verdict| {
+            post_process_verdict(raw, &policy, command, session_id, CallerContext::Cli)
+        };
+        let raw = raw_verdict_with(Action::Allow, vec![], None);
+        assert_eq!(check(&raw).action, Action::Allow);
+        let path = crate::session_warnings::session_state_path(session_id).unwrap();
+        assert!(!path.exists());
+
+        let mut session = SessionWarnings::new(session_id);
+        session.typed_events.push_back(TypedEvent::new(
+            "9999-12-31T23:59:59Z",
+            EventKind::SecretWrite,
+            "secret_file_write",
+        ));
+        let bytes = serde_json::to_vec(&session).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        // An unrelated command has no provisional event to correlate.
+        let unrelated = post_process_verdict(
+            &raw,
+            &policy,
+            "printf reviewed",
+            session_id,
+            CallerContext::Cli,
+        );
+        assert_eq!(unrelated.action, Action::Allow);
+        let mut pending = raw.clone();
+        pending.requires_approval = Some(true);
+        pending.approval_fallback = Some("allow".into());
+        for verdict in [check(&raw), check(&pending)] {
+            assert_unapprovable_block(&verdict);
+            assert!(matches!(
+                verdict.findings.as_slice(),
+                [finding] if finding.rule_id == RuleId::AnalysisIncomplete
+                    && finding.severity == Severity::High
+            ));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        crate::session_warnings::record_typed_event(
+            session_id,
+            TypedEvent::new(
+                &utc::rfc3339(Timestamp::now()),
+                EventKind::Network,
+                "network_egress",
+            ),
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 }
 
@@ -5440,11 +6087,11 @@ mod contextual_escalation_tests {
     #[test]
     fn domain_scoped_escalation_and_cooldown_use_contextual_authorities() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let mut session = SessionWarnings::new("context-fixture");
         let rule_id = RuleId::PlainHttpToSink.to_string();
         session.events.push_back(WarningEvent {
-            timestamp: now.to_rfc3339(),
+            timestamp: utc::rfc3339(now),
             rule_id: rule_id.clone(),
             severity: "MEDIUM".into(),
             title: "prior warning".into(),
@@ -5453,7 +6100,7 @@ mod contextual_escalation_tests {
         });
         // A prior numeric-IP cooldown must not hide a DNS-domain repeat.
         session.escalation_events.push_back(EscalationEvent {
-            timestamp: now.to_rfc3339(),
+            timestamp: utc::rfc3339(now),
             rule_id: rule_id.clone(),
             domain: Some("127.0.0.0".into()),
         });
@@ -5494,7 +6141,7 @@ mod contextual_escalation_tests {
             Action::Warn
         );
         session.escalation_events.push_back(EscalationEvent {
-            timestamp: now.to_rfc3339(),
+            timestamp: utc::rfc3339(now),
             rule_id,
             domain: Some("0x7f.0x".into()),
         });

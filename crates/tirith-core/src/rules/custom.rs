@@ -83,6 +83,15 @@ fn parse_contexts(rule: &CustomRule) -> Vec<ScanContext> {
 /// `None`, so the rule could never match. A DSL rule resolving to no usable
 /// context is likewise dropped as dead.
 pub fn compile_rules(rules: &[CustomRule]) -> Vec<CompiledCustomRule> {
+    compile_rules_for(rules, None)
+}
+
+/// Validate the entire policy (including diagnostics for other contexts), but
+/// retain matchers and copy rule metadata only for the requested reading.
+pub(crate) fn compile_rules_for(
+    rules: &[CustomRule],
+    context: Option<ScanContext>,
+) -> Vec<CompiledCustomRule> {
     let mut compiled = Vec::new();
     for rule in rules {
         let rule_id = DiagnosticRuleId(&rule.id);
@@ -107,15 +116,15 @@ pub fn compile_rules(rules: &[CustomRule]) -> Vec<CompiledCustomRule> {
             }
             // Cap in CHARACTERS, not bytes, so a multibyte pattern isn't dropped
             // early (CodeRabbit M13 round-26); `check_regex` uses the same cap.
-            if pattern.chars().count() > 1024 {
+            let length = pattern.chars().count();
+            if length > 1024 {
                 eprintln!(
-                    "tirith: custom rule '{}' pattern too long ({} chars), skipping",
-                    rule_id,
-                    pattern.chars().count()
+                    "tirith: custom rule '{rule_id}' pattern too long ({length} chars), skipping"
                 );
                 continue;
             }
             match Regex::new(pattern) {
+                Ok(_) if context.is_some_and(|ctx| !declared.contains(&ctx)) => continue,
                 Ok(r) => (declared, CompiledMatcher::Regex(r)),
                 Err(e) => {
                     let error = diagnostic_text(&e.to_string());
@@ -164,13 +173,16 @@ pub fn compile_rules(rules: &[CustomRule]) -> Vec<CompiledCustomRule> {
             // (file_path `None` → inner false → `not` true → FALSE POSITIVE). The
             // clamp ensures the clause only runs where every fact it reads exists;
             // an empty resolved set is dropped, matching both validators.
-            let runtime_contexts = custom_rule_dsl::resolve_runtime_contexts(&declared, when);
+            let runtime_contexts = satisfiable.resolve_declared(&declared);
             if runtime_contexts.is_empty() {
                 eprintln!(
                     "tirith: warning: custom rule '{}' when-clause can only be evaluated in context [{}] not covered by its declared context, skipping",
                     rule_id,
                     satisfiable.describe()
                 );
+                continue;
+            }
+            if context.is_some_and(|ctx| !runtime_contexts.contains(&ctx)) {
                 continue;
             }
             (
@@ -276,39 +288,16 @@ pub fn any_dsl_rules(compiled: &[CompiledCustomRule]) -> bool {
     compiled.iter().any(|r| r.is_dsl())
 }
 
-/// `true` when, for scan context `ctx`, the policy carries a DSL rule that (a)
-/// would compile (no unsupported predicate), (b) keys on a SEMANTIC fact the
-/// tier-1 fast gate cannot observe
-/// ([`custom_rule_dsl::clause_has_tier1_invisible_predicate`]), and (c) would
-/// actually run in `ctx` (`ctx` in `declared ∩ satisfiable`, the same clamp
-/// `compile_rules` stores).
+/// Whether a DSL rule in `ctx` needs a semantic fact invisible to tier 1.
+/// This uses the same declared ∩ satisfiable contexts as [`compile_rules`],
+/// but does not validate rule shape or compile regexes.
 ///
-/// # The tier-1 gating bug this prevents (see CLAUDE.md)
-///
-/// The engine's tier-1 fast-exit returns "allow" when no regex/byte signal
-/// fired. A DSL rule keying only on `command.uses_sudo`, `command.cwd_in`,
-/// `package.*`, `url.*`, … would then be silently skipped on input it should
-/// match (e.g. a bare `sudo whoami`) — the dotfile-overwrite bug class for DSL
-/// rules. The engine calls this before the fast-exit and forces past it on
-/// `true` so [`check_dsl`] runs.
-///
-/// CONTEXT-AWARE (CodeRabbit M13 PR #132): forcing only buys anything where the
-/// rule can fire. A `[file]`-scoped rule clamps to `{file}`, so a context-agnostic
-/// gate would wrongly force every Exec/Paste command. Restricting to `ctx ∈`
-/// resolved runtime contexts keeps the gate in lockstep with compile-time
-/// dropping.
-///
-/// Runs on the sub-millisecond hot path: an O(rules) scan over the raw
-/// [`CustomRule`]s that compiles no regex and builds no [`DslEvalContext`],
-/// short-circuiting on the first forcing rule. Operating on raw rules + reusing
-/// [`parse_contexts`] / [`custom_rule_dsl::resolve_runtime_contexts`] keeps it in
-/// lockstep with `compile_rules`.
+/// This is not the engine's admission check. The engine gates on the compiled
+/// rules for this context, including regex-only rules.
 pub fn any_semantic_only_dsl_rules_for_context(rules: &[CustomRule], ctx: ScanContext) -> bool {
     rules.iter().any(|rule| match &rule.when {
         Some(clause) => {
-            // (a) compiles, (b) keys on a tier-1-invisible fact, (c) runs in
-            // `ctx` — via the same clamp `compile_rules` uses. Cheapest-first;
-            // the clamp is last so a dead/tier-1-visible rule skips it.
+            // Skip context resolution for unsupported or fact-free clauses.
             custom_rule_dsl::clause_uses_unsupported_predicate(clause).is_none()
                 && clause_has_tier1_invisible_predicate(clause)
                 && custom_rule_dsl::resolve_runtime_contexts(&parse_contexts(rule), clause)
@@ -321,12 +310,6 @@ pub fn any_semantic_only_dsl_rules_for_context(rules: &[CustomRule], ctx: ScanCo
 /// `true` when a clause references at least one leaf predicate whose backing
 /// fact the tier-1 fast gate cannot observe (needs tier-2 extraction or tier-3
 /// state), so the engine must run the rules rather than fast-exit.
-///
-/// Tier-1 gating bug class (see CLAUDE.md): the fast-exit returns "allow" when no
-/// regex/byte signal fired, so a DSL rule keying only on semantic facts
-/// (`command.*`, `url.*`, `package.*`) would be skipped on input it should match.
-/// Consulted (via [`any_semantic_only_dsl_rules`]) to force past the fast-exit,
-/// like taint/canary/exec-guard do.
 ///
 /// Every real leaf is treated as invisible — none of their facts are guaranteed
 /// to coincide with a tier-1 trigger: `command.*` needs tokenizing (tier-2),
@@ -1041,21 +1024,67 @@ mod tests {
 
     #[test]
     fn test_compile_clamps_stored_contexts_to_satisfiable() {
-        // CodeRabbit M13 round-15 custom.rs:172: compile_rules stores the clamped
-        // contexts. `not(file.path_matches)` declared `[exec, file]` is
-        // satisfiable only in FileScan, so the stored set is [file] alone.
-        let rule = make_dsl_rule(
-            "not-file",
-            WhenClause::Not(Box::new(WhenClause::FilePathMatches(r"\.env$".into()))),
-            &["exec", "file"],
-        );
-        let compiled = compile_rules(&[rule]);
-        assert_eq!(compiled.len(), 1, "rule is satisfiable in file and kept");
-        assert_eq!(
-            compiled[0].contexts,
-            vec![ScanContext::FileScan],
-            "stored contexts must be clamped to declared ∩ satisfiable = {{file}}, not [exec, file]"
-        );
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let cases: [(CustomRule, &[ScanContext]); 3] = [
+            (
+                make_dsl_rule(
+                    "not-file",
+                    WhenClause::Not(Box::new(WhenClause::FilePathMatches(r"\.env$".into()))),
+                    &["exec", "file"],
+                ),
+                &[ScanContext::FileScan],
+            ),
+            (
+                make_dsl_rule(
+                    "command",
+                    WhenClause::CommandUsesSudo(true),
+                    &["exec", "paste"],
+                ),
+                &[ScanContext::Exec, ScanContext::Paste],
+            ),
+            (
+                make_dsl_rule("empty", WhenClause::CommandUsesSudo(true), &[]),
+                &[],
+            ),
+        ];
+        for (rule, expected) in cases {
+            let rules = std::slice::from_ref(&rule);
+            let compiled = compile_rules(rules);
+            assert_eq!(
+                compiled.len(),
+                usize::from(!expected.is_empty()),
+                "{}",
+                rule.id
+            );
+            if let Some(kept) = compiled.first() {
+                assert_eq!(kept.contexts, expected, "{}", rule.id);
+            }
+
+            for ctx in [ScanContext::Exec, ScanContext::Paste, ScanContext::FileScan] {
+                let active = expected.contains(&ctx);
+                let scoped = compile_rules_for(rules, Some(ctx));
+                assert_eq!(scoped.len(), usize::from(active), "{} {ctx:?}", rule.id);
+                assert_eq!(
+                    any_semantic_only_dsl_rules_for_context(rules, ctx),
+                    active,
+                    "{} {ctx:?}",
+                    rule.id
+                );
+                // Each available fact satisfies its predicate, so a missing
+                // match here would lose an applicable rule at the gate.
+                let facts = DslEvalContext {
+                    uses_sudo: true,
+                    file_path: (ctx == ScanContext::FileScan).then_some("/repo/main.rs"),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    check_dsl(&facts, ctx, &scoped).len(),
+                    usize::from(active),
+                    "{} {ctx:?}",
+                    rule.id
+                );
+            }
+        }
     }
 
     #[test]

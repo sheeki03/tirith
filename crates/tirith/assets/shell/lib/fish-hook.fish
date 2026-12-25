@@ -10,7 +10,16 @@ if set -q _TIRITH_FISH_LOADED
         return  # Set in this session — genuine double-source guard
     end
 end
-set -g _TIRITH_FISH_LOADED 1
+set -gu _TIRITH_FISH_LOADED 1
+
+# A child cannot recover its parent's receipts. Clear inherited exports before
+# even the session-ID probe, but not on a second source by the same owner.
+set -eg _TIRITH_UNRESOLVED_RECEIPT
+set -eg _TIRITH_UNRESOLVED_RECEIPT_CWD
+set -gu _TIRITH_RECEIPT_INSTANCE ""
+set -gu _TIRITH_RECEIPT_REGISTER_ERROR ""
+set -gu _TIRITH_RECEIPT_SHELL_PID "$fish_pid"
+set -gu _TIRITH_RECEIPT_FAMILY fish
 
 # A fresh load must not retain an inherited or failed integration label.
 set -e TIRITH_INTEGRATION_VERSION; set -e TIRITH_INTEGRATION_SHELL
@@ -18,8 +27,8 @@ set -e TIRITH_INTEGRATION_VERSION; set -e TIRITH_INTEGRATION_SHELL
 # Each freshly loaded shell owns its session, even when its parent exported
 # an ID. The double-source guard preserves this value in the same live shell;
 # ordinary child commands still inherit it for that shell's correlation.
-# This shell-built value is the fallback; once the executable is pinned below,
-# `tirith __session-id` replaces its random part with an unpredictable one.
+# Keep this shell-built fallback until the startup probe or `__session-id`
+# provides an unpredictable suffix.
 set -gx TIRITH_SESSION_ID (builtin printf '%x-%x-%x-%x' \
     "$fish_pid" (builtin random) (builtin random) (builtin random))
 # Pin the executable before any repository command can mutate PATH. Refuse an
@@ -39,13 +48,15 @@ if not string match -q '/*' -- "$_TIRITH_BIN"; or not test -f "$_TIRITH_BIN"; or
     end
     set -g _TIRITH_BIN tirith
 end
-if string match -q '/*' -- "$_TIRITH_BIN"
-    set -g _tirith_session_suffix (command "$_TIRITH_BIN" __session-id 2>/dev/null)
-    if test (count $_tirith_session_suffix) -eq 1
-        and string match -qr '^[0-9a-f-]{36}$' -- "$_tirith_session_suffix"
-        set -gx TIRITH_SESSION_ID (builtin printf '%x-%s' "$fish_pid" "$_tirith_session_suffix")
+
+function _tirith_legacy_session_id
+    set -l fish_trace
+    string match -q '/*' -- "$_TIRITH_BIN"; or return
+    set -lu suffix (command "$_TIRITH_BIN" __session-id 2>/dev/null)
+    if test (count $suffix) -eq 1
+        and string match -qr '^[0-9a-f-]{36}$' -- "$suffix"
+        set -gx TIRITH_SESSION_ID (builtin printf '%x-%s' "$fish_pid" "$suffix")
     end
-    set -e _tirith_session_suffix
 end
 
 # Protocol-v3 callbacks run after arbitrary commands may have changed PATH.
@@ -74,12 +85,11 @@ end
 set -g _TIRITH_MKTEMP_BIN (_tirith_resolve_helper mktemp /usr/bin/mktemp /bin/mktemp)
 set -g _TIRITH_RM_BIN (_tirith_resolve_helper rm /bin/rm /usr/bin/rm)
 set -g _TIRITH_WC_BIN (_tirith_resolve_helper wc /usr/bin/wc /bin/wc)
-set -g _TIRITH_ENV_BIN (_tirith_resolve_helper env /usr/bin/env /bin/env)
 set -g _TIRITH_SH_BIN (_tirith_resolve_helper sh /bin/sh /usr/bin/sh)
 set -g _TIRITH_BASH_TIMEOUT_BIN (_tirith_resolve_helper bash /bin/bash /usr/bin/bash)
 set -g _TIRITH_V3_HELPERS_READY 1
 for helper in "$_TIRITH_MKTEMP_BIN" "$_TIRITH_RM_BIN" "$_TIRITH_WC_BIN" \
-        "$_TIRITH_ENV_BIN" "$_TIRITH_SH_BIN"
+        "$_TIRITH_SH_BIN"
     if not string match -q '/*' -- "$helper"; or not test -f "$helper"; or not test -x "$helper"
         set -g _TIRITH_V3_HELPERS_READY 0
     end
@@ -92,6 +102,8 @@ if status is-interactive
     and begin
         test -z "$_TIRITH_MKTEMP_BIN"; or test -z "$_TIRITH_RM_BIN"; or test -z "$_TIRITH_SH_BIN"
     end
+    _tirith_legacy_session_id
+    functions -e _tirith_legacy_session_id
     builtin printf '%s\n' 'tirith: mktemp, rm or sh unavailable; fish hooks disabled — install these helpers and restart the shell' >&2
     set -g TIRITH_STATUS off
     set -e _TIRITH_FISH_LOADED
@@ -101,11 +113,6 @@ end
 # Receipt protocol state. Registration itself happens further down, after the
 # capture-file helpers are defined.
 set -g _TIRITH_RECEIPT_PROTOCOL 0
-# A supplied exported placeholder must not export the newly registered capability.
-set -gu _TIRITH_RECEIPT_INSTANCE ""
-set -g _TIRITH_RECEIPT_REGISTER_ERROR ""
-set -g _TIRITH_RECEIPT_SHELL_PID "$fish_pid"
-set -g _TIRITH_RECEIPT_FAMILY fish
 
 # M8 ch2 — surface "this shell is on the remote side of an SSH session" to
 # `tirith prompt-status` (planned for M8 ch6) and any other downstream
@@ -118,17 +125,6 @@ if not set -q TIRITH_SSH_REMOTE
         or set -q SSH_TTY
     end
     set -gx TIRITH_SSH_REMOTE 1
-end
-
-# M9 ch4 — record a shell-start environment snapshot for `tirith env diff`.
-# Exec a hidden tirith subcommand that reads ITS OWN inherited environment and
-# writes ONLY variable names + an 8-char value-hash prefix (never raw values,
-# never a recoverable hash) to <state-dir>/env_snapshot.json. The child
-# inherits this shell's exported env, so no value crosses an argv boundary or a
-# temp file. Interactive-only and backgrounded so it never blocks the prompt.
-if status is-interactive
-    command "$_TIRITH_BIN" env snapshot >/dev/null 2>&1 &
-    disown 2>/dev/null
 end
 
 # Output helper: write to stderr by default.
@@ -154,24 +150,24 @@ end
 function _tirith_receipt_call
     set -l fish_trace
     set -l action "$argv[1]"
-    set -l token "$argv[2]"
-    set -l original_cwd "$argv[3]"
+    set -lu token "$argv[2]"
+    set -lu original_cwd "$argv[3]"
     test $_TIRITH_V3_HELPERS_READY -eq 1; or return 1
     test -n "$token"; and test -n "$original_cwd"; or return 1
     switch "$action"
         case consume
-            builtin printf '%s\n%s' "$token" "$argv[4]" | command "$_TIRITH_ENV_BIN" \
+            builtin printf '%s\n%s' "$token" "$argv[4]" | \
                 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
                 _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
                 _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
-                "$_TIRITH_BIN" __execution-receipt consume --cwd "$original_cwd" --channel fish \
+                command "$_TIRITH_BIN" __execution-receipt consume --cwd "$original_cwd" --channel fish \
                 >/dev/null
         case discard reconcile
-            builtin printf '%s' "$token" | command "$_TIRITH_ENV_BIN" \
+            builtin printf '%s' "$token" | \
                 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
                 _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
                 _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
-                "$_TIRITH_BIN" __execution-receipt "$action" --cwd "$original_cwd" --channel fish \
+                command "$_TIRITH_BIN" __execution-receipt "$action" --cwd "$original_cwd" --channel fish \
                 >/dev/null 2>&1
         case '*'
             return 1
@@ -180,13 +176,14 @@ end
 
 function _tirith_unresolved_receipt_cleanup
     set -l fish_trace
-    set -l token "$_TIRITH_UNRESOLVED_RECEIPT"
-    set -l original_cwd "$_TIRITH_UNRESOLVED_RECEIPT_CWD"
+    set -lu token "$_TIRITH_UNRESOLVED_RECEIPT"
+    set -lu original_cwd "$_TIRITH_UNRESOLVED_RECEIPT_CWD"
     test "$original_cwd" = "$PWD"; and set original_cwd .
     test -n "$token"; or return 0
     if _tirith_receipt_call reconcile "$token" "$original_cwd"
         or _tirith_receipt_call discard "$token" "$original_cwd"
-        set -e _TIRITH_UNRESOLVED_RECEIPT _TIRITH_UNRESOLVED_RECEIPT_CWD
+        set -eg _TIRITH_UNRESOLVED_RECEIPT
+        set -eg _TIRITH_UNRESOLVED_RECEIPT_CWD
         return 0
     end
     return 1
@@ -194,17 +191,17 @@ end
 
 function _tirith_receipt_discard_or_retain
     set -l fish_trace
-    set -l token "$argv[1]"
-    set -l original_cwd "$argv[2]"
+    set -lu token "$argv[1]"
+    set -lu original_cwd "$argv[2]"
     test -n "$token"; and test -n "$original_cwd"; or return 1
     if _tirith_receipt_call discard "$token" "$original_cwd"
         return 0
     end
     if not set -q _TIRITH_UNRESOLVED_RECEIPT; or test -z "$_TIRITH_UNRESOLVED_RECEIPT"
-        set -g _TIRITH_UNRESOLVED_RECEIPT "$token"
+        set -gu _TIRITH_UNRESOLVED_RECEIPT "$token"
         # Tried again later, when `.` may be elsewhere. Only the name is left then.
         test "$original_cwd" = .; and set original_cwd "$PWD"
-        set -g _TIRITH_UNRESOLVED_RECEIPT_CWD "$original_cwd"
+        set -gu _TIRITH_UNRESOLVED_RECEIPT_CWD "$original_cwd"
     end
     return 1
 end
@@ -215,33 +212,128 @@ function _tirith_v3_new_capture_file
             not string match -q '/*' -- "$_TIRITH_SH_BIN"
         return 1
     end
-    # Fish command substitutions run in this shell. Apply the private mask in
-    # a child so failures or Ctrl-C cannot change the interactive shell's mask.
-    set -l file (command "$_TIRITH_SH_BIN" -c 'command umask 077 || exit 1; exec "$1"' tirith-capture "$_TIRITH_MKTEMP_BIN")
+    set -l base "$TMPDIR"
+    test -n "$base"; or set base /tmp
+    builtin string match -rq '\A/[^\r\n]*\z' -- "$base"; and test -d "$base"; or return 1
+    set -l prefix (builtin string replace -r '/?\z' /tmp -- "$base")
+    set -l expected 1
+    if test "$argv[1]" = pair
+        set expected 2
+    end
+
+    # Keep the umask local to sh. Have it sequence ALL writes, including
+    # the terminator: a Fish builtin writing to a piped block can overtake
+    # buffered output from the external command. Never put mktemp's bytes
+    # in a sh variable (it would lose NULs and trailing newlines).
+    set -l frames (
+        command "$_TIRITH_SH_BIN" -c '
+            command umask 077 || exit 1
+            if [ "$3" = 2 ]; then
+                "$1" "$2" || exit 1
+                command printf "\000" || exit 1
+            fi
+            "$1" "$2" || exit 1
+            command printf "\000."
+        ' tirith-capture "$_TIRITH_MKTEMP_BIN" "$prefix"XXXXXXXX "$expected" 2>/dev/null | builtin string split0
+        builtin test "$pipestatus[1]" = 0
+    )
     set -l create_status $status
-    if test $create_status -ne 0; or test -z "$file"; or not test -f "$file"; or test -L "$file"; or not test -O "$file"
-        if test -n "$file"
-            command "$_TIRITH_RM_BIN" -f -- "$file" 2>/dev/null
+    set -l valid 1
+    # On failure the final field can itself be a created path. Drop only
+    # the actual terminator and inspect every candidate for safe rollback.
+    if test "$frames[-1]" = .
+        set -e frames[-1]
+    else
+        set valid 0
+    end
+    if test $create_status -ne 0; or test (count $frames) -ne $expected
+        set valid 0
+    end
+    set -l files
+    for frame in $frames
+        set -l lines (builtin string split -m1 \n -- "$frame")
+        set -l file "$lines[1]"
+        set -l suffix (builtin string sub -s -8 -- "$file")
+        # Never redirect into or unlink an arbitrary path from the helper.
+        if test "$file" != "$prefix$suffix"; or not builtin string match -rq '\A[a-zA-Z0-9_]{8}\z' -- "$suffix"
+            set valid 0
+            continue
+        end
+        if test -L "$file"
+            set valid 0
+        else if not test -f "$file"; or not test -O "$file"; or test -s "$file"
+            set valid 0
+            continue
+        end
+        set -a files "$file"
+        if test "$frame" != "$file"\n; or not test -r "$file"; or not test -w "$file"
+            set valid 0
+        end
+    end
+    if test $expected -eq 2; and test $valid -eq 1
+        # Fish 3.5 lacks test -ef. Keep the original bytes in Fish (a sh
+        # substitution can strip NUL), then pass only validated paths to
+        # the pinned shell. Require positive proof it understands -ef.
+        if builtin string match -q '3.5.*' -- "$version"
+            command "$_TIRITH_SH_BIN" -c '
+                command -p test "$1" -ef "$1" &&
+                command -p test "$2" -ef "$2" &&
+                command -p test ! "$1" -ef "$2"
+            ' tirith-identity "$files[1]" "$files[2]" >/dev/null 2>&1; or set valid 0
+        else
+            builtin test ! "$files[1]" -ef "$files[2]"; or set valid 0
+        end
+    end
+    if test $valid -ne 1; or test (count $files) -ne $expected
+        if test (count $files) -gt 0
+            _tirith_v3_remove_capture_files $files >/dev/null 2>&1
         end
         return 1
     end
-    builtin printf '%s\n' "$file"
+    builtin printf '%s\n' $files
 end
 
 function _tirith_v3_remove_capture_files
     if not string match -q '/*' -- "$_TIRITH_RM_BIN"; or test (count $argv) -eq 0
         return 1
     end
-    command "$_TIRITH_RM_BIN" -f -- $argv
-end
-
-function _tirith_v3_cleanup_registration_files
+    command "$_TIRITH_RM_BIN" -f -- $argv; or return 1
     for file in $argv
-        if test -n "$file"
-            _tirith_v3_remove_capture_files "$file" >/dev/null 2>&1
+        if test -e "$file"; or test -L "$file"
+            return 1
         end
     end
     return 0
+end
+
+function _tirith_v3_cleanup_registration_files
+    set -l captures
+    for file in $argv
+        test -z "$file"; or set -a captures "$file"
+    end
+    test (count $captures) -gt 0; or return 0
+    _tirith_v3_remove_capture_files $captures >/dev/null 2>&1
+end
+
+# Reuse a private capture before registration or after reading diagnostics.
+# Wait for the direct child before appending the terminator. This preserves
+# even a final NUL or missing LF without mixing pipe writers or launching sh.
+# -q checks the frame; -g returns only the session UUID captured by the regex.
+function _tirith_v3_helper_matches
+    set -l scratch "$argv[1]"
+    test -f "$scratch"; and not test -L "$scratch"; and test -O "$scratch"; or return 1
+    command $argv[4..-1] >"$scratch" 2>/dev/null; or return 1
+    builtin printf '\000.' >>"$scratch"; or return 1
+    set -lu fields (builtin string split0 < "$scratch")
+    and test (count $fields) -eq 2
+    and test "$fields[2]" = .
+    and builtin true >"$scratch"
+    and builtin string match -r "$argv[2]" "$argv[3]" -- "$fields[1]"
+end
+
+function _tirith_v3_counts_match
+    LC_ALL=C _tirith_v3_helper_matches "$argv[2]" -q '\A[ \t]*'"$argv[3]"'[ \t]+'"$argv[4]"'[ \t]*\n\z' \
+        "$_TIRITH_WC_BIN" -lc < "$argv[1]"
 end
 
 # Protocol-v3 registration. The Rust side binds the receipt capability to its
@@ -255,28 +347,61 @@ end
 # The empty function/block-local value suppresses fish tracing; "0" does not.
 begin
     set -l fish_trace
-if status is-interactive
-    and test $_TIRITH_V3_HELPERS_READY -eq 1
-    and test (command "$_TIRITH_BIN" __execution-receipt capability --require-cwd 2>/dev/null) = "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3"
-    set -l register_out (_tirith_v3_new_capture_file)
-    set -l out_status $status
-    set -l register_err (_tirith_v3_new_capture_file)
-    set -l err_status $status
-    if test $out_status -eq 0; and test $err_status -eq 0
-        and test -n "$register_out"; and test -n "$register_err"
-        command "$_TIRITH_BIN" __execution-receipt register \
-            --family fish --shell-pid "$_TIRITH_RECEIPT_SHELL_PID" \
-            >"$register_out" 2>"$register_err"
-        read -g _TIRITH_RECEIPT_INSTANCE <"$register_out"
-        if string match -rq '^[0-9a-f]{64}$' -- "$_TIRITH_RECEIPT_INSTANCE"
+    set -lu register_out
+    set -lu register_err
+    set -l combined 0
+    if status is-interactive
+        and test $_TIRITH_V3_HELPERS_READY -eq 1
+        and set -lu captures (_tirith_v3_new_capture_file pair)
+        and test (count $captures) -eq 2
+        set register_out "$captures[1]"
+        set register_err "$captures[2]"
+        if set -lu suffix (_tirith_v3_helper_matches "$register_out" -g \
+                '\ATIRITH_EXECUTION_RECEIPT_PROTOCOL=3 ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\n\z' \
+                "$_TIRITH_BIN" __execution-receipt capability --require-cwd --new-session)
+            and test (count $suffix) -eq 1
+            set -gx TIRITH_SESSION_ID (builtin printf '%x-%s' "$fish_pid" "$suffix")
+            set combined 1
+        end
+    end
+    if test $combined -eq 0
+        _tirith_legacy_session_id
+    end
+    functions -e _tirith_legacy_session_id
+
+    # Background the `tirith env diff` snapshot only after exporting the
+    # final session ID, before registration or installation of the hook.
+    if status is-interactive
+        command "$_TIRITH_BIN" env snapshot >/dev/null 2>&1 &
+        disown 2>/dev/null
+    end
+
+if test -n "$register_out"
+    if test $combined -eq 1
+        or _tirith_v3_helper_matches "$register_out" -q '\ATIRITH_EXECUTION_RECEIPT_PROTOCOL=3\n\z' \
+            "$_TIRITH_BIN" __execution-receipt capability --require-cwd
+        # The binary may fail after writing the bearer. Require success and
+        # exactly one 64-byte lowercase hex line, never just a usable prefix.
+        if not command "$_TIRITH_BIN" __execution-receipt register \
+                --family fish --shell-pid "$_TIRITH_RECEIPT_SHELL_PID" \
+                >"$register_out" 2>"$register_err"
+            IFS= builtin read -g -n 512 _TIRITH_RECEIPT_REGISTER_ERROR <"$register_err"
+            if test -z "$_TIRITH_RECEIPT_REGISTER_ERROR"
+                set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: shell receipt registration failed without a diagnostic"
+            end
+        else if _tirith_v3_counts_match "$register_out" "$register_err" 1 65
+            and IFS= builtin read -g _TIRITH_RECEIPT_INSTANCE <"$register_out"
+            and builtin string match -rq '\A[0-9a-f]{64}\z' -- "$_TIRITH_RECEIPT_INSTANCE"
             set -g _TIRITH_RECEIPT_PROTOCOL 3
         else
-            set -g _TIRITH_RECEIPT_INSTANCE ""
-            read -g _TIRITH_RECEIPT_REGISTER_ERROR <"$register_err"
+            set -gu _TIRITH_RECEIPT_INSTANCE ""
+            set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: invalid protocol-v3 registration response"
         end
-        _tirith_v3_cleanup_registration_files "$register_out" "$register_err"
-    else
-        _tirith_v3_cleanup_registration_files "$register_out" "$register_err"
+    end
+    if not _tirith_v3_cleanup_registration_files "$register_out" "$register_err"
+        set -g _TIRITH_RECEIPT_PROTOCOL 0
+        set -gu _TIRITH_RECEIPT_INSTANCE ""
+        set -gu _TIRITH_RECEIPT_REGISTER_ERROR "tirith: shell receipt registration capture cleanup failed"
     end
 end
 end
@@ -422,7 +547,7 @@ end
 
 function _tirith_check_command
     set -l fish_trace
-    set -l cmd (commandline | string collect)
+    set -lu cmd (commandline | string collect)
 
     # Never create or deliver a second receipt while recovery of an older one is
     # unresolved. Reconciliation/discard runs in the original working directory.
@@ -442,104 +567,113 @@ function _tirith_check_command
     # Redirect both stdout and stderr to temp files instead of using command substitution —
     # fish 4.0+ changed terminal mode handling for external commands in key bindings,
     # and command substitution (set -l x (cmd)) can hang in that context.
-    set -l outfile ""
-    set -l errfile ""
+    # The directory itself, not its name: $PWD names nothing, or another
+    # directory, once this one was renamed, deleted or replaced (#303).
+    set -lu receipt_cwd .
+    set -l captures (_tirith_v3_new_capture_file pair)
+    if test $status -ne 0; or test (count $captures) -ne 2
+        set -l purpose preflight
+        test $_TIRITH_RECEIPT_PROTOCOL -eq 3; and set purpose execution-receipt
+        _tirith_output "tirith: secure $purpose capture unavailable; command blocked. tirith: recovery: open a separate terminal with fish --no-config, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."
+        commandline -r ""
+        commandline -f repaint
+        return 1
+    end
+    set -l outfile "$captures[1]"
+    set -l errfile "$captures[2]"
+    set -lu check_args --approval-check --non-interactive --interactive --shell fish
     if test $_TIRITH_RECEIPT_PROTOCOL -eq 3
-        set outfile (_tirith_v3_new_capture_file)
-        set -l outfile_status $status
-        set -l errfile_status 1
-        if test $outfile_status -eq 0
-            set errfile (_tirith_v3_new_capture_file)
-            set errfile_status $status
-        end
-        if test $outfile_status -ne 0; or test $errfile_status -ne 0
-            if test -n "$outfile"
-                _tirith_v3_remove_capture_files "$outfile" >/dev/null 2>&1
-            end
-            _tirith_output "tirith: secure execution-receipt capture unavailable; command blocked. tirith: recovery: open a separate terminal with fish --no-config, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."
-            commandline -r ""
-            commandline -f repaint
-            return 1
-        end
-        set -lx _TIRITH_HOOK 1
-        set -lx _TIRITH_RECEIPT_INSTANCE "$_TIRITH_RECEIPT_INSTANCE"
-        set -lx _TIRITH_RECEIPT_SHELL_PID "$_TIRITH_RECEIPT_SHELL_PID"
-        set -lx _TIRITH_RECEIPT_FAMILY "$_TIRITH_RECEIPT_FAMILY"
+        set -a check_args --execution-receipt fish
+    end
+    set -a check_args -- "$cmd"
+    if test $_TIRITH_RECEIPT_PROTOCOL -eq 3
         if string match -q "_tirith_verification_probe *" -- "$cmd"
-            set -l verification_capture (_tirith_verification_state | string collect)
-            set -lx _TIRITH_VERIFICATION_CAPTURE 1
-            builtin printf '%s\n' "$verification_capture" | command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell fish \
-            --execution-receipt fish -- "$cmd" >$outfile 2>$errfile
+            set -lu verification_capture (_tirith_verification_state | string collect)
+            builtin printf '%s\n' "$verification_capture" | \
+                _TIRITH_VERIFICATION_CAPTURE=1 _TIRITH_HOOK=1 \
+                _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+                _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
+                _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
+                command "$_TIRITH_BIN" check $check_args >$outfile 2>$errfile
         else
-        command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell fish \
-            --execution-receipt fish -- "$cmd" >$outfile 2>$errfile
+            # `_TIRITH_RECEIPT_COMMIT` lets an allowed command without any message
+            # consume its receipt inside this call. An older binary ignores it.
+            _TIRITH_HOOK=1 _TIRITH_RECEIPT_COMMIT=1 _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+                _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
+                _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
+                command "$_TIRITH_BIN" check $check_args >$outfile 2>$errfile
         end
     else
-        set outfile (_tirith_v3_new_capture_file)
-        set -l outfile_status $status
-        set -l errfile_status 1
-        if test $outfile_status -eq 0
-            set errfile (_tirith_v3_new_capture_file)
-            set errfile_status $status
-        end
-        if test $outfile_status -ne 0; or test $errfile_status -ne 0
-            if test -n "$outfile"
-                _tirith_v3_remove_capture_files "$outfile" >/dev/null 2>&1
-            end
-            _tirith_output "tirith: secure preflight capture unavailable; command blocked. tirith: recovery: open a separate terminal with fish --no-config, inspect tirith doctor --quick, pinned helpers and writable TMPDIR, then restart and verify. Pre-binary hook failures cannot be repaired with TIRITH=0."
-            commandline -r ""
-            commandline -f repaint
-            return 1
-        end
-        set -lx _TIRITH_HOOK 1
-        command "$_TIRITH_BIN" check --approval-check --non-interactive --interactive --shell fish \
-            -- "$cmd" >$outfile 2>$errfile
+        _TIRITH_HOOK=1 command "$_TIRITH_BIN" check $check_args >$outfile 2>$errfile
     end
     set -l rc $status
+    set -lu output ""
+    set -l read_failed 0
+    if not test -f "$errfile"; or test -L "$errfile"; or not test -O "$errfile"
+        set read_failed 1
+    else if test -s "$errfile"
+        set output (string collect < "$errfile"); or set read_failed 1
+    end
+    if not test -f "$outfile"; or test -L "$outfile"; or not test -O "$outfile"
+        _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
+        _tirith_output "tirith: invalid preflight capture; command blocked"
+        commandline -r ""
+        commandline -f repaint
+        return 1
+    end
 
     if test $_TIRITH_RECEIPT_PROTOCOL -eq 3
-        set -l output ""
-        if test -s "$errfile"
-            set output (string collect < "$errfile")
-        end
-
         set -l receipt_prefix "TIRITH_EXECUTION_RECEIPT="
-        set -l receipt_line ""
-        set -l receipt_token ""
-        # The directory itself, not its name: $PWD names nothing, or another
-        # directory, once this one was renamed, deleted or replaced (#303).
-        set -l receipt_cwd .
-        set -l stdout_bytes (command "$_TIRITH_WC_BIN" -c < "$outfile" 2>/dev/null | string trim)
-        set -l stdout_lines (command "$_TIRITH_WC_BIN" -l < "$outfile" 2>/dev/null | string trim)
-        set -l first_line_status 1
-        set -l frame_valid 0
-        read receipt_line < "$outfile"
-        set first_line_status $status
+        set -lu receipt_line ""
+        set -lu receipt_token ""
+        set -l counts_valid 0
+        if test $rc -eq 1
+            _tirith_v3_counts_match "$outfile" "$errfile" 0 0; and not test -s "$outfile"; and set counts_valid 1
+        else
+            _tirith_v3_counts_match "$outfile" "$errfile" 1 90; and set counts_valid 1
+        end
+        IFS= builtin read receipt_line < "$outfile"
+        set -l first_line_status $status
 
         if string match -q "$receipt_prefix*" -- "$receipt_line"
-            set -l candidate_token (string replace "$receipt_prefix" "" -- "$receipt_line")
+            set -lu candidate_token (string replace "$receipt_prefix" "" -- "$receipt_line")
             if string match -rq '^[0-9a-f]{64}$' -- "$candidate_token"
                 set receipt_token "$candidate_token"
             end
         end
 
-        if test $rc -eq 0; or test $rc -eq 2
-            if test $first_line_status -eq 0
-                and test "$stdout_bytes" = 90
-                and test "$stdout_lines" = 1
-                and string match -rq '^TIRITH_EXECUTION_RECEIPT=[0-9a-f]{64}$' -- "$receipt_line"
-                set frame_valid 1
-            end
-        end
-
-        if test $frame_valid -eq 1
-            if not _tirith_v3_remove_capture_files "$outfile" "$errfile"
+        if not _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
+            if test -n "$receipt_token"
                 _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1
-                _tirith_output "tirith: execution-receipt capture cleanup failed; command blocked"
+            end
+            _tirith_output "tirith: execution-receipt capture cleanup failed; command blocked"
+            commandline -f repaint
+            return 1
+        end
+        if test "$rc" -eq 0
+            and test $read_failed -eq 0
+            and test $counts_valid -eq 1
+            and test $first_line_status -eq 0
+            and string match -rq '^TIRITH_COMMITTED_RECEIPT=[0-9a-f]{64}$' -- "$receipt_line"
+            # Only the commit itself can have written something here.
+            if test -n "$output"
+                _tirith_output "$output"
+            end
+            set -lu committed_cmd (commandline | string collect)
+            if test "$committed_cmd" != "$cmd"
+                _tirith_output "tirith: command changed after receipt commit; command not executed with conservative unresolved line-acceptance evidence"
                 commandline -f repaint
                 return 1
             end
-            set -l precommit_cmd (commandline | string collect)
+            commandline -f execute
+            return
+        end
+        if builtin contains -- "$rc" 0 2
+            and test $read_failed -eq 0
+            and test $counts_valid -eq 1
+            and test $first_line_status -eq 0
+            and string match -rq '^TIRITH_EXECUTION_RECEIPT=[0-9a-f]{64}$' -- "$receipt_line"
+            set -lu precommit_cmd (commandline | string collect)
             if test "$precommit_cmd" != "$cmd"
                 _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1
                 _tirith_output "tirith: command changed before receipt commit; command not executed — press Enter for a fresh check"
@@ -564,7 +698,7 @@ function _tirith_check_command
                     _tirith_output "$output"
                 end
             end
-            set -l postcommit_cmd (commandline | string collect)
+            set -lu postcommit_cmd (commandline | string collect)
             if test "$postcommit_cmd" != "$cmd"
                 _tirith_output "tirith: command changed after receipt commit; command not executed with conservative unresolved line-acceptance evidence"
                 commandline -f repaint
@@ -574,8 +708,7 @@ function _tirith_check_command
             return
         end
 
-        if test $rc -eq 1; and test "$stdout_bytes" = 0
-            _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
+        if test $rc -eq 1; and test $counts_valid -eq 1
             set -l v3_blocked_cmd (_tirith_escape_preview "$cmd")
             _tirith_output ""
             _tirith_output "command> $v3_blocked_cmd"
@@ -592,7 +725,6 @@ function _tirith_check_command
         if test -n "$receipt_token"
             _tirith_receipt_discard_or_retain "$receipt_token" "$receipt_cwd" >/dev/null 2>&1
         end
-        _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
         set -l v3_malformed_cmd (_tirith_escape_preview "$cmd")
         _tirith_output ""
         _tirith_output "command> $v3_malformed_cmd"
@@ -618,11 +750,7 @@ function _tirith_check_command
             set warn_ack_path $_stdout_lines[2]
         end
     end
-    set -l output ""
-    if test -s $errfile
-        set output (string collect < $errfile)
-    end
-    if not _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1
+    if not _tirith_v3_remove_capture_files "$outfile" "$errfile" >/dev/null 2>&1; or test $read_failed -ne 0
         _tirith_output "tirith: secure preflight capture cleanup failed; command blocked"
         commandline -r ""
         commandline -f repaint
@@ -770,8 +898,8 @@ end
 # (fish_prompt / fish_right_prompt) to surface tirith's live protection level
 # (see docs/prompt-status.md). tirith prints NOTHING per-prompt — it only sets
 # the variable; wiring it into a prompt is opt-in. The fish hook binds Enter to
-# a check that can discard a blocked command, so its protection level is always
-# `blocks`; fish has no runtime-degrade path. Interactive-only, so a
+# a check that can discard a blocked command. Without strict receipts the
+# hook reports `degraded` at startup. Interactive-only, so a
 # non-interactive `source` (a script, `fish -c`) sets no status var —
 # conformance invariant (g).
 #
@@ -787,9 +915,15 @@ if status is-interactive
         _tirith_output "tirith: execution receipts unavailable; shell protection is running in legacy mode"
         if test -n "$_TIRITH_RECEIPT_REGISTER_ERROR"
             _tirith_output "$_TIRITH_RECEIPT_REGISTER_ERROR"
+            if test "$_TIRITH_RECEIPT_REGISTER_ERROR" = "tirith: failed to register shell receipt hook: shell hook process already has a protocol-v3 registration"
+                _tirith_output "  Open a new terminal or start a child shell; exec and re-sourcing cannot restore receipts."
+            else
+                _tirith_output "  Fix the reported cause before retrying registration in a new shell."
+            end
         end
     end
 end
+set -eg _TIRITH_RECEIPT_REGISTER_ERROR
 
 # This capture stays in memory and includes the helper itself and native
 # bindings. Only the internal binary hashes it; raw definitions are not saved.
@@ -823,12 +957,13 @@ function _tirith_verification_probe
         builtin printf '%s\n' 'tirith: authenticated shell verification requires the current protocol-v3 hook' >&2
         return 1
     end
-    set -l loaded_state (_tirith_verification_state | string collect)
+    set -lu loaded_state (_tirith_verification_state | string collect)
     or return 1
-    set -lx _TIRITH_RECEIPT_INSTANCE "$_TIRITH_RECEIPT_INSTANCE"
-    set -lx _TIRITH_RECEIPT_SHELL_PID "$_TIRITH_RECEIPT_SHELL_PID"
-    set -lx _TIRITH_RECEIPT_FAMILY "$_TIRITH_RECEIPT_FAMILY"
-    builtin printf '%s\n' "$loaded_state" | command "$_TIRITH_BIN" __shell-verification "$action" --channel fish $id_args
+    builtin printf '%s\n' "$loaded_state" | \
+        _TIRITH_RECEIPT_INSTANCE="$_TIRITH_RECEIPT_INSTANCE" \
+        _TIRITH_RECEIPT_SHELL_PID="$_TIRITH_RECEIPT_SHELL_PID" \
+        _TIRITH_RECEIPT_FAMILY="$_TIRITH_RECEIPT_FAMILY" \
+        command "$_TIRITH_BIN" __shell-verification "$action" --channel fish $id_args
 end
 
 # Report loaded code only after this fresh initialization reaches installation.

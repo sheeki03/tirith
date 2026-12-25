@@ -21,6 +21,9 @@ prompt-injection seeds in AI config files, credential material, and the
 `.github/workflows/`. Only a directory scan runs the artifact-flow post-pass; a
 single-file `tirith check` does not.
 
+A folder with a `SKILL.md` is read in full, including its own `node_modules`
+(unreleased). See [agent skills](troubleshooting.md#agent-skills).
+
 ```bash
 tirith ecosystem scan /path/to/project
 cd /path/to/project && tirith hooks scan

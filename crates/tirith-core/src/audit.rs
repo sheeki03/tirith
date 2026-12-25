@@ -14,12 +14,15 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use base64::Engine as _;
 #[cfg(test)]
 use fs2::FileExt;
 use serde::{Serialize, Serializer};
 
+use crate::utc;
+use crate::util::Flush;
 use crate::verdict::Verdict;
 
 // Audit files are durable, attacker-influenceable inputs. Keep every read and
@@ -218,7 +221,7 @@ fn is_lowercase_sha256(value: &str) -> bool {
 }
 
 fn is_bounded_rfc3339(value: &str) -> bool {
-    value.len() <= 64 && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+    value.len() <= 64 && utc::parse_rfc3339(value).is_ok()
 }
 
 fn privacy_project_audit_origin(
@@ -397,7 +400,7 @@ impl TrustedReceiptDigest {
             return None;
         }
         let mut bytes = [0u8; 32];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let pair = std::str::from_utf8(pair).ok()?;
             bytes[index] = u8::from_str_radix(pair, 16).ok()?;
         }
@@ -531,20 +534,103 @@ impl TrustedCapsuleReceiptDetail {
     }
 }
 
+// One fault at an I/O boundary on the calling test thread only. The real
+// writer, lock, chain, failure observer and consumer all stay in the path.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppendFault {
+    Flush,
+    Sync,
+    PublishHead,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static APPEND_FAULT: std::cell::Cell<Option<AppendFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl AppendFault {
+    pub(crate) fn during<R>(self, operation: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                APPEND_FAULT.set(None);
+            }
+        }
+
+        assert!(APPEND_FAULT.replace(Some(self)).is_none());
+        let _reset = Reset;
+        let result = operation();
+        assert!(APPEND_FAULT.get().is_none(), "did not reach {self:?}");
+        result
+    }
+
+    fn check(self) -> std::io::Result<()> {
+        if APPEND_FAULT.get() == Some(self) {
+            APPEND_FAULT.set(None);
+            return Err(std::io::Error::other("injected audit I/O failure"));
+        }
+        Ok(())
+    }
+}
+
+fn flush_audit_line(writer: &mut impl Write) -> std::io::Result<()> {
+    #[cfg(test)]
+    AppendFault::Flush.check()?;
+    writer.flush()
+}
+
+fn sync_audit_log(file: &fs::File, flush: Flush) -> std::io::Result<()> {
+    #[cfg(test)]
+    AppendFault::Sync.check()?;
+    flush.file(file)
+}
+
+const FLUSH_UNKNOWN: u8 = 0;
+const FLUSH_ORDER: u8 = 1;
+const FLUSH_DRIVE: u8 = 2;
+
+/// What the policies resolved so far say about waiting for the drive.
+static FLUSH_POLICY: AtomicU8 = AtomicU8::new(FLUSH_UNKNOWN);
+
+/// Remember `audit_flush_to_disk` of a policy that is about to be used. A
+/// long-running process serves several directories; one that asks for the drive
+/// decides for all of them, whatever is resolved later.
+pub(crate) fn observe_flush_policy(to_disk: bool) {
+    combine_flush_policy(&FLUSH_POLICY, to_disk);
+}
+
+fn combine_flush_policy(state: &AtomicU8, to_disk: bool) {
+    state.fetch_max(
+        if to_disk { FLUSH_DRIVE } else { FLUSH_ORDER },
+        Ordering::Relaxed,
+    );
+}
+
+/// Before any policy is known, wait for the drive.
+fn flush_policy(state: &AtomicU8) -> Flush {
+    match state.load(Ordering::Relaxed) {
+        FLUSH_ORDER => Flush::Order,
+        _ => Flush::Drive,
+    }
+}
+
 /// Serialize an AuditEntry and append it to the audit log (TIRITH_LOG check,
 /// path resolution, symlink guard, open/lock/write/sync/unlock). Never panics;
 /// a real write failure is reported as [`AuditWrite::Failed`].
 fn append_to_audit_log(entry: &AuditEntry, log_path: Option<PathBuf>) -> AuditWrite {
-    append_to_audit_log_inner(entry, log_path, None)
+    append_to_audit_log_inner(entry, log_path, None, Flush::Drive)
 }
 
 fn append_to_audit_log_inner(
     entry: &AuditEntry,
     log_path: Option<PathBuf>,
     trusted_receipt_detail: Option<TrustedReceiptDetail<'_>>,
+    flush: Flush,
 ) -> AuditWrite {
     let path = log_path.or_else(default_log_path);
-    let result = append_to_audit_log_unobserved(entry, path.clone(), trusted_receipt_detail);
+    let result = append_to_audit_log_unobserved(entry, path.clone(), trusted_receipt_detail, flush);
     if let (AuditWrite::Failed(_), Some(path)) = (&result, path.as_ref()) {
         health::record_append_failure(path);
     }
@@ -555,6 +641,7 @@ fn append_to_audit_log_unobserved(
     entry: &AuditEntry,
     log_path: Option<PathBuf>,
     trusted_receipt_detail: Option<TrustedReceiptDetail<'_>>,
+    flush: Flush,
 ) -> AuditWrite {
     if !logging_enabled() {
         return AuditWrite::Skipped;
@@ -617,13 +704,6 @@ fn append_to_audit_log_unobserved(
         }
     };
 
-    // Enforce 0600 even on pre-existing files created before this tightening.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-
     if let Err(e) = health::lock_append_for(&file, health::APPEND_LOCK_TIMEOUT) {
         let reason = format!("cannot lock {}: {e}", path.display());
         audit_diagnostic(format!("tirith: audit: {reason}"));
@@ -640,6 +720,21 @@ fn append_to_audit_log_unobserved(
             let _ = fs2::FileExt::unlock(&file);
             return AuditWrite::Failed(reason);
         }
+        // Do not change a generation held by another writer, or churn the
+        // metadata of an already-private log on every append.
+        #[cfg(unix)]
+        Ok(metadata) => {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o7777 != 0o600 {
+                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                    let reason = format!("cannot secure locked audit log: {e}");
+                    audit_diagnostic(format!("tirith: audit: {reason}"));
+                    let _ = fs2::FileExt::unlock(&file);
+                    return AuditWrite::Failed(reason);
+                }
+            }
+        }
+        #[cfg(not(unix))]
         Ok(_) => {}
         Err(e) => {
             let reason = format!("cannot stat locked audit log {}: {e}", path.display());
@@ -896,30 +991,29 @@ fn append_to_audit_log_unobserved(
 
     let mut writer = std::io::BufWriter::new(&file);
     let line_break = if cut_tail { "\n" } else { "" };
-    if let Err(e) = writeln!(writer, "{line_break}{line}") {
-        let reason = format!("write failed: {e}");
+    let written = writeln!(writer, "{line_break}{line}")
+        .map_err(|e| format!("write failed: {e}"))
+        .and_then(|()| flush_audit_line(&mut writer).map_err(|e| format!("flush failed: {e}")));
+    // Drop would silently retry buffered bytes, potentially AFTER we unlock
+    // and another writer has already observed the tail.
+    let _ = writer.into_parts();
+    if let Err(reason) = written {
         audit_diagnostic(format!("tirith: audit: {reason}"));
         let _ = fs2::FileExt::unlock(&file);
         return AuditWrite::Failed(reason);
     }
-    if let Err(e) = writer.flush() {
-        let reason = format!("flush failed: {e}");
-        audit_diagnostic(format!("tirith: audit: {reason}"));
-        let _ = fs2::FileExt::unlock(&file);
-        return AuditWrite::Failed(reason);
-    }
-    // A failed `sync_all()` means the line is not durably on disk. The
-    // recorded-transaction promise is unmet, so report it as a write failure.
-    if let Err(e) = file.sync_all() {
+    // A failed flush means the line is not recorded as promised, so report it
+    // as a write failure.
+    if let Err(e) = sync_audit_log(&file, flush) {
         let reason = format!("sync failed: {e}");
         audit_diagnostic(format!("tirith: audit: {reason}"));
         let _ = fs2::FileExt::unlock(&file);
         return AuditWrite::Failed(reason);
     }
     // Refresh the head receipt (the truncation anchor) while still under the lock.
-    // The log line is already durable; if the receipt cannot be made durable too,
-    // a later crash could leave verify reporting a false truncation, so treat a
-    // receipt-durability failure as a write failure rather than reporting success.
+    // The line is flushed first, so the head on disk is never ahead of the log: a
+    // power cut can lose the last entries, but it cannot look like a truncation.
+    // A head that cannot be flushed is a write failure, not a success.
     if let Some(self_hash) = line_hash(&line) {
         if let Err(e) = write_head(
             &path,
@@ -931,6 +1025,7 @@ fn append_to_audit_log_unobserved(
                 // `signing_enabled`; the constructor leaves it None.
                 sig: None,
             },
+            flush,
         ) {
             let reason = format!("head receipt write failed: {e}");
             audit_diagnostic(format!("tirith: audit: {reason}"));
@@ -967,40 +1062,34 @@ fn append_to_audit_log_unobserved(
 /// re-canonicalization on read reproduces the bytes hashed on write regardless
 /// of the stored line's key order.
 fn canonical_json_string(v: &serde_json::Value) -> String {
-    let mut out = String::new();
-    canon_write(v, &mut out);
-    out
+    serde_json::to_string(&Canonical(v)).expect("JSON values have string keys and finite numbers")
 }
 
-fn canon_write(v: &serde_json::Value, out: &mut String) {
-    match v {
-        serde_json::Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut first = true;
-            for k in keys {
-                if !first {
-                    out.push(',');
+struct Canonical<'a>(&'a serde_json::Value);
+
+impl Serialize for Canonical<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::Object(map) => {
+                // The default map is sorted, but dependency feature unification
+                // can enable preserve_order, including for nested objects.
+                if map.keys().is_sorted() {
+                    serializer.collect_map(map.iter().map(|(key, value)| (key, Canonical(value))))
+                } else {
+                    let mut entries: Vec<_> = map.iter().collect();
+                    entries.sort_unstable_by_key(|(key, _)| *key);
+                    serializer.collect_map(
+                        entries
+                            .into_iter()
+                            .map(|(key, value)| (key, Canonical(value))),
+                    )
                 }
-                first = false;
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                canon_write(&map[k], out);
             }
-            out.push('}');
-        }
-        serde_json::Value::Array(arr) => {
-            out.push('[');
-            for (i, e) in arr.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canon_write(e, out);
+            serde_json::Value::Array(values) => {
+                serializer.collect_seq(values.iter().map(Canonical))
             }
-            out.push(']');
+            scalar => scalar.serialize(serializer),
         }
-        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
     }
 }
 
@@ -1232,19 +1321,25 @@ fn head_canonical_unsigned(receipt: &HeadReceipt) -> Option<String> {
     Some(canonical_json_string(&v))
 }
 
-/// Refresh the per-log head receipt durably. We already hold the log's exclusive
-/// lock, so there is no concurrent writer. The receipt is the truncation anchor;
+/// Refresh the per-log head receipt. We already hold the log's exclusive lock, so
+/// there is no concurrent writer. The receipt is the truncation anchor;
 /// if the log line is durable but the receipt is lost or rolled back by more than
 /// one entry, `verify_audit_log` reports a false truncation. So the temp file is
-/// fsynced before the atomic rename, and the parent directory is fsynced after,
-/// before this returns. `Err` means the receipt is NOT durably on disk.
+/// flushed before the atomic rename, and the parent directory is flushed after,
+/// before this returns: with [`Flush::Order`] the next entry cannot reach the disk
+/// before this receipt, with [`Flush::Drive`] the receipt is stored already.
+/// `Err` means that promise was not met.
 ///
 /// F5: for a SIGNED log (`receipt.signing_enabled`), the receipt is itself signed
 /// with the audit signing key (over its canonical JSON, own `sig` excluded) before
 /// it is written. That binds `signing_enabled`, `head_hash`, and `count` under a
 /// signature an attacker without the private key cannot forge, so flipping
 /// `signing_enabled` to false (the strip-all downgrade) invalidates the head.
-fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Result<()> {
+fn write_head(
+    log_path: &std::path::Path,
+    receipt: &HeadReceipt,
+    flush: Flush,
+) -> std::io::Result<()> {
     let hp = head_path(log_path);
 
     // Sign the receipt itself when the log is signed. Signing here MUST succeed:
@@ -1283,24 +1378,19 @@ fn write_head(log_path: &std::path::Path, receipt: &HeadReceipt) -> std::io::Res
     #[cfg(unix)]
     repair::give_to_owner_of(&f, log_path);
 
-    // Write + fsync the temp file so its bytes are durable before the rename.
-    f.write_all(s.as_bytes())?;
-    f.sync_all()?;
+    // Write + flush the temp file so its bytes are stored before the rename.
+    let staged = f.write_all(s.as_bytes()).and_then(|()| flush.file(&f));
     drop(f);
-
-    // Atomic rename into place, then fsync the directory so the rename itself is
-    // durable (a rename is a directory metadata change).
-    fs::rename(&tmp, &hp)?;
-    if let Some(dir) = hp.parent() {
-        // Opening a directory as a File is best-effort: on Windows it fails, so an
-        // open error must NOT fail the write (that would break every Windows head
-        // write). But when the open SUCCEEDS (unix), a failing `sync_all()` means
-        // the rename is not durably recorded, so surface that as the write error.
-        if let Ok(d) = fs::File::open(dir) {
-            d.sync_all()?;
-        }
+    let published = staged.and_then(|()| {
+        #[cfg(test)]
+        AppendFault::PublishHead.check()?;
+        fs::rename(&tmp, &hp)
+    });
+    if let Err(error) = published {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    Ok(())
+    flush.parent(&hp)
 }
 
 /// Open the head-receipt temp file for [`write_head`], hardened against a planted
@@ -1759,12 +1849,38 @@ pub fn log_verdict_with_raw(
     log_verdict_with_raw_inner(
         verdict,
         command,
+        &crate::session::resolve_session_id(),
         custom_dlp_patterns,
         VerdictLogOptions {
             log_path,
             event_id,
             raw_action,
             raw_rule_ids,
+            require_write: false,
+        },
+    )
+}
+
+/// Record a preflight under the same session that supplied its escalation
+/// history. An honored bypass has no separate pre-policy verdict.
+#[must_use = "a failed audit write is silently lost unless the Result is handled"]
+pub fn log_preflight_verdict(
+    verdict: &Verdict,
+    command: &str,
+    session_id: &str,
+    custom_dlp_patterns: &[String],
+    raw: Option<&Verdict>,
+) -> Result<(), String> {
+    log_verdict_with_raw_inner(
+        verdict,
+        command,
+        session_id,
+        custom_dlp_patterns,
+        VerdictLogOptions {
+            log_path: None,
+            event_id: Some(uuid::Uuid::new_v4().to_string()),
+            raw_action: raw.map(|v| format!("{:?}", v.action)),
+            raw_rule_ids: raw.map(|v| v.findings.iter().map(|f| f.rule_id.to_string()).collect()),
             require_write: false,
         },
     )
@@ -1785,6 +1901,7 @@ pub(crate) fn log_verdict_with_raw_required(
     log_verdict_with_raw_inner(
         verdict,
         command,
+        &crate::session::resolve_session_id(),
         custom_dlp_patterns,
         VerdictLogOptions {
             log_path,
@@ -1807,6 +1924,7 @@ struct VerdictLogOptions {
 fn log_verdict_with_raw_inner(
     verdict: &Verdict,
     command: &str,
+    session_id: &str,
     custom_dlp_patterns: &[String],
     options: VerdictLogOptions,
 ) -> Result<(), String> {
@@ -1823,10 +1941,8 @@ fn log_verdict_with_raw_inner(
     };
     let safe_origin = privacy_project_audit_origin(safe_verdict.agent_origin.clone());
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        session_id: crate::redact::privacy_project_durable_text(
-            &crate::session::resolve_session_id(),
-        ),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
+        session_id: privacy_project_audit_text(session_id),
         action: format!("{:?}", safe_verdict.action),
         rule_ids: safe_verdict
             .findings
@@ -1877,7 +1993,13 @@ fn log_verdict_with_raw_inner(
         sig: None,
     };
 
-    let line = match append_to_audit_log(&entry, log_path) {
+    // An entry that authorizes a launch by itself always waits for the drive.
+    let flush = if require_write {
+        Flush::Drive
+    } else {
+        flush_policy(&FLUSH_POLICY)
+    };
+    let line = match append_to_audit_log_inner(&entry, log_path, None, flush) {
         AuditWrite::Written(l) => l,
         AuditWrite::Skipped if require_write => {
             return Err("required audit append was disabled or has no destination".to_string())
@@ -1886,7 +2008,8 @@ fn log_verdict_with_raw_inner(
         AuditWrite::Failed(reason) => return Err(reason),
     };
 
-    // If a policy server is configured via env, spool the entry for background upload.
+    // The required record is the synced local line AND its head. A configured
+    // upload queue reports its own failures, not a fictitious append failure.
     let server_url = std::env::var("TIRITH_SERVER_URL")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1908,9 +2031,28 @@ pub fn log_hook_event(
     elapsed_ms: Option<f64>,
     detail: Option<&str>,
 ) {
+    log_hook_event_for_session(
+        &crate::session::resolve_session_id(),
+        integration,
+        hook_type,
+        event,
+        elapsed_ms,
+        detail,
+    );
+}
+
+/// Like [`log_hook_event`], using the session already selected by the caller.
+pub fn log_hook_event_for_session(
+    session_id: &str,
+    integration: &str,
+    hook_type: &str,
+    event: &str,
+    elapsed_ms: Option<f64>,
+    detail: Option<&str>,
+) {
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
+        session_id: privacy_project_audit_text(session_id),
         action: "hook".to_string(),
         rule_ids: vec![],
         command_redacted: String::new(),
@@ -1941,7 +2083,7 @@ pub fn log_hook_event(
     };
 
     // Best-effort: a write failure here is not surfaced to the user.
-    let _ = append_to_audit_log(&entry, None);
+    let _ = append_to_audit_log_inner(&entry, None, None, flush_policy(&FLUSH_POLICY));
 }
 
 /// Persist one recordable owned-boundary assessment in the tamper-evident
@@ -1963,7 +2105,7 @@ pub fn log_task_boundary_assessment(
         crate::task_boundary::BoundaryOutcome::Deny { .. } => "deny",
     };
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
         action: action.to_string(),
         rule_ids: Vec::new(),
@@ -2009,7 +2151,7 @@ pub fn log_trust_change(
     scope: &str,
 ) -> Result<(), String> {
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
         action: "trust".to_string(),
         rule_ids: vec![],
@@ -2095,7 +2237,7 @@ pub(crate) fn log_capsule_run_receipt(
             Err(reason) => return ReceiptAnchor::Failed(reason),
         };
     let entry = AuditEntry {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: utc::rfc3339(jiff::Timestamp::now()),
         session_id: privacy_project_audit_text(&crate::session::resolve_session_id()),
         action: privacy_project_audit_text(&format!("capsule_{status}")),
         rule_ids: Vec::new(),
@@ -2131,6 +2273,7 @@ pub(crate) fn log_capsule_run_receipt(
         &entry,
         None,
         Some(TrustedReceiptDetail::CapsuleRun(&trusted_detail)),
+        Flush::Drive,
     ) {
         AuditWrite::Written(line) => ReceiptAnchor::Recorded {
             signed: line_is_signed(&line),
@@ -2534,6 +2677,13 @@ mod tests {
             .write(true)
             .open(&log)
             .unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            held.set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+            || held.metadata().unwrap().permissions().mode() & 0o777
+        };
         fs2::FileExt::lock_exclusive(&held).unwrap();
         let verdict = Verdict::allow_fast(1, crate::verdict::Timings::default());
         let start = std::time::Instant::now();
@@ -2552,9 +2702,13 @@ mod tests {
         )
         .is_err());
         assert_eq!(held.metadata().unwrap().len(), 0);
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o700, "a refused append changed the held file");
         fs2::FileExt::unlock(&held).unwrap();
         assert_eq!(std::fs::read(&log).unwrap(), Vec::<u8>::new());
         log_verdict(&verdict, "inert", Some(log.clone()), None, &[]).unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o600, "the next writer must secure the log");
         // A later success does not erase the observation of a lost record.
         assert!(health::latest_process_failure(&log).is_some());
     }
@@ -3046,12 +3200,36 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_that_asks_for_the_drive_decides_for_the_whole_process() {
+        let state = AtomicU8::new(FLUSH_UNKNOWN);
+        assert_eq!(flush_policy(&state), Flush::Drive, "no policy known yet");
+        combine_flush_policy(&state, false);
+        assert_eq!(flush_policy(&state), Flush::Order);
+        combine_flush_policy(&state, true);
+        assert_eq!(flush_policy(&state), Flush::Drive);
+        combine_flush_policy(&state, false);
+        assert_eq!(
+            flush_policy(&state),
+            Flush::Drive,
+            "a later policy cannot weaken it"
+        );
+    }
+
+    #[test]
     fn canonical_json_sorts_keys_and_ignores_sig() {
         let v: serde_json::Value =
             serde_json::from_str(r#"{"b":1,"a":{"z":2,"y":[3,2,1]}}"#).unwrap();
         assert_eq!(
             canonical_json_string(&v),
             r#"{"a":{"y":[3,2,1],"z":2},"b":1}"#
+        );
+        let nested = serde_json::json!({
+            "z": [null, -0.0, u64::MAX, true],
+            "a": [{"é": "\n\t\"\\", "\0": 1, "e\u{301}": []}, {}]
+        });
+        assert_eq!(
+            canonical_json_for_hash(&nested),
+            r#"{"a":[{"\u0000":1,"é":[],"é":"\n\t\"\\"},{}],"z":[null,-0.0,18446744073709551615,true]}"#
         );
         // line_hash is independent of key order and of the `sig` field.
         let h1 = line_hash(r#"{"a":1,"b":2}"#).unwrap();
@@ -3281,6 +3459,7 @@ mod tests {
                 signing_enabled: false,
                 sig: None,
             },
+            Flush::Drive,
         )
         .expect("rewrite head receipt");
 
@@ -3318,6 +3497,7 @@ mod tests {
                 signing_enabled: false,
                 sig: None,
             },
+            Flush::Drive,
         )
         .expect("rewrite head receipt");
 
@@ -3355,6 +3535,7 @@ mod tests {
                 signing_enabled: false,
                 sig: None,
             },
+            Flush::Drive,
         )
         .expect("rewrite head receipt");
 

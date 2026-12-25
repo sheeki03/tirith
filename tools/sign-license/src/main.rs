@@ -9,9 +9,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signer, SigningKey};
+use jiff::{civil, SignedDuration, Timestamp};
 
 #[cfg(windows)]
 mod secure_file_windows;
@@ -127,14 +127,20 @@ fn main() {
     }
 }
 
+fn generate_signing_key() -> Result<SigningKey, String> {
+    use rand_core::{OsRng, RngCore};
+
+    let mut seed = ed25519_dalek::SecretKey::default();
+    OsRng
+        .try_fill_bytes(&mut seed)
+        .map_err(|e| format!("cannot obtain OS randomness for a signing key: {e}"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
 fn cmd_keygen(output: &Path, kid: &str) -> Result<(), String> {
-    use rand_core::OsRng;
-
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = generate_signing_key()?;
     let pk = sk.verifying_key();
-    let seed = sk.to_bytes();
-
-    let hex_seed: String = bytes_to_hex(&seed);
+    let hex_seed = bytes_to_hex(sk.as_bytes());
 
     // The private key is a signing trust root. Every supported platform must
     // establish restrictive access at creation time; there is no permissive
@@ -276,9 +282,7 @@ fn cmd_sign(
     println!("{token}");
 
     // Summary printed to stderr so stdout stays machine-parseable.
-    let exp_dt = chrono::DateTime::from_timestamp(exp_ts, 0)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| exp_ts.to_string());
+    let exp_dt = format_timestamp(exp_ts, false);
     eprintln!("\nToken issued:");
     eprintln!("  tier:    {tier_lower}");
     eprintln!("  kid:     {kid}");
@@ -309,7 +313,7 @@ fn cmd_sign(
     let (p_b64, s_b64) = token.split_once('.').unwrap();
     let p_bytes = B64URL.decode(p_b64).unwrap();
     let s_bytes = B64URL.decode(s_b64).unwrap();
-    let sig_check = ed25519_dalek::Signature::from_slice(&s_bytes).unwrap();
+    let sig_check = ed25519_dalek::Signature::try_from(s_bytes.as_slice()).unwrap();
     if vk.verify_strict(&p_bytes, &sig_check).is_ok() {
         eprintln!("Signature verified (round-trip OK)");
     } else {
@@ -385,17 +389,13 @@ fn cmd_inspect(token_arg: Option<String>) -> Result<(), String> {
         println!("Key ID:  {}", escape_decoded(kid));
     }
     if let Some(exp) = payload.get("exp").and_then(|v| v.as_i64()) {
-        let exp_dt = chrono::DateTime::from_timestamp(exp, 0)
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-            .unwrap_or_else(|| exp.to_string());
-        let now = chrono::Utc::now().timestamp();
+        let exp_dt = format_timestamp(exp, true);
+        let now = Timestamp::now().as_nanosecond().div_euclid(1_000_000_000) as i64;
         let status = if now >= exp { "EXPIRED" } else { "valid" };
         println!("Expires: {exp_dt} ({status})");
     }
     if let Some(nbf) = payload.get("nbf").and_then(|v| v.as_i64()) {
-        let nbf_dt = chrono::DateTime::from_timestamp(nbf, 0)
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-            .unwrap_or_else(|| nbf.to_string());
+        let nbf_dt = format_timestamp(nbf, true);
         println!("Not before: {nbf_dt}");
     }
     if let Some(org) = payload.get("org_id").and_then(|v| v.as_str()) {
@@ -421,6 +421,42 @@ fn cmd_inspect(token_arg: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+// UTC civil arithmetic includes 9999-12-31 23:59:59, beyond Timestamp's
+// upper bound (which reserves room for time zone offsets).
+const UNIX_EPOCH: civil::DateTime = civil::datetime(1970, 1, 1, 0, 0, 0, 0);
+
+fn format_timestamp(seconds: i64, with_time: bool) -> String {
+    let Ok(dt) = UNIX_EPOCH.checked_add(SignedDuration::from_secs(seconds)) else {
+        return seconds.to_string();
+    };
+    // Keep four year digits even when the field also contains a minus sign.
+    let date = dt.strftime(if dt.year() < 0 { "%05Y-%m-%d" } else { "%F" });
+    if with_time {
+        format!("{date} {} UTC", dt.time())
+    } else {
+        date.to_string()
+    }
+}
+
+// Preserve the date-only grammar: leading whitespace per field, up to two
+// unsigned month/day digits and up to four year digits unless signed.
+fn parse_date(s: &str) -> Option<civil::Date> {
+    let (year_month, day) = s.rsplit_once('-')?;
+    let (year, month) = year_month.rsplit_once('-')?;
+    let year = year.trim_start();
+    if year.len() > 4 && !year.starts_with(['+', '-']) {
+        return None;
+    }
+    let field = |part: &str| {
+        let digits = part.trim_start();
+        if digits.len() > 2 || digits.starts_with('+') {
+            return None;
+        }
+        digits.parse().ok()
+    };
+    civil::Date::new(year.parse().ok()?, field(month)?, field(day)?).ok()
+}
+
 /// Parse a date string (YYYY-MM-DD) or Unix timestamp into i64. Dates
 /// resolve to 23:59:59 UTC on the given day so tokens stay valid through
 /// the stated expiry day.
@@ -429,12 +465,10 @@ fn parse_timestamp(s: &str) -> Result<i64, String> {
         return Ok(ts);
     }
 
-    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| format!("invalid date/timestamp '{s}' — use YYYY-MM-DD or Unix timestamp"))?;
-    let dt = date
-        .and_hms_opt(23, 59, 59)
-        .ok_or_else(|| format!("invalid date: {s}"))?;
-    Ok(dt.and_utc().timestamp())
+    let date = parse_date(s).ok_or_else(|| {
+        format!("invalid date/timestamp '{s}' — use YYYY-MM-DD or Unix timestamp")
+    })?;
+    Ok(date.at(23, 59, 59, 0).duration_since(UNIX_EPOCH).as_secs())
 }
 
 /// Lowercase hex-encode a byte slice. A tiny local helper so the three call
@@ -458,7 +492,7 @@ fn escape_decoded(value: &str) -> String {
 }
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("hex string has odd length".to_string());
     }
     (0..hex.len())
@@ -473,23 +507,39 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
 
     #[test]
     fn test_parse_timestamp_unix() {
         assert_eq!(parse_timestamp("1735689599").unwrap(), 1735689599);
+        for seconds in [i64::MIN, i64::MAX] {
+            let raw = seconds.to_string();
+            assert_eq!(parse_timestamp(&raw).unwrap(), seconds);
+            assert_eq!(format_timestamp(seconds, true), raw);
+        }
     }
 
     #[test]
     fn test_parse_timestamp_date() {
         let ts = parse_timestamp("2025-12-31").unwrap();
-        let dt = chrono::DateTime::from_timestamp(ts, 0).unwrap();
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2025-12-31");
+        assert_eq!(ts, 1_767_225_599);
+        assert_eq!(format_timestamp(ts, false), "2025-12-31");
+        assert_eq!(parse_timestamp("1969-12-31").unwrap(), -1);
+        let last = parse_timestamp("9999-12-31").unwrap();
+        assert_eq!(last, 253_402_300_799);
+        assert_eq!(format_timestamp(last, true), "9999-12-31 23:59:59 UTC");
     }
 
     #[test]
     fn test_parse_timestamp_invalid() {
-        assert!(parse_timestamp("not-a-date").is_err());
+        for input in [
+            "not-a-date",
+            "2025-02-29",
+            "2025-01-01T00:00:00Z",
+            "2025-+1-01",
+            "9223372036854775808",
+        ] {
+            assert!(parse_timestamp(input).is_err(), "accepted {input}");
+        }
     }
 
     #[test]
@@ -501,7 +551,7 @@ mod tests {
 
     #[test]
     fn test_sign_and_verify_roundtrip() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = generate_signing_key().unwrap();
         let vk = sk.verifying_key();
 
         let payload = serde_json::json!({
@@ -522,7 +572,7 @@ mod tests {
         let (p, s) = token.split_once('.').unwrap();
         let p_bytes = B64URL.decode(p).unwrap();
         let s_bytes = B64URL.decode(s).unwrap();
-        let sig_check = ed25519_dalek::Signature::from_slice(&s_bytes).unwrap();
+        let sig_check = ed25519_dalek::Signature::try_from(s_bytes.as_slice()).unwrap();
         assert!(vk.verify_strict(&p_bytes, &sig_check).is_ok());
     }
 
@@ -530,7 +580,7 @@ mod tests {
     /// `base64url(payload_json).base64url(ed25519_sig)`.
     #[test]
     fn test_token_matches_license_rs_format() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = generate_signing_key().unwrap();
 
         let payload =
             r#"{"iss":"tirith.dev","aud":"tirith-cli","kid":"k1","tier":"pro","exp":4070908800}"#;

@@ -1,16 +1,17 @@
 //! Policy schema migration registry (M5.5 F3).
 //!
 //! Policies carry a `schema_version: u32`; absent = `v1` (pre-M5.5 files).
-//! Migrations operate on the raw `serde_yaml::Value` BEFORE typed
-//! deserialization — typed deser discards unknown fields, so a post-deser
-//! migration couldn't see (let alone rename) them.
+//! Migrations operate on the raw `yaml_serde::Value` (imported here under
+//! the `serde_yaml` alias) before typed deserialization discards unknown fields.
 //!
-//! One entry today: `v1 → v2` moves top-level `internal_package_names: [String]`
-//! under `package_policy.internal_package_names: [{name}]`. Loaders accept any
-//! version ≤ [`CURRENT_SCHEMA_VERSION`]; a higher version fails with an
-//! upgrade-tirith message rather than silently dropping unknown fields.
+//! `v1 → v2` merges top-level `internal_package_names: [String]` into
+//! `package_policy.internal_package_names: [{name}]`. [`migrate_forward`] rejects
+//! blank legacy names and missing or blank nested names before mutation. Nested
+//! names are checked even on v2 documents. A version above [`CURRENT_SCHEMA_VERSION`]
+//! requires a newer reader.
 
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
+use std::collections::HashSet;
 
 /// The schema version this tirith build understands. Bump when a wave changes
 /// the policy shape AND registers a migration in [`MIGRATIONS`].
@@ -22,6 +23,8 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 pub struct Migration {
     pub from: u32,
     pub to: u32,
+    /// Apply the transformation to a validated document. Use [`migrate_forward`]
+    /// for the version and field checks before applying the transformation.
     pub run: fn(&mut Value),
 }
 
@@ -33,81 +36,125 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
     run: migrate_v1_to_v2,
 }];
 
-/// M6 ch7 — move top-level `internal_package_names: [String]` under
-/// `package_policy.internal_package_names: [{name}]`. Idempotent.
+const NAMES: &str = "internal_package_names";
+const PACKAGE: &str = "package_policy";
+const NESTED_NAMES: &str = "package_policy.internal_package_names";
+
+fn nested_names(map: &Mapping) -> Result<&[Value], MigrationError> {
+    let Some(package) = map.get(PACKAGE) else {
+        return Ok(&[]);
+    };
+    let Value::Mapping(package) = package else {
+        return Err(MigrationError::invalid_field(PACKAGE, "a mapping"));
+    };
+    match package.get(NAMES) {
+        None => Ok(&[]),
+        Some(Value::Sequence(names)) => Ok(names),
+        Some(_) => Err(MigrationError::invalid_field(NESTED_NAMES, "a sequence")),
+    }
+}
+
+/// Check both sides before removing a field or stamping a new version. In
+/// particular, serde defaults would turn a missing nested name into `""`.
+fn validate_package_names(value: &Value, version: u32) -> Result<(), MigrationError> {
+    let Some(map) = value.as_mapping() else {
+        return Ok(());
+    };
+    if version == 1 {
+        if let Some(legacy) = map.get(NAMES) {
+            let Value::Sequence(names) = legacy else {
+                return Err(MigrationError::invalid_field(
+                    NAMES,
+                    "a sequence of strings",
+                ));
+            };
+            for (i, name) in names.iter().enumerate() {
+                if !matches!(name, Value::String(s) if !s.trim().is_empty()) {
+                    return Err(MigrationError::invalid_field(
+                        format!("{NAMES}[{i}]"),
+                        "a non-empty string",
+                    ));
+                }
+            }
+        }
+    }
+
+    for (i, entry) in nested_names(map)?.iter().enumerate() {
+        let Value::Mapping(spec) = entry else {
+            return Err(MigrationError::invalid_field(
+                format!("{NESTED_NAMES}[{i}]"),
+                "a mapping with a name",
+            ));
+        };
+        if !matches!(spec.get("name"), Some(Value::String(s)) if !s.trim().is_empty()) {
+            return Err(MigrationError::invalid_field(
+                format!("{NESTED_NAMES}[{i}].name"),
+                "a non-empty string",
+            ));
+        }
+        let scope = spec.get("ecosystem");
+        if !matches!(scope, None | Some(Value::Null | Value::String(_))) {
+            return Err(MigrationError::invalid_field(
+                format!("{NESTED_NAMES}[{i}].ecosystem"),
+                "a string or null",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Lift v1 names without changing existing entries, their order or their scope.
 fn migrate_v1_to_v2(value: &mut Value) {
     let Some(map) = value.as_mapping_mut() else {
         return;
     };
-    let key = Value::String("internal_package_names".to_string());
-    let legacy = map.remove(&key);
-    let Some(legacy) = legacy else {
+    let Some(Value::Sequence(legacy)) = map.get(NAMES) else {
         return;
     };
-    // Legacy shape is a sequence of strings; anything else is dropped to avoid
-    // shadowing whatever lives under `package_policy`.
-    let Some(seq) = legacy.as_sequence() else {
-        return;
-    };
-    let mut new_entries: Vec<Value> = Vec::new();
-    for (idx, entry) in seq.iter().enumerate() {
-        let Some(s) = entry.as_str() else {
-            // A non-string entry is a migration error the operator should see —
-            // warn per entry (silent drop would hide config drift) and continue.
-            eprintln!(
-                "tirith: migration warning: v1→v2 internal_package_names[{idx}] is not a \
-                 string ({entry:?}); dropped — the v1 shape is `[\"name1\", \"name2\", ...]`",
-            );
-            continue;
-        };
-        let mut entry_map = serde_yaml::Mapping::new();
-        entry_map.insert(
-            Value::String("name".to_string()),
-            Value::String(s.to_string()),
-        );
-        new_entries.push(Value::Mapping(entry_map));
-    }
-    if new_entries.is_empty() {
+    if legacy.is_empty() {
+        map.shift_remove(NAMES);
         return;
     }
 
-    let pp_key = Value::String("package_policy".to_string());
-    let existing = map.get(&pp_key).cloned();
-    let mut pp_map = match existing {
-        Some(Value::Mapping(m)) => m,
-        _ => serde_yaml::Mapping::new(),
+    // A scoped declaration cannot subsume an all-ecosystem v1 name. Borrow
+    // the names while choosing additions, then move the original strings.
+    let Ok(existing) = nested_names(map) else {
+        return;
     };
-
-    let ipn_key = Value::String("internal_package_names".to_string());
-    // Append to any existing list, de-duping by `name` (idempotency contract).
-    let mut combined: Vec<Value> = match pp_map.get(&ipn_key).cloned() {
-        Some(Value::Sequence(s)) => s,
-        _ => Vec::new(),
+    let mut unscoped: HashSet<_> = existing
+        .iter()
+        .filter(|spec| {
+            spec.get("ecosystem")
+                .and_then(Value::as_str)
+                .is_none_or(|scope| scope.trim().is_empty())
+        })
+        .filter_map(|spec| spec.get("name"))
+        .collect();
+    let add: Vec<_> = legacy.iter().map(|name| unscoped.insert(name)).collect();
+    drop(unscoped);
+    let Some(Value::Sequence(legacy)) = map.shift_remove(NAMES) else {
+        unreachable!("the legacy sequence was just inspected");
     };
-    for entry in new_entries {
-        if !combined.iter().any(|existing| {
-            existing
-                .as_mapping()
-                .and_then(|m| m.get(Value::String("name".to_string())))
-                .and_then(|v| v.as_str())
-                .zip(
-                    entry
-                        .as_mapping()
-                        .and_then(|m| m.get(Value::String("name".to_string())))
-                        .and_then(|v| v.as_str()),
-                )
-                .is_some_and(|(a, b)| a == b)
-        }) {
-            combined.push(entry);
+    let package = map
+        .entry(PACKAGE.into())
+        .or_insert_with(|| Value::Mapping(Mapping::new()))
+        .as_mapping_mut()
+        .expect("validated package_policy");
+    let names = package
+        .entry(NAMES.into())
+        .or_insert_with(|| Value::Sequence(Vec::new()))
+        .as_sequence_mut()
+        .expect("validated package_policy.internal_package_names");
+    for (name, include) in legacy.into_iter().zip(add) {
+        if include {
+            names.push(Value::Mapping(Mapping::from_iter([("name".into(), name)])));
         }
     }
-    pp_map.insert(ipn_key, Value::Sequence(combined));
-    map.insert(pp_key, Value::Mapping(pp_map));
 }
 
-/// Migrate a raw policy `Value` forward to [`CURRENT_SCHEMA_VERSION`]. No-op
-/// when already current; rejects malformed explicit versions and versions newer
-/// than this binary (so neither can be silently treated as legacy v1).
+/// Migrate a raw policy `Value` forward to [`CURRENT_SCHEMA_VERSION`]. Check
+/// the version and package declarations before mutation. A current document
+/// is checked without rewriting it or interpreting obsolete top-level fields.
 pub fn migrate_forward(value: &mut Value) -> Result<(), MigrationError> {
     let mut current = detect_schema_version(value)?;
 
@@ -117,6 +164,8 @@ pub fn migrate_forward(value: &mut Value) -> Result<(), MigrationError> {
             supported_version: CURRENT_SCHEMA_VERSION,
         });
     }
+
+    validate_package_names(value, current)?;
 
     while current < CURRENT_SCHEMA_VERSION {
         let migration = MIGRATIONS
@@ -164,6 +213,12 @@ pub enum MigrationError {
     /// An explicit schema version is not a positive integer representable as
     /// `u32`. Absence alone has the legacy-v1 meaning.
     InvalidVersion,
+    /// A malformed declaration. The path contains schema keys and indices
+    /// only; never include untrusted policy values in migration diagnostics.
+    InvalidField {
+        field: String,
+        expected: &'static str,
+    },
     /// The policy declares a version newer than this binary — upgrade tirith
     /// rather than silently drop unrecognised fields.
     FutureVersion {
@@ -175,6 +230,15 @@ pub enum MigrationError {
     MissingMigration { from: u32 },
 }
 
+impl MigrationError {
+    fn invalid_field(field: impl Into<String>, expected: &'static str) -> Self {
+        Self::InvalidField {
+            field: field.into(),
+            expected,
+        }
+    }
+}
+
 impl std::fmt::Display for MigrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -182,6 +246,9 @@ impl std::fmt::Display for MigrationError {
                 f,
                 "policy `schema_version` must be a positive integer representable as u32"
             ),
+            MigrationError::InvalidField { field, expected } => {
+                write!(f, "policy `{field}` must be {expected}")
+            }
             MigrationError::FutureVersion {
                 policy_version,
                 supported_version,
@@ -276,12 +343,14 @@ mod tests {
             "schema_version: true\n",
             "schema_version: null\n",
         ] {
-            let mut value: Value = serde_yaml::from_str(yaml).expect("test YAML parses");
+            let before: Value = serde_yaml::from_str(yaml).expect("test YAML parses");
+            let mut value = before.clone();
             assert_eq!(
                 migrate_forward(&mut value),
                 Err(MigrationError::InvalidVersion),
                 "explicit invalid schema version must fail with InvalidVersion: {yaml:?}"
             );
+            assert_eq!(value, before, "malformed schema was rewritten");
         }
     }
 
@@ -299,8 +368,10 @@ mod tests {
 
     #[test]
     fn future_version_rejected_with_clear_error() {
-        let mut v = make_value(Some(CURRENT_SCHEMA_VERSION + 10));
+        let before = make_value(Some(CURRENT_SCHEMA_VERSION + 10));
+        let mut v = before.clone();
         let err = migrate_forward(&mut v).expect_err("should fail forward");
+        assert_eq!(v, before, "future schema was rewritten");
         match err {
             MigrationError::FutureVersion {
                 policy_version,
@@ -376,6 +447,193 @@ mod tests {
         // package_policy is not created when there's nothing to move.
         let top = v.as_mapping().unwrap();
         assert!(!top.contains_key(Value::String("internal_package_names".to_string())));
+    }
+
+    #[test]
+    fn malformed_v1_package_settings_do_not_mutate_or_advance_the_document() {
+        // Refusal is atomic, even when the first name was valid. The caller
+        // still owns a v1 document, not a partial migration stamped current.
+        for body in [
+            "internal_package_names: legacy-tool",
+            "internal_package_names: [legacy-tool, {name: second-tool}]",
+            "internal_package_names: [legacy-tool]\npackage_policy: false",
+            "internal_package_names: [legacy-tool]\npackage_policy: {internal_package_names: second-tool}",
+            "internal_package_names: [legacy-tool, '   ']",
+            "internal_package_names: []\npackage_policy: {internal_package_names: null}",
+            "package_policy: {internal_package_names: [{name: first}, {}]}",
+            "internal_package_names: [legacy-tool]\npackage_policy: {internal_package_names: [{name: second, ecosystem: [npm]}]}",
+        ] {
+            for version in ["", "schema_version: 1\n"] {
+                let yaml = format!("{version}{body}");
+                let before: Value = serde_yaml::from_str(&yaml).unwrap();
+                let mut value = before.clone();
+                let result = migrate_forward(&mut value);
+                assert_eq!(value, before, "mutated invalid document: {yaml}");
+                assert!(result.is_err(), "accepted invalid document: {yaml}");
+            }
+        }
+    }
+
+    #[test]
+    fn v1_scoped_overlap_survives_a_second_forward_migration() {
+        use crate::threatdb::Ecosystem;
+
+        let legacy = "internal_package_names: [shared]";
+        let scoped = "package_policy: {internal_package_names: [{name: shared, ecosystem: npm}]}";
+        for (first, second) in [(legacy, scoped), (scoped, legacy)] {
+            for version in ["", "schema_version: 1\n"] {
+                let yaml = format!("{version}{first}\n{second}");
+                let mut value: Value = serde_yaml::from_str(&yaml).unwrap();
+                migrate_forward(&mut value).unwrap();
+                assert_eq!(
+                    detect_schema_version(&value).unwrap(),
+                    CURRENT_SCHEMA_VERSION
+                );
+                let once = value.clone();
+                migrate_forward(&mut value).unwrap();
+                assert_eq!(value, once, "second migration changed {yaml}");
+
+                let saved = serde_yaml::to_string(&value).unwrap();
+                let policy = crate::policy::Policy::try_parse_yaml(&saved).unwrap();
+                for (eco, name, risk) in [
+                    (Ecosystem::Npm, "shared", true),
+                    (Ecosystem::PyPI, "shared", true),
+                    (Ecosystem::Npm, "public-tool", false),
+                ] {
+                    assert_eq!(
+                        crate::dep_confusion::evaluate(eco, name, &policy).risk,
+                        risk,
+                        "{eco}/{name} after migrating {yaml}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_policy_upgrade_and_rollback_preserve_decisions() {
+        use crate::engine::{analyze_with_policy_without_bypass, AnalysisContext};
+        use crate::escalation::{apply_stateless_policy_effects, CallerContext};
+        use crate::policy::{Policy, PolicyScope};
+        use crate::policy_validate::{validate, IssueLevel};
+        use crate::threatdb::Ecosystem;
+        use crate::verdict::{Action, RuleId};
+        use std::fs;
+
+        let state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let org = state.roots().policy.join(".tirith");
+        fs::create_dir_all(&org).unwrap();
+        fs::create_dir(state.roots().cwd.join(".git")).unwrap();
+        let path = org.join("policy.yaml");
+        let ctx = AnalysisContext {
+            input: "docker pull review.example.com/group/image:1".into(),
+            shell: crate::tokenize::ShellType::Posix,
+            scan_context: crate::extract::ScanContext::Exec,
+            raw_bytes: None,
+            interactive: true,
+            cwd: state.roots().cwd.to_str().map(str::to_owned),
+            file_path: None,
+            repo_root: None,
+            is_config_override: false,
+            clipboard_html: None,
+            card_ref: None,
+            clipboard_source: crate::clipboard::ClipboardSourceState::AbsentOrInvalid,
+            python_inspect_inherited: false,
+            cdpath_inherited: false,
+            interactive_comments: true,
+        };
+        let load = |yaml: &str| {
+            fs::write(&path, yaml).unwrap();
+            let policy = Policy::discover_local_only(ctx.cwd.as_deref());
+            assert_eq!(policy.scope, PolicyScope::Org);
+            let raw = analyze_with_policy_without_bypass(&ctx, &policy);
+            let verdict = apply_stateless_policy_effects(&raw, &policy, CallerContext::Cli);
+            assert_eq!(fs::read_to_string(&path).unwrap(), yaml);
+            (policy, verdict)
+        };
+
+        // Hand-authored counterpart, not the migrator's own output as oracle.
+        // Both locations claim "shared"; the scoped modern rule and the
+        // legacy wildcard must also remain effective in their own right.
+        let legacy = "internal_package_names: [shared, 'legacy-*']\n\
+                      package_policy:\n  internal_package_names: [{name: scoped, ecosystem: npm}, {name: shared}]\n";
+        let current = "schema_version: 2\npackage_policy:\n  internal_package_names:\n    - {name: scoped, ecosystem: npm}\n    - {name: shared}\n    - {name: 'legacy-*'}\n";
+        let gate = "future_grant: true\nallow_bypass_env: false\napproval_rules:\n  - rule_ids: [docker_untrusted_registry]\n";
+        let timed = "    timeout_secs: 17\n    fallback: warn\n";
+        for (strict, options, timeout, fallback) in [
+            ("", "", 0, "block"),
+            ("", timed, 17, "warn"),
+            ("strict_warn: true\n", timed, 17, "warn"),
+        ] {
+            let original = format!("{strict}{legacy}{gate}{options}");
+            let reference = format!("{current}{strict}{gate}{options}");
+            let mut migrated: Value = serde_yaml::from_str(&original).unwrap();
+            migrate_forward(&mut migrated).unwrap();
+            let saved = serde_yaml::to_string(&migrated).unwrap();
+
+            let assert_decision = |yaml: &str| {
+                let (policy, verdict) = load(yaml);
+                assert_eq!(policy.path.as_deref(), path.to_str());
+                assert_eq!(verdict.action, Action::Warn);
+                assert!(!verdict.bypass_available);
+                assert_eq!(verdict.requires_approval, Some(true));
+                assert_eq!(verdict.approval_timeout_secs, Some(timeout));
+                assert_eq!(verdict.approval_fallback.as_deref(), Some(fallback));
+                // The production decision basis is platform-independent. An
+                // approval need not imply a separate strict warning prompt.
+                let basis =
+                    crate::execution_state::PreparedDecision::from_frozen_basis(&verdict, &policy)
+                        .unwrap();
+                assert!(basis.requires_approval());
+                assert_eq!(basis.requires_warn_ack(), !strict.is_empty());
+                assert!(verdict
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == RuleId::DockerUntrustedRegistry));
+                for (eco, name, risk) in [
+                    (Ecosystem::Npm, "scoped", true),
+                    (Ecosystem::PyPI, "scoped", false),
+                    (Ecosystem::PyPI, "legacy_tools", true),
+                    (Ecosystem::Npm, "shared", true),
+                    (Ecosystem::Npm, "public-tool", false),
+                ] {
+                    assert_eq!(
+                        crate::dep_confusion::evaluate(eco, name, &policy).risk,
+                        risk,
+                        "{eco}/{name} after loading {yaml}"
+                    );
+                }
+                let issues = validate(yaml);
+                assert!(!issues.iter().any(|i| i.level == IssueLevel::Error));
+                assert!(issues.iter().any(|i| {
+                    i.level == IssueLevel::Warning && i.field.as_deref() == Some("future_grant")
+                }));
+            };
+            assert_decision(&original);
+            assert_decision(&format!("schema_version: 1\n{original}"));
+            assert_decision(&saved);
+            assert_decision(&reference);
+
+            // A rejected update must not select permissive defaults or
+            // silently keep the old approvable verdict. Roll back by restoring
+            // the original bytes, not by lowering a newer document's version.
+            for document in [&original, &reference] {
+                for invalid in [
+                    "allow_bypass_env: true\n",
+                    "strict_warn: 'false'\n",
+                    "    timeout_secs: -1\n",
+                ] {
+                    let yaml = format!("{document}{invalid}");
+                    assert!(Policy::try_parse_yaml(&yaml).is_err(), "{yaml}");
+                    assert!(validate(&yaml).iter().any(|i| i.level == IssueLevel::Error));
+                    let (_, refused) = load(&yaml);
+                    assert_eq!(refused.action, Action::Block);
+                    assert_eq!(refused.requires_approval, None);
+                    assert!(!refused.bypass_available);
+                }
+            }
+            assert_decision(&original);
+        }
     }
 
     #[test]

@@ -899,13 +899,18 @@ pub fn check(
     extracted: &[ExtractedUrl],
     db: Option<&ThreatDb>,
 ) -> Vec<Finding> {
-    let db = match db {
-        Some(d) => d,
-        None => return Vec::new(), // fail-open: no DB → no findings
-    };
+    check_with(input, shell, extracted, || db)
+}
 
-    let mut findings = Vec::new();
-
+/// [`check`] with a database that is only asked for when the input names a
+/// package, an address or an IP. Opening it means verifying the signature of
+/// the whole file, which takes longer than analyzing an ordinary command.
+pub(crate) fn check_with<'db>(
+    input: &str,
+    shell: ShellType,
+    extracted: &[ExtractedUrl],
+    db: impl FnOnce() -> Option<&'db ThreatDb>,
+) -> Vec<Finding> {
     let mut executable_segments = Vec::new();
     collect_executable_segments(input, shell, 0, false, &mut executable_segments);
     let mut packages = Vec::new();
@@ -916,6 +921,25 @@ pub fn check(
         truncated |= extracted.truncated && !best_effort;
         packages.extend(extracted.packages);
     }
+    // IP literals in command tokens (ssh/scp/nc and friends).
+    let argument_ips: Vec<std::net::Ipv4Addr> = executable_segments
+        .iter()
+        .flat_map(|(segment, segment_shell, _)| {
+            segment
+                .args
+                .iter()
+                .filter_map(|arg| extract_ipv4_from_token_for_shell(arg, *segment_shell))
+        })
+        .collect();
+
+    if !truncated && packages.is_empty() && extracted.is_empty() && argument_ips.is_empty() {
+        return Vec::new();
+    }
+    let Some(db) = db() else {
+        return Vec::new(); // fail-open: no DB → no findings
+    };
+
+    let mut findings = Vec::new();
     // A partial package list must not read as a complete assessment. Emitted
     // before the per-package findings so the disclosure survives even when
     // every retained package is clean.
@@ -1142,35 +1166,26 @@ pub fn check(
         }
     }
 
-    // IP literals in command tokens (ssh/scp/nc and friends).
-    for (seg, segment_shell, _) in &executable_segments {
-        for arg in &seg.args {
-            if let Some(ip) = extract_ipv4_from_token_for_shell(arg, *segment_shell) {
-                if checked_ips.insert(ip) {
-                    if let Some(m) = db.check_ip(ip) {
-                        let (rule_id, severity, threat_type) = ip_rule_for_source(m.source);
-                        findings.push(Finding {
-                            rule_id,
-                            severity,
-                            title: format!("Threat intelligence IP match: {}", ip),
-                            description: format!(
-                                "IP address {} is flagged by {}.",
-                                ip,
-                                m.source.label()
-                            ),
-                            evidence: vec![Evidence::ThreatIntel {
-                                source: m.source.label().to_string(),
-                                threat_type: threat_type.to_string(),
-                                confidence: m.confidence,
-                                reference: m.reference_url,
-                            }],
-                            human_view: None,
-                            agent_view: None,
-                            mitre_id: None,
-                            custom_rule_id: None,
-                        });
-                    }
-                }
+    for ip in argument_ips {
+        if checked_ips.insert(ip) {
+            if let Some(m) = db.check_ip(ip) {
+                let (rule_id, severity, threat_type) = ip_rule_for_source(m.source);
+                findings.push(Finding {
+                    rule_id,
+                    severity,
+                    title: format!("Threat intelligence IP match: {}", ip),
+                    description: format!("IP address {} is flagged by {}.", ip, m.source.label()),
+                    evidence: vec![Evidence::ThreatIntel {
+                        source: m.source.label().to_string(),
+                        threat_type: threat_type.to_string(),
+                        confidence: m.confidence,
+                        reference: m.reference_url,
+                    }],
+                    human_view: None,
+                    agent_view: None,
+                    mitre_id: None,
+                    custom_rule_id: None,
+                });
             }
         }
     }
@@ -1181,10 +1196,11 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::threatdb::{Confidence, ThreatDbFormat, ThreatDbWriter, ThreatSource};
+    use crate::threatdb::{
+        test_signing_key, Confidence, ThreatDbFormat, ThreatDbWriter, ThreatSource,
+    };
     use crate::tokenize;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
 
     fn tokenize_and_extract(input: &str) -> Vec<PackageRef> {
         tokenize_and_extract_for_shell(input, ShellType::Posix)
@@ -1594,7 +1610,7 @@ mod tests {
     #[test]
     fn curl_empty_hex_host_numeric_reading_is_checked_against_ip_indicators() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 87);
         writer.add_ip(
             std::net::Ipv4Addr::new(10, 0, 0, 5),
@@ -1615,7 +1631,7 @@ mod tests {
     #[test]
     fn npm_alias_command_cannot_bypass_target_threat_record() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 90);
         writer.add_package(
             Ecosystem::Npm,
@@ -1659,7 +1675,7 @@ mod tests {
     #[test]
     fn padding_a_command_line_cannot_hide_a_package_from_assessment() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 91);
         writer.add_package(
             Ecosystem::Npm,
@@ -1734,7 +1750,7 @@ mod tests {
     #[test]
     fn prefix_word_and_alias_installs_reach_the_threat_db() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 92);
         writer.add_package(
             Ecosystem::Npm,
@@ -1803,7 +1819,7 @@ mod tests {
         // Regression: pr173-0020 — the v2 malicious-URL index must be queried
         // in production, not just at compile-time validation. An exact URL hit
         // whose host is NOT in the hostname feed must still fire High.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 98);
         writer.add_malicious_url(
             "http://sfrclak.example:8000/6202033",
@@ -1844,7 +1860,7 @@ mod tests {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // pr173-0020 — when BOTH the exact URL and its hostname are listed,
         // the exact-URL finding subsumes the hostname finding (one finding).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 99);
         writer.add_malicious_url("http://evil.example/x", ThreatSource::OssfMalicious);
         writer.add_hostname("evil.example", ThreatSource::OssfMalicious);
@@ -1869,7 +1885,7 @@ mod tests {
     #[test]
     fn malicious_package_in_nested_executable_body_reaches_threat_intel() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 96);
         writer.add_package(
             Ecosystem::Npm,
@@ -1925,7 +1941,7 @@ mod tests {
         assert_eq!(scoped[0].alias, None);
         assert_eq!(scoped[0].version, VersionIntent::Exact("1.2.3".to_string()));
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 93);
         writer.add_package(
             Ecosystem::Npm,
@@ -2439,6 +2455,43 @@ mod tests {
         );
     }
 
+    /// The database is opened exactly when the input holds something to look up.
+    #[test]
+    fn only_an_input_with_something_to_look_up_asks_for_the_db() {
+        let asked = |input: &str, shell: ShellType| {
+            let asked = std::cell::Cell::new(false);
+            let extracted = crate::extract::extract_urls(input, shell);
+            check_with(input, shell, &extracted, || {
+                asked.set(true);
+                None
+            });
+            asked.get()
+        };
+        for input in [
+            "ls -la",
+            "git status --short",
+            "cargo test --workspace",
+            "sudo rm -rf ./build && echo done",
+            "sh -c 'cat notes.txt | sort'",
+            "npm install",
+        ] {
+            assert!(!asked(input, ShellType::Posix), "{input}");
+        }
+        for input in [
+            "npm install left-pad",
+            "sudo sh -c 'pip install requests==2.0'",
+            "curl https://example.com/a",
+            "docker run alpine:3",
+            "ssh root@192.0.2.7",
+            "sh -c 'nc 192.0.2.7 80'",
+            "cargo add serde",
+        ] {
+            assert!(asked(input, ShellType::Posix), "{input}");
+        }
+        assert!(!asked("Get-ChildItem", ShellType::PowerShell));
+        assert!(asked("npm install left-pad", ShellType::PowerShell));
+    }
+
     #[test]
     fn check_returns_empty_without_db() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
@@ -2449,7 +2502,7 @@ mod tests {
     #[test]
     fn command_to_threatdb_uses_registry_package_and_version_identity() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 88);
         for (eco, name, version) in [
             (Ecosystem::PyPI, "malware-pkg", "1.0rc1"),
@@ -2596,7 +2649,7 @@ mod tests {
     #[test]
     fn digit_leading_resolver_selectors_emit_unresolved_warning() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 89);
         for (eco, name) in [
             (Ecosystem::Npm, "evil-npm"),
@@ -2646,7 +2699,7 @@ mod tests {
     #[test]
     fn trailing_dot_hostname_alias_remains_a_high_threat_match() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 97);
         writer.add_hostname("malicious.example", ThreatSource::Urlhaus);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
@@ -2721,7 +2774,7 @@ mod tests {
     #[test]
     fn curl_empty_hex_dns_indicator_survives_ingestion_and_lookup() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 97);
         writer.add_hostname("0x7f.0x", ThreatSource::Urlhaus);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");

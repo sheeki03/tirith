@@ -540,16 +540,59 @@ pub fn run_trusted_with_timeout(
 #[cfg(unix)]
 #[must_use = "a dir-fsync failure should be logged or propagated, not silently dropped"]
 pub fn fsync_parent_dir(path: &Path) -> std::io::Result<()> {
-    match path.parent() {
-        // A single-component relative dest (e.g. `commands.yaml`) has
-        // `parent() == Some("")`; fsync `.` rather than skipping it (CodeRabbit
-        // R19 #2).
-        Some(parent) if parent.as_os_str().is_empty() => {
-            std::fs::File::open(Path::new("."))?.sync_all()
+    // A single-component relative destination (`commands.yaml`) flushes `.`
+    // rather than skipping it (CodeRabbit R19 #2).
+    Flush::Drive.parent(path)
+}
+
+/// How far a write must get before Tirith goes on.
+///
+/// The bytes are with the operating system either way, so a crash or a kill of
+/// Tirith loses nothing. The two differ only after a power cut or a system crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flush {
+    /// Fix the order and do not wait for the drive: nothing written later can be
+    /// on disk without this. A power cut leaves an earlier, consistent state.
+    ///
+    /// Only macOS has a call for this. It is much cheaper than a full flush there
+    /// (about 0.5 instead of 4 ms). Every other system waits for the drive.
+    Order,
+    /// Wait until the drive has stored the write.
+    Drive,
+}
+
+impl Flush {
+    pub(crate) fn file(self, file: &std::fs::File) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self == Self::Order {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: `file` owns the descriptor for the whole call, and this
+            // command takes no argument.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+                return Ok(());
+            }
+            // Not every file system has a barrier. The full flush is stricter and
+            // reports a real I/O error itself.
         }
-        Some(parent) => std::fs::File::open(parent)?.sync_all(),
-        // No parent (root): nothing to fsync — vacuously durable.
-        None => Ok(()),
+        file.sync_all()
+    }
+
+    /// The same for the directory entry of `path`.
+    #[cfg(unix)]
+    pub(crate) fn parent(self, path: &Path) -> std::io::Result<()> {
+        match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => {
+                self.file(&std::fs::File::open(Path::new("."))?)
+            }
+            Some(parent) => self.file(&std::fs::File::open(parent)?),
+            // No parent (root): nothing to flush.
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn parent(self, _path: &Path) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -625,6 +668,17 @@ pub fn resolve_symlink_target(path: &Path) -> std::path::PathBuf {
 /// defensive re-assert that should never fail on a freshly created, owned temp.
 /// Structured like `checkpoint::write_checkpoint_file_atomic`.
 pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_file_0600(path, bytes, Flush::Drive)?;
+    // fsync the parent dir so the rename's name -> inode entry is durable. The
+    // publish already succeeded, so a dir-fsync failure is LOGGED, not propagated;
+    // no-op on non-unix.
+    fsync_parent_dir_logged(path, "atomic file write");
+    Ok(())
+}
+
+/// [`write_file_atomic_0600`] without the directory flush, for a caller that
+/// must act on its failure.
+pub(crate) fn replace_file_0600(path: &Path, bytes: &[u8], flush: Flush) -> std::io::Result<()> {
     use std::io::Write as _;
     // Always create the tempfile in the destination directory. A relative
     // filename (`build.receipt.json`) has no parent, and `NamedTempFile::new()`
@@ -646,14 +700,10 @@ pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     tmp.write_all(bytes)?;
-    // fsync the body BEFORE the rename so the published name can never point at a
+    // Flush the body BEFORE the rename so the published name can never point at a
     // partially written file after a crash.
-    tmp.as_file().sync_all()?;
+    flush.file(tmp.as_file())?;
     tmp.persist(path).map_err(|e| e.error)?;
-    // fsync the parent dir so the rename's name -> inode entry is durable. The
-    // publish already succeeded, so a dir-fsync failure is LOGGED, not propagated;
-    // no-op on non-unix.
-    fsync_parent_dir_logged(path, "atomic file write");
     Ok(())
 }
 
@@ -707,30 +757,21 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
 /// known domain, so a command holding thousands of URLs paid a quadratic table
 /// per pair (CORE-6).
 pub fn within_one_edit(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (short, long) = if a.len() <= b.len() {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    if long.len() - short.len() > 1 {
-        return false;
-    }
-    let prefix = short
-        .iter()
-        .zip(long.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    if short.len() == long.len() {
-        // One substitution: everything after the first mismatch must match.
-        short[prefix + 1..] == long[prefix + 1..]
-    } else {
-        // One insertion into `short`.
-        short[prefix..] == long[prefix + 1..]
+    let mut left = a.chars();
+    let mut right = b.chars();
+    loop {
+        let (a, b) = (left.as_str(), right.as_str());
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => continue,
+            _ => {
+                // At the first difference, consume one scalar on either side
+                // (insertion/deletion) or both (substitution). The rest must match.
+                return left.as_str() == b
+                    || a == right.as_str()
+                    || left.as_str() == right.as_str();
+            }
+        }
     }
 }
 
@@ -760,6 +801,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Whether `value` holds at least `len` hex digits in a row, in either case.
+pub(crate) fn has_hex_run(value: &str, len: usize) -> bool {
+    let mut run = 0;
+    value.bytes().any(|byte| {
+        run = if byte.is_ascii_hexdigit() { run + 1 } else { 0 };
+        run >= len
+    })
+}
+
 /// `value` is exactly `len` lowercase hex digits (`0-9a-f`; no uppercase).
 pub fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
@@ -778,7 +828,9 @@ pub fn is_uuid(value: &str) -> bool {
 /// Milliseconds since the Unix epoch, or `None` when the local clock reads
 /// before the epoch.
 pub fn now_ms() -> Option<u64> {
-    chrono::Utc::now().timestamp_millis().try_into().ok()
+    crate::utc::unix_millis(jiff::Timestamp::now())
+        .try_into()
+        .ok()
 }
 
 /// CPU time the calling thread has used so far.
@@ -835,7 +887,7 @@ pub(crate) fn thread_cpu_time() -> std::time::Duration {
 
 #[cfg(test)]
 mod encoding_tests {
-    use super::{hex, is_lower_hex, is_uuid, now_ms, sha256_hex};
+    use super::{has_hex_run, hex, is_lower_hex, is_uuid, now_ms, sha256_hex};
 
     #[test]
     fn hex_and_sha256_hex_are_lowercase() {
@@ -845,6 +897,21 @@ mod encoding_tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn a_hex_run_has_to_be_unbroken() {
+        for (value, expected) in [
+            ("", false),
+            ("abc", false),
+            ("aBc9", true),
+            ("xaBc9x", true),
+            ("ab-c9", false),
+            ("abg9ab", false),
+            ("\u{e4}bc99", true),
+        ] {
+            assert_eq!(has_hex_run(value, 4), expected, "{value:?}");
+        }
     }
 
     #[test]
@@ -1557,6 +1624,13 @@ mod one_edit_tests {
             "a",
             "ab",
             "ba",
+            "aa",
+            "aaa",
+            "a\u{301}",
+            "a\u{10400}",
+            "\u{10400}b",
+            "a\u{10400}b",
+            "aßb",
             "abc",
             "acb",
             "abd",
@@ -1583,5 +1657,36 @@ mod one_edit_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::{replace_file_0600, Flush};
+
+    #[test]
+    fn both_levels_publish_the_whole_file_and_report_a_missing_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        for (flush, body) in [(Flush::Order, "first"), (Flush::Drive, "second")] {
+            let path = directory.path().join("state");
+            replace_file_0600(&path, body.as_bytes(), flush).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            flush.parent(&path).unwrap();
+            // Windows flushes only a file that is open for writing.
+            let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            flush.file(&writable).unwrap();
+            #[cfg(unix)]
+            assert!(flush.parent(&directory.path().join("gone/state")).is_err());
+        }
+    }
+
+    /// A pipe has nothing to flush. The call without the wait must not hide that.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_flush_is_an_error_at_both_levels() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+        assert!(Flush::Order.file(&file).is_err());
+        assert!(Flush::Drive.file(&file).is_err());
     }
 }

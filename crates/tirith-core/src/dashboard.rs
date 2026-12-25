@@ -17,9 +17,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::audit_aggregator::{self, AuditFilter, AuditRecord};
+use crate::utc;
 
 /// The default look-back window, in days, for the audit summary.
 pub const DEFAULT_WINDOW_DAYS: i64 = 7;
@@ -179,20 +181,21 @@ pub fn build_snapshot(
     cwd: Option<&str>,
     hook: HookSummary,
 ) -> DashboardSnapshot {
-    let now = chrono::Utc::now();
-    let window_start = now - chrono::Duration::days(DEFAULT_WINDOW_DAYS);
+    let now = Timestamp::now();
+    let window_start = utc::rfc3339(now - SignedDuration::from_hours(24 * DEFAULT_WINDOW_DAYS));
+    let window_end = utc::rfc3339(now);
 
-    let audit = build_audit_summary(audit_log, &window_start.to_rfc3339(), &now.to_rfc3339());
+    let audit = build_audit_summary(audit_log, &window_start, &window_end);
     let policy = build_policy_summary(cwd);
     let threatdb = build_threatdb_summary();
     let trust = build_trust_summary(cwd);
 
     DashboardSnapshot {
         schema_version: 1,
-        generated_at: now.to_rfc3339(),
+        generated_at: window_end.clone(),
         window_days: DEFAULT_WINDOW_DAYS,
-        window_start: window_start.to_rfc3339(),
-        window_end: now.to_rfc3339(),
+        window_start,
+        window_end,
         audit,
         policy,
         threatdb,
@@ -223,7 +226,13 @@ fn build_audit_summary(audit_log: Option<&Path>, since: &str, until: &str) -> Op
         entry_type: Some("verdict".to_string()),
         ..Default::default()
     };
-    let windowed = audit_aggregator::filter_records(&read.records, &filter);
+    let windowed = match audit_aggregator::try_filter_records(&read.records, &filter) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!("tirith: dashboard: audit summary unavailable: {e}");
+            return None;
+        }
+    };
     let stats = audit_aggregator::compute_stats(&windowed);
 
     let mut actions: Vec<(String, usize)> = stats.actions.into_iter().collect();
@@ -414,7 +423,7 @@ fn build_threatdb_summary() -> ThreatDbSummary {
         Ok(db) => {
             let sig_valid = db.verify_signature().is_ok();
             let stats = db.stats();
-            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            let now = utc::unix_seconds(Timestamp::now()).max(0) as u64;
             let age_hours = now.saturating_sub(stats.build_timestamp) as f64 / 3600.0;
             let total = stats.package_count as u64
                 + stats.hostname_count as u64
@@ -460,12 +469,12 @@ struct TrustEntryFile {
 /// Count non-expired entries in a `trust.json` at `path`. A missing or
 /// unparseable file counts as zero (degrade gracefully — never panic).
 fn count_trust_entries(path: &Path) -> usize {
-    count_trust_entries_at(path, chrono::Utc::now())
+    count_trust_entries_at(path, Timestamp::now())
 }
 
 /// Inner of [`count_trust_entries`] with the comparison instant injected, so the
 /// `>= now` boundary is deterministically testable.
-fn count_trust_entries_at(path: &Path, now: chrono::DateTime<chrono::Utc>) -> usize {
+fn count_trust_entries_at(path: &Path, now: Timestamp) -> usize {
     // HARDENED READ (CodeRabbit M13 PR #132 R23): the repo-controlled path goes
     // through race-free `read_regular_capped`; a non-regular/oversize/unreadable
     // file collapses to the same zero-count path a missing file takes.
@@ -483,7 +492,7 @@ fn count_trust_entries_at(path: &Path, now: chrono::DateTime<chrono::Utc>) -> us
         .iter()
         .filter(|e| match &e.ttl_expires {
             None => true, // permanent
-            Some(ts) => match chrono::DateTime::parse_from_rfc3339(ts) {
+            Some(ts) => match utc::parse_rfc3339(ts) {
                 // `>= now`, not `> now`: `merge_trust_store` only expires when
                 // `expiry < now`, so `ttl_expires == now` is still active
                 // (CodeRabbit M13 PR #132 R17-2).
@@ -679,7 +688,7 @@ fn render_activity(audit: &Option<AuditSummary>) -> String {
     let Some(a) = audit else {
         return format!(
             "<p class=\"unavailable\">{}</p>",
-            html_escape("No audit log found. Once tirith logs activity it will appear here.")
+            html_escape("No audit log found, or its activity is unavailable for this window.")
         );
     };
     let mut s = String::new();
@@ -1573,6 +1582,21 @@ mod tests {
     }
 
     #[test]
+    fn build_audit_summary_unplaceable_instant_is_unavailable_not_empty() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.jsonl");
+        std::fs::write(
+            &log,
+            r#"{"timestamp":"2016-12-31T18:59:60-05:00","action":"Block"}"#,
+        )
+        .unwrap();
+        let summary =
+            build_audit_summary(Some(&log), "2016-12-31T23:30:00Z", "2017-01-01T00:30:00Z");
+        assert!(summary.is_none());
+    }
+
+    #[test]
     fn build_audit_summary_non_regular_path_degrades_to_none() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // CodeRabbit M13 PR #132: a non-regular audit-log path (here a directory)
@@ -1904,9 +1928,9 @@ mod tests {
         // exercise the `>= now` boundary: at-now counts, a µs earlier does not.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trust.json");
-        let now = chrono::Utc::now();
-        let at_now = now.to_rfc3339();
-        let just_past = (now - chrono::Duration::microseconds(1)).to_rfc3339();
+        let now = Timestamp::now();
+        let at_now = utc::rfc3339(now);
+        let just_past = utc::rfc3339(now - SignedDuration::from_micros(1));
         let store = serde_json::json!({
             "version": 1,
             "entries": [

@@ -15,33 +15,18 @@ fn esc_rust_str(s: &str) -> String {
 #[derive(Deserialize)]
 struct CredentialPatternsFile {
     pattern: Option<Vec<CredPattern>>,
-    private_key_pattern: Option<Vec<PrivKeyPattern>>,
+    private_key_pattern: Option<Vec<CredPattern>>,
 }
 
 #[derive(Deserialize)]
 struct CredPattern {
     tier1_fragment: String,
-    #[allow(dead_code)]
     id: String,
-    #[allow(dead_code)]
     name: String,
-    #[allow(dead_code)]
     regex: String,
-    #[allow(dead_code)]
-    severity: String,
-}
-
-#[derive(Deserialize)]
-struct PrivKeyPattern {
-    tier1_fragment: String,
-    #[allow(dead_code)]
-    id: String,
-    #[allow(dead_code)]
-    name: String,
-    #[allow(dead_code)]
-    regex: String,
-    #[allow(dead_code)]
-    severity: String,
+    redact_regex: Option<String>,
+    #[serde(rename = "severity")]
+    _severity: String,
 }
 
 fn main() {
@@ -550,7 +535,11 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "git_sink",
-        tier1_exec_fragments: &[r"git\s+(?:clone|fetch|pull|submodule|remote)\s"],
+        // Global options can have separate, quoted values. Require a sink
+        // verb but leave the option boundaries to the shell-aware argv walk.
+        tier1_exec_fragments: &[
+            r"(?i:git(?:\.(?:exe|cmd|bat))?)\s+(?:-(?s:.*)\s)?(?:clone|fetch|pull|submodule|remote)\s",
+        ],
         tier1_paste_only_fragments: &[],
         notes: "Git download subcommands that may reference schemeless URLs",
     },
@@ -711,6 +700,16 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         ],
         tier1_paste_only_fragments: &[],
         notes: "Package manager install commands — trigger threat DB lookup",
+    },
+    PatternEntry {
+        id: "agent_skill_install",
+        tier1_exec_fragments: &[
+            // Runners (`npx skills add`) are covered by `package_install`.
+            r"(?i:\b(?:skills|add-skill|openskills|clawhub)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+\S)",
+            r"(?i:\b(?:gh|openclaw)(?:\.exe|\.cmd)?['\x22]?\s+['\x22]?skills?\b)",
+        ],
+        tier1_paste_only_fragments: &[],
+        notes: "Commands that install or update agent skills",
     },
     PatternEntry {
         id: "install_command",
@@ -1006,41 +1005,31 @@ fn generate_tier1_regex(out_dir: &str) {
     let cred_file: CredentialPatternsFile = toml::from_str(&cred_content)
         .unwrap_or_else(|e| panic!("Failed to parse credential_patterns.toml: {e}"));
 
-    {
-        let mut known_frags: Vec<String> = Vec::new();
-        if let Some(ref patterns) = cred_file.pattern {
-            for p in patterns {
-                validate_credential_tier1_fragment(&p.id, &p.tier1_fragment);
-                known_frags.push(p.tier1_fragment.clone());
-            }
-        }
-        assert!(
-            !known_frags.is_empty(),
-            "credential_patterns.toml has no [[pattern]] entries"
-        );
-        ids.push("credential_known".to_string());
-        for frag in &known_frags {
-            exec_fragments.push(frag.clone());
-            paste_fragments.push(frag.clone());
-        }
-    }
-
-    {
-        let pk_patterns = cred_file
-            .private_key_pattern
-            .as_ref()
-            .expect("credential_patterns.toml has no [[private_key_pattern]]");
-        assert!(
-            !pk_patterns.is_empty(),
-            "credential_patterns.toml [[private_key_pattern]] is empty"
-        );
-        ids.push("credential_private_key".to_string());
-        for pk in pk_patterns {
-            validate_credential_tier1_fragment(&pk.id, &pk.tier1_fragment);
-            exec_fragments.push(pk.tier1_fragment.clone());
-            paste_fragments.push(pk.tier1_fragment.clone());
+    let providers = cred_file.pattern.as_deref().unwrap_or_default();
+    assert!(
+        !providers.is_empty(),
+        "credential_patterns.toml has no [[pattern]] entries"
+    );
+    let private_keys = cred_file
+        .private_key_pattern
+        .as_deref()
+        .expect("credential_patterns.toml has no [[private_key_pattern]]");
+    assert!(
+        !private_keys.is_empty(),
+        "credential_patterns.toml [[private_key_pattern]] is empty"
+    );
+    for (id, patterns) in [
+        ("credential_known", providers),
+        ("credential_private_key", private_keys),
+    ] {
+        ids.push(id.to_string());
+        for pattern in patterns {
+            validate_credential_tier1_fragment(&pattern.id, &pattern.tier1_fragment);
+            exec_fragments.push(pattern.tier1_fragment.clone());
+            paste_fragments.push(pattern.tier1_fragment.clone());
         }
     }
+    generate_credential_patterns(out_dir, providers, private_keys);
 
     {
         // Tier-1 must be a superset of GENERIC_SECRET_RE. `.{0,2}` is a permissive
@@ -1090,6 +1079,102 @@ fn validate_credential_tier1_fragment(id: &str, fragment: &str) {
     regex::Regex::new(fragment).unwrap_or_else(|error| {
         panic!("credential_patterns.toml entry '{id}' has an invalid tier1_fragment: {error}")
     });
+}
+
+fn generate_credential_patterns(out_dir: &str, providers: &[CredPattern], keys: &[CredPattern]) {
+    let mut code = format!(
+        "static KNOWN_PATTERNS: [CredentialPattern; {}] = [\n",
+        providers.len()
+    );
+    for p in providers {
+        emit_credential_pattern(&mut code, p, &p.regex);
+    }
+    code.push_str(&format!(
+        "];\nstatic PRIVATE_KEY_REDACTIONS: [CredentialPattern; {}] = [\n",
+        keys.len()
+    ));
+    for p in keys {
+        // Detection uses the header, not the redactor's consume-to-EOF fallback.
+        regex::Regex::new(&p.regex)
+            .unwrap_or_else(|e| panic!("bad private key regex in {}: {e}", p.id));
+        emit_credential_pattern(&mut code, p, p.redact_regex.as_deref().unwrap_or(&p.regex));
+    }
+    let headers: Vec<_> = keys.iter().map(|p| (&p.id, &p.regex)).collect();
+    let fragments = providers
+        .iter()
+        .chain(keys)
+        .map(|p| p.tier1_fragment.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    let mut literals: Vec<String> = providers
+        .iter()
+        .chain(keys)
+        .flat_map(|p| fragment_literals(&p.id, &p.tier1_fragment))
+        .collect();
+    literals.sort();
+    literals.dedup();
+    code.push_str(&format!(
+        "];\nconst PRIVATE_KEY_HEADERS: [(&str, &str); {}] = {headers:?};\n\
+         pub(crate) const CREDENTIAL_TIER1_FRAGMENTS: &str = {fragments:?};\n\
+         pub(crate) const CREDENTIAL_TIER1_LITERALS: &[&str] = &{literals:?};\n",
+        keys.len()
+    ));
+    fs::write(Path::new(out_dir).join("credential_patterns.rs"), code).unwrap();
+}
+
+/// The texts one of which starts every match of a Tier-1 fragment. The quick
+/// check skips the regex when none of them occurs, so a fragment without a fixed
+/// start must not build.
+fn fragment_literals(id: &str, fragment: &str) -> Vec<String> {
+    let hir = regex_syntax::parse(fragment).expect("validated tier1_fragment");
+    let literals = regex_syntax::hir::literal::Extractor::new()
+        .limit_class(10)
+        .extract(&hir);
+    let literals: Vec<String> = literals
+        .literals()
+        .unwrap_or_default()
+        .iter()
+        .map(|literal| {
+            String::from_utf8(literal.as_bytes().to_vec())
+                .unwrap_or_else(|_| panic!("tier1_fragment of '{id}' starts inside a character"))
+        })
+        .collect();
+    assert!(
+        !literals.is_empty() && literals.iter().all(|literal| literal.len() >= 2),
+        "tier1_fragment of '{id}' needs a fixed start of at least two characters"
+    );
+    literals
+}
+
+fn emit_credential_pattern(code: &mut String, pattern: &CredPattern, source: &str) {
+    // Validate even the patterns no runtime input ever selects.
+    regex::Regex::new(source).unwrap_or_else(|e| {
+        panic!(
+            "bad regex in credential_patterns.toml ({}): {e}",
+            pattern.id
+        )
+    });
+    let hir = regex_syntax::Parser::new()
+        .parse(source)
+        .expect("validated credential regex");
+    let min_len = hir.properties().minimum_len().unwrap_or(0);
+    // Every match starts with one of the extracted literals, even when the
+    // remainder is inexact. Stop before expanding character classes. Infinite
+    // sets or prefixes ending within a UTF-8 character impose no restriction.
+    let literals = regex_syntax::hir::literal::Extractor::new()
+        .limit_class(0)
+        .extract(&hir);
+    let prefixes = literals
+        .literals()
+        .unwrap_or_default()
+        .iter()
+        .map(|literal| std::str::from_utf8(literal.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default();
+    code.push_str(&format!(
+        "CredentialPattern::new({:?}, {:?}, {source:?}, {min_len}, &{prefixes:?}),\n",
+        pattern.id, pattern.name
+    ));
 }
 
 /// (snake_case id, PascalCase variant) for every RuleId — snake for TOML
@@ -1241,6 +1326,13 @@ const EXPECTED_RULES: &[(&str, &str)] = &[
     ("threat_safe_browsing", "ThreatSafeBrowsing"),
     // Runtime package lookup could not be completed (threatdb_api, post-engine).
     ("package_lookup_incomplete", "PackageLookupIncomplete"),
+    // Agent skills.
+    ("skill_install_blocked", "SkillInstallBlocked"),
+    ("skill_unverified", "SkillUnverified"),
+    ("skill_known_malicious", "SkillKnownMalicious"),
+    ("skill_hidden_code", "SkillHiddenCode"),
+    ("skill_bundled_modules", "SkillBundledModules"),
+    ("skill_runs_on_install", "SkillRunsOnInstall"),
     // Package reputation rules (M6 ch6).
     ("package_not_found_in_registry", "PackageNotFoundInRegistry"),
     (

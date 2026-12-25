@@ -29,6 +29,7 @@
 //!
 //! Signature covers bytes `[0..108)` (header before sig) ++ bytes `[172..)` (all section data).
 
+pub mod go_review;
 pub mod operations;
 
 use std::net::Ipv4Addr;
@@ -36,12 +37,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use ed25519_dalek::{Signature, VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::policy;
-use crate::util::levenshtein;
+use crate::util::within_one_edit;
 
 const MAGIC: &[u8; 8] = b"TIRITHDB";
 /// Highest on-disk format this binary can WRITE and is the newest it can READ.
@@ -953,6 +954,14 @@ fn package_name_preserves_spelling(eco: Ecosystem) -> bool {
     )
 }
 
+fn popular_key(eco: Ecosystem, name: &str) -> std::borrow::Cow<'_, str> {
+    if package_name_preserves_spelling(eco) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(canonical_package_name(eco, name))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VersionEquivalence {
     Equal,
@@ -1569,25 +1578,50 @@ impl ThreatDb {
     /// Verify the Ed25519 signature and signer fingerprint against the embedded
     /// public key. Returns `Err(reason)` on any failure.
     pub fn verify_signature(&self) -> Result<(), String> {
-        let key_fingerprint = Sha256::digest(VERIFY_KEY_BYTES);
+        self.verify_signature_with_key(VERIFY_KEY_BYTES)
+    }
+
+    fn signature_parts(
+        &self,
+        key: &[u8; PUBLIC_KEY_LENGTH],
+    ) -> Result<(VerifyingKey, Signature), String> {
+        let key_fingerprint = Sha256::digest(key);
         let stored_fp = &self.data[FINGERPRINT_OFFSET..FINGERPRINT_OFFSET + FINGERPRINT_LEN];
         if key_fingerprint.as_slice() != stored_fp {
             return Err("signer fingerprint does not match embedded public key".to_string());
         }
 
-        let verify_key = VerifyingKey::from_bytes(VERIFY_KEY_BYTES)
+        let verify_key = VerifyingKey::from_bytes(key)
             .map_err(|e| format!("invalid embedded public key: {e}"))?;
 
         let sig_bytes = &self.data[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes)
+        let signature = Signature::try_from(sig_bytes)
             .map_err(|e| format!("invalid signature in header: {e}"))?;
+        Ok((verify_key, signature))
+    }
 
-        // Signed message = header before sig ++ all data after header.
+    // A newly read file is exclusively owned. Rotate just the fixed header
+    // from [prefix | signature] to [signature | prefix] so the verifier can
+    // borrow prefix + sections in one slice, without copying the database.
+    // Only the restored, authenticated file can reach the shared cache.
+    fn into_verified(mut self, key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<Self, String> {
+        const _: () = assert!(SIG_OFFSET + SIGNATURE_LENGTH == HEADER_SIZE);
+        let (verify_key, signature) = self.signature_parts(key)?;
+        self.data[..HEADER_SIZE].rotate_left(SIG_OFFSET);
+        verify_key
+            .verify(&self.data[SIGNATURE_LENGTH..], &signature)
+            .map_err(|_| "Ed25519 signature verification failed".to_string())?;
+        self.data[..HEADER_SIZE].rotate_right(SIG_OFFSET);
+        Ok(self)
+    }
+
+    fn verify_signature_with_key(&self, key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<(), String> {
+        let (verify_key, signature) = self.signature_parts(key)?;
+        // Shared readers cannot temporarily rearrange the header.
         let mut signed_data = Vec::with_capacity(SIG_OFFSET + (self.data.len() - HEADER_SIZE));
         signed_data.extend_from_slice(&self.data[..SIG_OFFSET]);
         signed_data.extend_from_slice(&self.data[HEADER_SIZE..]);
 
-        use ed25519_dalek::Verifier;
         verify_key
             .verify(&signed_data, &signature)
             .map_err(|_| "Ed25519 signature verification failed".to_string())
@@ -2600,132 +2634,74 @@ impl ThreatDb {
             .and_then(|db| db.check_malicious_url(normalized_url))
     }
 
+    fn popular_names(&self, eco: Ecosystem) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+        (0..self.popular_index_count).filter_map(move |i| {
+            let base = self.popular_index_offset as usize + i as usize * POPULAR_INDEX_ENTRY_SIZE;
+            let offset = read_u32_le(&self.data, base)? as usize;
+            if Ecosystem::from_u8(*self.data.get(offset)?)? != eco {
+                return None;
+            }
+            let len = read_u16_le(&self.data, offset + 1)? as usize;
+            let start = offset + 3;
+            let name = std::str::from_utf8(self.data.get(start..start + len)?).ok()?;
+            Some(popular_key(eco, name))
+        })
+    }
+
     /// Whether `name` is itself a known-popular package in `eco`. Exact-match
     /// companion to [`check_popular_distance`], which instead flags near-misses.
     ///
     /// [`check_popular_distance`]: Self::check_popular_distance
     pub fn is_popular_package(&self, eco: Ecosystem, name: &str) -> bool {
-        let name = canonical_package_name(eco, name);
-        // Linear scan: the popular index is sorted by (ecosystem, name), not by
-        // hash, so a hash-keyed binary search would be unsound.
-        for i in 0..self.popular_index_count {
-            let base = self.popular_index_offset as usize + i as usize * POPULAR_INDEX_ENTRY_SIZE;
-            let data_off = match read_u32_le(&self.data, base) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-            let rec_eco = match self.data.get(data_off).and_then(|&b| Ecosystem::from_u8(b)) {
-                Some(e) => e,
-                None => continue,
-            };
-            if rec_eco != eco {
-                continue;
-            }
-            let name_len = match read_u16_le(&self.data, data_off + 1) {
-                Some(l) => l as usize,
-                None => continue,
-            };
-            let name_start = data_off + 3;
-            let name_end = name_start + name_len;
-            if name_end > self.data.len() {
-                continue;
-            }
-            if let Ok(popular_name) = std::str::from_utf8(&self.data[name_start..name_end]) {
-                if canonical_package_name(rec_eco, popular_name) == name {
-                    return true;
-                }
-            }
-        }
-        self.supplemental
-            .as_deref()
-            .map(|db| db.is_popular_package(eco, &name))
-            .unwrap_or(false)
+        let name = popular_key(eco, name);
+        self.popular_names(eco).any(|candidate| candidate == name)
+            || self
+                .supplemental
+                .as_deref()
+                .is_some_and(|db| db.is_popular_package(eco, &name))
     }
 
-    /// Find the closest popular package name within Levenshtein distance.
-    /// Returns `(popular_name, distance)` if distance <= 1.
+    /// First popular name exactly one Unicode scalar edit away. Prefer the
+    /// primary database to the supplemental overlay on ties.
     pub fn check_popular_distance(&self, eco: Ecosystem, name: &str) -> Option<(String, usize)> {
-        let name = canonical_package_name(eco, name);
-        // Linear scan is fine for ~5k short names.
-        let mut best: Option<(String, usize)> = None;
-        let max_distance = 1;
+        let name = popular_key(eco, name);
+        // Exact matches are excluded, so no later result can be closer.
+        self.popular_names(eco)
+            .find(|candidate| *candidate != name && within_one_edit(&name, candidate))
+            .map(|candidate| (candidate.into_owned(), 1))
+            .or_else(|| {
+                self.supplemental
+                    .as_deref()?
+                    .check_popular_distance(eco, &name)
+            })
+    }
 
-        for i in 0..self.popular_index_count {
-            let base = self.popular_index_offset as usize + i as usize * POPULAR_INDEX_ENTRY_SIZE;
-            let data_off = match read_u32_le(&self.data, base) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-
-            // Popular record: ecosystem(u8) + name_len(u16 LE) + name(bytes).
-            let rec_eco = match self.data.get(data_off).and_then(|&b| Ecosystem::from_u8(b)) {
-                Some(e) => e,
-                None => continue,
-            };
-            if rec_eco != eco {
-                continue;
-            }
-
-            let name_len = match read_u16_le(&self.data, data_off + 1) {
-                Some(l) => l as usize,
-                None => continue,
-            };
-            let name_start = data_off + 3;
-            let name_end = name_start + name_len;
-            if name_end > self.data.len() {
-                continue;
-            }
-            let popular_name = match std::str::from_utf8(&self.data[name_start..name_end]) {
-                Ok(s) => canonical_package_name(rec_eco, s),
-                Err(_) => continue,
-            };
-
-            // Skip exact matches — the package itself is popular, not suspicious.
-            if popular_name == name {
-                continue;
-            }
-
-            let dist = levenshtein(&name, &popular_name);
-            if dist <= max_distance {
-                match &best {
-                    Some((_, d)) if dist < *d => {
-                        best = Some((popular_name.clone(), dist));
-                    }
-                    None => {
-                        best = Some((popular_name.clone(), dist));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let overlay = self
-            .supplemental
-            .as_deref()
-            .and_then(|db| db.check_popular_distance(eco, &name));
-
-        // Return whichever result has the smaller edit distance; prefer primary on tie.
-        match (best, overlay) {
-            (Some(a), Some(b)) if b.1 < a.1 => Some(b),
-            (Some(a), _) => Some(a),
-            (None, b) => b,
-        }
+    /// Compare the signed primary alone, never its local supplemental overlay.
+    #[doc(hidden)]
+    pub fn matches_primary(&self, size: u64, sha256: &str) -> bool {
+        self.data.len() as u64 == size && crate::util::sha256_hex(&self.data) == sha256
     }
 
     /// Get the cached threat DB instance, loading/reloading as needed.
     /// Re-checks file mtime every 60s; returns `None` on miss/failure (fail-open).
     pub fn cached() -> Option<Arc<ThreatDb>> {
-        let cache = CACHE.get_or_init(ThreatDbCache::new);
-        cache.get()
+        ThreatDbCache::shared().get()
     }
 
-    /// Force-refresh the cached DB. Honors source/overlay changes even when the
-    /// primary build sequence is unchanged (tests, supplemental rebuilds).
+    /// Re-read the source and overlay immediately, without authorizing rollback.
     pub fn refresh_cache() {
         if let Some(cache) = CACHE.get() {
-            cache.force_reload();
+            cache.refresh();
         } else {
-            let _ = CACHE.get_or_init(ThreatDbCache::new);
+            let _ = ThreatDbCache::shared();
+        }
+    }
+
+    /// Compare the installed file with the opened one at the next lookup,
+    /// however recent the last comparison is. Reads nothing itself.
+    pub fn recheck_cache() {
+        if let Some(cache) = CACHE.get() {
+            cache.recheck();
         }
     }
 }
@@ -3028,14 +3004,49 @@ fn merge_assessments(
 
 static CACHE: OnceLock<ThreatDbCache> = OnceLock::new();
 
-struct ThreatDbCache {
+/// The updater and lookups must share the same accepted generation.
+#[doc(hidden)]
+pub struct ThreatDbCache {
     state: RwLock<Option<CachedThreatDb>>,
     last_mtime_check: AtomicU64,
 }
 
 struct CachedThreatDb {
-    db: Arc<ThreatDb>,
+    publication: Publication,
     source: CacheSource,
+}
+
+// Holding the Arc across I/O makes its allocation a non-reusable publication
+// epoch. Removing the file changes visibility without discarding that floor.
+#[derive(Debug, Clone)]
+struct Publication {
+    db: Arc<ThreatDb>,
+    available: bool,
+}
+
+impl PartialEq for Publication {
+    fn eq(&self, other: &Self) -> bool {
+        self.available == other.available && Arc::ptr_eq(&self.db, &other.db)
+    }
+}
+
+/// An updater's observation, not a lookup handle. Equality requires the same
+/// publication and the same result of checking the resolved primary on disk.
+#[doc(hidden)]
+#[derive(Debug, PartialEq)]
+pub struct AcceptedGeneration {
+    publication: Publication,
+    installed: bool,
+}
+
+impl AcceptedGeneration {
+    pub fn primary(&self) -> &ThreatDb {
+        &self.publication.db
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3076,14 +3087,42 @@ struct CacheSource {
 }
 
 impl ThreatDbCache {
+    pub fn shared() -> &'static Self {
+        CACHE.get_or_init(Self::new)
+    }
+
     fn new() -> Self {
         let cache = Self {
             state: RwLock::new(None),
             last_mtime_check: AtomicU64::new(0),
         };
-        // Attempt initial load
-        cache.force_reload();
+        cache.refresh();
         cache
+    }
+
+    #[cfg(feature = "test-network-seams")]
+    pub fn isolated() -> Self {
+        Self::new()
+    }
+
+    // Only the initial, isolated snapshot may use the fixture's verifier.
+    // Subsequent loads use the normal pin. Never seed the process singleton.
+    #[cfg(any(test, feature = "test-network-seams"))]
+    pub fn isolated_verified_prior(key: &[u8; PUBLIC_KEY_LENGTH]) -> Result<Self, String> {
+        let source = current_cache_source().ok_or("missing fixture primary")?;
+        let db = ThreatDb::load_from_path(&source.primary.path, 0)
+            .map_err(|e| e.to_string())?
+            .into_verified(key)?;
+        Ok(Self {
+            state: RwLock::new(Some(CachedThreatDb {
+                publication: Publication {
+                    db: Arc::new(db),
+                    available: true,
+                },
+                source,
+            })),
+            last_mtime_check: AtomicU64::new(0),
+        })
     }
 
     fn get(&self) -> Option<Arc<ThreatDb>> {
@@ -3091,90 +3130,185 @@ impl ThreatDbCache {
         let last_check = self.last_mtime_check.load(Ordering::Relaxed);
         if now.saturating_sub(last_check) >= MTIME_CHECK_INTERVAL_SECS {
             self.last_mtime_check.store(now, Ordering::Relaxed);
-            match current_cache_source() {
-                Some(source) => {
-                    let changed = self.state.read().ok().is_some_and(|guard| {
-                        guard.as_ref().is_none_or(|cached| cached.source != source)
-                    });
-                    if changed {
-                        self.reload(&source, false);
-                    }
-                }
-                None => self.clear(),
+            if let Err(error) = self.check_source(false, Self::load_verified) {
+                eprintln!("tirith: warning: ignoring threat DB update: {error}");
             }
         }
+        self.visible()
+    }
+
+    fn recheck(&self) {
+        self.last_mtime_check.store(0, Ordering::Relaxed);
+    }
+
+    fn visible(&self) -> Option<Arc<ThreatDb>> {
         self.state
             .read()
             .ok()?
             .as_ref()
-            .map(|cached| Arc::clone(&cached.db))
+            .filter(|cached| cached.publication.available)
+            .map(|cached| Arc::clone(&cached.publication.db))
     }
 
-    fn force_reload(&self) {
-        if let Some(source) = current_cache_source() {
-            self.reload(&source, true);
-        } else {
-            self.clear();
+    /// Observe the publication itself without triggering a corrective reload.
+    #[cfg(feature = "test-network-seams")]
+    pub fn observed_primary(&self) -> Option<Arc<ThreatDb>> {
+        self.visible()
+    }
+
+    /// A retained lookup can outlive its installed bytes. Always read and
+    /// authenticate the resolved primary for an update, even at an equal mtime.
+    pub fn accepted_for_update(&self) -> Result<Option<AcceptedGeneration>, String> {
+        self.check_source(true, Self::load_verified)
+    }
+
+    pub fn refresh(&self) {
+        if let Err(error) = self.accepted_for_update() {
+            eprintln!("tirith: warning: ignoring threat DB update: {error}");
         }
     }
 
-    fn reload(&self, source: &CacheSource, allow_downgrade: bool) {
-        match ThreatDb::load_from_path(&source.primary.path, 0) {
-            Ok(primary_db) => {
-                if let Err(e) = primary_db.verify_signature() {
+    fn check_source(
+        &self,
+        unconditional: bool,
+        load: impl FnOnce(&CacheSource) -> Result<ThreatDb, String>,
+    ) -> Result<Option<AcceptedGeneration>, String> {
+        // Capture the epoch before even resolving v2 vs v1. Neither a delayed
+        // load nor a delayed "missing" may undo a later publication.
+        let previous = self
+            .state
+            .read()
+            .map_err(|_| "threat DB cache unavailable")?
+            .as_ref()
+            .map(|cached| cached.publication.clone());
+        let source = current_cache_source();
+        if !unconditional
+            && self.state.read().ok().is_some_and(|guard| {
+                guard.as_ref().is_some_and(|cached| {
+                    cached.publication.available && Some(&cached.source) == source.as_ref()
+                })
+            })
+        {
+            return Ok(None);
+        }
+        let loaded = source.map(|source| (load(&source), source));
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "threat DB cache unavailable")?;
+        if guard.as_ref().map(|cached| &cached.publication) != previous.as_ref() {
+            return Err("accepted threat DB changed during reload".into());
+        }
+        let installed = match loaded {
+            Some((Ok(db), source)) => Self::accept_verified(&mut guard, source, db, None)?,
+            Some((Err(error), _)) => {
+                // A corrupt or untrusted source cannot prevent a verified
+                // repair. A conflict between *verified* primaries above can.
+                eprintln!("tirith: warning: ignoring threat DB update: {error}");
+                false
+            }
+            None => {
+                if let Some(cached) = guard.as_mut() {
+                    cached.publication.available = false;
+                }
+                false
+            }
+        };
+        Ok(guard.as_ref().map(|cached| AcceptedGeneration {
+            publication: cached.publication.clone(),
+            installed,
+        }))
+    }
+
+    /// Only the exact, durably installed rollback may supersede `previous`.
+    /// Recheck the resolved file and the accepted generation independently:
+    /// neither another reload nor a path swap inherits the operator's grant.
+    pub fn refresh_installed_rollback(
+        &self,
+        previous: AcceptedGeneration,
+        installed: &ThreatDb,
+    ) -> Result<(), String> {
+        let source = current_cache_source().ok_or("installed rollback is missing")?;
+        let db = Self::load_verified(&source)?;
+        if installed.data != db.data {
+            return Err("installed threat DB differs from the authorized rollback".into());
+        }
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "threat DB cache unavailable")?;
+        Self::accept_verified(&mut guard, source, db, Some(&previous))?;
+        Ok(())
+    }
+
+    fn load_verified(source: &CacheSource) -> Result<ThreatDb, String> {
+        let primary = ThreatDb::load_from_path(&source.primary.path, 0)
+            .map_err(|e| format!("failed to reload threat DB: {e}"))?
+            .into_verified(VERIFY_KEY_BYTES)?;
+        // Supplemental authenticity is anchored to local policy, not CI.
+        let supplemental = source.supplemental.as_ref().and_then(|file| {
+            match ThreatDb::load_from_path(&file.path, 0) {
+                Ok(db) => Some(db),
+                Err(e) => {
                     eprintln!(
-                        "tirith: warning: threat DB failed signature verification, ignoring update: {e}"
+                        "tirith: warning: failed to load supplemental threat DB {}: {e}",
+                        file.path.display()
                     );
-                    return;
-                }
-                // Supplemental overlays are intentionally NOT signature-verified
-                // (authenticity is anchored to local machine policy, not CI);
-                // `load_from_path` still validates binary structure/header/version.
-                let supplemental_db = source.supplemental.as_ref().and_then(|file| {
-                    match ThreatDb::load_from_path(&file.path, 0) {
-                        Ok(db) => Some(db),
-                        Err(e) => {
-                            eprintln!(
-                                "tirith: warning: failed to load supplemental threat DB {}: {e}",
-                                file.path.display()
-                            );
-                            None
-                        }
-                    }
-                });
-                let new_db = primary_db.with_supplemental(supplemental_db);
-                if let Ok(mut guard) = self.state.write() {
-                    // Read the currently accepted sequence under the publication
-                    // lock: another reload may have completed during validation.
-                    let current_seq = guard.as_ref().map_or(0, |cached| cached.db.build_sequence);
-                    let source_changed =
-                        guard.as_ref().is_none_or(|cached| cached.source != *source);
-                    if should_replace_cached_db(
-                        current_seq,
-                        new_db.build_sequence,
-                        source_changed,
-                        allow_downgrade,
-                    ) {
-                        // Publish the DB and its accepted source together. A bad
-                        // signature, malformed primary DB, or rollback never
-                        // advances it. Invalid supplemental data is still omitted.
-                        *guard = Some(CachedThreatDb {
-                            db: Arc::new(new_db),
-                            source: source.clone(),
-                        });
-                    }
+                    None
                 }
             }
-            Err(e) => {
-                eprintln!("tirith: warning: failed to reload threat DB: {e}");
-            }
-        }
+        });
+        Ok(primary.with_supplemental(supplemental))
     }
 
-    fn clear(&self) {
-        if let Ok(mut guard) = self.state.write() {
-            *guard = None;
+    /// Returns whether the authenticated file is the accepted primary, not
+    /// whether the previous generation remains available to lookups.
+    fn accept_verified(
+        state: &mut Option<CachedThreatDb>,
+        source: CacheSource,
+        new_db: ThreatDb,
+        rollback_from: Option<&AcceptedGeneration>,
+    ) -> Result<bool, String> {
+        if let Some(previous) = rollback_from {
+            if state.as_ref().map(|cached| &cached.publication) != Some(&previous.publication) {
+                return Err("accepted threat DB changed during rollback".into());
+            }
         }
+        if let Some(cached) = state.as_ref() {
+            let current = &cached.publication.db;
+            // Signed identity is per format. A local move, a rebuilt overlay
+            // and even an explicit rollback cannot redefine that identity.
+            let same_identity = current.build_sequence == new_db.build_sequence
+                && current.format_version == new_db.format_version;
+            if same_identity && current.data != new_db.data {
+                return Err("threat DB equivocation at the accepted sequence and format".into());
+            }
+            let changed = !cached.publication.available
+                || cached.source != source
+                || current.format_version != new_db.format_version
+                || current.supplemental.as_ref().map(|db| &db.data)
+                    != new_db.supplemental.as_ref().map(|db| &db.data);
+            // Rechecking identical bytes must preserve the publication epoch,
+            // including for a real, installed sequence zero.
+            if (same_identity && !changed)
+                || !should_replace_cached_db(
+                    current.build_sequence,
+                    new_db.build_sequence,
+                    changed,
+                    rollback_from.is_some(),
+                )
+            {
+                return Ok(same_identity);
+            }
+        }
+        *state = Some(CachedThreatDb {
+            publication: Publication {
+                db: Arc::new(new_db),
+                available: true,
+            },
+            source,
+        });
+        Ok(true)
     }
 }
 
@@ -3228,7 +3362,7 @@ fn resolve_preferring_v2(
     if let Some(ref v2) = v2_path {
         if v2.exists() {
             if let Ok(db) = ThreatDb::load_from_path(v2, 0) {
-                if !require_signature || db.verify_signature().is_ok() {
+                if !require_signature || db.into_verified(VERIFY_KEY_BYTES).is_ok() {
                     return v2_path;
                 }
             }
@@ -4175,21 +4309,28 @@ impl ThreatDbWriter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) fn test_signing_key() -> ed25519_dalek::SigningKey {
+    let mut seed = ed25519_dalek::SecretKey::default();
+    getrandom::fill(&mut seed).expect("obtain OS randomness for a test signing key");
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
     use tirith_test_support::GlobalStateGuard;
 
     fn invalidate_global_test_caches() {
         if let Some(cache) = CACHE.get() {
-            cache.clear();
+            *cache.state.write().unwrap_or_else(|e| e.into_inner()) = None;
+            cache.state.clear_poison();
             cache.last_mtime_check.store(0, Ordering::Relaxed);
         }
         crate::context_detect::invalidate_cache();
     }
 
-    fn isolated_global_state() -> GlobalStateGuard {
+    pub(crate) fn isolated_global_state() -> GlobalStateGuard {
         let mut guard = GlobalStateGuard::new().expect("isolate process-global ThreatDB state");
         invalidate_global_test_caches();
         guard.after_restore(invalidate_global_test_caches);
@@ -4248,7 +4389,7 @@ mod tests {
         ThreatDb::from_bytes(bytes, 0).expect("load failed")
     }
 
-    fn signed_fixture_db_path() -> PathBuf {
+    pub(crate) fn signed_fixture_db_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -4331,7 +4472,7 @@ mod tests {
 
     #[test]
     fn test_round_trip_all_sections() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let stats = db.stats();
@@ -4347,7 +4488,7 @@ mod tests {
 
     #[test]
     fn test_package_version_in_list() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4361,7 +4502,7 @@ mod tests {
 
     #[test]
     fn test_package_version_not_in_list() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db
@@ -4371,7 +4512,7 @@ mod tests {
 
     #[test]
     fn test_package_no_version_all_malicious() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4383,7 +4524,7 @@ mod tests {
 
     #[test]
     fn test_package_no_version_not_all_malicious() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(
@@ -4395,7 +4536,7 @@ mod tests {
 
     #[test]
     fn test_package_all_malicious_with_version() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4406,7 +4547,7 @@ mod tests {
 
     #[test]
     fn test_package_missing() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db
@@ -4416,7 +4557,7 @@ mod tests {
 
     #[test]
     fn test_package_wrong_ecosystem() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db
@@ -4426,7 +4567,7 @@ mod tests {
 
     #[test]
     fn test_package_medium_confidence() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -4437,7 +4578,7 @@ mod tests {
 
     #[test]
     fn package_indices_share_registry_canonical_names() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 43);
         writer.add_package(
             Ecosystem::PyPI,
@@ -4540,7 +4681,7 @@ mod tests {
 
     #[test]
     fn canonical_package_merge_keeps_all_version_claim_metadata_in_both_orders() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         for all_versions_first in [false, true] {
             let mut writer = ThreatDbWriter::new(1700000000, 44);
             let add_specific = |writer: &mut ThreatDbWriter| {
@@ -5039,7 +5180,7 @@ mod tests {
 
     #[test]
     fn test_ip_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -5050,7 +5191,7 @@ mod tests {
 
     #[test]
     fn test_ip_not_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_ip(Ipv4Addr::new(8, 8, 8, 8)).is_none());
@@ -5058,7 +5199,7 @@ mod tests {
 
     #[test]
     fn test_ip_first_element() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_ip(Ipv4Addr::new(10, 0, 0, 1)).is_some());
@@ -5066,7 +5207,7 @@ mod tests {
 
     #[test]
     fn test_ip_last_element() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_ip(Ipv4Addr::new(203, 0, 113, 50)).is_some());
@@ -5074,7 +5215,7 @@ mod tests {
 
     #[test]
     fn test_typosquat_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let m = db
@@ -5085,7 +5226,7 @@ mod tests {
 
     #[test]
     fn test_typosquat_not_found() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_typosquat(Ecosystem::Npm, "react").is_none());
@@ -5093,15 +5234,59 @@ mod tests {
 
     #[test]
     fn test_typosquat_wrong_ecosystem() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_typosquat(Ecosystem::PyPI, "reacct").is_none());
     }
 
     #[test]
+    fn popular_neighbors_respect_registry_order_and_layer_precedence() {
+        use crate::package_risk::{classify_name, NameVsPopular};
+
+        let key = SigningKey::from_bytes(&[18; 32]);
+        for (format, first) in [(ThreatDbFormat::V1, "cat"), (ThreatDbFormat::V2, "bat")] {
+            let mut primary = ThreatDbWriter::new(1_700_000_000, 1);
+            for name in ["bat", "Cat", "solo.base"] {
+                primary.add_popular(Ecosystem::PyPI, name);
+            }
+            primary.add_popular(Ecosystem::Npm, "a\u{10400}b");
+            let mut overlay = ThreatDbWriter::new(1_700_000_001, 1);
+            for name in ["aat", "hat", "solo-baseX"] {
+                overlay.add_popular(Ecosystem::PyPI, name);
+            }
+            let load = |writer: &mut ThreatDbWriter| {
+                ThreatDb::from_bytes(writer.build_format(format, &key).unwrap(), 0).unwrap()
+            };
+            let db = load(&mut primary).with_supplemental(Some(load(&mut overlay)));
+
+            // Only v2 folds case before sorting. A lower-sorting overlay name
+            // cannot displace the first primary neighbor in either format.
+            assert_eq!(
+                db.check_popular_distance(Ecosystem::PyPI, "hat"),
+                Some((first.into(), 1))
+            );
+            assert_eq!(
+                classify_name(Some(&db), Ecosystem::PyPI, "HAT"),
+                NameVsPopular::KnownPopular
+            );
+            // A primary exact match does not hide a different overlay neighbor.
+            assert_eq!(
+                db.check_popular_distance(Ecosystem::PyPI, "Solo__BASE"),
+                Some(("solo-basex".into(), 1))
+            );
+            assert_eq!(
+                db.check_popular_distance(Ecosystem::Npm, "ab"),
+                Some(("a\u{10400}b".into(), 1))
+            );
+            assert_eq!(db.check_popular_distance(Ecosystem::Npm, "Ab"), None);
+            assert_eq!(db.check_popular_distance(Ecosystem::RubyGems, "ab"), None);
+        }
+    }
+
+    #[test]
     fn test_popular_distance_1() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         let result = db.check_popular_distance(Ecosystem::PyPI, "reqests");
@@ -5113,7 +5298,7 @@ mod tests {
 
     #[test]
     fn test_popular_exact_match_skipped() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_popular_distance(Ecosystem::Npm, "react").is_none());
@@ -5121,7 +5306,7 @@ mod tests {
 
     #[test]
     fn test_popular_distance_too_far() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_popular_distance(Ecosystem::Npm, "xyz").is_none());
@@ -5129,7 +5314,7 @@ mod tests {
 
     #[test]
     fn test_is_popular_package_exact_match() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         // Exact, in the right ecosystem → true.
@@ -5145,7 +5330,7 @@ mod tests {
 
     #[test]
     fn test_is_popular_package_finds_supplemental_overlay() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let primary =
             ThreatDb::from_bytes(ThreatDbWriter::new(1700000000, 1).build(&key).unwrap(), 0)
                 .unwrap();
@@ -5161,7 +5346,7 @@ mod tests {
 
     #[test]
     fn test_hostname_empty_section() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
 
         assert!(db.check_hostname("evil.example.com").is_none());
@@ -5169,7 +5354,7 @@ mod tests {
 
     #[test]
     fn hostname_ioc_matches_dns_case_root_dot_and_idna_aliases() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         writer.add_hostname("BÜCHER.Example.", ThreatSource::Urlhaus);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
@@ -5191,7 +5376,7 @@ mod tests {
 
     #[test]
     fn overlapping_network_ioc_source_is_independent_of_insertion_order() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let build = |reverse: bool| {
             let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
             if reverse {
@@ -5224,7 +5409,7 @@ mod tests {
 
     #[test]
     fn test_signature_valid() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
 
@@ -5240,7 +5425,7 @@ mod tests {
 
     #[test]
     fn test_signature_corrupt_byte() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
 
@@ -5261,14 +5446,14 @@ mod tests {
     fn test_signature_with_matching_key() {
         // Verification works when checked against the key that actually signed
         // (simulating the real key replacing the placeholder).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
 
         let bytes = writer.build(&key).expect("build");
 
         let sig_bytes = &bytes[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes).expect("parse sig");
+        let signature = Signature::try_from(sig_bytes).expect("parse sig");
 
         let mut signed_data = Vec::new();
         signed_data.extend_from_slice(&bytes[..SIG_OFFSET]);
@@ -5282,8 +5467,84 @@ mod tests {
     }
 
     #[test]
+    fn owned_verification_preserves_the_wire_image_and_matches_shared_readers() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = key.verifying_key();
+        for format in [ThreatDbFormat::V1, ThreatDbFormat::V2] {
+            let mut writer = ThreatDbWriter::new(1_700_000_000, 42);
+            let address = Ipv4Addr::new(192, 0, 2, 1);
+            writer.add_ip(address, ThreatSource::FeodoTracker);
+            let bytes = writer.build_format(format, &key).unwrap();
+            let db = ThreatDb::from_bytes(bytes.clone(), 0)
+                .unwrap()
+                .into_verified(public.as_bytes())
+                .unwrap();
+            assert_eq!(db.data, bytes);
+            assert_eq!(
+                db.check_ip(address).unwrap().source,
+                ThreatSource::FeodoTracker
+            );
+            db.verify_signature_with_key(public.as_bytes()).unwrap();
+
+            // Change one byte of each authenticated region and the signature
+            // itself. Keep the signer fingerprint valid for all three cases.
+            for offset in [12, SIG_OFFSET, HEADER_SIZE] {
+                let mut damaged = ThreatDb::from_bytes(bytes.clone(), 0).unwrap();
+                damaged.data[offset] ^= 1;
+                let expected = damaged
+                    .verify_signature_with_key(public.as_bytes())
+                    .unwrap_err();
+                assert_eq!(
+                    damaged.into_verified(public.as_bytes()).err(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loader_sequence_floor_matrix_for_both_formats() {
+        // Unlike cache refresh, a nonzero loader floor rejects equality.
+        // Columns are floors; zero means no previously accepted generation.
+        let floors = [0, 1, u64::MAX - 1, u64::MAX];
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut counts = [0; 2];
+        for format in [ThreatDbFormat::V1, ThreatDbFormat::V2] {
+            for (sequence, expected) in [
+                (0, [true, false, false, false]),
+                (1, [true, false, false, false]),
+                (u64::MAX - 1, [true, true, false, false]),
+                (u64::MAX, [true, true, true, false]),
+            ] {
+                let mut writer = ThreatDbWriter::new(1_700_000_000, sequence);
+                writer.add_ip(Ipv4Addr::new(192, 0, 2, 1), ThreatSource::FeodoTracker);
+                let bytes = writer.build_format(format, &key).unwrap();
+                for (floor, accept) in floors.into_iter().zip(expected) {
+                    let loaded = match ThreatDb::from_bytes(bytes.clone(), floor) {
+                        Ok(db) => {
+                            assert_eq!(db.build_sequence(), sequence);
+                            true
+                        }
+                        Err(ThreatDbError::RollbackDetected { got, current }) => {
+                            assert_eq!((got, current), (sequence, floor));
+                            false
+                        }
+                        Err(error) => panic!("unexpected database refusal: {error}"),
+                    };
+                    assert_eq!(
+                        loaded, accept,
+                        "{format:?} floor={floor} sequence={sequence}"
+                    );
+                    counts[usize::from(loaded)] += 1;
+                }
+            }
+        }
+        assert_eq!(counts, [18, 14], "refused and accepted loads");
+    }
+
+    #[test]
     fn test_rollback_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 5);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer.build(&key).expect("build");
@@ -5300,7 +5561,7 @@ mod tests {
 
     #[test]
     fn test_rollback_equal_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 10);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer.build(&key).expect("build");
@@ -5311,7 +5572,7 @@ mod tests {
 
     #[test]
     fn test_rollback_newer_accepted() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 20);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer.build(&key).expect("build");
@@ -5351,7 +5612,7 @@ mod tests {
 
     #[test]
     fn test_single_entry_db() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_package(
             Ecosystem::Crates,
@@ -5375,7 +5636,7 @@ mod tests {
 
     #[test]
     fn test_empty_db() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         let bytes = writer.build(&key).expect("build");
         let db = ThreatDb::from_bytes(bytes, 0).expect("load");
@@ -5404,7 +5665,7 @@ mod tests {
 
     #[test]
     fn test_writer_deduplicates() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
 
         // Same package twice.
@@ -5444,7 +5705,7 @@ mod tests {
 
     #[test]
     fn test_supplemental_overlay_lookup_and_stats() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
 
         let mut primary_writer = ThreatDbWriter::new(1700000000, 1);
         primary_writer.add_package(
@@ -5506,7 +5767,7 @@ mod tests {
 
     #[test]
     fn test_supplemental_overlay_falls_through_on_primary_version_mismatch() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
 
         let mut primary_writer = ThreatDbWriter::new(1700000000, 1);
         primary_writer.add_package(
@@ -5668,7 +5929,10 @@ mod tests {
 
         let preferred_overlay = ThreatDb::supplemental_path_v2().unwrap();
         write_cache_test_overlay(&preferred_overlay, "new-package", 100_000_000);
-        cache.last_mtime_check.store(0, Ordering::Relaxed);
+        // Within the interval an ordinary lookup keeps the opened database. A
+        // second decision in the same process asks for the comparison first.
+        assert!(Arc::ptr_eq(&cache.get().unwrap(), &after_primary));
+        cache.recheck();
         let after_overlay = cache.get().unwrap();
         assert!(after_overlay
             .check_package(Ecosystem::Npm, "new-package", None)
@@ -5725,6 +5989,268 @@ mod tests {
     }
 
     #[test]
+    fn changed_source_needs_explicit_rollback_to_replace_a_newer_signed_cache() {
+        let mut guard = isolated_global_state();
+        let original = &guard.roots().threatdb;
+        let relocated = original.with_file_name("relocated.dat");
+
+        // Seed only this cache with a verified test-key generation. Both
+        // reloads below use the unchanged pinned verifier and signed fixture.
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut writer = ThreatDbWriter::new(1_700_000_000, 43);
+        writer.add_ip(Ipv4Addr::new(192, 0, 2, 1), ThreatSource::FeodoTracker);
+        writer.write_to(original, &key).unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+        let prior = cache.get().unwrap();
+        assert!(prior.verify_signature().is_err());
+        assert_eq!(prior.build_sequence(), 43);
+        let accepted = current_cache_source().unwrap();
+
+        std::fs::copy(signed_fixture_db_path(), &relocated).unwrap();
+        guard.set_env("TIRITH_THREATDB_PATH", &relocated);
+        let changed = current_cache_source().unwrap();
+        assert!(changed.primary.path != accepted.primary.path);
+        cache.last_mtime_check.store(0, Ordering::Relaxed);
+        let retained = cache.get().unwrap();
+        assert!(Arc::ptr_eq(&prior, &retained));
+        assert!(cache.state.read().unwrap().as_ref().unwrap().source == accepted);
+
+        cache.refresh();
+        assert!(Arc::ptr_eq(&prior, &cache.get().unwrap()));
+        let observed = cache.accepted_for_update().unwrap().unwrap();
+        assert!(!observed.is_installed());
+        assert!(cache.refresh_installed_rollback(observed, &prior).is_err());
+        assert!(Arc::ptr_eq(&prior, &cache.get().unwrap()));
+        let installed = ThreatDb::load_from_path(&relocated, 0).unwrap();
+        let observed = cache.accepted_for_update().unwrap().unwrap();
+        cache
+            .refresh_installed_rollback(observed, &installed)
+            .unwrap();
+        let replaced = cache.get().unwrap();
+        replaced.verify_signature().unwrap();
+        assert_eq!(replaced.build_sequence(), 42);
+        assert!(cache.state.read().unwrap().as_ref().unwrap().source == changed);
+        assert_eq!(retained.build_sequence(), 43);
+    }
+
+    #[test]
+    fn in_flight_refresh_cannot_republish_a_generation_after_rollback() {
+        let guard = isolated_global_state();
+        let primary = &guard.roots().threatdb;
+        let overlay = &guard.roots().threatdb_supplemental;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let verifier = key.verifying_key();
+        ThreatDbWriter::new(1_700_000_000, 43)
+            .write_to(primary, &key)
+            .unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(verifier.as_bytes()).unwrap();
+        let previous = cache.accepted_for_update().unwrap().unwrap();
+        assert_eq!(previous.primary().build_sequence(), 43);
+
+        std::thread::scope(|scope| {
+            let (loaded, ready) = std::sync::mpsc::sync_channel(0);
+            let (resume, paused) = std::sync::mpsc::sync_channel(0);
+            let reader = &cache;
+            let refresh = scope.spawn(move || {
+                reader.check_source(true, |source| {
+                    // Only the isolated prior is signed by the test key. Pause
+                    // the ordinary load after authentication, before acceptance.
+                    let db = ThreatDb::load_from_path(&source.primary.path, 0).unwrap();
+                    db.verify_signature_with_key(verifier.as_bytes())?;
+                    loaded.send(db.build_sequence()).unwrap();
+                    paused.recv().unwrap();
+                    Ok(db)
+                })
+            });
+            assert_eq!(ready.recv().unwrap(), 43);
+            std::fs::copy(signed_fixture_db_path(), primary).unwrap();
+            write_cache_test_overlay(overlay, "rollback-package", 100_000_000);
+            let installed = ThreatDb::load_from_path(primary, 0).unwrap();
+            cache
+                .refresh_installed_rollback(previous, &installed)
+                .unwrap();
+            let selected = cache.visible().unwrap();
+            resume.send(()).unwrap();
+            assert!(refresh.join().unwrap().is_err());
+            let after = cache.visible().unwrap();
+            assert!(Arc::ptr_eq(&selected, &after));
+            assert_eq!(after.build_sequence(), 42);
+            assert!(after
+                .check_package(Ecosystem::Npm, "rollback-package", None)
+                .is_some());
+            assert_eq!(after.data, std::fs::read(primary).unwrap());
+        });
+        let current = cache.accepted_for_update().unwrap().unwrap();
+        assert!(current.is_installed());
+        assert_eq!(current.primary().build_sequence(), 42);
+    }
+
+    #[test]
+    fn verified_primary_identity_survives_relocation_and_overlay_changes() {
+        let guard = isolated_global_state();
+        let primary = &guard.roots().threatdb;
+        let moved = primary.with_file_name("moved.dat");
+        let overlay = &guard.roots().threatdb_supplemental;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        for format in [ThreatDbFormat::V1, ThreatDbFormat::V2] {
+            for sequence in [0, 42] {
+                let bytes = |ip| {
+                    let mut writer = ThreatDbWriter::new(1_700_000_000, sequence);
+                    writer.add_ip(Ipv4Addr::new(192, 0, 2, ip), ThreatSource::FeodoTracker);
+                    writer.build_format(format, &key).unwrap()
+                };
+                let original = bytes(1);
+                let different = bytes(2);
+                std::fs::write(primary, &original).unwrap();
+                let cache =
+                    ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+                let prior = cache.get().unwrap();
+                let accepted = current_cache_source().unwrap();
+                let verified = |path: &Path| {
+                    let db = ThreatDb::load_from_path(path, 0).unwrap();
+                    db.verify_signature_with_key(key.verifying_key().as_bytes())
+                        .unwrap();
+                    db
+                };
+                std::fs::write(&moved, &different).unwrap();
+                write_cache_test_overlay(overlay, "overlay-package", 100_000_000);
+                let source = CacheSource {
+                    primary: CacheFile::from_path(moved.clone()).unwrap(),
+                    supplemental: CacheFile::from_path(overlay.clone()),
+                };
+                let candidate = || verified(&moved).with_supplemental(Some(verified(overlay)));
+                let observed = cache.accepted_for_update().unwrap().unwrap();
+                for previous in [None, Some(&observed)] {
+                    let error = ThreatDbCache::accept_verified(
+                        &mut cache.state.write().unwrap(),
+                        source.clone(),
+                        candidate(),
+                        previous,
+                    )
+                    .unwrap_err();
+                    assert!(error.contains("equivocation"));
+                    assert!(Arc::ptr_eq(&prior, &cache.get().unwrap()));
+                    assert_eq!(
+                        cache.state.read().unwrap().as_ref().unwrap().source,
+                        accepted
+                    );
+                    assert_eq!(std::fs::read(&moved).unwrap(), different);
+                }
+
+                std::fs::write(&moved, &original).unwrap();
+                let mut identical_source = source;
+                identical_source.primary = CacheFile::from_path(moved.clone()).unwrap();
+                ThreatDbCache::accept_verified(
+                    &mut cache.state.write().unwrap(),
+                    identical_source,
+                    candidate(),
+                    None,
+                )
+                .unwrap();
+                let updated = cache.get().unwrap();
+                assert_eq!(updated.data, original);
+                assert!(updated
+                    .check_package(Ecosystem::Npm, "overlay-package", None)
+                    .is_some());
+                assert!(prior
+                    .check_package(Ecosystem::Npm, "overlay-package", None)
+                    .is_none());
+                std::fs::remove_file(overlay).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn verified_disk_conflict_keeps_the_accepted_source_and_bytes() {
+        let mut guard = isolated_global_state();
+        let original = guard.roots().threatdb.clone();
+        let moved = original.with_file_name("moved.dat");
+        let key = SigningKey::from_bytes(&[7; 32]);
+        ThreatDbWriter::new(1_700_000_000, 42)
+            .write_to(&original, &key)
+            .unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+        let before = cache.get().unwrap();
+        let accepted = current_cache_source().unwrap();
+        let observation = cache.accepted_for_update().unwrap().unwrap();
+        let candidate = std::fs::read(signed_fixture_db_path()).unwrap();
+        std::fs::write(&moved, &candidate).unwrap();
+        guard.set_env("TIRITH_THREATDB_PATH", &moved);
+        cache.last_mtime_check.store(0, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&before, &cache.get().unwrap()));
+        let error = cache.accepted_for_update().unwrap_err();
+        assert!(error.contains("equivocation"));
+        let installed = ThreatDb::load_from_path(&moved, 0).unwrap();
+        installed.verify_signature().unwrap();
+        let error = cache
+            .refresh_installed_rollback(observation, &installed)
+            .unwrap_err();
+        assert!(error.contains("equivocation"));
+        assert!(Arc::ptr_eq(&before, &cache.get().unwrap()));
+        assert_eq!(
+            cache.state.read().unwrap().as_ref().unwrap().source,
+            accepted
+        );
+        assert_eq!(std::fs::read(original).unwrap(), before.data);
+        assert_eq!(std::fs::read(moved).unwrap(), candidate);
+    }
+
+    #[test]
+    fn missing_source_does_not_reset_the_accepted_floor() {
+        let guard = isolated_global_state();
+        let primary = &guard.roots().threatdb;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        ThreatDbWriter::new(1_700_000_000, 43)
+            .write_to(primary, &key)
+            .unwrap();
+        let cache = ThreatDbCache::isolated_verified_prior(key.verifying_key().as_bytes()).unwrap();
+        let accepted = cache.get().unwrap();
+        std::fs::remove_file(primary).unwrap();
+        cache.refresh();
+        assert!(cache.get().is_none());
+        std::fs::copy(signed_fixture_db_path(), primary).unwrap();
+        cache.refresh();
+        assert!(cache.get().is_none());
+        let floor = cache.accepted_for_update().unwrap().unwrap();
+        assert!(!floor.is_installed());
+        assert!(Arc::ptr_eq(&accepted, &floor.publication.db));
+        assert_eq!(
+            std::fs::read(primary).unwrap(),
+            std::fs::read(signed_fixture_db_path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn cache_replacement_generation_matrix() {
+        // Each cell gives normal (unchanged, changed) then explicitly
+        // authorized (unchanged, changed). Rows are accepted generations.
+        let replace = [true; 4];
+        let refresh = [false, true, true, true];
+        let rollback = [false, false, true, true];
+        let candidates = [0, 1, u64::MAX - 1, u64::MAX];
+        let mut counts = [0; 2];
+        for (current, row) in [
+            (0, [replace; 4]),
+            (1, [rollback, refresh, replace, replace]),
+            (u64::MAX - 1, [rollback, rollback, refresh, replace]),
+            (u64::MAX, [rollback, rollback, rollback, refresh]),
+        ] {
+            for (candidate, expected) in candidates.into_iter().zip(row) {
+                let modes = [(false, false), (true, false), (false, true), (true, true)];
+                for ((changed, authorized), expected) in modes.into_iter().zip(expected) {
+                    let actual = should_replace_cached_db(current, candidate, changed, authorized);
+                    assert_eq!(
+                        actual, expected,
+                        "{current} -> {candidate}, changed={changed}, authorized={authorized}"
+                    );
+                    counts[usize::from(actual)] += 1;
+                }
+            }
+        }
+        assert_eq!(counts, [15, 49], "retained and replaced cache entries");
+    }
+
+    #[test]
     fn cache_source_changes_preserve_sequence_rollback_rules() {
         assert!(!should_replace_cached_db(42, 41, true, false));
         assert!(!should_replace_cached_db(42, 42, false, false));
@@ -5740,7 +6266,7 @@ mod tests {
         let fixture = signed_fixture_db_path();
         let primary = guard.roots().threatdb.clone();
         let supplemental = guard.roots().threatdb_supplemental.clone();
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = test_signing_key();
 
         std::fs::copy(&fixture, &primary).expect("install primary fixture in isolated root");
         ThreatDb::refresh_cache();
@@ -5812,7 +6338,7 @@ mod tests {
 
     #[test]
     fn test_reference_url_round_trip() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_package(
             Ecosystem::Npm,
@@ -5916,7 +6442,7 @@ mod tests {
         // verify key is never touched), carrying one DigitalSide-sourced hostname
         // and one IP, then confirm the lookups attribute the match to DigitalSide.
         // Synthetic RFC-2606 / RFC-5737 indicators only, never real IoCs.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_hostname("malware.example", ThreatSource::DigitalSide);
         writer.add_ip(Ipv4Addr::new(192, 0, 2, 66), ThreatSource::DigitalSide);
@@ -5940,7 +6466,7 @@ mod tests {
 
     #[test]
     fn source_breakdown_counts_records_per_source() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_package(
             Ecosystem::Npm,
@@ -5998,7 +6524,7 @@ mod tests {
 
     #[test]
     fn v2_stats_and_source_breakdown_include_every_indicator_section() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         writer.add_artifact_sha256(
             [0x11; 32],
@@ -6056,7 +6582,7 @@ mod tests {
 
     #[test]
     fn source_breakdown_folds_in_supplemental_overlay() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
 
         let mut primary_writer = ThreatDbWriter::new(1700000000, 1);
         primary_writer.add_ip(Ipv4Addr::new(203, 0, 113, 1), ThreatSource::FeodoTracker);
@@ -6079,7 +6605,7 @@ mod tests {
 
     #[test]
     fn source_breakdown_empty_db_is_all_zero() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 1);
         let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
         let bd = db.source_breakdown();
@@ -6123,7 +6649,7 @@ mod tests {
     /// empty without panicking on a populated DB.
     #[test]
     fn test_new_ecosystem_lookups_are_empty_no_panic() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         for eco in [
             Ecosystem::Apt,
@@ -6172,7 +6698,7 @@ mod tests {
 
     #[test]
     fn assess_exact_version_in_list_is_exact_match() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(
             Ecosystem::Npm,
@@ -6194,7 +6720,7 @@ mod tests {
         // The record lists `1.4.0`; a pin of `==1.4` must still hit it. The
         // literal string compare alone would miss (`"1.4" != "1.4.0"`), so the
         // numeric-equality fallback is what makes this an ExactMatch.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 11);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6221,7 +6747,7 @@ mod tests {
 
     #[test]
     fn assess_pep440_spelling_and_local_direction_respect_intent_provenance() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 12);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6285,7 +6811,7 @@ mod tests {
 
     #[test]
     fn assess_ecosystem_version_identity_preserves_literal_and_resolver_semantics() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 14);
         for (eco, name, version) in [
             (Ecosystem::Packagist, "vendor/evil", "1.2.3-RC1"),
@@ -6362,7 +6888,7 @@ mod tests {
 
     #[test]
     fn unsupported_exact_equivalence_is_unresolved_not_clean() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 13);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6392,7 +6918,7 @@ mod tests {
 
     #[test]
     fn digit_leading_npm_selector_stays_unresolved_against_malicious_versions() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let intent = VersionIntent::from_npm_version("1stable");
         assert!(matches!(
@@ -6410,7 +6936,7 @@ mod tests {
 
     #[test]
     fn assess_exact_version_not_in_list_is_no_record() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(
             Ecosystem::Npm,
@@ -6422,7 +6948,7 @@ mod tests {
 
     #[test]
     fn assess_unspecified_against_version_specific_is_unresolved() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(Ecosystem::Npm, "evil-package", &VersionIntent::Unspecified);
         match a {
@@ -6440,7 +6966,7 @@ mod tests {
 
     #[test]
     fn assess_unspecified_against_all_versions_is_exact_match() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(Ecosystem::PyPI, "malware-pkg", &VersionIntent::Unspecified);
         match a {
@@ -6454,7 +6980,7 @@ mod tests {
 
     #[test]
     fn assess_no_record_for_unknown_package() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         let a = db.assess_package(
             Ecosystem::Npm,
@@ -6466,7 +6992,7 @@ mod tests {
 
     #[test]
     fn assess_constraint_excludes_affected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_constraint_db(&key);
         // affected 1.4.2 / 1.4.3; >=1.4.4 excludes both.
         let a = db.assess_package(Ecosystem::PyPI, "vuln-pkg", &constraint_intent(">=1.4.4"));
@@ -6475,7 +7001,7 @@ mod tests {
 
     #[test]
     fn assess_constraint_intersects_affected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_constraint_db(&key);
         // >=1.4.2,<1.4.4 overlaps both affected versions.
         let a = db.assess_package(
@@ -6495,7 +7021,7 @@ mod tests {
 
     #[test]
     fn assess_unparsed_constraint_is_unresolved_not_excludes() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_constraint_db(&key);
         // `===1.4.4` (arbitrary equality) and a marker must never claim exclusion.
         for raw in ["===1.4.4", ">=1.0 ; python_version < \"3.9\"", "==1.4.*"] {
@@ -6517,7 +7043,7 @@ mod tests {
     fn assess_affected_version_unparsed_is_unresolved() {
         // A record whose affected version is not a plain release version cannot
         // be proven excluded, so a constraint over it stays Unresolved.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1700000000, 9);
         writer.add_package(
             Ecosystem::PyPI,
@@ -6544,7 +7070,7 @@ mod tests {
         // Primary excludes (>=1.4.4 over 1.4.2/1.4.3) but a supplemental overlay
         // is unresolved for the same name; the merge must surface Unresolved
         // (never the primary's exclusion) with deduplicated affected versions.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let primary_bytes = {
             let mut w = ThreatDbWriter::new(1700000000, 11);
             w.add_package(
@@ -6604,7 +7130,7 @@ mod tests {
     #[test]
     fn check_package_shim_still_matches() {
         // Regression: the kept `check_package` shim behaves exactly as before.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let db = build_test_db(&key);
         assert!(db
             .check_package(Ecosystem::Npm, "evil-package", Some("1.0.0"))
@@ -6664,7 +7190,7 @@ mod tests {
 
     #[test]
     fn v2_roundtrip_artifact_file_url_hits() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let bytes = build_v2_db(&key);
         let db = ThreatDb::from_bytes(bytes, 0).expect("v2 load");
 
@@ -6707,10 +7233,10 @@ mod tests {
         // Freshly-signed v2 verifies against the key that signed it (the
         // embedded production key is a placeholder in tests, so we verify
         // against the signer directly, like test_signature_with_matching_key).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let bytes = build_v2_db(&key);
         let sig_bytes = &bytes[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes).expect("parse sig");
+        let signature = Signature::try_from(sig_bytes).expect("parse sig");
         let mut signed_data = Vec::new();
         signed_data.extend_from_slice(&bytes[..SIG_OFFSET]);
         signed_data.extend_from_slice(&bytes[HEADER_SIZE..]);
@@ -6725,13 +7251,13 @@ mod tests {
     fn v2_corrupt_section_byte_fails_signature() {
         // A byte flipped inside the appended v2 region must break the signature,
         // proving the v2 sections + trailer + footer are inside the signed range.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut bytes = build_v2_db(&key);
         // Flip a byte well after the v1 header (in the v2 area / trailer / footer).
         let idx = bytes.len() - 10;
         bytes[idx] ^= 0xFF;
         let sig_bytes = &bytes[SIG_OFFSET..SIG_OFFSET + SIGNATURE_LENGTH];
-        let signature = Signature::from_slice(sig_bytes).expect("parse sig");
+        let signature = Signature::try_from(sig_bytes).expect("parse sig");
         let mut signed_data = Vec::new();
         signed_data.extend_from_slice(&bytes[..SIG_OFFSET]);
         signed_data.extend_from_slice(&bytes[HEADER_SIZE..]);
@@ -6747,7 +7273,7 @@ mod tests {
     #[test]
     fn v2_rollback_still_enforced() {
         // The rollback build_sequence check is preserved verbatim for v2.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let bytes = build_v2_db(&key); // sequence 100
         let err = ThreatDb::from_bytes(bytes, 200).expect_err("v2 rollback must reject");
         assert!(matches!(err, ThreatDbError::RollbackDetected { .. }));
@@ -6757,7 +7283,7 @@ mod tests {
     fn v2_empty_sections_roundtrip() {
         // A v2 DB with no v2 records at all still loads and every v2 lookup
         // returns None (empty sections are valid).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
         writer.add_ip(Ipv4Addr::new(1, 2, 3, 4), ThreatSource::FeodoTracker);
         let bytes = writer
@@ -6773,7 +7299,7 @@ mod tests {
     #[test]
     fn v2_supplemental_overlay_resolves_v2_lookups() {
         // A v2 lookup that misses the primary defers to a v2 supplemental.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let primary = ThreatDb::from_bytes(
             ThreatDbWriter::new(1, 1)
                 .build_format(ThreatDbFormat::V2, &key)
@@ -6806,7 +7332,7 @@ mod tests {
     /// Take a valid v2 DB and overwrite the fixed footer fields via a closure,
     /// returning the mutated bytes (for rejection tests).
     fn v2_with_footer_mut(mutate: impl FnOnce(&mut [u8])) -> Vec<u8> {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut bytes = build_v2_db(&key);
         let foot = bytes.len() - FOOTER_SIZE;
         mutate(&mut bytes[foot..]);
@@ -6873,7 +7399,7 @@ mod tests {
     /// Build a v2 DB and rewrite a chosen descriptor field in the trailer, given
     /// a mutator over the descriptor index and a mutable slice of its 32 bytes.
     fn v2_with_descriptor_mut(which: usize, mutate: impl FnOnce(&mut [u8])) -> Vec<u8> {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut bytes = build_v2_db(&key);
         let foot = bytes.len() - FOOTER_SIZE;
         let trailer_offset =
@@ -6946,7 +7472,7 @@ mod tests {
     fn v2_full_32_byte_hash_no_short_prefix_collision() {
         // Two hashes sharing a long common prefix but differing in the LAST byte
         // must be distinguished (the index keys on the full 32 bytes).
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let mut a = [0x11u8; 32];
         let mut b = [0x11u8; 32];
         a[31] = 0x01;
@@ -6989,7 +7515,7 @@ mod tests {
         // supplemental discipline), so a self-signed v2 can be exercised. The
         // signed-primary discipline is covered by
         // `resolve_primary_requires_valid_signature` below.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let tmp = tempfile::tempdir().unwrap();
         let v1_path = tmp.path().join("v1.dat");
         let v2_path = tmp.path().join("v2.dat");
@@ -7024,7 +7550,7 @@ mod tests {
         // structurally-valid v2 that fails signature verification against the
         // embedded key (a self-signed DB does), so a planted unsigned v2 cannot
         // shadow a good v1 and fail-open the DB.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let tmp = tempfile::tempdir().unwrap();
         let v1_path = tmp.path().join("v1.dat");
         let v2_path = tmp.path().join("v2.dat");
@@ -7047,7 +7573,7 @@ mod tests {
         // End-to-end through resolve_primary_path (which requires a valid
         // signature): a self-signed v2 beside a v1 resolves to v1.
         let guard = isolated_global_state();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = test_signing_key();
         let v1_path = guard.roots().threatdb.clone();
         let v2_path = v2_sibling(&v1_path);
         ThreatDbWriter::new(1, 1)

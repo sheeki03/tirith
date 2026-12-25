@@ -21,15 +21,15 @@ Mozilla Foundation — Public Suffix List
 
 OpenSSF — malicious-packages
   Source: https://github.com/ossf/malicious-packages
-  Pinned revision: fed4af1871531557d07163a06e148ddf3b643140
-  License: Creative Commons Attribution 4.0 (CC-BY-4.0)
+  Pinned revision: 2b36acc0b51619efa7388dbba332284e6b577b1b
+  License: Apache License 2.0; records imported from the GitHub Advisory Database, Creative Commons Attribution 4.0 (Apache-2.0 AND CC-BY-4.0)
   Used for: Confirmed malicious package, artifact, and network records
 
 ---
 
 Datadog Security Labs — malicious-software-packages-dataset
   Source: https://github.com/DataDog/malicious-software-packages-dataset
-  Pinned revision: 31a2ba215bcf891cfc751c3cb769e272bc6158c5
+  Pinned revision: c8768edd47d395b07d04abf00476b2850aabe661
   License: Apache License 2.0 (Apache-2.0)
   Used for: Human-triaged npm and PyPI malicious package manifests
 
@@ -37,7 +37,7 @@ Datadog Security Labs — malicious-software-packages-dataset
 
 ecosyste.ms — typosquatting-dataset
   Source: https://github.com/ecosyste-ms/typosquatting-dataset
-  Pinned revision: fd0bde98d200efe5c282a07edc4c68fba13252c6
+  Pinned revision: ccda8797fd8bdf980a320a7fc2ae06eb1664a845
   License: CC0 1.0 Universal (CC0-1.0)
   Used for: Confirmed package-to-target typosquat mappings
 

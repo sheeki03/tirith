@@ -443,19 +443,15 @@ fn unwrap_env_split_string(
             .any(|word| command_basename(word, shell) == "sudo");
         return None;
     }
+    let normalized;
     let payload = if payload_is_normalized {
-        payload.to_string()
+        payload
     } else {
-        crate::rules::command::normalize_shell_token(payload, shell)
+        normalized = crate::rules::command::normalize_shell_token(payload, shell);
+        &normalized
     };
-    // `env -S` splits an argv vector; it does not execute shell separators.
-    // Re-enter env's option/assignment grammar so payloads beginning with
-    // `-i`, `-u`, or another `-S` cannot hide the eventual sudo command.
-    let mut words = crate::rules::command::parse_env_split_string(&payload).ok()?;
-    if words.len().saturating_add(trailing.len()) > crate::rules::command::MAX_ENV_SPLIT_ARGV {
-        return None;
-    }
-    words.extend_from_slice(trailing);
+    // Re-enter env's grammar with literal split words and live outer argv.
+    let words = crate::rules::command::env_split_argv(payload, trailing, shell, None).ok()?;
     unwrap_env(&words, shell, split_depth - 1, wrapper_budget_exhausted)
 }
 
@@ -1659,6 +1655,23 @@ mod tests {
                     .iter()
                     .any(|finding| matches!(finding.rule_id, RuleId::SudoShellSpawn)),
                 "wrapper chain hid sudo shell for {command:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_env_split_keeps_sudo_prompt_data_in_one_operand() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = Policy::default();
+        for (input, shell_spawn) in [
+            (r#"env -S '-S "sudo -p \"two words\" sh"'"#, true),
+            (r#"env -S '-S "sudo --prompt \"two sh\" printf ok"'"#, false),
+        ] {
+            let findings = check(input, ShellType::Posix, &policy);
+            assert_eq!(
+                findings.iter().any(|f| f.rule_id == RuleId::SudoShellSpawn),
+                shell_spawn,
+                "{input}: {findings:?}"
             );
         }
     }

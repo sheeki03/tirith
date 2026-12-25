@@ -4,14 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    outputs:
+      observations:
+        description: Job conclusions and the individual native matrix witnesses
+        value: ${{ toJSON(jobs) }}
 
-# Cancel any in-progress run for the same ref when a new commit lands.
-# Prevents stacked runs from saturating the (limited) Linux runner pool.
-# `github.ref` is used only as a key (not interpolated into any run: step),
-# so this is not a command-injection surface.
+# Only push and PR runs can supersede one another. A release dispatch gets
+# its own group even if it selected the same branch as a push.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
@@ -26,7 +29,108 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 2
+      - name: Refuse unauthorized or stale ThreatDB discovery changes
+        id: threatdb_transition
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          checker=.github/scripts/check-threatdb-manifest-transition.py
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Depth two includes the tested merge and its base. Use only local
+            # objects, before running any scripts from the candidate checkout.
+            export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=''
+            [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            parent=$(git rev-parse --verify "$GITHUB_SHA^1")
+            if [[ "$parent" != "$BASE_SHA" || $(git cat-file -t "$GITHUB_SHA") != commit ]]; then
+              echo "::error::ThreatDB comparison requires the tested merge's first parent"
+              exit 1
+            fi
+            trusted=$(mktemp -d "$RUNNER_TEMP/threatdb-guard.XXXXXX")
+            verifier=.github/scripts/verify-threatdb-publication.py
+            key=crates/tirith/assets/keys/threatdb-verify.pub
+            mkdir -p "$trusted/.github/scripts" "$trusted/crates/tirith/assets/keys"
+            for file in "$checker" "$verifier" "$key"; do
+              git cat-file blob "$BASE_SHA:$file" > "$trusted/$file"
+            done
+
+            # Only the reviewed path-only checker at 3a1a806c needs bootstrap.
+            # Never turn a failed --git check into a legacy retry.
+            legacy=9e2d0bbc19ee4482d970fee8b1b91bb489683b7a
+            if [[ $(git rev-parse --verify "$BASE_SHA:$checker") != "$legacy" ]]; then
+              python3 -IB "$trusted/$checker" --git "$BASE_SHA" "$GITHUB_SHA"
+              exit 0
+            fi
+            {
+              printf '100755 blob %s\t%s\n' "$legacy" "$checker"
+              printf '100644 blob %s\t%s\n' 1bb74b559ade1ca13ef9647f3c3c8c827f97d705 "$verifier"
+              printf '100644 blob %s\t%s\n' 34ccd69345abf023d8b94787b03c259597bfdfcd "$key"
+            } > "$trusted/profile"
+            git ls-tree "$BASE_SHA" -- "$checker" "$verifier" "$key" | cmp - "$trusted/profile"
+
+            # This base serves v1 only. Require exactly the same ordinary blob
+            # in both trees, rejecting aliases, directories, v2 and baseline.
+            manifest=threatdb-manifest.json
+            blob=$(git rev-parse --verify "$BASE_SHA:$manifest")
+            printf '100644 blob %s\t%s\0' "$blob" "$manifest" > "$trusted/expected"
+            for rev in "$GITHUB_SHA" "$BASE_SHA"; do
+              if ! git ls-tree -rtz --full-tree "$rev" |
+                  perl -0 -MEncode=decode -ne '
+                    use feature "fc";
+                    my (undef, $path) = split /\t/, $_, 2;
+                    chomp $path;
+                    print if CORE::fc(decode("UTF-8", $path)) =~
+                      m{(?:\A|[/\\])threatdb-(?:manifest|(?:index|baseline)-v2)\.json[ .]*(?:[/\\]|\z)};
+                  ' | cmp -s - "$trusted/expected"; then
+                echo "::error::Discovery changes require a checked publication transaction"
+                exit 1
+              fi
+            done
+
+            # The old file checker enforces unique keys, ASCII fields and safe
+            # integer versions. Authenticate the bounded canonical payload with
+            # the same OpenSSL operation as the base publication verifier.
+            size=$(git cat-file -s "$blob")
+            (( size > 0 && size <= 65536 ))
+            git cat-file blob "$blob" > "$trusted/$manifest"
+            python3 -IB "$trusted/$checker" "$trusted/$manifest"
+            jq -ecSj 'select(.size >= 172 and .size <= 268435456) | del(.signature)' \
+              "$trusted/$manifest" > "$trusted/payload"
+            signature=$(jq -er '.signature' "$trusted/$manifest")
+            printf '%s' "$signature" | openssl base64 -d -A > "$trusted/signature"
+            [[ $(openssl base64 -A < "$trusted/signature") == "$signature" ]]
+            { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; cat "$trusted/$key"; } > "$trusted/key.der"
+            openssl pkeyutl -verify -pubin -keyform DER -inkey "$trusted/key.der" \
+              -rawin -in "$trusted/payload" -sigfile "$trusted/signature"
+            printf 'bootstrap_base=%s\n' "$BASE_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 -IB "$checker" threatdb-manifest.json
+
+          # A dispatch has no event.before. Compare against the immutable
+          # first parent, not the branch head at the time the runner starts.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            BASE_SHA=$(git rev-parse --verify "$GITHUB_SHA^1")
+          fi
+          if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "No prior main commit is available; current manifest shape is valid."
+            exit 0
+          fi
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid base SHA for ThreatDB manifest comparison"
+            exit 1
+          fi
+
+          if ! git cat-file -e "$BASE_SHA^{commit}"; then
+            git fetch --quiet --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          git show "${BASE_SHA}:threatdb-manifest.json" \
+            > "$RUNNER_TEMP/threatdb-base-manifest.json"
+          python3 -IB "$checker" "$RUNNER_TEMP/threatdb-base-manifest.json" threatdb-manifest.json
       - name: Validate workflow shell syntax
         run: >-
           bash -n
@@ -40,6 +144,19 @@ jobs:
             .github/threatdb-source-pins.json
           python3 .github/scripts/test_threatdb_source_pins.py
           python3 .github/scripts/test-threatdb-operations.py
+          python3 -B .github/scripts/test-threatdb-source-health.py
+          python3 -B .github/scripts/test-threatdb-publication-transaction.py
+      - name: Enforce RustSec exception parity and review deadlines
+        # Release dispatches already require the independent policy lane.
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: python3 -IB .github/scripts/dependency-health.py policy --output "$RUNNER_TEMP/dependency-policy"
+      - name: Exercise qualification, release and dependency gates on local fixtures
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/test-qualification-index.py
+          python3 -B .github/scripts/test-release-controls.py
+          python3 -B .github/scripts/test-candidate-gates.py
+          python3 -B .github/scripts/test-dependency-health.py
       - name: Validate fail-closed ThreatDB fetch orchestration
         run: bash .github/scripts/test-fetch-threatdb-sources.sh
       - name: Validate workflow hygiene
@@ -49,6 +166,9 @@ jobs:
       - name: Validate native host certification bounds
         run: |
           python3 scripts/test-certify-claude-host.py
+          python3 -B scripts/test-certify-codex-host.py
+          python3 -B scripts/test-certify-offline-effects.py
+          python3 -B scripts/test-certify-platform-boundaries.py
           python3 scripts/test-hook-telemetry.py
           python3 scripts/test-certify-shell-package.py
           python3 scripts/test-certify-powershell-hook.py
@@ -63,31 +183,9 @@ jobs:
           "$RUNNER_TEMP/managed-browser-fixtures/bin/python" -m pip install PyYAML==6.0.3
           "$RUNNER_TEMP/managed-browser-fixtures/bin/python" scripts/test-managed-rollout-browser-fixtures.py
       - name: Validate ThreatDB manifest transition fixtures
-        run: bash .github/scripts/test-threatdb-manifest-transition.sh
-      - name: Refuse a stale ThreatDB manifest transition
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-
-          python3 .github/scripts/check-threatdb-manifest-transition.py \
-            threatdb-manifest.json
-
-          if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "No prior main commit is available; current manifest shape is valid."
-            exit 0
-          fi
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::invalid base SHA for ThreatDB manifest comparison"
-            exit 1
-          fi
-
-          git fetch --quiet --no-tags --depth=1 origin "$BASE_SHA"
-          git show "${BASE_SHA}:threatdb-manifest.json" \
-            > "$RUNNER_TEMP/threatdb-base-manifest.json"
-          python3 .github/scripts/check-threatdb-manifest-transition.py \
-            "$RUNNER_TEMP/threatdb-base-manifest.json" \
-            threatdb-manifest.json
+          THREATDB_BOOTSTRAP_BASE: ${{ steps.threatdb_transition.outputs.bootstrap_base }}
+        run: bash .github/scripts/test-threatdb-manifest-transition.sh
 
   fmt:
     name: Rustfmt
@@ -95,34 +193,49 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --check
+      - name: Check formatting in the standalone qualification workspace
+        if: github.event_name != 'workflow_dispatch'
+        run: cargo fmt --manifest-path tools/qualification/rust/Cargo.toml --check
 
   clippy:
     name: Clippy
+    # Candidate dispatches use dependency-health's locked development probe.
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lint the standalone qualification workspace
+        run: cargo clippy --locked --manifest-path tools/qualification/rust/Cargo.toml --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    # Never let the last completing matrix leg stand in for the others.
+    outputs:
+      Linux: ${{ steps.witness.outputs.Linux }}
+      macOS: ${{ steps.witness.outputs.macOS }}
+      Windows: ${{ steps.witness.outputs.Windows }}
     env:
       # Full test debuginfo makes the CLI harness exceed the production binary
       # identity limit. Keep line tables without weakening that 512 MiB limit.
       CARGO_PROFILE_TEST_DEBUG: 1
+      QUALIFICATION_ID: ${{ matrix.name }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
     # A wedge detector, not a capacity budget. The suite has grown past what
     # this comment used to assume: `Test (Linux)` measures 10min on the base of
     # this stack and 19min at its head, so a 20min cap left about a minute of
@@ -140,105 +253,153 @@ jobs:
           - { os: windows-latest, rust: stable, name: "Windows" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - name: Select a macOS Python with non-reaping process observation
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14'
+      - name: Open a fresh evidence directory for this checkout and attempt
+        id: evidence
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/$QUALIFICATION_ID"
+          printf 'NATIVE_ROOT=%s/%s\n' "$RUNNER_TEMP" "$QUALIFICATION_ID" >> "$GITHUB_ENV"
+
+      # A status function suppresses the implicit success() check. Require the
+      # actual prerequisites, not a green result from an unrelated suite.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: node
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         with:
           node-version: "22.17.0"
       - name: OpenClaw shell resolver contract
+        id: openclaw
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: node tests/openclaw-shell-resolver.mjs
       - name: IPython execution-vector extraction contract
+        id: ipython
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: node tests/ipython-vector-extraction.mjs
       - name: npm launcher exit and signal contract
+        id: npm_launcher
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: node tests/npm-launcher.mjs
+      - name: macOS latency resource collector counts known work
+        if: ${{ !cancelled() && matrix.name == 'macOS' && steps.checkout.outcome == 'success' }}
+        run: python3 -B scripts/test-shell-resource-observer-macos.py
       - name: Windows user installer release contract
-        if: matrix.name == 'Windows'
+        id: installer
+        if: ${{ !cancelled() && matrix.name == 'Windows' && steps.checkout.outcome == 'success' }}
         shell: pwsh
         run: ./tests/windows-install.ps1
       - name: Install interactive shell conformance dependencies
-        if: matrix.name == 'Linux'
+        id: shells
+        if: ${{ !cancelled() && matrix.name == 'Linux' && steps.checkout.outcome == 'success' }}
         run: sudo apt-get update && sudo apt-get install --yes fish zsh
+      - name: Install Linux syscall and namespace observers
+        id: offline_tools
+        if: ${{ !cancelled() && matrix.name == 'Linux' && steps.checkout.outcome == 'success' }}
+        run: sudo apt-get install --yes --no-install-recommends strace iproute2
       - name: Native shell tracing does not disclose private capabilities
-        if: matrix.name == 'Linux'
-        run: python3 tests/shell-trace-capability.py --require-shell bash --require-shell zsh --require-shell fish --report "$RUNNER_TEMP/tirith-shell-trace.json"
+        id: trace
+        if: ${{ !cancelled() && steps.shells.outcome == 'success' && steps.evidence.outcome == 'success' }}
+        run: python3 tests/shell-trace-capability.py --require-shell bash --require-shell zsh --require-shell fish --report "$NATIVE_ROOT/tirith-shell-trace.json"
       - name: Native shell private state stays out of child environments
-        if: matrix.name == 'Linux'
-        run: python3 tests/shell-private-environment.py --require-shell bash --require-shell zsh --require-shell fish --report "$RUNNER_TEMP/tirith-shell-private-environment.json"
+        id: private_env
+        if: ${{ !cancelled() && steps.shells.outcome == 'success' && steps.evidence.outcome == 'success' }}
+        run: python3 tests/shell-private-environment.py --require-shell bash --require-shell zsh --require-shell fish --report "$NATIVE_ROOT/tirith-shell-private-environment.json"
       - name: Receipt calls are single launches that preserve observed outcomes
-        if: matrix.name == 'Linux'
-        run: python3 scripts/test-shell-receipt-ack.py --report "$RUNNER_TEMP/tirith-shell-receipt-ack.json"
-      - name: Retain shell privacy and acknowledgment evidence
-        if: always() && matrix.name == 'Linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: shell-privacy-and-receipts-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/tirith-shell-trace.json
-            ${{ runner.temp }}/tirith-shell-private-environment.json
-            ${{ runner.temp }}/tirith-shell-receipt-ack.json
-          if-no-files-found: warn
+        id: receipts
+        if: ${{ !cancelled() && steps.shells.outcome == 'success' && steps.evidence.outcome == 'success' }}
+        run: python3 scripts/test-shell-receipt-ack.py --report "$NATIVE_ROOT/tirith-shell-receipt-ack.json"
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        id: toolchain
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         with:
           toolchain: ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
       - name: Windows qualification runner contracts
-        if: matrix.name == 'Windows'
+        id: windows_runner
+        if: ${{ !cancelled() && matrix.name == 'Windows' && steps.toolchain.outcome == 'success' }}
         shell: pwsh
         run: ./.github/scripts/test-windows-test-runner.ps1
       - name: Workspace tests
-        if: matrix.name != 'Windows'
+        id: unix_workspace
+        if: ${{ !cancelled() && matrix.name != 'Windows' && steps.toolchain.outcome == 'success' }}
+        env:
+          TIRITH_CERTIFY_SHELLS: ${{ matrix.name == 'Linux' && 'bash,zsh,fish' || 'zsh' }}
         run: cargo test --workspace --locked --no-fail-fast
       - name: Windows workspace and standard-account dashboard tests
-        if: matrix.name == 'Windows'
+        id: windows_workspace
+        if: ${{ !cancelled() && steps.windows_runner.outcome == 'success' && steps.evidence.outcome == 'success' }}
         shell: pwsh
-        run: ./.github/scripts/test-workspace-windows.ps1
-      - name: Native pending-job update coordination
-        if: matrix.name != 'Windows'
+        run: ./.github/scripts/test-workspace-windows.ps1 -EvidenceDirectory (Join-Path $env:NATIVE_ROOT 'tirith-windows-tests')
+
+      # Integration builds can replace target/debug/tirith with a dev-feature
+      # image. Finish them before building and pinning the normal CLI.
+      - name: Production capsule reviewed-file receipt
+        id: capsule_receipt
+        if: ${{ !cancelled() && matrix.name == 'Linux' && steps.toolchain.outcome == 'success' }}
+        env:
+          TIRITH_REQUIRE_CAPSULE_RECEIPT: "1"
+        run: >-
+          cargo test -p tirith --test cli_integration
+          hidden_capsule_landlock_reads_reviewed_file_through_sealed_memfd_magic_link
+          --locked -- --exact --nocapture
+      - name: Build the Unix CLI test inventory
+        id: unix_inventory
+        if: ${{ !cancelled() && matrix.name != 'Windows' && steps.toolchain.outcome == 'success' && steps.evidence.outcome == 'success' }}
         run: |
           set -euo pipefail
-          evidence="$RUNNER_TEMP/tirith-service-coordination"
+          evidence="$NATIVE_ROOT/tirith-service-coordination"
           mkdir "$evidence"
           cargo test --locked -p tirith --bin tirith --no-run --message-format=json \
             > "$evidence/cargo.jsonl" 2> "$evidence/build.stderr"
-          python3 -B .github/scripts/run-service-coordination.py "$evidence"
-      - name: Retain native update coordination evidence
-        if: always() && matrix.name != 'Windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: service-coordination-${{ matrix.name }}
-          path: ${{ runner.temp }}/tirith-service-coordination
-          if-no-files-found: warn
-          retention-days: 7
-      - name: Retain Windows native qualification evidence
-        if: always() && matrix.name == 'Windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-workspace-native-evidence
-          path: ${{ runner.temp }}/tirith-windows-tests
-          if-no-files-found: error
-          retention-days: 7
+      - name: Build the Unix CLI for native hooks and supervision
+        id: unix_cli
+        if: ${{ !cancelled() && matrix.name != 'Windows' && steps.toolchain.outcome == 'success' }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 1
+        run: cargo build --locked -p tirith --bin tirith
+      # Windows writes its pinned inventory after build, before running any
+      # harness. A later test failure need not invalidate either executable.
+      - name: Qualify the CLI and test image independently
+        id: inputs
+        if: ${{ !cancelled() && steps.evidence.outcome == 'success' }}
+        env:
+          RUN_STEPS: ${{ toJSON(steps) }}
+        run: python3 -B .github/scripts/qualification-evidence.py inputs
+      - name: Native pending-job update coordination
+        id: coordination
+        if: ${{ !cancelled() && matrix.name != 'Windows' && steps.inputs.outputs.test_sha != '' }}
+        run: python3 -B .github/scripts/run-service-coordination.py "$NATIVE_ROOT/tirith-service-coordination"
       - name: Native PowerShell profile target resolution
+        id: targets
+        if: ${{ !cancelled() && steps.inputs.outputs.test_sha != '' }}
         shell: pwsh
         run: |
           if ($IsWindows) {
+            # The Windows controller locates its inventory relative to RUNNER_TEMP.
+            $env:RUNNER_TEMP = $env:NATIVE_ROOT
             ./.github/scripts/certify-powershell-target.ps1
           } else {
             python3 -B scripts/certify-powershell-target.py `
-              --cargo-messages (Join-Path $env:RUNNER_TEMP 'tirith-service-coordination/cargo.jsonl') `
+              --cargo-messages (Join-Path $env:NATIVE_ROOT 'tirith-service-coordination/cargo.jsonl') `
               --powershell (Get-Process -Id $PID).Path `
               --stage-runtime `
-              --output (Join-Path $env:RUNNER_TEMP 'tirith-powershell-targets')
+              --output (Join-Path $env:NATIVE_ROOT 'tirith-powershell-targets')
             if ($LASTEXITCODE -ne 0) { throw 'Native PowerShell target resolution failed' }
           }
-      - name: Retain native PowerShell target evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: powershell-targets-${{ matrix.name }}
-          path: ${{ runner.temp }}/tirith-powershell-targets
-          if-no-files-found: error
-          retention-days: 14
       - name: Native PowerShell hook qualification
+        id: hook
+        if: ${{ !cancelled() && steps.inputs.outputs.cli_sha != '' }}
         shell: pwsh
         run: |
           $parameters = @(
@@ -246,7 +407,7 @@ jobs:
             '--binary', (Join-Path $PWD 'target/debug/tirith'),
             '--powershell', (Get-Process -Id $PID).Path,
             '--hook', (Join-Path $PWD 'crates/tirith/assets/shell/lib/powershell-hook.ps1'),
-            '--output', (Join-Path $env:RUNNER_TEMP 'tirith-powershell-native')
+            '--output', (Join-Path $env:NATIVE_ROOT 'tirith-powershell-native')
           )
           if ($IsWindows) {
             $parameters[2] += '.exe'
@@ -254,25 +415,284 @@ jobs:
           }
           python3 @parameters
           if ($LASTEXITCODE -ne 0) { throw 'Native PowerShell hook qualification failed' }
-      - name: Retain PowerShell native qualification evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Native capsule supervisor and guard interruption
+        id: capsule
+        if: ${{ !cancelled() && matrix.name == 'Linux' && steps.inputs.outputs.cli_sha != '' }}
+        run: .github/scripts/test-native-capsule-lifetime.sh target/debug/tirith
+      - name: Trace offline CLI, daemon and receipt effects with no external network
+        id: offline
+        if: ${{ !cancelled() && matrix.name == 'Linux' && steps.offline_tools.outcome == 'success' && steps.inputs.outputs.cli_sha != '' }}
+        env:
+          CLI_SHA: ${{ steps.inputs.outputs.cli_sha }}
+        run: |
+          set -euo pipefail
+          binary="$PWD/target/debug/tirith"
+          harness=scripts/certify-offline-effects.py
+          printf '%s  %s\n' "$CLI_SHA" "$binary" | sha256sum --check --strict
+          sha=$(git show "$GITHUB_SHA:$harness" | sha256sum)
+          echo "harness_sha256=${sha%% *}" >> "$GITHUB_OUTPUT"
+          mkdir "$NATIVE_ROOT/offline"
+          printf 'nameserver 127.0.0.1\n' > "$NATIVE_ROOT/offline-resolv.conf"
+
+          # Only the committed harness goes into the local image. Use the host's
+          # system tools read-only, not a registry image, workspace or resolver socket.
+          # DNS is owned by the unprivileged harness inside this network namespace.
+          image=$(git archive "$GITHUB_SHA" "$harness" | docker import -)
+          docker run --rm --pull=never --network=none --read-only \
+            --sysctl net.ipv4.ip_unprivileged_port_start=53 \
+            --mount "type=bind,src=$NATIVE_ROOT/offline-resolv.conf,dst=/etc/resolv.conf,readonly" \
+            --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777 --env GITHUB_SHA \
+            -v /bin:/bin:ro -v /lib:/lib:ro -v /lib64:/lib64:ro \
+            -v /usr/bin:/usr/bin:ro -v /usr/sbin:/usr/sbin:ro -v /usr/lib:/usr/lib:ro \
+            -v /etc/ssl/certs:/etc/ssl/certs:ro \
+            --mount "type=bind,src=$binary,dst=/tirith,readonly" \
+            --mount "type=bind,src=$NATIVE_ROOT/offline,dst=/output" \
+            "$image" /usr/bin/python3 -IB "/$harness" --isolated --binary /tirith --output /output/check
+          printf '%s  %s\n' "$CLI_SHA" "$binary" | sha256sum --check --strict
+
+      # Retain partial reports even after a failure. The dispatch adapter
+      # writes its own record in the shell group before any uploads start.
+      - name: Validate and index native reports and partial diagnostics
+        id: reports
+        if: always() && steps.evidence.outcome == 'success'
+        env:
+          RUN_STEPS: ${{ toJSON(steps) }}
+        run: python3 -B .github/scripts/qualification-evidence.py reports
+      - name: Bind the disconnected observations to this checkout and attempt
+        id: offline_report
+        if: always() && matrix.name == 'Linux' && steps.evidence.outcome == 'success'
+        env:
+          PRODUCER: ${{ steps.offline.outcome }}
+          CLI_SHA: ${{ steps.inputs.outputs.cli_sha }}
+          HARNESS_SHA: ${{ steps.offline.outputs.harness_sha256 }}
+        run: |
+          set -euo pipefail
+          keep="$NATIVE_ROOT/retain/offline"
+          mkdir -p "$keep"
+          report="$NATIVE_ROOT/offline/check/report.json"
+          status=missing_evidence
+          digest=
+          if [[ -L "${report%/*}" || -L "$report" || -e "$report" ]]; then
+            status=inconclusive
+            if [[ ! -L "${report%/*}" && ! -L "$report" && -f "$report" && $(wc -c < "$report") -le 1048576 ]]; then
+              ln "$report" "$keep/report.json"
+              digest=$(shasum -a 256 < "$keep/report.json")
+              digest=${digest%% *}
+              if observed=$(jq -ers '
+                def expected:
+                  [("cli-hit","cli-miss","cli-advisory","cli-policy","cli-url","cli-refresh","cli-sinks",
+                    "daemon-hit","daemon-miss","daemon-policy","daemon-url",
+                    "receipt-hit","receipt-miss","receipt-policy") as $profile
+                   | ("online","flag","env") | $profile + "-" + .] | sort;
+                def observed: type == "number" and . > 0 and . == floor;
+                def decision($profile):
+                  [.decision,.rules] == {
+                    hit:["allow",[]], refresh:["allow",[]],
+                    advisory:["block",["threat_osv_vulnerable"]],
+                    url:["block",["plain_http_to_sink","analysis_incomplete"]],
+                    policy:["warn",["custom_rule_match"]], sinks:["warn",["custom_rule_match"]],
+                    miss:["warn",["package_lookup_incomplete"]]
+                  }[$profile];
+                def effects($route; $profile; $mode; $name):
+                  ($route == "daemon" and $name == "check") as $client |
+                  (($profile == "miss" or $profile == "url") and ($client | not)) as $lookup |
+                  .io as $io |
+                  (keys == (if $lookup then ["dns_nxdomain","exit","io"] else ["exit","io"] end)) and
+                  all($io[]; observed) and
+                  (if $client then ($io.daemon_connect | observed) else ($io | has("daemon_connect") | not) end) and
+                  (if $profile == "refresh" and $mode == "online" then
+                     $io.exec == 2 and $io.child_exec == 1 and $io.failed_network_child == 1
+                   else $io.exec == 1 and ($io | has("child_exec") | not) end) and
+                  (if $mode != "online" or $client or $name == "register" or $profile == "hit" or $profile == "advisory" then
+                     ($io | del(.exec,.daemon_connect)) == {} and (($lookup | not) or .dns_nxdomain == 0)
+                   elif $lookup then all(.dns_nxdomain,$io.network_socket,$io.datagram; observed)
+                   elif $profile == "policy" then all($io.network_socket,$io.network_connect,$io.policy_connect; observed)
+                   elif $profile == "refresh" then ($io.network_socket | observed)
+                   elif $profile == "sinks" then
+                     all($io.network_socket,$io.network_connect,$io.audit_worker,$io.audit_connect,$io.webhook_connect; observed)
+                   else false end);
+                def witnessed:
+                  (.case | split("-")) as [$route,$profile,$mode] |
+                  {allow:0,block:1,warn:2}[.decision] as $code |
+                  .failures == [] and decision($profile) and
+                  (if $route == "receipt" then
+                     (.stages | keys) == ["consume","preflight","register"] and .consumption == "committed"
+                   elif $route == "daemon" then (.stages | keys) == ["check","server"]
+                   else (.stages | keys) == ["check"] end) and
+                  ($profile != "sinks" or .queued_redacted == true) and
+                  ($profile != "policy" or .policy_source == "local_not_remote") and
+                  (if $profile == "miss" and $route != "receipt" then
+                     .gap_reason == (if $mode == "online" then "transport_failed" else "offline" end)
+                   else has("gap_reason") | not end) and
+                  all(.stages | to_entries[]; .key as $name | .value |
+                    .exit == (if $name == "check" or $name == "preflight" then $code else 0 end) and
+                    effects($route; $profile; $mode; $name));
+                def stalled:
+                  .case == "cli-miss-dns-stall" and .failures == [] and decision("miss") and
+                  .gap_reason == "deadline_exhausted" and .limit_ms == 2500 and
+                  (.stages | keys) == ["check"] and
+                  (.stages.check |
+                    keys == ["dns_unanswered","elapsed_ms","exit","io"] and .exit == 2 and
+                    all(.dns_unanswered,.elapsed_ms,.io.network_socket,.io.datagram,.io[]; observed) and
+                    .elapsed_ms < 2500 and .io.exec == 1 and
+                    (.io | del(.exec,.network_socket,.datagram,.network_connect,.dns_connect,.loopback_success)) == {});
+                if length != 1 then "inconclusive" else .[0] |
+                  if .schema_version != 1 or .scope != "linux-offline-check-attempts" or
+                     .workflow_event_revision != env.GITHUB_SHA or .platform != "linux" or
+                     .isolation != "preexisting" then "inconclusive"
+                  elif env.PRODUCER == "failure" and .passed == false and
+                       (.status == "unsupported" or .status == "failed") and
+                       (.failure | type == "string" and length > 0) then .status
+                  elif env.PRODUCER == "success" and .passed == true and .status == "passed" and
+                       (has("failure") | not) and
+                       .binary_sha256 == env.CLI_SHA and .harness_sha256 == env.HARNESS_SHA and
+                       all(.binary_sha256,.harness_sha256; test("\\A[0-9a-f]{64}\\z") and (test("^0+$") | not)) and
+                       .loopback_control == "http_and_udp_observed" and (.dns_stall_control | stalled) and
+                       (.results | type == "array" and (map(.case) | sort) == expected and all(.[]; witnessed))
+                  then "passed" else "inconclusive" end
+                end' "$keep/report.json"); then
+                status=$observed
+              fi
+            fi
+          fi
+          jq -n --arg status "$status" --arg digest "$digest" '
+            {schema_version:1, item_id:"INV-07", case_id:"offline-effects", mode:"disconnected",
+             repository_url:(env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY),
+             source_sha:env.GITHUB_SHA, platform:env.RUNNER_OS, run_id:env.GITHUB_RUN_ID,
+             run_attempt:env.GITHUB_RUN_ATTEMPT, binary_sha256:env.CLI_SHA, harness_sha256:env.HARNESS_SHA,
+             producer:env.PRODUCER, report:$status,
+             evidence_location:(if $digest == "" then null else "report.json" end),
+             evidence_digest:(if $digest == "" then null else $digest end)}' > "$keep/index.json"
+          printf 'status=%s\nreport_sha256=%s\n' "$status" "$digest" >> "$GITHUB_OUTPUT"
+          test "$status" = passed
+      - name: Local MCP gateway and Claude adapter controls (not host certification)
+        id: adapters
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && matrix.name == 'Linux' && steps.inputs.outputs.cli_sha != '' }}
+        env:
+          CLI_SHA: ${{ steps.inputs.outputs.cli_sha }}
+        run: |
+          set -euo pipefail
+          directory="$NATIVE_ROOT/retain/shell"
+          mkdir -p "$directory"
+          home=$(mktemp -d)
+          binary="$PWD/target/debug/tirith"
+          printf '%s  %s\n' "$CLI_SHA" "$binary" | sha256sum --check
+          status=failed
+          if env -i HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_DATA_HOME="$home/data" \
+              XDG_STATE_HOME="$home/state" PATH="$PATH" TIRITH_BIN="$binary" \
+              bash scripts/codex-upgrade-smoke.sh; then
+            status=passed
+          fi
+          printf '%s  %s\n' "$CLI_SHA" "$binary" | sha256sum --check
+          harness=$(sha256sum scripts/codex-upgrade-smoke.sh)
+          jq -n --arg status "$status" --arg harness "${harness%% *}" '
+            {case_id:"agent-adapters", source_sha:env.GITHUB_SHA, platform:env.RUNNER_OS,
+             run_id:env.GITHUB_RUN_ID, run_attempt:env.GITHUB_RUN_ATTEMPT,
+             binary_sha256:env.CLI_SHA, harness_sha256:$harness,
+             mode:"local gateway and Claude adapter", status:$status}' > "$directory/agent-adapters.json"
+          test "$status" = passed
+      - name: Retain shell privacy and acknowledgment evidence
+        id: keep_shell
+        if: always() && steps.evidence.outcome == 'success' && matrix.name == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: powershell-native-${{ matrix.name }}
-          path: ${{ runner.temp }}/tirith-powershell-native
+          name: shell-privacy-and-receipts-${{ env.QUALIFICATION_ID }}
+          path: ${{ env.NATIVE_ROOT }}/retain/shell
+          if-no-files-found: error
+      - name: Retain disconnected Linux evidence including partial observations
+        id: keep_offline
+        if: always() && matrix.name == 'Linux' && steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: offline-effects-${{ env.QUALIFICATION_ID }}
+          path: ${{ env.NATIVE_ROOT }}/retain/offline
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain native update coordination evidence
+        id: keep_unix
+        if: always() && steps.evidence.outcome == 'success' && matrix.name != 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: service-coordination-${{ env.QUALIFICATION_ID }}
+          path: ${{ env.NATIVE_ROOT }}/retain/unix
           if-no-files-found: error
           retention-days: 7
-      - name: Native capsule supervisor and guard interruption
-        if: matrix.name == 'Linux'
-        run: .github/scripts/test-native-capsule-lifetime.sh target/debug/tirith
-      - name: Production capsule reviewed-file receipt
-        if: matrix.name == 'Linux'
+      - name: Retain Windows native qualification evidence
+        id: keep_windows
+        if: always() && steps.evidence.outcome == 'success' && matrix.name == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-workspace-native-evidence-${{ env.QUALIFICATION_ID }}
+          path: ${{ env.NATIVE_ROOT }}/retain/windows
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain native PowerShell target evidence
+        id: keep_targets
+        if: always() && steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powershell-targets-${{ env.QUALIFICATION_ID }}
+          path: ${{ env.NATIVE_ROOT }}/retain/targets
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain PowerShell native qualification evidence
+        id: keep_hook
+        if: always() && steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powershell-native-${{ env.QUALIFICATION_ID }}
+          path: ${{ env.NATIVE_ROOT }}/retain/hook
+          if-no-files-found: error
+          retention-days: 7
+      - name: Require a successful disconnected run and a distinct upload receipt
+        id: offline_gate
+        if: always() && matrix.name == 'Linux' && steps.checkout.outcome == 'success'
         env:
-          TIRITH_REQUIRE_CAPSULE_RECEIPT: "1"
-        run: >-
-          cargo test -p tirith --test cli_integration
-          hidden_capsule_landlock_reads_reviewed_file_through_sealed_memfd_magic_link
-          --locked -- --exact --nocapture
+          RUN_STEPS: ${{ toJSON(steps) }}
+        run: |
+          set -euo pipefail
+          jq -r '"### Linux offline effects\nProducer: \(.offline.outcome) · Report: \(.offline_report.outputs.status // "unchecked") · Upload: \(.keep_offline.outcome)"' \
+            <<< "$RUN_STEPS" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '
+            def digest: type == "string" and test("\\A[0-9a-f]{64}\\z") and (test("^0+$") | not);
+            .keep_offline.outputs as $receipt | $receipt["artifact-id"] as $id |
+            .offline.outcome == "success" and .offline_report.outcome == "success" and
+            .offline_report.outputs.status == "passed" and (.offline_report.outputs.report_sha256 | digest) and
+            .keep_offline.outcome == "success" and ($receipt["artifact-digest"] | digest) and
+            ($id | type == "string" and test("\\A[1-9][0-9]*\\z")) and
+            $receipt["artifact-url"] == (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY +
+              "/actions/runs/" + env.GITHUB_RUN_ID + "/artifacts/" + $id) and
+            ([to_entries[] | select(.key | startswith("keep_")) | select(.value.outputs["artifact-id"] == $id)] | length == 1)
+          ' <<< "$RUN_STEPS" > /dev/null
+      - name: Require native qualification and retention
+        id: summary
+        if: always() && steps.checkout.outcome == 'success'
+        env:
+          RUN_STEPS: ${{ toJSON(steps) }}
+          RUN_STATUS: ${{ job.status }}
+        run: python3 -B .github/scripts/qualification-evidence.py summary
+      - name: Expose this platform's observed proofs and upload receipts
+        id: witness
+        if: always() && github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RUN_STEPS: ${{ toJSON(steps) }}
+        run: |
+          set -euo pipefail
+          jq -er '
+            {run_attempt:env.GITHUB_RUN_ATTEMPT, binary_sha256:.inputs.outputs.cli_sha,
+             summary:.summary.outcome, adapters:.adapters.outcome,
+             clients:{openclaw:.openclaw.outcome, ipython:.ipython.outcome, npm_launcher:.npm_launcher.outcome},
+             reports:.reports.outputs, outcomes:map_values(.outcome),
+             uploads:(with_entries(select((.key | startswith("keep_")) and .value.outcome == "success"))
+                      | map_values(.outputs))}
+            + (if env.RUNNER_OS == "Linux" then
+                {offline:{producer:.offline.outcome, verification:.offline_report.outcome,
+                          status:.offline_report.outputs.status, binary_sha256:.inputs.outputs.cli_sha,
+                          harness_sha256:.offline.outputs.harness_sha256, report_sha256:.offline_report.outputs.report_sha256}}
+               else {} end)
+            | "\(env.RUNNER_OS)=\(tojson)"' <<< "$RUN_STEPS" >> "$GITHUB_OUTPUT"
 
   bash-53:
     # The hosted images ship bash 5.2, and the interactive-shell tests accept
@@ -291,6 +711,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Build bash ${{ env.BASH_VERSION_UNDER_TEST }}
         run: |
@@ -343,8 +764,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Bash hook suites on ${{ env.BASH_VERSION_UNDER_TEST }}
+        env:
+          TIRITH_CERTIFY_SHELLS: bash,zsh,fish
         run: >-
           cargo test -p tirith --locked
           --test bash_preexec_enforce
@@ -353,19 +776,28 @@ jobs:
           --test shell_session_identity
 
   msrv:
-    name: MSRV (1.83)
+    name: MSRV (1.89.0)
     runs-on: ubuntu-latest
+    # The locked Linux floor. dependency-health separately requires
+    # fresh consumers here and checks 1.83.0 only on the historical graph.
     # Match the main test job: treat prolonged runner hangs as failures.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
-          toolchain: "1.83"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test --workspace --locked --no-fail-fast
+          toolchain: "1.89.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo +1.89.0 test --workspace --locked --no-fail-fast
+      - name: Test the standalone qualification workspace at its Rust floor
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.83.0 --profile minimal --no-self-update
+          cargo +1.83.0 test --locked --manifest-path tools/qualification/rust/Cargo.toml
 
   android:
     # Issue #261: Android/Termux support lives behind cfg(target_os = "android")
@@ -381,12 +813,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
           targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Point Cargo and cc at the NDK toolchain
         run: |
           set -euo pipefail
@@ -413,34 +846,37 @@ jobs:
 
   deny:
     name: Cargo Deny
+    # The dispatch requires both graphs from the pinned, locked deny lane.
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo install cargo-deny --locked
-      - run: cargo deny check
-      # `fuzz/` declares its own `[workspace]`, so the root check above never
-      # resolves libfuzzer-sys or anything under it -- the NCSA entry in
-      # deny.toml's allow-list was allowing a license for a tree nothing audited.
-      # The fuzz targets are built and run by CI, so a fuzz-only advisory is a
-      # real exposure. Reuses the root deny.toml deliberately: one allow-list.
-      # (tools/rustsec-probe is also detached but is a one-off research probe
-      # that never enters the product build, so it stays uncovered.)
-      # No `--config`: it defaults to <cwd>/deny.toml, which is the root config
-      # this deliberately reuses. Do NOT pass the flag explicitly -- it moved
-      # from the `check` subcommand (0.19) to global scope (0.20), so either
-      # spelling breaks on the other version, and the step above installs
-      # whatever cargo-deny is newest.
-      - run: cargo deny --manifest-path fuzz/Cargo.toml check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Keep this version equal to the one in dependency-health.yml.
+      - id: install
+        run: cargo install cargo-deny --version "=0.20.2" --locked
+      - run: cargo deny --locked check
+      # `fuzz/` and the evidence verifier are detached workspaces, so the check
+      # above never reads their locks. Both run in CI. Each check runs even if
+      # an earlier one fails, and all of them use the root deny.toml.
+      # (tools/rustsec-probe is a one-off research probe that nothing builds.)
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo deny --locked --manifest-path fuzz/Cargo.toml check
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo deny --locked --manifest-path tools/qualification/rust/Cargo.toml check
 
   install-script:
     name: Install script (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    outputs:
+      Linux: ${{ steps.witness.outputs.Linux }}
+      macOS: ${{ steps.witness.outputs.macOS }}
     strategy:
       fail-fast: false
       matrix:
@@ -450,6 +886,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Shell syntax check
         run: sh -n scripts/install.sh
@@ -463,13 +900,21 @@ jobs:
         run: sh tests/install-sh/optional_helper.sh
       - name: Paired installer rollback tests
         run: sh tests/install-sh/paired_rollback.sh
+      - name: Record the completed installer platform
+        id: witness
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "$RUNNER_OS=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   artifact-roundtrip-produce:
     name: Artifact protocol (upload)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A retry of just the download job must still select its producer's attempt.
+    outputs:
+      attempt: ${{ github.run_attempt }}
     steps:
       - name: Create deterministic artifact fixture
+        id: fixture
         run: |
           set -euo pipefail
           mkdir -p artifact-roundtrip-primary/nested artifact-roundtrip-secondary
@@ -485,20 +930,19 @@ jobs:
             sha256sum secondary.txt > SHA256SUMS.secondary
           )
       - name: Upload primary fixture
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-artifact-roundtrip-${{ github.run_id }}-primary
+          name: ci-artifact-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}-primary
           path: artifact-roundtrip-primary/
           if-no-files-found: error
-          overwrite: true
           retention-days: 1
       - name: Upload secondary fixture
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-artifact-roundtrip-${{ github.run_id }}-secondary
+          name: ci-artifact-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}-secondary
           path: artifact-roundtrip-secondary/
           if-no-files-found: error
-          overwrite: true
           retention-days: 1
 
   artifact-roundtrip-verify:
@@ -508,9 +952,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download fixture
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ci-artifact-roundtrip-${{ github.run_id }}-*
+          pattern: ci-artifact-roundtrip-${{ github.run_id }}-${{ needs.artifact-roundtrip-produce.outputs.attempt }}-*
           path: artifact-roundtrip
           merge-multiple: true
           digest-mismatch: error
@@ -533,13 +977,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install the release-compatible Cosign CLI
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: v2.6.1
+          cosign-release: v2.6.6
       - name: Verify the pinned Cosign CLI version
-        run: cosign version | grep --fixed-strings 'GitVersion' | grep --fixed-strings 'v2.6.1'
+        run: cosign version | grep --fixed-strings 'GitVersion' | grep --fixed-strings 'v2.6.6'
       - name: Prepare a publication-free multi-platform image context
         run: |
           set -euo pipefail
@@ -549,15 +994,15 @@ jobs:
           cp -R crates/tirith/assets/shell/. docker-ci-smoke/shell/
           cp Dockerfile docker-ci-smoke/
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4.3.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           image: tonistiigi/binfmt:qemu-v9.2.0@sha256:ea2f0dd74e74f101df59f9a6b31d0960994060c7982a921cbceecee0f1841125
           platforms: arm64
           cache-image: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the release image without publishing
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker-ci-smoke
           platforms: linux/amd64,linux/arm64

@@ -29,26 +29,9 @@ path = "src/bin/tirith_package_approval_authority.rs"
 # distribution builds all enforce the same known-malicious hash boundary.
 default = []
 artifact-hash-lookup = ["tirith-core/artifact-hash-lookup"]
-# sigstore-attestations (Stack F3 spike): the OFF-by-default gate for the PyPI
-# attestation Sigstore VERIFICATION path in `cli::pypi_integrity`. The feature key
-# exists so the `#[cfg(feature = "sigstore-attestations")]` verification branch
-# compiles as a recognized cfg, but it pulls NO `sigstore-*` dependency yet, and
-# stays OFF on the workspace MSRV. Why no deps: the modular sigstore crates exist at
-# a consistent 0.9.0 line with the `rustls` feature the plan assumed (the earlier
-# 0.1.x guess mis-resolved to stale 0.1.1 copies), but sigstore-verify 0.9
-# transitively requires reqwest 0.13, hyper-rustls 0.27, rustls-platform-verifier
-# 0.7 and zeroize 1.9 — all of which require Rust >= 1.85 — and the closure is not
-# pinnable down to MSRV 1.83. There is also no standalone `sigstore-attestations`
-# crate (that functionality lives inside the umbrella `sigstore` crate). So the
-# `dep:sigstore-*` wiring is intentionally omitted until the workspace MSRV rises to
-# >= 1.85; F3 is an optional spike that only fully activates (and the "verify one
-# real PyPI fixture end to end" gate runs) once it can build. Crucially, with the
-# feature OFF the command still RUNS — it fetches the provenance and binds the
-# subject digest structurally — but reports `verification-unavailable`, never
-# `verified`: a missing, invalid, or unverifiable attestation is provenance
-# evidence, never an auto-allow. When the MSRV allows it, add the `dep:sigstore-*`
-# block here (e.g. `sigstore-attestations = ["dep:sigstore-verify",
-# "dep:sigstore-trust-root", "dep:sigstore-types"]`).
+# The Sigstore verifier was deferred on Rust 1.83. The PyPI path still binds
+# the subject digest but must report `verification-unavailable`, never
+# `verified`, without a verifier.
 sigstore-attestations = []
 
 [dependencies]
@@ -59,7 +42,14 @@ clap_mangen = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 is-terminal = { workspace = true }
-chrono = { workspace = true }
+# Only the CLI displays local time. Use system zoneinfo on Unix, the
+# concatenated database on Android and the platform bundle on Windows.
+jiff = { workspace = true, features = [
+    "tz-system",
+    "tzdb-zoneinfo",
+    "tzdb-concatenated",
+    "tzdb-bundle-platform",
+] }
 uuid = { workspace = true }
 home = { workspace = true }
 libc = { workspace = true }
@@ -91,11 +81,9 @@ portable-pty = "0.9"
 # Parses the embedded `tirith lab` corpus (assets/lab_corpus.toml).
 toml = "0.8"
 toml_edit = { workspace = true }
-# Builds the synthetic, inert `tirith lab` artifact fixtures (wheels) at lab time
-# (`cli::lab_artifacts`, plan unit G2). Same line tirith-core already depends on
-# (2.x, deflate only); already in the lockfile, no new transitive resolution.
-# License: MIT.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Build synthetic wheels for `tirith lab` and artifact-inspection tests with
+# the same ZIP feature set as the core reader.
+zip = { workspace = true }
 # M14 (IDE Extensions) — `tirith lsp` runs a Language Server over stdio so an
 # editor extension can surface tirith diagnostics inline. tower-lsp re-exports
 # `lsp-types`; we use that re-export (`tower_lsp::lsp_types`) so the protocol
@@ -103,14 +91,16 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # only — tirith-core stays LSP-agnostic.
 tower-lsp = "0.20"
 
+# On Apple Silicon, enable RustCrypto's runtime-selected SHA-2 backend for
+# the CLI, including the SHA-512 work in each signed ThreatDB verification.
+# Keep the portable fallback and leave standalone core consumers unchanged.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 tirith-core = { workspace = true, features = ["test-network-seams"] }
 tirith-test-support = { workspace = true }
 mockito = "1"
-ed25519-dalek = { workspace = true }
-# Build synthetic wheels (ZIP archives) in the `package inspect` / `scan`
-# artifact-inspection integration tests. Matches tirith-core's `zip` features.
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Windows runtime-containment capsule backend (Stack E4): AppContainer profile +
 # SID derivation, SECURITY_CAPABILITIES / PROC_THREAD_ATTRIBUTE / STARTUPINFOEXW

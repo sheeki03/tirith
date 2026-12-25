@@ -82,6 +82,44 @@ fn issue_295_regression_redirected_iwr_has_a_physical_safer_row() {
     assert_human_layout(std::str::from_utf8(&output.stderr).unwrap());
 }
 
+fn assert_pipe_rows(plain: &str, summary: &str, guidance: &str) {
+    let mut rows = plain.lines().map(str::trim_start);
+    assert!(rows.any(|row| row == summary), "{plain:?}");
+    assert_eq!(rows.next(), Some(guidance), "{plain:?}");
+    assert!(rows.next().unwrap().starts_with("Fix:"), "{plain:?}");
+    assert_eq!(plain.matches("Safer:").count(), 1, "{plain:?}");
+    assert!(!plain.contains(r"\n  Safer:"), "escaped layout: {plain:?}");
+}
+
+#[test]
+fn issue_295_source_and_versioned_sinks_keep_physical_row() {
+    let state = GlobalStateGuard::new().unwrap();
+    for (shell, sink, interpreter) in [
+        ("posix", ". /dev/stdin", "sh"),
+        ("posix", "source /dev/stdin", "sh"),
+        ("fish", "source /dev/stdin", "fish"),
+        ("posix", "python3.12", "python3"),
+        ("fish", "/usr/bin/python3.12", "python3"),
+    ] {
+        let input = format!("curl https://example.test/install | {sink}");
+        let output = offline_check(&state)
+            .args(["--shell", shell, "--non-interactive", "--", &input])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{shell}: {input}");
+        assert!(output.stdout.is_empty());
+        let summary = format!(
+            "Command pipes output from 'curl' directly to interpreter '{interpreter}'. \
+             Downloaded content will be executed without inspection."
+        );
+        assert_pipe_rows(
+            std::str::from_utf8(&output.stderr).unwrap(),
+            &summary,
+            SAFER,
+        );
+    }
+}
+
 #[test]
 fn issue_295_interactive_comment_probe_keeps_note_and_physical_safer_row() {
     let state = GlobalStateGuard::new().unwrap();
@@ -109,13 +147,7 @@ fn issue_295_interactive_comment_probe_keeps_note_and_physical_safer_row() {
                 .args(["--", input]);
             cmd
         };
-        let assert_rows = |plain: &str| {
-            let mut rows = plain.lines().map(str::trim_start);
-            assert!(rows.any(|row| row == summary), "{plain:?}");
-            assert_eq!(rows.next(), Some(guidance), "{plain:?}");
-            assert!(rows.next().unwrap().starts_with("Fix:"), "{plain:?}");
-            assert_eq!(plain.matches("Safer:").count(), 1, "{plain:?}");
-        };
+        let assert_rows = |plain: &str| assert_pipe_rows(plain, &summary, guidance);
 
         let mut cmd = probe(&[]);
         let human = cmd.output().unwrap();

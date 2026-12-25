@@ -1,4 +1,5 @@
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
+use std::borrow::Cow;
 
 /// Check rendered content (HTML/Markdown) for hidden-content attacks.
 /// Detection is free (ADR-13); Pro enrichment is added by the engine pass.
@@ -619,20 +620,9 @@ fn check_markdown_comments(
     }
 }
 
-/// Maximum PDF object-nesting depth we will hand to `lopdf::Document::load_mem`.
-///
-/// lopdf 0.34 parses arrays/dictionaries with unbounded recursion, so a PDF that
-/// nests `[`/`<<` thousands deep overflows the stack and aborts the whole process
-/// with SIGABRT during parse, NOT a catchable `Result`/panic (RUSTSEC-2026-0187).
-/// The patched lopdf (>=0.42) needs Rust 1.85, above tirith's MSRV 1.83, so we
-/// cannot simply upgrade. Instead we reject pathological nesting BEFORE parsing.
-///
-/// The cap is deliberately conservative: real-world PDFs nest only a few dozen
-/// levels deep (a page tree, an annotation array, a nested resource dict), while
-/// the advisory's crash needs on the order of 10,000 levels. 256 sits an order of
-/// magnitude above any legitimate document yet two orders of magnitude below the
-/// crash threshold, leaving generous headroom on both sides. Remove this guard
-/// (and the matching deny.toml / .cargo/audit.toml ignores) once MSRV/lopdf move.
+/// Independent nesting ceiling for preflight, including decoded object streams,
+/// page trees and content operands. The parser's own recursion limit does not
+/// cover all these paths and a rejected object can be omitted from a loaded PDF.
 const PDF_NESTING_DEPTH_CAP: usize = 256;
 
 /// Single-pass lexical scan of raw PDF bytes returning the maximum object-nesting
@@ -809,7 +799,9 @@ struct PdfActiveObject {
 }
 
 #[derive(Debug)]
-struct PdfActivePreflight {
+struct PdfActivePreflight<'a> {
+    bytes: Cow<'a, [u8]>,
+    entries: std::collections::HashMap<u64, PdfActiveXrefEntry>,
     streams: Vec<PdfPreflightStream>,
     max_object_stream_depth: usize,
     preload_decoded_bytes: usize,
@@ -1387,7 +1379,20 @@ fn pdf_preflight_validate_top_level_offsets(
     if targets.is_empty() {
         return true;
     }
-    let mut remaining = targets.clone();
+    // The lexical walk visits each offset at most once.
+    let mut found = 0;
+    pdf_preflight_visit_top_level(raw, streams, |offset| {
+        if found < targets.len() && targets.contains(&offset) {
+            found += 1;
+        }
+    }) && found == targets.len()
+}
+
+fn pdf_preflight_visit_top_level(
+    raw: &[u8],
+    streams: &[PdfPreflightStream],
+    mut visit: impl FnMut(usize),
+) -> bool {
     let mut stack = Vec::new();
     let mut stream_index = 0usize;
     let mut offset = 0usize;
@@ -1400,8 +1405,8 @@ fn pdf_preflight_validate_top_level_offsets(
             stream_index += 1;
             continue;
         }
-        if remaining.contains(&offset) && stack.is_empty() {
-            remaining.remove(&offset);
+        if stack.is_empty() {
+            visit(offset);
         }
         match raw[offset] {
             b'%' => {
@@ -1447,7 +1452,7 @@ fn pdf_preflight_validate_top_level_offsets(
             _ => offset += 1,
         }
     }
-    remaining.is_empty() && stack.is_empty() && stream_index == streams.len()
+    stack.is_empty() && stream_index == streams.len()
 }
 
 fn pdf_preflight_streams(raw: &[u8]) -> Option<Vec<PdfPreflightStream>> {
@@ -1578,6 +1583,76 @@ fn pdf_preflight_startxref(raw: &[u8]) -> Result<usize, String> {
         .ok_or_else(|| "PDF startxref points outside the file".to_string())
 }
 
+// Only probe the two possible targets. In particular, an ordinary object at
+// the other offset is not a second xref stream. No filters run during selection.
+fn pdf_preflight_xref_target(raw: &[u8], offset: usize) -> bool {
+    if offset >= raw.len() || (offset > 0 && raw[offset - 1] == b'/') {
+        return false;
+    }
+    if pdf_keyword_at(raw, offset, b"xref") {
+        return true;
+    }
+    let Some((_, body)) = pdf_preflight_indirect_header(raw, offset, raw.len()) else {
+        return false;
+    };
+    let start = pdf_preflight_skip_trivia(raw, body, raw.len());
+    pdf_preflight_skip_composite(raw, start, raw.len())
+        .and_then(|end| pdf_preflight_dictionary_entries(raw, start, end))
+        .and_then(|entries| entries.get(b"Type".as_slice()).copied())
+        .and_then(|range| pdf_preflight_direct_name(raw, range))
+        .as_deref()
+        == Some(b"XRef")
+}
+
+fn pdf_preflight_source(raw: &[u8]) -> Result<(Cow<'_, [u8]>, usize), String> {
+    let prefix = &raw[..raw.len().min(crate::content_kind::MAGIC_PREFIX_BYTES)];
+    let header = prefix.trim_ascii_start();
+    if !header.starts_with(b"%PDF-") {
+        return Err("PDF has no unambiguous header in the bounded prefix".to_string());
+    }
+    let offset = pdf_preflight_startxref(raw)?;
+    let padding = prefix.len() - header.len();
+    if padding == 0 {
+        return Ok((Cow::Borrowed(raw), offset));
+    }
+
+    let from_header = &raw[padding..];
+    let mut absolute = pdf_preflight_xref_target(raw, offset);
+    let mut relative = pdf_preflight_xref_target(from_header, offset);
+    if absolute && relative {
+        // A literal or stream can quote even a complete xref section. Prove
+        // both positions in the same physical file before choosing an origin.
+        // Never discard a top-level candidate just because parsing it fails.
+        let streams = pdf_preflight_streams(raw)
+            .ok_or_else(|| "PDF stream inventory is malformed or unbounded".to_string())?;
+        absolute = false;
+        relative = false;
+        if !pdf_preflight_visit_top_level(raw, &streams, |at| {
+            absolute |= at == offset;
+            relative |= at == offset + padding;
+        }) {
+            return Err("PDF top-level lexical structure is malformed".to_string());
+        }
+    }
+    match (absolute, relative) {
+        (false, true) => Ok((Cow::Borrowed(from_header), offset)),
+        (true, false) => {
+            // lopdf discards everything before %PDF-. Move only the transport
+            // whitespace past the header line so every file offset survives.
+            let eol = from_header
+                .iter()
+                .position(|&b| matches!(b, b'\r' | b'\n'))
+                .ok_or_else(|| "PDF header has no line ending".to_string())?;
+            let line_len = eol + 1 + usize::from(from_header[eol..].starts_with(b"\r\n"));
+            let mut bytes = raw.to_vec();
+            bytes[..padding + line_len].rotate_left(padding);
+            Ok((Cow::Owned(bytes), offset))
+        }
+        (true, true) => Err("PDF startxref has ambiguous offset origins".to_string()),
+        (false, false) => Err("PDF startxref has no matching offset origin".to_string()),
+    }
+}
+
 fn pdf_preflight_dictionary_direct_usize(
     raw: &[u8],
     entries: &std::collections::HashMap<Vec<u8>, (usize, usize)>,
@@ -1678,6 +1753,11 @@ fn pdf_preflight_parse_classic_xref(
         .ok_or_else(|| "classic xref trailer dictionary is malformed or too deep".to_string())?;
     let trailer = pdf_preflight_dictionary_entries(raw, dictionary_start, dictionary_end)
         .ok_or_else(|| "classic xref trailer dictionary is malformed".to_string())?;
+    // lopdf can automatically decrypt and expand streams on load. The preflight
+    // budgets cover only the bytes we actually inspected, never ciphertext.
+    if trailer.contains_key(b"Encrypt".as_slice()) {
+        return Err("encrypted PDF streams cannot be preflighted".to_string());
+    }
     let size = pdf_preflight_dictionary_direct_usize(raw, &trailer, b"Size")?
         .ok_or_else(|| "classic xref trailer has no direct Size".to_string())?;
     if size > PDF_PREFLIGHT_MAX_XREF_ENTRIES.saturating_add(1) {
@@ -1889,6 +1969,9 @@ fn pdf_preflight_parse_xref_stream(
         .ok_or_else(|| "xref-stream dictionary is malformed or too deep".to_string())?;
     let entries = pdf_preflight_dictionary_entries(raw, dictionary_start, dictionary_end)
         .ok_or_else(|| "xref-stream dictionary entries are malformed".to_string())?;
+    if entries.contains_key(b"Encrypt".as_slice()) {
+        return Err("encrypted PDF streams cannot be preflighted".to_string());
+    }
     if pdf_preflight_direct_name(
         raw,
         entries
@@ -1965,8 +2048,9 @@ fn pdf_preflight_parse_xref_stream(
         .ok_or_else(|| "xref-stream Index array is malformed or over budget".to_string())?,
         None => vec![0, size],
     };
+    let (index_ranges, _) = index.as_chunks::<2>();
     let mut total_entries = 0usize;
-    for pair in index.chunks_exact(2) {
+    for pair in index_ranges {
         let end = pair[0]
             .checked_add(pair[1])
             .ok_or_else(|| "xref-stream Index range overflowed".to_string())?;
@@ -1987,7 +2071,7 @@ fn pdf_preflight_parse_xref_stream(
 
     let mut decoded_offset = 0usize;
     let mut parsed_entries = Vec::with_capacity(total_entries);
-    for pair in index.chunks_exact(2) {
+    for pair in index_ranges {
         for relative in 0..pair[1] {
             let object = pair[0]
                 .checked_add(relative)
@@ -2034,9 +2118,9 @@ fn pdf_preflight_parse_xref_stream(
 
 fn pdf_preflight_active_xref(
     raw: &[u8],
+    mut current: usize,
     budget: &mut PdfPreloadDecodeBudget,
 ) -> Result<PdfActiveXrefTable, String> {
-    let mut current = pdf_preflight_startxref(raw)?;
     let mut visited = std::collections::HashSet::new();
     let mut active = std::collections::HashMap::new();
     let mut classic_sections = Vec::new();
@@ -2578,9 +2662,11 @@ fn pdf_preflight_active_objstms(
     Ok(max_depth)
 }
 
-fn pdf_preflight_active_document(raw: &[u8]) -> Result<PdfActivePreflight, String> {
+fn pdf_preflight_active_document(input: &[u8]) -> Result<PdfActivePreflight<'_>, String> {
+    let (bytes, startxref) = pdf_preflight_source(input)?;
+    let raw = bytes.as_ref();
     let mut budget = PdfPreloadDecodeBudget::default();
-    let table = pdf_preflight_active_xref(raw, &mut budget)?;
+    let table = pdf_preflight_active_xref(raw, startxref, &mut budget)?;
     // The whole-file lexer also needs historical/inactive stream intervals so
     // arbitrary compressed bytes from an incremental revision are not treated
     // as PDF delimiters. Build its one-pass scalar/stream inventory before any
@@ -2655,6 +2741,8 @@ fn pdf_preflight_active_document(raw: &[u8]) -> Result<PdfActivePreflight, Strin
         }
     }
     Ok(PdfActivePreflight {
+        bytes,
+        entries: table.entries,
         streams,
         max_object_stream_depth,
         preload_decoded_bytes: budget.decoded_bytes,
@@ -2843,7 +2931,7 @@ fn strict_page_content(
         .map_err(|err| format!("page dictionary unavailable: {err}"))?;
     let contents = match page.get(b"Contents") {
         Ok(contents) => contents,
-        Err(lopdf::Error::DictKey) => return Ok(Vec::new()),
+        Err(lopdf::Error::DictKey(_)) => return Ok(Vec::new()),
         Err(err) => return Err(format!("page Contents unavailable: {err}")),
     };
 
@@ -3050,9 +3138,7 @@ fn strict_pdf_pages(doc: &lopdf::Document) -> Result<Vec<(u32, lopdf::ObjectId)>
         .collect())
 }
 
-/// Cap on a single decoded PDF stream. lopdf 0.34 has no output limit of its
-/// own (`max_decompressed_size` arrives in 0.44), so a small FlateDecode stream
-/// can otherwise expand without bound.
+/// Cap each decoded stream independently of the cumulative document budget.
 const PDF_STREAM_DECODE_CAP: usize = 16 * 1024 * 1024;
 
 /// Retention bound for hidden-text fragments. Evidence renders a handful,
@@ -3238,16 +3324,16 @@ fn decode_pdf_stream_strict_with_limit_and_budget(
                 "encoded PDF stream exceeds the {limit}-byte input budget"
             ));
         }
-        if stream.dict.get(b"Filter").is_err() {
+        let Some(filter) = stream.dict.as_hashmap().get(b"Filter".as_slice()) else {
             work_budget
                 .charge_decoded_bytes(stream.content.len())
                 .map_err(str::to_string)?;
             return Ok(stream.content.clone());
-        }
+        };
         match stream.dict.get(b"DecodeParms") {
-            Err(lopdf::Error::DictKey) | Ok(lopdf::Object::Null) => {}
+            Err(lopdf::Error::DictKey(_)) | Ok(lopdf::Object::Null) => {}
             Ok(lopdf::Object::Dictionary(params)) => match params.get(b"Predictor") {
-                Err(lopdf::Error::DictKey) | Ok(lopdf::Object::Integer(1)) => {}
+                Err(lopdf::Error::DictKey(_)) | Ok(lopdf::Object::Integer(1)) => {}
                 Ok(_) => {
                     return Err(
                         "PDF stream Predictor must be absent or the direct integer 1".to_string(),
@@ -3261,9 +3347,12 @@ fn decode_pdf_stream_strict_with_limit_and_budget(
             ),
             Err(err) => return Err(format!("PDF stream DecodeParms unavailable: {err}")),
         }
-        let filters = stream
-            .filters()
-            .map_err(|err| format!("PDF stream Filter is malformed: {err}"))?;
+        // Bound the array before inspecting its members. Stream::filters would
+        // collect the whole chain before the two-stage limit could be applied.
+        let filters = match filter {
+            lopdf::Object::Array(filters) => filters.as_slice(),
+            _ => std::slice::from_ref(filter),
+        };
         if filters.is_empty() || filters.len() > 2 {
             return Err("PDF stream has an unsupported filter chain".to_string());
         }
@@ -3271,14 +3360,13 @@ fn decode_pdf_stream_strict_with_limit_and_budget(
         for filter in filters {
             let input = current.as_deref().unwrap_or(&stream.content);
             let stage_limit = limit.min(work_budget.remaining_decoded_bytes());
-            let decoded = match filter.as_str() {
-                "FlateDecode" => decode_pdf_flate_bounded(input, stage_limit),
-                "ASCII85Decode" => decode_pdf_ascii85_bounded(input, stage_limit),
-                _ => {
-                    return Err(format!(
-                        "PDF stream filter {filter} is unsupported by bounded decoding"
-                    ))
-                }
+            let name = filter
+                .as_name()
+                .map_err(|err| format!("PDF stream Filter is malformed: {err}"))?;
+            let decoded = match name {
+                b"FlateDecode" => decode_pdf_flate_bounded(input, stage_limit),
+                b"ASCII85Decode" => decode_pdf_ascii85_bounded(input, stage_limit),
+                _ => return Err("unsupported filter for bounded PDF stream decoding".to_string()),
             }?;
             work_budget
                 .charge_decoded_bytes(decoded.len())
@@ -3612,7 +3700,7 @@ fn pdf_page_box(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<PdfRe
             .map_err(|err| format!("page box dictionary unavailable: {err}"))?;
         match dictionary.get(b"CropBox") {
             Ok(object) => return pdf_rect_from_object(doc, object, "CropBox"),
-            Err(lopdf::Error::DictKey) => {}
+            Err(lopdf::Error::DictKey(_)) => {}
             Err(err) => return Err(format!("CropBox unavailable: {err}")),
         }
         if inherited_media_box.is_none() {
@@ -3620,7 +3708,7 @@ fn pdf_page_box(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<PdfRe
                 Ok(object) => {
                     inherited_media_box = Some(pdf_rect_from_object(doc, object, "MediaBox")?)
                 }
-                Err(lopdf::Error::DictKey) => {}
+                Err(lopdf::Error::DictKey(_)) => {}
                 Err(err) => return Err(format!("MediaBox unavailable: {err}")),
             }
         }
@@ -3628,7 +3716,7 @@ fn pdf_page_box(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<PdfRe
             Ok(parent) => parent
                 .as_reference()
                 .map_err(|_| "page Parent is not a reference".to_string())?,
-            Err(lopdf::Error::DictKey) => break,
+            Err(lopdf::Error::DictKey(_)) => break,
             Err(err) => return Err(format!("page Parent unavailable: {err}")),
         };
     }
@@ -3658,14 +3746,14 @@ fn pdf_page_has_nonzero_rotation(
                     .map_err(|_| "page Rotate is not an integer".to_string())?;
                 return Ok(value.rem_euclid(360) != 0);
             }
-            Err(lopdf::Error::DictKey) => {}
+            Err(lopdf::Error::DictKey(_)) => {}
             Err(err) => return Err(format!("page Rotate unavailable: {err}")),
         }
         current = match dictionary.get(b"Parent") {
             Ok(parent) => parent
                 .as_reference()
                 .map_err(|_| "page Parent is not a reference".to_string())?,
-            Err(lopdf::Error::DictKey) => return Ok(false),
+            Err(lopdf::Error::DictKey(_)) => return Ok(false),
             Err(err) => return Err(format!("page Parent unavailable: {err}")),
         };
     }
@@ -3685,7 +3773,7 @@ fn pdf_dictionary_has_non_null(
 ) -> Result<bool, String> {
     match dictionary.get(key) {
         Ok(object) => pdf_non_null_object(doc, object),
-        Err(lopdf::Error::DictKey) => Ok(false),
+        Err(lopdf::Error::DictKey(_)) => Ok(false),
         Err(err) => Err(format!(
             "{} entry unavailable: {err}",
             String::from_utf8_lossy(key)
@@ -3700,7 +3788,7 @@ fn pdf_dictionary_has_nonempty_array(
 ) -> Result<bool, String> {
     let object = match dictionary.get(key) {
         Ok(object) => object,
-        Err(lopdf::Error::DictKey) => return Ok(false),
+        Err(lopdf::Error::DictKey(_)) => return Ok(false),
         Err(err) => return Err(format!("entry unavailable: {err}")),
     };
     let (_, object) = doc
@@ -3746,7 +3834,7 @@ fn pdf_dictionary_is_action(
     ] {
         let object = match dictionary.get(key) {
             Ok(object) => object,
-            Err(lopdf::Error::DictKey) => continue,
+            Err(lopdf::Error::DictKey(_)) => continue,
             Err(err) => return Err(format!("action discriminator unavailable: {err}")),
         };
         let (_, object) = doc
@@ -3797,7 +3885,7 @@ fn detect_unsupported_pdf_subgraphs(
     }
 
     match catalog.get(b"Names") {
-        Err(lopdf::Error::DictKey) => {}
+        Err(lopdf::Error::DictKey(_)) => {}
         Err(err) => {
             push_pdf_incomplete_reason(reasons, format!("catalog Names entry unavailable: {err}"))
         }
@@ -4303,14 +4391,14 @@ fn pdf_page_resources(
                 // names must never be merged across ancestors.
                 return Ok(vec![resources]);
             }
-            Err(lopdf::Error::DictKey) => {}
+            Err(lopdf::Error::DictKey(_)) => {}
             Err(err) => return Err(format!("page Resources unavailable: {err}")),
         }
         current = match dictionary.get(b"Parent") {
             Ok(parent) => parent
                 .as_reference()
                 .map_err(|_| "page Parent is not a reference".to_string())?,
-            Err(lopdf::Error::DictKey) => return Ok(Vec::new()),
+            Err(lopdf::Error::DictKey(_)) => return Ok(Vec::new()),
             Err(err) => return Err(format!("page Parent unavailable: {err}")),
         };
     }
@@ -4328,7 +4416,7 @@ fn pdf_named_resource<'a>(
     for resources in resources {
         let category_object = match resources.get(category) {
             Ok(object) => object,
-            Err(lopdf::Error::DictKey) => continue,
+            Err(lopdf::Error::DictKey(_)) => continue,
             Err(err) => return Err(format!("resource category unavailable: {err}")),
         };
         let (_, category_object) = doc
@@ -4339,7 +4427,7 @@ fn pdf_named_resource<'a>(
             .map_err(|err| format!("resource category is not a dictionary: {err}"))?;
         let object = match category_dictionary.get(name) {
             Ok(object) => object,
-            Err(lopdf::Error::DictKey) => continue,
+            Err(lopdf::Error::DictKey(_)) => continue,
             Err(err) => return Err(format!("named resource unavailable: {err}")),
         };
         let (id, object) = doc
@@ -4366,8 +4454,10 @@ fn decode_pdf_text_string(bytes: &[u8]) -> Result<String, String> {
             return Err("UTF-16BE PDF text string has an odd byte count".to_string());
         }
         let units = payload
-            .chunks_exact(2)
-            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_be_bytes(chunk))
             .collect::<Vec<_>>();
         return String::from_utf16(&units)
             .map_err(|_| "UTF-16BE PDF text string is invalid".to_string())
@@ -4378,8 +4468,10 @@ fn decode_pdf_text_string(bytes: &[u8]) -> Result<String, String> {
             return Err("UTF-16LE PDF text string has an odd byte count".to_string());
         }
         let units = payload
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk))
             .collect::<Vec<_>>();
         return String::from_utf16(&units)
             .map_err(|_| "UTF-16LE PDF text string is invalid".to_string())
@@ -4451,7 +4543,7 @@ fn pdf_actual_text_from_dictionary(
     work_budget: &mut PdfWorkBudget,
 ) -> PdfActualTextProjection {
     let actual_text = match dictionary.get(b"ActualText") {
-        Err(lopdf::Error::DictKey) => return Ok(None),
+        Err(lopdf::Error::DictKey(_)) => return Ok(None),
         Err(err) => return Err(format!("marked-content ActualText is unavailable: {err}")),
         Ok(actual_text) => actual_text,
     };
@@ -4483,7 +4575,7 @@ fn pdf_actual_text_named_property<'a>(
         });
     };
     let category = resources.get(b"Properties").map_err(|err| match err {
-        lopdf::Error::DictKey => {
+        lopdf::Error::DictKey(_) => {
             "marked-content property name is missing from the nearest Resources dictionary"
                 .to_string()
         }
@@ -4499,7 +4591,7 @@ fn pdf_actual_text_named_property<'a>(
         .as_dict()
         .map_err(|_| "marked-content Properties resource is not a dictionary".to_string())?;
     let property = category.get(name).map_err(|err| match err {
-        lopdf::Error::DictKey => {
+        lopdf::Error::DictKey(_) => {
             "marked-content property name is missing from the nearest Resources dictionary"
                 .to_string()
         }
@@ -4572,7 +4664,7 @@ fn pdf_form_resources<'a>(
 ) -> Result<Vec<&'a lopdf::Dictionary>, String> {
     let object = match stream.dict.get(b"Resources") {
         Ok(object) => object,
-        Err(lopdf::Error::DictKey) => return Ok(inherited.to_vec()),
+        Err(lopdf::Error::DictKey(_)) => return Ok(inherited.to_vec()),
         Err(err) => return Err(format!("Form Resources unavailable: {err}")),
     };
     let (_, object) = doc
@@ -4615,7 +4707,7 @@ fn pdf_xobject_subtype(doc: &lopdf::Document, stream: &lopdf::Stream) -> Result<
 fn pdf_form_matrix(doc: &lopdf::Document, stream: &lopdf::Stream) -> Result<PdfMatrix, String> {
     let object = match stream.dict.get(b"Matrix") {
         Ok(object) => object,
-        Err(lopdf::Error::DictKey) => return Ok(PdfMatrix::IDENTITY),
+        Err(lopdf::Error::DictKey(_)) => return Ok(PdfMatrix::IDENTITY),
         Err(err) => return Err(format!("Form Matrix unavailable: {err}")),
     };
     let (_, object) = doc
@@ -4634,7 +4726,7 @@ fn pdf_alpha_value(
 ) -> Result<Option<f64>, String> {
     let object = match dictionary.get(key) {
         Ok(object) => object,
-        Err(lopdf::Error::DictKey) => return Ok(None),
+        Err(lopdf::Error::DictKey(_)) => return Ok(None),
         Err(err) => return Err(format!("alpha entry unavailable: {err}")),
     };
     let (_, object) = doc
@@ -4668,7 +4760,7 @@ fn pdf_apply_ext_gstate(
     }
 
     match dictionary.get(b"SMask") {
-        Err(lopdf::Error::DictKey) => {}
+        Err(lopdf::Error::DictKey(_)) => {}
         Err(err) => return Err(format!("ExtGState soft-mask entry is unavailable: {err}")),
         Ok(mask) => {
             let (_, mask) = doc
@@ -4680,7 +4772,7 @@ fn pdf_apply_ext_gstate(
         }
     }
     match dictionary.get(b"BM") {
-        Err(lopdf::Error::DictKey) => {}
+        Err(lopdf::Error::DictKey(_)) => {}
         Err(err) => return Err(format!("ExtGState blend-mode entry is unavailable: {err}")),
         Ok(blend_mode) => {
             let (_, blend_mode) = doc
@@ -5152,7 +5244,7 @@ fn normalize_pdf_inline_images(content: &[u8]) -> Result<(Vec<u8>, &'static [u8]
                 .any(|window| window == *placeholder)
         })
         .ok_or_else(|| "content stream exhausted inline-image markers".to_string())?;
-    let mut normalized = Vec::with_capacity(content.len());
+    let mut normalized = Vec::with_capacity(content.len() + 1);
     let mut cursor = 0usize;
     let mut copied_through = 0usize;
     let mut nesting = Vec::new();
@@ -5194,6 +5286,8 @@ fn normalize_pdf_inline_images(content: &[u8]) -> Result<(Vec<u8>, &'static [u8]
         return Err("content stream contains unterminated delimiters".to_string());
     }
     normalized.extend_from_slice(&content[copied_through..]);
+    // PDF comments can end at EOF; the strict content parser expects an EOL.
+    normalized.push(b'\n');
     Ok((normalized, placeholder))
 }
 
@@ -5238,11 +5332,8 @@ fn preflight_pdf_operator_count(content: &[u8], max_operations: usize) -> Result
     Ok(operations)
 }
 
-/// Decode a page/Form content stream while proving that lopdf consumed the
-/// complete byte sequence. lopdf 0.34 has no inline-image parser and its public
-/// `Content::decode` can also return a successful prefix. A bounded in-tree
-/// BI/ID/data/EI parser first replaces supported unfiltered images with a safe
-/// marker; a second absent marker proves lopdf consumed the normalized stream.
+/// Prove inline image boundaries before decoding: lopdf's image recovery can
+/// skip to a candidate EI marker even when strict content decoding is enabled.
 #[cfg(test)]
 fn decode_pdf_operations_strict(content: &[u8]) -> Result<Vec<lopdf::content::Operation>, String> {
     decode_pdf_operations_strict_with_limit(content, PDF_OPERATION_CAP)
@@ -5252,45 +5343,11 @@ fn decode_pdf_operations_strict_with_limit(
     content: &[u8],
     max_operations: usize,
 ) -> Result<Vec<lopdf::content::Operation>, String> {
-    const MARKERS: [&[u8]; 8] = [
-        b"TirithConsumeA",
-        b"TirithConsumeB",
-        b"TirithConsumeC",
-        b"TirithConsumeD",
-        b"TirithConsumeE",
-        b"TirithConsumeF",
-        b"TirithConsumeG",
-        b"TirithConsumeH",
-    ];
     let (normalized, inline_placeholder) = normalize_pdf_inline_images(content)?;
-    let _ = preflight_pdf_operator_count(&normalized, max_operations)?;
-    let marker = MARKERS
-        .into_iter()
-        .find(|marker| {
-            !normalized
-                .windows(marker.len())
-                .any(|window| window == *marker)
-        })
-        .ok_or_else(|| "content stream exhausted strict-consumption markers".to_string())?;
-    let mut marked = Vec::with_capacity(normalized.len().saturating_add(marker.len() + 2));
-    marked.extend_from_slice(&normalized);
-    marked.push(b'\n');
-    marked.extend_from_slice(marker);
-    marked.push(b'\n');
-
-    let mut operations = lopdf::content::Content::decode(&marked)
-        .map_err(|err| format!("content operation decode failed: {err}"))?
+    preflight_pdf_operator_count(&normalized, max_operations)?;
+    let mut operations = lopdf::content::Content::decode_strict(&normalized)
+        .map_err(|err| format!("content has invalid syntax or an unconsumed remainder: {err}"))?
         .operations;
-    let consumed_marker = operations.last().is_some_and(|operation| {
-        operation.operator.as_bytes() == marker && operation.operands.is_empty()
-    });
-    if !consumed_marker {
-        return Err(
-            "content parser left an ambiguous or unconsumed remainder before end-of-stream"
-                .to_string(),
-        );
-    }
-    operations.pop();
     if operations.len() > max_operations {
         return Err(format!(
             "decoded content exceeds the remaining {max_operations}-operation PDF budget"
@@ -6062,7 +6119,7 @@ fn analyze_pdf_operations<'a>(
                                 }
                             }
                         }
-                        Err(lopdf::Error::DictKey) => {
+                        Err(lopdf::Error::DictKey(_)) => {
                             form_state.clip_state = PdfClipState::Unknown;
                             push_pdf_incomplete_reason(
                                 incomplete_reasons,
@@ -6316,11 +6373,85 @@ pub fn check_pdf(raw_bytes: &[u8]) -> Vec<Finding> {
     analyze_pdf(raw_bytes).findings
 }
 
+fn rejected_pdf(reason: String) -> PdfAnalysis {
+    let incomplete_reasons = vec![reason];
+    PdfAnalysis {
+        findings: vec![pdf_analysis_incomplete(&incomplete_reasons)],
+        coverage: PdfCoverage { incomplete_reasons },
+        ..PdfAnalysis::default()
+    }
+}
+
+fn load_preflighted_pdf(preflight: &PdfActivePreflight<'_>) -> lopdf::Result<lopdf::Document> {
+    let raw = preflight.bytes.as_ref();
+    // Every eager XRef/ObjStm filter stage was charged before parser entry.
+    // Bound lopdf's own per-stage decoder by that proof, not its 256 MiB default.
+    let max_decompressed_size = Some(preflight.preload_decoded_bytes);
+    let options = lopdf::LoadOptions {
+        strict: true,
+        max_decompressed_size,
+        ..Default::default()
+    };
+    let (error, offset) = match lopdf::Document::load_mem_with_options(raw, options) {
+        Err(error @ lopdf::Error::IndirectObject { offset }) => (error, offset),
+        result => return result,
+    };
+
+    // Strict loading now aborts on a single unreadable object. Salvage evidence
+    // only for a preflighted, non-stream object, and only if both parser passes
+    // fit the decode budget. Never relax header, xref or stream failures.
+    let Some((reference, body)) = pdf_preflight_indirect_header(raw, offset, raw.len()) else {
+        return Err(error);
+    };
+    let entry = PdfActiveXrefEntry::InUse {
+        offset,
+        generation: reference.generation,
+    };
+    let start = pdf_preflight_skip_trivia(raw, body, raw.len());
+    if preflight.entries.get(&reference.object) != Some(&entry)
+        || preflight
+            .streams
+            .iter()
+            .any(|s| s.dictionary_start == start)
+        || preflight.preload_decoded_bytes > PDF_TOTAL_DECODED_CAP / 2
+    {
+        return Err(error);
+    }
+
+    let id = (
+        reference.object.try_into()?,
+        reference.generation.try_into()?,
+    );
+    let partial = lopdf::Document::load_mem_with_options(
+        raw,
+        lopdf::LoadOptions {
+            strict: false,
+            max_decompressed_size,
+            // A filtered load prevents lopdf from rebuilding a missing page
+            // tree by scanning inactive revisions. Compressed members are
+            // retained from the filter's returned object, not its argument.
+            filter: Some(|id, object| {
+                (id.0 != 0 && id.0 as usize <= PDF_PREFLIGHT_MAX_XREF_ENTRIES)
+                    .then(|| (id, object.clone()))
+            }),
+            ..Default::default()
+        },
+    )?;
+    // Only an actual omission from the original xref is usable. The coverage
+    // check below must then report a High finding alongside any intact text.
+    if partial.xref_recovery.is_some() || partial.has_object(id) {
+        return Err(error);
+    }
+    Ok(partial)
+}
+
 /// Analyze PDF bytes and retain bounded, provenance-labelled extracted text for
-/// secondary security scanning. The pre-parse DoS controls below intentionally
-/// remain before `Document::load_mem`.
+/// secondary security scanning. Preflight and the parser must use the same
+/// origin for every xref offset, including after leading transport whitespace.
 pub fn analyze_pdf(raw_bytes: &[u8]) -> PdfAnalysis {
-    let mut findings = Vec::new();
+    if raw_bytes.len() as u64 > crate::scan::MAX_FILE_SIZE {
+        return rejected_pdf("PDF exceeds the file analysis byte limit".to_string());
+    }
 
     // RUSTSEC-2026-0187/repo-0332 preflight: follow the final active xref
     // revision chain, validate every live object at its declared byte offset,
@@ -6331,45 +6462,30 @@ pub fn analyze_pdf(raw_bytes: &[u8]) -> PdfAnalysis {
         Ok(preflight) => preflight,
         Err(reason) => {
             eprintln!("tirith: scan: PDF rejected by active-xref preflight: {reason}");
-            let coverage_reason =
-                format!("PDF active-xref preflight failed before parser entry: {reason}");
-            findings.push(pdf_analysis_incomplete(std::slice::from_ref(
-                &coverage_reason,
-            )));
-            return PdfAnalysis {
-                findings,
-                coverage: PdfCoverage {
-                    incomplete_reasons: vec![coverage_reason],
-                },
-                ..PdfAnalysis::default()
-            };
+            return rejected_pdf(format!(
+                "PDF active-xref preflight failed before parser entry: {reason}"
+            ));
         }
     };
     if preflight.max_object_stream_depth > PDF_NESTING_DEPTH_CAP
         || preflight.preload_decoded_bytes > PDF_TOTAL_DECODED_CAP
         || preflight.streams.len() > PDF_PREFLIGHT_MAX_STREAMS
     {
-        findings.push(pdf_analysis_incomplete(&[
+        return rejected_pdf(
             "PDF pre-load safety accounting exceeded a proven parser boundary".to_string(),
-        ]));
-        return PdfAnalysis {
-            findings,
-            ..PdfAnalysis::default()
-        };
+        );
     }
 
-    let doc = match lopdf::Document::load_mem(raw_bytes) {
-        Ok(d) => d,
+    let doc = match load_preflighted_pdf(&preflight) {
+        Ok(doc) => doc,
         Err(e) => {
             eprintln!("tirith: scan: PDF parse failed: {e}");
-            findings.push(pdf_analysis_incomplete(&[format!("PDF parse failed: {e}")]));
-            return PdfAnalysis {
-                findings,
-                ..PdfAnalysis::default()
-            };
+            return rejected_pdf(format!("PDF parse failed: {e}"));
         }
     };
+    drop(preflight.bytes);
 
+    let mut findings = Vec::new();
     let mut extracted_text = PdfTextCollector::default();
     let mut hidden_text_total: usize = 0;
     let mut incomplete_reasons: Vec<String> = Vec::new();
@@ -6380,17 +6496,26 @@ pub fn analyze_pdf(raw_bytes: &[u8]) -> PdfAnalysis {
 
     let pages = match strict_pdf_pages(&doc) {
         Ok(pages) => pages,
-        Err(err) => {
-            findings.push(pdf_analysis_incomplete(&[format!(
-                "PDF page tree could not be analyzed: {err}"
-            )]));
-            return PdfAnalysis {
-                findings,
-                ..PdfAnalysis::default()
-            };
-        }
+        Err(err) => return rejected_pdf(format!("PDF page tree could not be analyzed: {err}")),
     };
 
+    // A successful load may silently omit individual objects, including members
+    // of compressed streams. Still scan intact pages, but never report complete
+    // coverage if an active object was lost.
+    let omitted = preflight.entries.into_iter().any(|(number, entry)| {
+        let generation = match entry {
+            PdfActiveXrefEntry::Free => return false,
+            PdfActiveXrefEntry::InUse { generation, .. } => generation,
+            PdfActiveXrefEntry::Compressed { .. } => 0,
+        };
+        match (u32::try_from(number), u16::try_from(generation)) {
+            (Ok(number), Ok(generation)) => !doc.has_object((number, generation)),
+            _ => true,
+        }
+    });
+    if omitted {
+        incomplete_reasons.push("PDF parser omitted an active xref object".to_string());
+    }
     detect_unsupported_pdf_subgraphs(&doc, &pages, &mut incomplete_reasons);
 
     for (page_num, page_id) in pages {
@@ -6581,11 +6706,7 @@ pub fn analyze_pdf(raw_bytes: &[u8]) -> PdfAnalysis {
 
 /// Extract a float from a PDF operand.
 fn pdf_operand_to_f64(obj: &lopdf::Object) -> Result<f64, ()> {
-    match obj {
-        lopdf::Object::Integer(i) => Ok(*i as f64),
-        lopdf::Object::Real(f) => Ok(*f as f64),
-        _ => Err(()),
-    }
+    obj.as_float_f64().map_err(|_| ())
 }
 
 /// Extract text from PDF text-showing operands.
@@ -7152,7 +7273,7 @@ fn pdf_font_has_embedded_program(
                     return Ok(true);
                 }
             }
-            Err(lopdf::Error::DictKey) => {}
+            Err(lopdf::Error::DictKey(_)) => {}
             Err(err) => {
                 return Err(format!(
                     "{label} {} unavailable: {err}",
@@ -7164,7 +7285,7 @@ fn pdf_font_has_embedded_program(
 
     let descriptor = match font.get(b"FontDescriptor") {
         Ok(descriptor) => descriptor,
-        Err(lopdf::Error::DictKey) => return Ok(false),
+        Err(lopdf::Error::DictKey(_)) => return Ok(false),
         Err(err) => return Err(format!("{label} FontDescriptor unavailable: {err}")),
     };
     let (_, descriptor) = doc
@@ -7192,7 +7313,7 @@ fn pdf_font_has_embedded_program(
                     return Ok(true);
                 }
             }
-            Err(lopdf::Error::DictKey) => {}
+            Err(lopdf::Error::DictKey(_)) => {}
             Err(err) => {
                 return Err(format!(
                     "{label} {} unavailable: {err}",
@@ -7210,7 +7331,7 @@ fn pdf_font_base_name(
 ) -> Result<Option<Vec<u8>>, String> {
     let base_font = match font.get(b"BaseFont") {
         Ok(base_font) => base_font,
-        Err(lopdf::Error::DictKey) => return Ok(None),
+        Err(lopdf::Error::DictKey(_)) => return Ok(None),
         Err(err) => return Err(format!("font BaseFont unavailable: {err}")),
     };
     let (_, base_font) = doc
@@ -7413,7 +7534,7 @@ fn build_pdf_font_decoder(
     } else {
         let mut mapping = pdf_base_encoding_table(b"StandardEncoding")?;
         match font.get(b"Encoding") {
-            Err(lopdf::Error::DictKey) => {}
+            Err(lopdf::Error::DictKey(_)) => {}
             Err(err) => return Err(format!("font Encoding is unavailable: {err}")),
             Ok(encoding) => {
                 let (_, encoding) = doc
@@ -7449,7 +7570,7 @@ fn build_pdf_font_decoder(
                 glyph_program_visibility_known,
             });
         }
-        Err(lopdf::Error::DictKey) => {}
+        Err(lopdf::Error::DictKey(_)) => {}
         Err(err) => return Err(format!("font ToUnicode is unavailable: {err}")),
     }
 
@@ -7507,7 +7628,7 @@ fn pdf_type0_identity_widths(
     let descendant = pdf_type0_descendant_font(doc, font)?;
 
     let default = match descendant.get(b"DW") {
-        Err(lopdf::Error::DictKey) => 1000.0,
+        Err(lopdf::Error::DictKey(_)) => 1000.0,
         Err(err) => return Err(format!("CIDFont DW is unavailable: {err}")),
         Ok(width) => {
             let (_, width) = doc
@@ -7543,11 +7664,11 @@ fn parse_encoding_dictionary(
                 .map_err(|_| "font BaseEncoding is not a name".to_string())?;
             pdf_base_encoding_table(name)?
         }
-        Err(lopdf::Error::DictKey) => pdf_base_encoding_table(b"StandardEncoding")?,
+        Err(lopdf::Error::DictKey(_)) => pdf_base_encoding_table(b"StandardEncoding")?,
         Err(err) => return Err(format!("font BaseEncoding is unavailable: {err}")),
     };
     let differences = match encoding.get(b"Differences") {
-        Err(lopdf::Error::DictKey) => return Ok(out),
+        Err(lopdf::Error::DictKey(_)) => return Ok(out),
         Err(err) => return Err(format!("font Differences is unavailable: {err}")),
         Ok(object) => {
             let (_, object) = doc
@@ -7609,9 +7730,11 @@ fn pdf_base_encoding_table(
         .get_font_encoding(&document)
         .map_err(|err| format!("font base encoding could not be selected: {err}"))?;
     let mut mapping = std::collections::BTreeMap::new();
+    let mut decoded = String::with_capacity(4);
     for code in 0u8..=u8::MAX {
-        let decoded = encoding
-            .bytes_to_string(&[code])
+        decoded.clear();
+        encoding
+            .write_to_string(&[code], &mut decoded)
             .map_err(|err| format!("font base encoding byte could not be decoded: {err}"))?;
         let mut characters = decoded.chars();
         let character = characters.next();
@@ -7630,8 +7753,9 @@ fn pdf_simple_font_widths(
     let first = font.get(b"FirstChar");
     let last = font.get(b"LastChar");
     let widths = font.get(b"Widths");
-    let missing =
-        |value: &Result<&lopdf::Object, lopdf::Error>| matches!(value, Err(lopdf::Error::DictKey));
+    let missing = |value: &Result<&lopdf::Object, lopdf::Error>| {
+        matches!(value, Err(lopdf::Error::DictKey(_)))
+    };
     if missing(&first) && missing(&last) && missing(&widths) {
         return Ok(None);
     }
@@ -8027,7 +8151,7 @@ fn parse_encoding_cmap_codespaces(bytes: &[u8]) -> Result<Vec<PdfCodeSpaceRange>
             if ranges.len().saturating_add(active_tokens.len() / 2) > PDF_CMAP_ENTRIES_CAP {
                 return Err("Type0 Encoding CMap exceeds the codespace-range budget".to_string());
             }
-            for pair in active_tokens.chunks_exact(2) {
+            for pair in active_tokens.as_chunks::<2>().0 {
                 let (CmapToken::Hex(start), CmapToken::Hex(end)) = (&pair[0], &pair[1]) else {
                     unreachable!("validated codespace token shape")
                 };
@@ -8075,7 +8199,7 @@ fn apply_cmap_active_block(
     tokens: &[CmapToken],
 ) -> Result<(), String> {
     if mode == "bfchar" {
-        if tokens.len() % 2 != 0
+        if !tokens.len().is_multiple_of(2)
             || tokens
                 .iter()
                 .any(|token| !matches!(token, CmapToken::Hex(_)))
@@ -8085,7 +8209,7 @@ fn apply_cmap_active_block(
         if mapping.len().saturating_add(tokens.len() / 2) > PDF_CMAP_ENTRIES_CAP {
             return Err("font ToUnicode exceeds the mapping-entry budget".to_string());
         }
-        for pair in tokens.chunks_exact(2) {
+        for pair in tokens.as_chunks::<2>().0 {
             let (CmapToken::Hex(source), CmapToken::Hex(destination)) = (&pair[0], &pair[1]) else {
                 unreachable!("validated bfchar token shape")
             };
@@ -8180,7 +8304,7 @@ fn cmap_tokens(line: &str) -> Result<Vec<CmapToken>, String> {
                 };
                 let end = offset + 1 + relative_end;
                 let token = &line[offset + 1..end];
-                match (!token.is_empty() && token.len() % 2 == 0 && token.len() <= 128)
+                match (!token.is_empty() && token.len().is_multiple_of(2) && token.len() <= 128)
                     .then(|| hex::decode(token).ok())
                     .flatten()
                 {
@@ -8254,12 +8378,14 @@ fn add_cmap_range_tokens(
 }
 
 fn cmap_destination(bytes: &[u8]) -> Result<String, String> {
-    if bytes.len() % 2 != 0 || bytes.is_empty() || bytes.len() > 64 {
+    if !bytes.len().is_multiple_of(2) || bytes.is_empty() || bytes.len() > 64 {
         return Err("font ToUnicode destination is not UTF-16BE".to_string());
     }
     let units = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_be_bytes(chunk))
         .collect::<Vec<_>>();
     String::from_utf16(&units).map_err(|_| "font ToUnicode destination is invalid".to_string())
 }
@@ -11137,13 +11263,18 @@ mod tests {
         buf
     }
 
-    fn classic_xref_pdf(objects: Vec<(u64, u32, Vec<u8>)>) -> Vec<u8> {
+    fn classic_xref_pdf(
+        prefix: &[u8],
+        objects: Vec<(u64, u32, Vec<u8>)>,
+        trailer_fields: &str,
+    ) -> Vec<u8> {
         let mut objects = objects
             .into_iter()
             .map(|(object, generation, body)| (object, (generation, body)))
             .collect::<std::collections::BTreeMap<_, _>>();
         let max_object = objects.keys().next_back().copied().unwrap_or(0);
-        let mut raw = b"%PDF-1.7\n".to_vec();
+        let mut raw = prefix.to_vec();
+        raw.extend_from_slice(b"%PDF-1.7\n");
         let mut offsets = std::collections::BTreeMap::new();
         for (&object, (generation, body)) in &objects {
             offsets.insert(object, (raw.len(), *generation));
@@ -11165,7 +11296,7 @@ mod tests {
         }
         raw.extend_from_slice(
             format!(
-                "trailer\n<< /Size {} >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                "trailer\n<< /Size {}{trailer_fields} >>\nstartxref\n{xref_offset}\n%%EOF\n",
                 max_object + 1
             )
             .as_bytes(),
@@ -11203,15 +11334,12 @@ mod tests {
                 ((index + 1) as u64, 0, body)
             })
             .collect();
-        classic_xref_pdf(objects)
+        classic_xref_pdf(b"", objects, "")
     }
 
     #[test]
     fn test_pdf_preflight_rejects_deep_nesting() {
-        // Advisory-style RUSTSEC-2026-0187 payload: thousands of unclosed array
-        // opens. We assert against the PREFLIGHT directly and NEVER pass this to
-        // `lopdf::Document::load_mem`, which would stack-overflow and SIGABRT the
-        // test process (uncatchable). The guard exists precisely to run first.
+        // Exercise the independent lexical ceiling, not lopdf's recursion limit.
         let mut deep = b"%PDF-1.7\n".to_vec();
         deep.resize(deep.len() + 5000, b'[');
 
@@ -11378,7 +11506,7 @@ mod tests {
         );
 
         let mut budget = PdfPreloadDecodeBudget::default();
-        let table = pdf_preflight_active_xref(&raw, &mut budget).unwrap();
+        let table = pdf_preflight_active_xref(&raw, xref_offset, &mut budget).unwrap();
         assert!(!table.entries.contains_key(&0));
         assert!(matches!(
             table.entries.get(&1),
@@ -11391,8 +11519,7 @@ mod tests {
     fn active_xref_stream_is_bounded_and_bound_to_its_object_offset() {
         let mut raw = b"%PDF-1.7\n".to_vec();
         let xref_object_offset = raw.len();
-        // An explicit /Index may omit object zero. lopdf 0.34 emits this
-        // producer shape for its default cross-reference streams.
+        // An explicit /Index may omit object zero.
         let mut decoded = vec![1];
         decoded.extend_from_slice(&(xref_object_offset as u32).to_be_bytes());
         decoded.extend_from_slice(&0u16.to_be_bytes());
@@ -11864,6 +11991,264 @@ mod tests {
         }));
     }
 
+    fn classic_page_objects() -> Vec<(u64, u32, Vec<u8>)> {
+        let content = "BT /F1 12 Tf 100 600 Td (Example) Tj ET";
+        let stream = format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        );
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+             /FirstChar 0 /LastChar 255 /Widths [{}] >>",
+            "600 ".repeat(256)
+        );
+        let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                     /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>";
+        vec![
+            (1, 0, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, 0, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, 0, page.to_vec()),
+            (4, 0, stream.into_bytes()),
+            (5, 0, font.into_bytes()),
+            (6, 0, b"/Unparsed".to_vec()),
+        ]
+    }
+
+    fn classic_page_pdf(prefix: &[u8]) -> Vec<u8> {
+        classic_xref_pdf(prefix, classic_page_objects(), " /Root 1 0 R")
+    }
+
+    fn assert_complete_example_page(bytes: &[u8]) {
+        let analysis = analyze_pdf(bytes);
+        assert!(
+            analysis.coverage.incomplete_reasons.is_empty(),
+            "{analysis:?}"
+        );
+        assert_eq!(analysis.extracted_text.len(), 1);
+        assert_eq!(analysis.extracted_text[0].text, "Example");
+        assert_eq!(
+            analysis.extracted_text[0].visibility,
+            PdfTextVisibility::Visible
+        );
+    }
+
+    #[test]
+    fn prefixed_pdf_absolute_xref() {
+        assert_complete_example_page(&classic_page_pdf(b" "));
+        let mut relative = b" ".to_vec();
+        relative.extend_from_slice(&classic_page_pdf(b""));
+        assert_complete_example_page(&relative);
+    }
+
+    #[test]
+    fn prefixed_pdf_ignores_quoted_xref_origins() {
+        // For a header-relative file the competing file offset falls earlier,
+        // inside the last object's value or stream payload.
+        let check_relative = |body: Vec<u8>, target: &str| {
+            let mut objects = classic_page_objects();
+            objects.push((7, 0, body));
+            let plain = classic_xref_pdf(b"", objects, " /Root 1 0 R");
+            let xref = pdf_preflight_startxref(&plain).unwrap();
+            let quoted = plain[..xref]
+                .windows(target.len())
+                .rposition(|w| w == target.as_bytes())
+                .unwrap();
+            let mut relative = vec![b' '; xref - quoted];
+            relative.extend_from_slice(&plain);
+            assert_complete_example_page(&relative);
+        };
+        check_relative(b"/xref".to_vec(), "xref");
+        for target in [
+            "xref",
+            "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>",
+            "8 0 obj\n<< /Type /XRef /Size 1 /W [1 1 2] /Length 4 >>\nstream\n\0\0\0\0\nendstream\nendobj",
+        ] {
+            let stream = format!("<< /Length {} >>\nstream\n{target}\nendstream", target.len());
+            check_relative(stream.into_bytes(), target);
+
+            // With absolute offsets the competing position is later, in the
+            // trailer literal. The fixed-width table keeps this distance stable.
+            let trailer = format!(" /Root 1 0 R /Note ({target})");
+            let page = |prefix: &[u8]| classic_xref_pdf(prefix, classic_page_objects(), &trailer);
+            let plain = page(b"");
+            let xref = pdf_preflight_startxref(&plain).unwrap();
+            let padding = plain[xref..].iter().position(|&b| b == b'(').unwrap() + 1;
+            assert_complete_example_page(&page(&vec![b' '; padding]));
+        }
+    }
+
+    #[test]
+    fn prefixed_pdf_rejects_ambiguous_mixed_and_missing_offsets() {
+        // Both tables address the same page, one from each possible origin.
+        let plain = classic_page_pdf(b"");
+        let xref = pdf_preflight_startxref(&plain).unwrap();
+        let end = plain.windows(9).position(|w| w == b"startxref").unwrap();
+        let section = &plain[xref..end];
+        let mut ambiguous = classic_page_pdf(&vec![b' '; section.len()]);
+        let second = pdf_preflight_startxref(&ambiguous).unwrap() + section.len();
+        ambiguous.splice(second..second, section.iter().copied());
+
+        // A malformed top-level table is not proof that the other origin is safe.
+        let mut malformed = ambiguous.clone();
+        malformed[second + b"xref\n".len()] = b'?';
+
+        // Only startxref is header-relative; object offsets are file-relative.
+        let mut mixed = classic_page_pdf(b" ");
+        mixed.truncate(end + 1);
+        mixed.extend_from_slice(format!("startxref\n{xref}\n%%EOF\n").as_bytes());
+
+        let mut missing = classic_page_pdf(b" ");
+        missing[xref + 1] = b'?';
+
+        for (bytes, expected) in [
+            (ambiguous, "ambiguous offset origins"),
+            (
+                malformed,
+                "active-xref preflight failed before parser entry",
+            ),
+            (mixed, "active-xref preflight failed before parser entry"),
+            (missing, "no matching offset origin"),
+        ] {
+            let analysis = analyze_pdf(&bytes);
+            assert!(analysis.extracted_text.is_empty());
+            assert!(analysis
+                .coverage
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason.contains(expected)));
+            assert!(analysis.findings.iter().any(|finding| {
+                finding.rule_id == RuleId::AnalysisIncomplete && finding.severity == Severity::High
+            }));
+        }
+    }
+
+    #[test]
+    fn prefixed_pdf_absolute_partial_load_retains_intact_text() {
+        let mut bytes = classic_page_pdf(b"\r\n ");
+        let offset = bytes.windows(9).position(|w| w == b"/Unparsed").unwrap();
+        bytes[offset] = b' ';
+        let analysis = analyze_pdf(&bytes);
+        assert_eq!(analysis.extracted_text[0].text, "Example");
+        assert!(analysis
+            .coverage
+            .incomplete_reasons
+            .iter()
+            .any(|reason| reason.contains("omitted an active xref object")));
+        assert!(analysis.findings.iter().any(|finding| {
+            finding.rule_id == RuleId::AnalysisIncomplete && finding.severity == Severity::High
+        }));
+    }
+
+    #[test]
+    fn pdf_compressed_objects_preserve_text_and_trailing_comment() {
+        let plain = build_pdf_with_raw_content(
+            b"BT /F1 12 Tf 100 600 Td (Example) Tj ET % end".to_vec(),
+            None,
+        );
+        let mut doc = lopdf::Document::load_mem(&plain).unwrap();
+        let mut compressed = Vec::new();
+        doc.save_modern(&mut compressed).unwrap();
+        let mut prefixed = b" \r\n".to_vec();
+        prefixed.extend_from_slice(&compressed);
+
+        for bytes in [&plain, &compressed, &prefixed] {
+            let analysis = analyze_pdf(bytes);
+            assert!(
+                analysis.coverage.incomplete_reasons.is_empty(),
+                "{analysis:?}"
+            );
+            assert_eq!(analysis.extracted_text.len(), 1);
+            let text = &analysis.extracted_text[0];
+            assert_eq!(text.text, "Example");
+            assert_eq!(text.visibility, PdfTextVisibility::Visible);
+        }
+    }
+
+    #[test]
+    fn pdf_partial_load_keeps_page_text_and_records_omitted_object() {
+        use lopdf::xref::XrefType;
+
+        for (kind, font_size, visibility) in [
+            (
+                XrefType::CrossReferenceStream,
+                12,
+                PdfTextVisibility::Visible,
+            ),
+            (XrefType::CrossReferenceTable, 0, PdfTextVisibility::Hidden),
+        ] {
+            let mut doc = lopdf::Document::load_mem(&build_pdf(font_size, "Example")).unwrap();
+            doc.reference_table.cross_reference_type = kind;
+            doc.add_object(lopdf::Object::Name(b"Unparsed".to_vec()));
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            // Keep all xref offsets intact but make the unused scalar invalid.
+            let offset = bytes.windows(9).position(|w| w == b"/Unparsed").unwrap();
+            bytes[offset] = b' ';
+            let analysis = analyze_pdf(&bytes);
+            assert_eq!(analysis.extracted_text[0].text, "Example");
+            assert_eq!(analysis.extracted_text[0].visibility, visibility);
+            assert!(analysis
+                .coverage
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason.contains("omitted an active xref object")));
+            assert!(analysis.findings.iter().any(|finding| {
+                finding.rule_id == RuleId::AnalysisIncomplete && finding.severity == Severity::High
+            }));
+            assert_eq!(
+                analysis
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == RuleId::PdfHiddenText),
+                visibility == PdfTextVisibility::Hidden
+            );
+            assert!(!serde_json::to_string(&analysis.findings)
+                .unwrap()
+                .contains("Example"));
+        }
+    }
+
+    #[test]
+    fn pdf_encryption_marker_blocks_unbudgeted_stream_processing() {
+        use lopdf::xref::XrefType;
+
+        for kind in [
+            XrefType::CrossReferenceTable,
+            XrefType::CrossReferenceStream,
+        ] {
+            let mut doc = lopdf::Document::load_mem(&build_pdf(12, "Example")).unwrap();
+            doc.reference_table.cross_reference_type = kind;
+            doc.trailer.set("Encrypt", lopdf::Dictionary::new());
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let analysis = analyze_pdf(&bytes);
+            assert!(analysis.extracted_text.is_empty());
+            assert!(analysis
+                .coverage
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason.contains("encrypted PDF streams cannot be preflighted")));
+        }
+    }
+
+    #[test]
+    fn pdf_strict_header_failure_is_a_coverage_gap() {
+        let mut pdf = build_pdf(12, "Example");
+        // Keep the header magic and xref intact, with garbage after the version.
+        pdf[7] = b'x';
+        let analysis = analyze_pdf(&pdf);
+        assert!(analysis.extracted_text.is_empty());
+        assert!(analysis
+            .coverage
+            .incomplete_reasons
+            .iter()
+            .any(|reason| reason.contains("PDF parse failed")));
+        assert!(analysis.findings.iter().any(|finding| {
+            finding.rule_id == RuleId::AnalysisIncomplete && finding.severity == Severity::High
+        }));
+    }
+
     #[test]
     fn test_pdf_malformed_page_tree_fails_closed_but_zero_pages_is_valid() {
         use lopdf::Object;
@@ -11872,7 +12257,9 @@ mod tests {
             build_pdf_with_page_tree_only(vec![Object::Reference((999, 0))], 1),
             build_pdf_with_page_tree_only(Vec::new(), 1),
         ] {
-            let findings = check_pdf(&pdf);
+            let analysis = analyze_pdf(&pdf);
+            assert!(!analysis.coverage.incomplete_reasons.is_empty());
+            let findings = analysis.findings;
             assert!(
                 findings.iter().any(|finding| {
                     finding.rule_id == RuleId::AnalysisIncomplete
@@ -12417,10 +12804,29 @@ mod tests {
     #[test]
     fn test_pdf_operand_to_f64() {
         assert_eq!(pdf_operand_to_f64(&lopdf::Object::Integer(42)), Ok(42.0));
-        // lopdf::Object::Real is f32 — compare with tolerance.
-        let real_val = pdf_operand_to_f64(&lopdf::Object::Real(3.15)).unwrap();
-        assert!((real_val - 3.15).abs() < 0.001, "got {real_val}");
+        assert_eq!(pdf_operand_to_f64(&lopdf::Object::Real(3.15)), Ok(3.15));
         assert!(pdf_operand_to_f64(&lopdf::Object::Boolean(true)).is_err());
+    }
+
+    #[test]
+    fn pdf_subpixel_font_size_does_not_round_up_to_visible() {
+        // The first size rounds to 1.0 at single precision.
+        let pdf = build_pdf_with_raw_content(
+            b"BT /F1 0.99999999 Tf 100 600 Td (small) Tj /F1 1.0 Tf (normal) Tj ET".to_vec(),
+            None,
+        );
+        let analysis = analyze_pdf(&pdf);
+        assert!(analysis.coverage.incomplete_reasons.is_empty());
+        assert_eq!(analysis.extracted_text[0].text, "small");
+        assert_eq!(
+            analysis.extracted_text[0].visibility,
+            PdfTextVisibility::Hidden
+        );
+        assert_eq!(analysis.extracted_text[1].text, "normal");
+        assert_eq!(
+            analysis.extracted_text[1].visibility,
+            PdfTextVisibility::Visible
+        );
     }
 
     #[test]

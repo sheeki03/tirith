@@ -123,10 +123,46 @@ pub fn run(
     // presentation-strengthening measure; an unsafe target resolution makes the
     // whole dynamic diagnostic value fail closed.
     let explicit_target = file.or(path).map(Path::new);
-    let diagnostic_patterns = early_diagnostic_dlp_patterns(explicit_target);
-    tirith_core::policy::freeze_captured_policy_dlp_patterns(&diagnostic_patterns);
+    let cwd = std::env::current_dir().ok();
+    let anchor = explicit_target.and_then(nearest_existing_policy_anchor);
+    let unresolved_target = explicit_target.is_some() && anchor.is_none();
+    // A distinct caller contributes profiles and diagnostic redaction only.
+    // Reuse the target policy also for those when the two directories coincide.
+    let caller = anchor
+        .as_deref()
+        .filter(|dir| Some(*dir) != cwd.as_deref())
+        .map(|_| Policy::discover(None));
+    let authority = scan::ScanPolicy::discover(anchor.as_deref().or(cwd.as_deref()));
+    let policy = authority.policy();
+    let caller_policy = caller.as_ref().unwrap_or(policy);
+    let combined;
+    let diagnostic_patterns = if unresolved_target || policy.effective_unavailable() {
+        combined = vec![FAIL_CLOSED_DIAGNOSTIC_DLP_PATTERN.to_string()];
+        &combined
+    } else if caller.is_some() {
+        combined = combine_early_diagnostic_dlp_patterns(caller_policy, policy);
+        &combined
+    } else {
+        &caller_policy.dlp_custom_patterns
+    };
+    tirith_core::policy::freeze_captured_policy_dlp_patterns(diagnostic_patterns);
     let diagnostic_compiled =
-        tirith_core::redact::CompiledCustomPatterns::new_silent(&diagnostic_patterns);
+        tirith_core::redact::CompiledCustomPatterns::new_silent(diagnostic_patterns);
+
+    // Missing explicit targets remain operational errors, including when the
+    // nearest policy cannot be loaded. Do not let a filter hide either error.
+    if let Some(target) = explicit_target {
+        let kind = if file.is_some() { "file" } else { "path" };
+        if !explicit_target_exists(target, kind, &diagnostic_compiled) {
+            return 1;
+        }
+    }
+    // A named profile is selected from the caller's policy. Without a profile
+    // the caller contributes only diagnostic redaction, not scan authority.
+    let refuse_before_scan = unresolved_target
+        || policy.effective_unavailable()
+        || (profile.is_some() && caller_policy.effective_unavailable());
+
     let mut effective_include: Vec<String> = include.to_vec();
     let mut effective_exclude: Vec<String> = exclude.to_vec();
     let mut effective_ignore: Vec<String> = ignore.to_vec();
@@ -135,8 +171,7 @@ pub fn run(
     let mut rule_overlay: Vec<(RuleId, ProfileRuleAction)> = Vec::new();
 
     if let Some(profile_name) = profile {
-        let policy = Policy::discover(None);
-        let policy_profile = policy.scan.profiles.get(profile_name);
+        let policy_profile = caller_policy.scan.profiles.get(profile_name);
         let built_in = built_in_profile(profile_name);
 
         if let Some(scan_profile) = policy_profile {
@@ -184,59 +219,57 @@ pub fn run(
 
     let fail_on_severity = parse_severity(&effective_fail_on, &diagnostic_compiled);
 
-    if stdin {
-        return run_stdin(json, sarif, ci, fail_on_severity, &rule_overlay);
-    }
-
-    if let Some(file_path) = file {
-        // An explicitly requested target is part of the CLI contract, not an
-        // optional discovery location. Validate it before include/exclude/ignore
-        // filters so a missing target can never turn into a successful no-op.
-        if !explicit_target_exists(
-            std::path::Path::new(file_path),
-            "file",
-            &diagnostic_compiled,
-        ) {
-            return 1;
-        }
-        if should_skip_file(
-            file_path,
-            &effective_include,
-            &effective_exclude,
-            &effective_ignore,
-        ) {
-            return 0;
-        }
-        return run_single_file(file_path, json, sarif, ci, fail_on_severity, &rule_overlay);
-    }
-
-    let scan_path = path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-    // The default current-directory scan remains best-effort discovery, but an
-    // explicitly supplied positional target must exist. In particular, do not
-    // route a missing path into the directory collector and report a clean
-    // zero-file scan.
-    if path.is_some() && !explicit_target_exists(&scan_path, "path", &diagnostic_compiled) {
-        return 1;
-    }
-
-    if scan_path.is_file() {
-        let path_str = scan_path.display().to_string();
-        if should_skip_file(
-            &path_str,
-            &effective_include,
-            &effective_exclude,
-            &effective_ignore,
-        ) {
-            return 0;
-        }
-        return run_single_file(&path_str, json, sarif, ci, fail_on_severity, &rule_overlay);
+    let single_file = file.or_else(|| path.filter(|p| Path::new(p).is_file()));
+    if stdin || single_file.is_some() {
+        let report = if refuse_before_scan {
+            scan::ScanReport::refused_file()
+        } else if let Some(file_path) = single_file {
+            if should_skip_file(
+                file_path,
+                &effective_include,
+                &effective_exclude,
+                &effective_ignore,
+            ) {
+                return 0;
+            }
+            let path = Path::new(file_path);
+            if !explicit_target_exists(path, "file", &diagnostic_compiled) {
+                return 1;
+            }
+            authority.scan_file(path)
+        } else {
+            const MAX_STDIN: u64 = scan::MAX_FILE_SIZE;
+            let mut bytes = Vec::new();
+            if let Err(e) = std::io::stdin().take(MAX_STDIN + 1).read_to_end(&mut bytes) {
+                eprintln!("tirith scan: failed to read stdin: {e}");
+                return 1;
+            }
+            if bytes.len() as u64 > MAX_STDIN {
+                eprintln!("tirith scan: stdin exceeds 10 MiB limit");
+                eprintln!("  try: tirith scan --file /path/to/file  (scan the file directly)");
+                return 1;
+            }
+            if bytes.is_empty() {
+                return 0;
+            }
+            authority.scan_stdin(&String::from_utf8_lossy(&bytes), &bytes)
+        };
+        return finish_file_scan(
+            report,
+            policy,
+            json,
+            sarif,
+            ci,
+            fail_on_severity,
+            &rule_overlay,
+        );
     }
 
     let config = ScanConfig {
-        path: scan_path,
+        path: path
+            .map(PathBuf::from)
+            .or(cwd)
+            .unwrap_or_else(|| PathBuf::from(".")),
         recursive: true,
         fail_on: fail_on_severity,
         ignore_patterns: effective_ignore,
@@ -245,10 +278,40 @@ pub fn run(
         max_files: None,
     };
 
-    let mut result = scan::scan(&config);
-    // Preserve analyzer-originated incompleteness before a presentation profile
-    // can suppress or transform its finding.
-    let analyzer_incomplete = result.analysis_incomplete();
+    let mut coverage_findings = Vec::new();
+    let mut coverage_failed = false;
+    let report = if refuse_before_scan {
+        scan::ScanReport::refused_directory()
+    } else {
+        authority.scan(&config, |gap, candidate| {
+            // A nested policy can tighten coverage, never cancel a scan-root
+            // obligation. Finalize while the exact candidate snapshot is live.
+            let policies = std::iter::once(candidate)
+                .chain((!std::ptr::eq(candidate, policy)).then_some(policy));
+            let finding = policies
+                .filter_map(|effective| {
+                    if ci && !coverage_failed {
+                        coverage_failed = gap_requires_failure(gap, effective);
+                    }
+                    scan::build_analysis_incomplete_finding(gap, effective)
+                })
+                .max_by_key(|finding| finding.severity);
+            if let Some(finding) = finding {
+                let location = &gap.location;
+                let path = if location.member_path.is_some() {
+                    PathBuf::from(location.to_string())
+                } else {
+                    gap.primary_path().unwrap_or(&config.path).to_path_buf()
+                };
+                coverage_findings.push((path, gap.kind, finding));
+            }
+        })
+    };
+    let policy_failed = ci_policy_failure(&report, ci, json || sarif);
+    let mut result = report.result;
+    // This aggregate includes truncation, all gaps and analyzer/refusal
+    // findings. Capture it before a presentation profile can change findings.
+    let analysis_incomplete = result.analysis_incomplete();
     // Apply the overlay before output and the exit-code decision, so CI sees the
     // profile's verdict. `scanned_count` is left untouched.
     if !rule_overlay.is_empty() {
@@ -258,51 +321,23 @@ pub fn run(
         }
     }
 
-    // A2 — assemble the driver-level `AnalysisIncomplete` findings from the
-    // recorded coverage gaps and attach each to a synthetic file entry (its
-    // gap path) so it flows through the existing JSON/SARIF/human emitters and is
-    // counted by `total_findings` / `has_findings_at_or_above`. Done BEFORE the
-    // exit decision so a Fail-action gap can drive a non-zero code.
-    // Discover policy from the SCAN TARGET (not the caller's cwd) so scanning another
-    // tree applies THAT tree's repo policy to the AnalysisIncomplete synthesis and CI
-    // coverage decision, consistent with the engine's own discovery.
-    let scan_root = config.path.display().to_string();
-    let policy = Policy::discover(Some(&scan_root));
+    // Export under the same target authority that admitted the scan.
     tirith_core::policy::freeze_captured_policy_dlp_patterns(&policy.dlp_custom_patterns);
     let compiled_dlp =
         tirith_core::redact::CompiledCustomPatterns::new_silent(&policy.dlp_custom_patterns);
     let dlp_incomplete = compiled_dlp.incomplete_reason().is_some();
-    // Each finding is paired with the EXACT `SubjectLocation` of its gap, so the
-    // file entry resolves to that gap's own path by exact equality. Matching back
-    // by a substring of the finding's description is WRONG: one gap's location can
-    // be a prefix of another's (`/a/b.so` vs `/a/b.so.bak`), so a substring match
-    // mislabels the finding. The human/JSON output reads the per-file `path`.
-    let coverage_findings =
-        scan::build_analysis_incomplete_findings_located(&result.coverage_gaps, &policy);
-    for (location, finding) in coverage_findings {
-        // Preserve the gap's member-qualified location (`outer.whl!/member`) so the
-        // synthetic finding attributes to the exact member, not just the outer
-        // container; the rendered form matches the coverage gap's own location. A
-        // non-member gap keeps its real on-disk path (outer, else installed, else root).
-        let path = if location.member_path.is_some() {
-            PathBuf::from(location.to_string())
-        } else {
-            location
-                .outer_path
-                .clone()
-                .or_else(|| location.installed_path.clone())
-                .unwrap_or_else(|| config.path.clone())
-        };
+    // Keep the exact gap location (including archive members) rather than
+    // guessing its file from a substring in a finding's description.
+    for (path, kind, finding) in coverage_findings {
         // A PDF analyzer gap already has its precise analyzer-originated
         // `AnalysisIncomplete` finding. Keep the typed root gap, but do not add
         // a second generic row for the same file unless an output overlay
         // removed the original finding.
-        let analyzer_finding_already_present = result.coverage_gaps.iter().any(|gap| {
-            gap.location == location && gap.kind == scan::CoverageGapKind::PdfAnalyzerIncomplete
-        }) && result
-            .file_results
-            .iter()
-            .any(|file| file.path == path && file.has_analysis_incomplete_finding());
+        let analyzer_finding_already_present = kind == scan::CoverageGapKind::PdfAnalyzerIncomplete
+            && result
+                .file_results
+                .iter()
+                .any(|file| file.path == path && file.has_analysis_incomplete_finding());
         if analyzer_finding_already_present {
             continue;
         }
@@ -314,8 +349,6 @@ pub fn run(
         });
     }
 
-    let analysis_incomplete =
-        result.truncated || !result.coverage_gaps.is_empty() || analyzer_incomplete;
     let decision_has_findings_at_or_above = result.has_findings_at_or_above(fail_on_severity);
     let decision_total_findings = result.total_findings();
     for file_result in &mut result.file_results {
@@ -394,17 +427,9 @@ pub fn run(
         }
     }
 
-    // CI fail-closed on incompleteness: the existing panic rule, PLUS a
-    // security-relevant gap under `require_complete`, PLUS any gap whose effective
-    // action is Fail.
-    let ci_coverage_fail = ci
-        && (!result.panic_files.is_empty()
-            || coverage_requires_failure(&result.coverage_gaps, &policy));
+    let ci_coverage_fail = ci && (!result.panic_files.is_empty() || coverage_failed);
 
-    if decision_has_findings_at_or_above {
-        1
-    } else if ci_coverage_fail {
-        // Fail closed in CI: an incomplete scan must not report success.
+    if decision_has_findings_at_or_above || policy_failed || ci_coverage_fail {
         1
     } else if ci {
         // repo-0230: under --ci, findings BELOW --fail-on must not fail the
@@ -425,174 +450,33 @@ pub fn run(
     }
 }
 
-fn run_stdin(
+// Read the authority decision before any profile, redaction or output bound
+// changes the findings. A refusal fails CI even below --fail-on critical.
+fn ci_policy_failure<T>(report: &scan::ScanReport<T>, ci: bool, machine_output: bool) -> bool {
+    let failed = ci && report.policy_unavailable;
+    if failed && !machine_output {
+        eprintln!("tirith scan: --ci: effective policy is unavailable; refusing to pass");
+    }
+    failed
+}
+
+fn finish_file_scan(
+    report: scan::ScanReport<scan::FileScanResult>,
+    policy: &Policy,
     json: bool,
     sarif: bool,
     ci: bool,
     fail_on: Severity,
     rule_overlay: &[(RuleId, ProfileRuleAction)],
 ) -> i32 {
-    const MAX_STDIN: u64 = 10 * 1024 * 1024;
-
-    let mut raw_bytes = Vec::new();
-    if let Err(e) = std::io::stdin()
-        .take(MAX_STDIN + 1)
-        .read_to_end(&mut raw_bytes)
-    {
-        eprintln!("tirith scan: failed to read stdin: {e}");
-        return 1;
-    }
-    if raw_bytes.len() as u64 > MAX_STDIN {
-        eprintln!("tirith scan: stdin exceeds 10 MiB limit");
-        eprintln!("  try: tirith scan --file /path/to/file  (scan the file directly)");
-        return 1;
-    }
-    if raw_bytes.is_empty() {
-        return 0;
-    }
-
-    let content = String::from_utf8_lossy(&raw_bytes).into_owned();
-    let mut result = scan::scan_stdin(&content, &raw_bytes);
+    let policy_failed = ci_policy_failure(&report, ci, json || sarif);
+    let mut result = report.result;
     let analysis_incomplete = result.analysis_incomplete();
-    let coverage_gaps = result.coverage_gaps.clone();
-    if !rule_overlay.is_empty() {
-        result.findings = apply_rule_overlay(std::mem::take(&mut result.findings), rule_overlay);
-    }
-    let decision_has_findings_at_or_above = result.findings.iter().any(|f| f.severity >= fail_on);
-    let decision_has_findings = !result.findings.is_empty();
-    let decision_total_findings = result.findings.len();
-    let policy = Policy::discover(None);
+    let coverage_gaps = std::mem::take(&mut result.coverage_gaps);
     tirith_core::policy::freeze_captured_policy_dlp_patterns(&policy.dlp_custom_patterns);
     let compiled_dlp =
         tirith_core::redact::CompiledCustomPatterns::new_silent(&policy.dlp_custom_patterns);
     let dlp_incomplete = compiled_dlp.incomplete_reason().is_some();
-    tirith_core::redact::redact_findings_with_compiled(&mut result.findings, &compiled_dlp);
-    tirith_core::verdict::bound_findings_for_output(&mut result.findings);
-
-    // Parser-originated coverage can still be incomplete for stdin even though
-    // there is no filesystem path; retain its synthetic `<stdin>` location.
-    // Write failure must not be a `0` success — see `run`.
-    let output_ok = if sarif {
-        print_sarif_file_result(
-            &result,
-            &coverage_gaps,
-            analysis_incomplete,
-            decision_total_findings,
-            &compiled_dlp,
-            dlp_incomplete,
-        )
-    } else if json {
-        print_json_file_result(
-            &result,
-            &coverage_gaps,
-            analysis_incomplete,
-            &compiled_dlp,
-            dlp_incomplete,
-        )
-    } else {
-        if !ci {
-            let mut human = tirith_core::output::HumanInvocationWriter::new(
-                std::io::stderr().lock(),
-                tirith_core::style::use_color_for(tirith_core::style::Stream::Stderr),
-            );
-            let mut failed = false;
-            failed |= write_policy_diagnostics_human(&compiled_dlp, &mut human).is_err();
-            if let Some(reason) = compiled_dlp.incomplete_reason() {
-                failed |= writeln!(
-                    human,
-                    "tirith scan: WARNING: DLP redaction plan is incomplete ({reason}); dynamic output fields were fully redacted."
-                )
-                .is_err();
-            }
-            failed |= print_human_file_result(&result, &compiled_dlp, &mut human).is_err();
-            failed |= print_coverage_gaps_human(&coverage_gaps, &compiled_dlp, &mut human).is_err();
-            failed |= human.finish().is_err();
-            if failed {
-                return 1;
-            }
-        }
-        true
-    };
-
-    let ci_coverage_fail = ci && coverage_requires_failure(&coverage_gaps, &policy);
-    if decision_has_findings_at_or_above || ci_coverage_fail {
-        1
-    } else if decision_has_findings {
-        2
-    } else if !output_ok {
-        1
-    } else {
-        0
-    }
-}
-
-fn run_single_file(
-    file_path: &str,
-    json: bool,
-    sarif: bool,
-    ci: bool,
-    fail_on: Severity,
-    rule_overlay: &[(RuleId, ProfileRuleAction)],
-) -> i32 {
-    let path = PathBuf::from(file_path);
-    // Discover policy from the scanned FILE's directory (not the caller's cwd)
-    // before diagnostics so a raced-away target path is still bounded and
-    // redacted with the same snapshot as the scan.
-    let file_dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.display().to_string(),
-        _ => ".".to_string(),
-    };
-    let policy = Policy::discover(Some(&file_dir));
-    tirith_core::policy::freeze_captured_policy_dlp_patterns(&policy.dlp_custom_patterns);
-    let compiled_dlp =
-        tirith_core::redact::CompiledCustomPatterns::new_silent(&policy.dlp_custom_patterns);
-    let dlp_incomplete = compiled_dlp.incomplete_reason().is_some();
-    if !path.exists() {
-        let mut human = tirith_core::output::HumanInvocationWriter::new(
-            std::io::stderr().lock(),
-            tirith_core::style::use_color_for(tirith_core::style::Stream::Stderr),
-        );
-        let shown =
-            tirith_core::output::sanitize_human_field_with_compiled(file_path, &compiled_dlp);
-        let _ = writeln!(human, "tirith scan: file not found: {shown}");
-        let _ = writeln!(human, "  try: tirith scan ./  (scan the current directory)");
-        let _ = human.finish();
-        return 1;
-    }
-
-    // Route through the guarded scan so a coverage gap (oversized / unreadable /
-    // unsupported artifact / hash-budget) or a rule panic carries a reason into
-    // the JSON/SARIF/exit path instead of being read as "clean".
-    use scan::{CoverageGap, FileScanResult, GuardedScanOutcome, ScanFileOutcome};
-    let outcome = scan::scan_single_file_guarded(&path);
-    // A RulePanic must fail `--ci` UNCONDITIONALLY (matching the directory path), so
-    // capture it before the outcome is consumed by the match below.
-    let was_panic = matches!(outcome, GuardedScanOutcome::RulePanic(_));
-    let (mut result, coverage_gaps): (FileScanResult, Vec<CoverageGap>) = match outcome {
-        GuardedScanOutcome::Completed(ScanFileOutcome::Scanned(r)) => {
-            let coverage_gaps = r.coverage_gaps.clone();
-            (r, coverage_gaps)
-        }
-        GuardedScanOutcome::Completed(ScanFileOutcome::Skipped(gap))
-        | GuardedScanOutcome::RulePanic(gap) => {
-            // No analyzed content: synthesize a result carrying only the
-            // driver-assembled `AnalysisIncomplete` findings (if the gap is
-            // security-relevant and not policy-ignored) so the gap surfaces in
-            // every output and the exit code.
-            let findings =
-                scan::build_analysis_incomplete_findings(std::slice::from_ref(&gap), &policy);
-            (
-                FileScanResult {
-                    path: path.clone(),
-                    findings,
-                    is_config_file: false,
-                    coverage_gaps: Vec::new(),
-                },
-                vec![gap],
-            )
-        }
-    };
-    let analyzer_incomplete = result.analysis_incomplete();
     if !rule_overlay.is_empty() {
         result.findings = apply_rule_overlay(std::mem::take(&mut result.findings), rule_overlay);
     }
@@ -601,8 +485,6 @@ fn run_single_file(
     let decision_total_findings = result.findings.len();
     tirith_core::redact::redact_findings_with_compiled(&mut result.findings, &compiled_dlp);
     tirith_core::verdict::bound_findings_for_output(&mut result.findings);
-
-    let analysis_incomplete = !coverage_gaps.is_empty() || analyzer_incomplete;
 
     // Write failure must not be a `0` success — see `run`.
     let output_ok = if sarif {
@@ -647,13 +529,15 @@ fn run_single_file(
         true
     };
 
-    // CI fail-closed on incompleteness: a security-relevant gap under
-    // `require_complete`, or any gap whose effective action is Fail.
-    let ci_coverage_fail = ci && (was_panic || coverage_requires_failure(&coverage_gaps, &policy));
+    let ci_coverage_fail = ci
+        && coverage_gaps
+            .iter()
+            .any(|gap| gap_requires_failure(gap, policy));
 
-    if decision_has_findings_at_or_above || ci_coverage_fail {
+    if decision_has_findings_at_or_above || policy_failed || ci_coverage_fail {
         1
     } else if decision_has_findings {
+        // File and stdin scans retain the below-threshold status even in CI.
         2
     } else if !output_ok {
         1
@@ -662,71 +546,24 @@ fn run_single_file(
     }
 }
 
-/// Whether a set of coverage gaps must FAIL a CI run under `policy`: an
-/// intrinsically security-relevant directory-enumeration failure always fails;
-/// otherwise `scan.require_complete` must be set with a security-relevant gap, or
-/// a SECURITY-RELEVANT gap must have effective [`GapAction::Fail`].
-/// The policy-driven conditions gate on security-relevance so the exit decision matches the
-/// AnalysisIncomplete finding assembly (which only emits for security-relevant gaps) -
-/// the scan never exits non-zero with an empty findings list. Shared by the directory
-/// and single-file paths so both fail closed identically.
-fn coverage_requires_failure(gaps: &[scan::CoverageGap], policy: &Policy) -> bool {
+/// Enumeration failures and panics always fail CI. Other gaps must be
+/// security-relevant, and an explicit Ignore overrides `require_complete`.
+fn gap_requires_failure(gap: &scan::CoverageGap, policy: &Policy) -> bool {
     use tirith_core::policy::GapAction;
-    // A failed directory enumeration hides an unknown set of paths before their
-    // kinds can be classified. `--ci` therefore fails on it unconditionally,
-    // including when an operator policy ignores ordinary unreadable files.
-    if gaps
-        .iter()
-        .any(|g| g.kind == scan::CoverageGapKind::EnumerationFailed)
-    {
+    if matches!(
+        gap.kind,
+        scan::CoverageGapKind::EnumerationFailed | scan::CoverageGapKind::Panicked
+    ) {
         return true;
     }
-    // `require_complete` fails on a security-relevant gap, BUT a per-kind `Ignore` action is
-    // an explicit operator override for that kind: an Ignore'd gap produces no
-    // AnalysisIncomplete finding, so it must not fail the run either (else exit 1 pairs with
-    // zero findings). Both this gate and the Fail-action one below exclude Ignore'd gaps, so
-    // the exit decision always matches the findings list.
-    if policy.scan.require_complete
-        && gaps.iter().any(|g| {
-            scan::gap_is_security_relevant(g)
-                && policy.scan.action_for_gap_kind(g.kind) != GapAction::Ignore
-        })
-    {
-        return true;
+    match policy.scan.action_for_gap_kind(gap.kind) {
+        GapAction::Ignore => false,
+        GapAction::Warn => policy.scan.require_complete && scan::gap_is_security_relevant(gap),
+        GapAction::Fail => scan::gap_is_security_relevant(gap),
     }
-    // A Fail-action gap fails the run ONLY when it is security-relevant. Without this gate,
-    // a non-security-relevant gap with a Fail action (e.g. an oversized benign `notes.txt`
-    // under `oversized_file_action: fail`) exits 1 with ZERO findings, since finding
-    // assembly skips non-security-relevant gaps - a self-inconsistent exit-code/findings
-    // pair for a CI consumer.
-    gaps.iter().any(|g| {
-        scan::gap_is_security_relevant(g)
-            && policy.scan.action_for_gap_kind(g.kind) == GapAction::Fail
-    })
 }
 
 const FAIL_CLOSED_DIAGNOSTIC_DLP_PATTERN: &str = "(?s).+";
-
-/// Resolve the DLP plan for diagnostics emitted before the scan target itself
-/// can be opened. An explicit target owns the primary plan; the caller's plan is
-/// retained as a union so diagnostics produced while resolving either snapshot
-/// cannot be weakened by switching repositories.
-fn early_diagnostic_dlp_patterns(explicit_target: Option<&Path>) -> Vec<String> {
-    let caller_policy = Policy::discover(None);
-    let Some(target) = explicit_target else {
-        return caller_policy.dlp_custom_patterns;
-    };
-
-    let Some(anchor) = nearest_existing_policy_anchor(target) else {
-        return vec![FAIL_CLOSED_DIAGNOSTIC_DLP_PATTERN.to_string()];
-    };
-    let Some(anchor) = anchor.to_str() else {
-        return vec![FAIL_CLOSED_DIAGNOSTIC_DLP_PATTERN.to_string()];
-    };
-    let target_policy = Policy::discover(Some(anchor));
-
-    combine_early_diagnostic_dlp_patterns(&caller_policy, &target_policy)
-}
 
 fn combine_early_diagnostic_dlp_patterns(
     caller_policy: &Policy,
@@ -736,9 +573,7 @@ fn combine_early_diagnostic_dlp_patterns(
     // closed mode, is represented by Policy's explicit fail-closed snapshot.
     // It carries no trustworthy custom patterns, so redact every dynamic field
     // rather than reconstructing a secret while formatting the error path.
-    if caller_policy.path.as_deref() == Some("fail-closed")
-        || target_policy.path.as_deref() == Some("fail-closed")
-    {
+    if caller_policy.effective_unavailable() || target_policy.effective_unavailable() {
         return vec![FAIL_CLOSED_DIAGNOSTIC_DLP_PATTERN.to_string()];
     }
 
@@ -1076,7 +911,7 @@ fn print_human_result(
     let files_with_findings = result
         .file_results
         .iter()
-        .filter(|r| !r.findings.is_empty())
+        .filter(|r| !r.path.as_os_str().is_empty() && !r.findings.is_empty())
         .count();
 
     if total == 0 {
@@ -1090,9 +925,12 @@ fn print_human_result(
 
     write!(
         writer,
-        "tirith scan: {} files scanned, {} finding(s) in {} file(s)",
-        result.scanned_count, total, files_with_findings
+        "tirith scan: {} files scanned, {} finding(s)",
+        result.scanned_count, total
     )?;
+    if files_with_findings > 0 {
+        write!(writer, " in {files_with_findings} file(s)")?;
+    }
 
     for file_result in &result.file_results {
         if file_result.findings.is_empty() {
@@ -1103,14 +941,16 @@ fn print_human_result(
         } else {
             ""
         };
-        write!(
-            writer,
-            "\n\n  {}{label}",
-            tirith_core::output::sanitize_human_field_with_compiled(
-                &file_result.path.display().to_string(),
-                compiled
-            )
-        )?;
+        if !file_result.path.as_os_str().is_empty() {
+            write!(
+                writer,
+                "\n\n  {}{label}",
+                tirith_core::output::sanitize_human_field_with_compiled(
+                    &file_result.path.display().to_string(),
+                    compiled
+                )
+            )?;
+        }
         for finding in &file_result.findings {
             let severity = tirith_core::style::severity_label(
                 &finding.severity,
@@ -1253,12 +1093,12 @@ fn print_sarif_result(
                 }
                 findings.push(SarifFinding {
                     finding,
-                    file_path: Some(cap_sarif_path(
-                        &tirith_core::redact::redact_sanitize_redact_with_compiled(
+                    file_path: (!file.path.as_os_str().is_empty()).then(|| {
+                        cap_sarif_path(&tirith_core::redact::redact_sanitize_redact_with_compiled(
                             &file.path.display().to_string(),
                             compiled,
-                        ),
-                    )),
+                        ))
+                    }),
                     line_number: None,
                     suppressed: false,
                 });
@@ -1300,12 +1140,12 @@ fn print_sarif_file_result(
         .into_iter()
         .map(|finding| SarifFinding {
             finding,
-            file_path: Some(cap_sarif_path(
-                &tirith_core::redact::redact_sanitize_redact_with_compiled(
+            file_path: (!result.path.as_os_str().is_empty()).then(|| {
+                cap_sarif_path(&tirith_core::redact::redact_sanitize_redact_with_compiled(
                     &sarif_location_for_finding(finding, &result.path, coverage_gaps),
                     compiled,
-                ),
-            )),
+                ))
+            }),
             line_number: None,
             suppressed: false,
         })
@@ -1469,20 +1309,19 @@ fn print_human_file_result(
     compiled: &tirith_core::redact::CompiledCustomPatterns,
     writer: &mut tirith_core::output::HumanInvocationWriter<impl std::io::Write>,
 ) -> std::io::Result<()> {
-    let path_display = tirith_core::output::sanitize_human_field_with_compiled(
-        &result.path.display().to_string(),
-        compiled,
-    );
+    write!(writer, "tirith scan: ")?;
+    if !result.path.as_os_str().is_empty() {
+        let path_display = tirith_core::output::sanitize_human_field_with_compiled(
+            &result.path.display().to_string(),
+            compiled,
+        );
+        write!(writer, "{path_display} — ")?;
+    }
     if result.findings.is_empty() {
-        writeln!(writer, "tirith scan: {path_display} — no issues found")?;
-        return Ok(());
+        return writeln!(writer, "no issues found");
     }
 
-    writeln!(
-        writer,
-        "tirith scan: {path_display} — {} finding(s)",
-        result.findings.len()
-    )?;
+    writeln!(writer, "{} finding(s)", result.findings.len())?;
 
     for finding in &result.findings {
         let sev = tirith_core::style::severity_label(
@@ -1553,10 +1392,7 @@ fn should_skip_file(
         }
     }
 
-    negated_includes.iter().any(|p| {
-        tirith_core::scan::matches_ignore_pattern(file_name, p)
-            || tirith_core::scan::matches_ignore_pattern(file_path, p)
-    })
+    matches(&negated_includes)
 }
 
 #[cfg(test)]
@@ -1576,7 +1412,7 @@ mod tests {
         policy.scan.unreadable_file_action = Some(tirith_core::policy::GapAction::Ignore);
 
         assert!(
-            coverage_requires_failure(&[gap], &policy),
+            gap_requires_failure(&gap, &policy),
             "CI must fail before path-kind or unreadable Ignore filtering"
         );
     }

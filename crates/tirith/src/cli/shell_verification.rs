@@ -103,7 +103,11 @@ pub(super) fn configuration_paths(
         .collect();
     // Include the actual integration source when an external bundle is selected.
     // Embedded integration bytes are already bound by the authenticated binary.
-    if let Some(dir) = super::init::find_hook_dir_readonly() {
+    let (source, dir) = super::init::find_hook_dir_readonly(family);
+    if source == super::init::HookSource::ExplicitUnavailable {
+        return Err("requested hook unavailable in TIRITH_SHELL_DIR".into());
+    }
+    if let Some(dir) = dir {
         let name = match family {
             "bash" => "bash-hook.bash",
             "zsh" => "zsh-hook.zsh",
@@ -122,7 +126,7 @@ pub(super) fn configuration_paths(
 }
 
 pub fn run(action: &str, id: Option<&str>, channel: ShellReceiptChannel) -> i32 {
-    let result = (|| -> Result<i32, String> {
+    let verify = || -> Result<i32, String> {
         let loaded = read_fingerprint()?;
         if action == "start" && id.is_none() {
             let paths = configuration_paths(channel)?;
@@ -172,8 +176,10 @@ pub fn run(action: &str, id: Option<&str>, channel: ShellReceiptChannel) -> i32 
                 1
             },
         )
-    })();
-    match result {
+    };
+    // Match the hook's `check` scope from challenge creation through the
+    // final status projection, which revalidates policy again.
+    match tirith_core::policy::with_check_offline(super::offline_env_active(), verify) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("tirith: shell verification unavailable: {error}");

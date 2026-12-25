@@ -8,6 +8,240 @@ summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
 
+## Unreleased compatibility changes
+
+**Rust callers:** `tirith_core::policy_migrations::MigrationError` adds
+`InvalidField { field, expected }`. This breaks exhaustive matches against
+the 0.5 enum and requires the next minor release, not a 0.5.x patch. Handle
+`MigrationError::InvalidField { field, expected }` as a rejected policy:
+`field` identifies the declaration and `expected` describes the required
+shape. This is distinct from an invalid or unsupported schema version.
+
+`audit_aggregator::filter_records` is removed. Call `try_filter_records` and
+handle its error: an unreadable bound or stored timestamp means the answer is
+unknown. The removed function compared such values as text. For the same
+reason `tirith audit export` and `tirith audit report` now exit 1 for a bound
+such as `2026-01` or `2026-01-05T00:00:00`. Write a date (`2026-01-05`) or a
+timestamp with an offset (`2026-01-05T00:00:00Z`).
+
+`ThreatDbWriter::build`, `build_format` and `write_to` take a
+`SigningKey` from `ed25519-dalek` 3, not 2. The key and signature bytes are the
+same, so databases signed before the change still verify. Convert a key with
+`SigningKey::from_bytes(&old_key.to_bytes())`.
+
+**Policy authors:** the schema stays at 2. An absent `schema_version` still
+means v1. In v1, top-level `internal_package_names` must be a list of
+nonblank strings. Tirith merges them into `package_policy.internal_package_names`
+in memory, preserving existing entries and each legacy name's coverage
+across ecosystems. In **both v1 and v2**, each nested entry needs a nonblank
+string `name` and, if present, a string or null `ecosystem`.
+
+A policy that loaded in 0.5.x can now be rejected **before migration**.
+Examples include a v1 list such as `[tool, 123]`, an empty or whitespace-only
+name, or a nested entry missing `name`. If the selected policy fails to load,
+even a clean command blocks by default (`tirith check` exits 1). Look for
+`policy_path_used: "fail-closed"` and `tirith-effective-policy-unavailable`.
+Correct the reported field, run `tirith policy validate` on that policy and
+retry the check. The loader does not edit the file.
+
+**CLI callers:** when comparing verdicts, distinguish a [literal POSIX `LD_LIBRARY_PATH`
+clear](troubleshooting.md#clearing-a-library-search-path) from a list with
+empty components. Only the former avoids that assignment's loader finding.
+A [numeric curl operand](troubleshooting.md#numeric-curl-destinations-and-ports)
+can be a second host, not a port. Keep findings for each destination.
+
+**Agent skills:** `tirith check` can return `requires_approval: true` with exit 2
+for a command that installs an agent skill or runs a skill's script, with no
+approval rule in your policy. The fallback is `block`. A caller that already
+denies on `requires_approval: true` needs no change. Six rule IDs are new:
+`skill_known_malicious`, `skill_hidden_code`, `skill_bundled_modules`,
+`skill_runs_on_install`, `skill_unverified` and `skill_install_blocked`.
+
+The policy key `block_skill_installs` is optional and defaults to `false`.
+Tirith 0.5.x does not know the key, so it does not enforce it. Upgrade every
+machine that has to follow it.
+
+**Audit log on macOS:** Tirith 0.5.x waits until the drive has stored every audit
+entry. The next minor release writes the entries in the same order but does not
+wait, because that wait was most of the delay before a command. After a power cut
+the last entries can be missing. Set the optional policy key
+`audit_flush_to_disk: true` to keep the wait. It defaults to `false`, a repository
+policy can only turn it on, and 0.5.x ignores it. Linux and Windows still wait.
+
+### Time and YAML migration
+
+**Not published yet.** The next minor release requires Rust **1.89.0** for
+native builds and for Rust programs that use `tirith-core`. The published
+0.5.x releases keep their **1.83.0** minimum. The patched DNS,
+PDF, archive and signature libraries need Rust 1.85 to 1.88, so staying on 1.83
+would mean excusing known advisories in every release.
+
+In the [dependency checks](release-checklist.md#package-and-cli-evidence),
+Rust 1.83.0 builds only the pristine pre-migration `main` checkout at
+`3a1a806ce4f20f824f6dccdb0898b8f8345ad39c` with its original locks.
+That historical comparison is neither a test of the published binaries nor
+evidence that the candidate or a fresh dependency resolution works on 1.83.0.
+
+#### Updating a Rust caller
+
+Use `jiff` 0.2 (the candidate uses 0.2.35 with `std` and `serde`). The types
+are not interchangeable with `chrono`:
+
+| Previously | Candidate | Examples in `tirith_core` |
+|---|---|---|
+| `chrono::DateTime<chrono::Utc>` | `jiff::Timestamp` | Clock supplied to `trust_grants::expiry`, `policy_rollout::ImpactRequest::now` and `history_aggregate::summarize` |
+| `chrono::DateTime<chrono::Utc>` grant expiry | `utc::GrantDeadline` | `Expiry::Active` payload and `policy_rollout::ExceptionImpact::expires_at` |
+| `chrono::Duration` | `jiff::SignedDuration` | Elapsed time from `now.duration_since(earlier)`; use checked arithmetic for deadlines |
+| `chrono::NaiveDate` | `jiff::civil::Date` | `command_card::Card::not_expired` and `verify_against_trusted` take a date; `history_aggregate::AggregateReport` returns `window_start` and `window_end` as dates |
+
+Replace `Utc::now()` with `Timestamp::now()` at the clock source. If the caller
+injects time, keep passing that same instant through the decision. For example,
+this fixed clock exercises a grant at its exact deadline:
+
+```rust
+use jiff::{SignedDuration, Timestamp};
+use tirith_core::trust_grants::{expiry, Expiry};
+use tirith_core::utc;
+
+let now: Timestamp = utc::parse_rfc3339("2026-01-01T23:59:00.120Z").unwrap();
+let deadline = now.checked_add(SignedDuration::from_secs(60)).unwrap();
+let stored = "2026-01-02T01:00:00.120+01:00";
+assert_eq!(expiry(Some(stored), now), Expiry::Active(deadline.into()));
+assert_eq!(expiry(Some(stored), deadline), Expiry::Expired);
+```
+
+Use `utc::date(now)` for the UTC day. For raw YAML APIs such as
+`policy_migrations::migrate_forward(&mut value)`, pass a `yaml_serde::Value`,
+not a `Value` from the old `serde_yaml` package. To keep existing Rust imports,
+use `serde_yaml = { package = "yaml_serde", version = "0.10.7" }` in your
+manifest. The package change does not require a new policy schema or file name.
+
+#### Stored timestamps and expiry
+
+- `utc::parse_rfc3339` and `value.parse::<utc::GrantDeadline>()` require a padded
+  `YYYY-MM-DD` date, `T`, `t` or a space, and `HH:MM:SS` with an optional
+  decimal fraction. An offset is mandatory: `Z`, `z`, `+HH:MM` or `-HH:MM`.
+  A negative offset may also use the Unicode minus sign (`−`, U+2212).
+  Offsets must be less than 24 hours in magnitude. Compare instants, not
+  strings. The reader keeps the first nine fractional digits without rounding.
+- `utc::rfc3339` writes UTC with `+00:00` (for example,
+  trust TTLs); `utc::rfc3339_z` and typed rollout fields write `Z`. Both
+  use 0, 3, 6 or 9 fractional digits, so `.120` stays `.120`. Fixed-width
+  `utc::seconds`, `utc::millis` and `utc::nanos` use 0, 3 and 9 digits with
+  `Z`. `utc::normalize_rfc3339` preserves a nonzero numeric offset. Do not
+  reformat signed records or use Jiff's default display as a wire encoder.
+- Typed Serde fields such as `ImpactReport::evaluated_at` use `utc::wire`.
+  For optional clock fields such as `ClientImpact::observed_at`,
+  `#[serde(default, with = "tirith_core::utc::wire::option")]` accepts
+  missing or null as `None`; an invalid value fails deserialization.
+  The typed reader first tries `utc::parse_rfc3339`. Only its fallback for
+  legacy timestamps is limited to 128 bytes, including padding. It also
+  accepts signed years, unpadded components, surrounding whitespace,
+  `UTC` (case-insensitive) and `±HHMM`. Seconds and an explicit offset are
+  still required. For example, `2026-1-1 22:0:0-0200` reads back as
+  `2026-01-02T00:00:00Z` in a typed field but is not a valid trust deadline.
+- **Grant creation, expiry and revocation** preserve second `60` and the
+  final civil day of 9999. A revocation remains inactive. Cleanup counts
+  30 elapsed days of 86,400 seconds from the revocation, including the
+  starting leap second if present. Expired grants are pruned first, even
+  if recently revoked. Under storage pressure the oldest tombstones can
+  also be removed sooner. A retention deadline outside the calendar is
+  not a reason to remove a record early.
+  `2016-12-31T23:59:60Z` sorts after `23:59:59.999999999Z` and before the
+  next minute. `9999-12-31T23:59:59Z` remains an expiry, not permanent trust.
+  For a stored report, `ExceptionImpact::expires_at` also accepts the bounded
+  legacy spellings above. It serializes in UTC with grouped fractions and `Z`.
+  Live grants still require the strict syntax. UTC conversion must fit the
+  civil calendar; an offset crossing into year 10000 is refused.
+- **Other clock fields**, including evaluation and client observation
+  times, still reject second `60` and instants beyond
+  `9999-12-30T22:00:00.999999999Z` after offset conversion. A previously
+  readable record with one of these fields can still fail to load.
+- `tirith trust add` defaults to 30 days. `--ttl` takes positive whole
+  minutes, hours or days (`30m`, `1h`, `7d`); overflow is an error.
+  A deadline expires at equality, even with a different offset. Only
+  absent or null stored expiry means no deadline. Inspect `state` and
+  `state_reason` in `tirith trust list --expired --format json`, not just
+  `expires_at`: an invalid date can display as null. For a deliberate
+  change to an unrevoked grant, `tirith trust expiry <id>` takes exactly
+  one of `--ttl` or `--permanent`. Do not use permanence to work around
+  a rejected date.
+- A v2 task receipt also expires at equality; issuer clock skew gives no
+  grace after expiry. By contrast, `tirith command-card create` takes an
+  **inclusive UTC calendar date** with `--expires YYYY-MM-DD`. The date-only
+  parser `utc::parse_date` accepts unpadded months and days but rejects a
+  time of day. The timestamp fallback above does not apply to calendar dates.
+
+**Before switching binaries**, retain the original reader and a consistent
+private snapshot taken before any candidate writes. On disposable copies,
+use the old reader to identify previously valid records the candidate rejects.
+Also test the old reader on candidate output. If either direction fails,
+stop the upgrade. Unsupported timestamps require an explicit, reviewed
+[migration and recovery rehearsal](release-checklist.md#time-and-yaml-migration)
+with the old reader. Never round a leap second, substitute an expiry, delete
+evidence or automatically roll back a live installation. A binary swap
+cannot restore data.
+
+### Preflight and unavailable policy
+
+A standalone `tirith check` is preflight. Session escalation or correlation
+can tighten the initial stateless policy decision. The check can record
+warnings and audit entries, but neither runs the command nor records it as
+executed. Even on an honored bypass, sanitized policy diagnostics go to
+stderr for human and legacy `--approval-check` callers, leaving hook metadata
+on stdout. When present, JSON diagnostics appear in `policy_diagnostics`
+with `policy_diagnostics_count`.
+
+If configured [fallbacks](troubleshooting.md#offline-checks-and-incomplete-package-lookups)
+cannot supply a valid effective policy, `check` blocks even if a daemon
+returned Allow. Look for `policy_path_used: "fail-closed"` and the
+`tirith-effective-policy-unavailable` finding. A valid `fail_mode: closed`
+setting alone is not a load error. If the scan target's policy is unavailable,
+`ecosystem scan` refuses to score with defaults and directory `scan --ci`
+fails even on an empty tree or with `--fail-on critical`.
+Restore the required policy or correct the reported field before retrying.
+
+`gateway run` checks **local policy** before starting the upstream. It
+refuses startup if that policy cannot load. It does not fetch legacy remote
+policy or apply `policy_fetch_fail_mode` at startup. With valid local policy
+and `policy_fetch_fail_mode: closed`, an unreachable legacy server can block
+`check` without preventing the gateway from starting. Startup is not a
+verdict on any routed request.
+
+### Persisted state and rollback
+
+**Do not downgrade a live installation to a contract-1-only reader.**
+The new build reads persisted-state contracts 1 and 2 but requires a
+replacement that reads 2. Contract 2 adds offline shell receipts (5 before
+acknowledgement, 6 after) alongside online receipts (3 and 4). These are
+[storage formats](internals.md#signed-compatibility-artifact), not changes
+to hook protocol v3 or `check` JSON schemas 3 and 4. Waiting for receipt
+cleanup does not change the required contract.
+
+- Before changing binaries, resolve pending operations with their originating
+  client and retain it for owned undo. Do not run an incompatible client
+  against newer state.
+- On a self-replaceable installation, preview `tirith update --rollback --dry-run --json`.
+  Rollback requires the saved executable, a matching compatibility receipt,
+  readable local formats and a compatible reader. The local service must
+  drain and any paired helper state must also be recoverable.
+- If refused, keep the compatible binary, private records and permissions
+  intact. Inspect `tirith version --provenance --json` and the preview's
+  issues. Stay on the current build or use the owning installation channel
+  to obtain a verified release that reads the retained state. There is no
+  automatic conversion back to contract 1. After replacement, reload the host
+  or start a **new shell process** and verify protection. In Bash, Zsh and
+  Fish, `exec` can keep the old process identity but lose its private
+  [receipt registration](troubleshooting.md#execution-receipts-unavailable-or-degraded)
+  credential. Re-sourcing cannot recover it.
+
+The isolated PowerShell test switches the signed 0.5.0 executable and a
+different build at the same install location. It checks profile repair,
+undo and refusal of an unapproved image, even with the same version label.
+Restoring profile bytes does not test an older reader against newer state
+or qualify a stateful rollback. [Review managed activation](troubleshooting.md#powershell-psreadline-conflicts)
+separately.
+
 ## Compatibility changes in 0.5.1
 
 **CLI callers:** In human output, built-in `Safer:` guidance for a download
@@ -57,8 +291,8 @@ what an experimental command must satisfy to move to stable.
 | `threat-db` | Experimental | Threat-DB `update` / `status` / `explain` / `sources` / `health` / `diff`. |
 | `package risk` / `package explain` / `package scan` | Experimental | Advisory package-name, local-content, installed-tree, and optional registry-provenance analysis. Does not enforce an install. |
 | `package inspect` | Experimental | Local-only verdict over wheel artifacts, artifact sets, or installed Python environments. No implicit download. |
-| `pkg approve` | Experimental | Disabled with `pkg install`: after its native-authority check it refuses with `private_input_execution_unqualified` and records no approval. |
-| `pkg install` | Experimental | Disabled on every host: `private_input_execution_unqualified` refuses before resolver, quarantine, checkpoint, or package execution. Flags and elevation cannot enable it. Local inspection, `pkg verify-env`, ordinary command checks, and shell protection remain available. |
+| `pkg approve` | Experimental | Disabled with `pkg install`. Native-authority or request errors can come first. Otherwise it refuses with `private_input_execution_unqualified` and records no approval. |
+| `pkg install` | Experimental | Disabled on every host. Valid requests receive `private_input_execution_unqualified` before resolution, quarantine, checkpoint or package execution. [Installing a helper or elevating](install-privileges.md) cannot enable it. Local inspection, `pkg verify-env`, ordinary checks and shell protection remain available. |
 | `pkg verify-env` | Experimental | Read-only RECORD verification of an installed Python environment. |
 | `pkg inspect` | Experimental | npm tarball inspection with exact hashes and bounded static evidence; nothing is extracted, installed or run. Inspection is not installation approval. |
 | `pkg graph` / `pkg diff` / `pkg attest` / `pkg receipt` | Experimental | Provenance, differential, attestation-binding, and receipt evidence. Graph and attestation are not auto-allow decisions. |
@@ -154,16 +388,53 @@ deferral; a Critical finding still exits 1.
 
 An exit code alone is not execution permission. Since 0.5.0, `tirith check`
 JSON (schema 3 and 4) always carries a boolean `requires_approval`. It is
-`true` for an active approval-rule gate, `WarnAck`, or a required
-strict-warning acknowledgement, and it can accompany exit 0 or exit 2. A
+`true` for an active approval-rule gate, `WarnAck`, a required strict-warning
+acknowledgement or, in the next minor version, an open question about an
+[agent skill](troubleshooting.md#agent-skills). It can accompany exit 0 or exit 2. A
 caller that executes commands must deny on `requires_approval: true` instead
 of branching on the exit code alone. The shipped agent adapters do so, and
 they treat a missing or non-boolean value as a checker error.
+
+For the separate [Hermes plugin](release-checklist.md#hermes-plugin-cutover),
+check which gate the host actually loaded before enabling the plugin. A
+catalog entry does not replace a legacy built-in gate. Verify one check
+per call, not just the installed versions.
 
 A usage error also exits 2: since 0.5.0, an option `tirith check` does not
 know before the command (`tirith check --json --bogus -- cmd`) prints clap's
 error on stderr and nothing on stdout. A caller that reads JSON should treat
 exit 2 with empty stdout as an error, not a warning.
+
+### Codex Bash hook (unreleased)
+
+`tirith agent codex-pre-tool-use` reads one `PreToolUse` event and checks
+the POSIX command **offline**, even without `TIRITH_OFFLINE=1`. It never
+fetches legacy remote policy. The [offline fallback](troubleshooting.md#offline-checks-and-incomplete-package-lookups)
+applies even when the server is healthy: `open` uses local policy, `cached`
+tries the matching cache first, and `closed` refuses. Enrolled team policy
+has separate cache and grace rules.
+
+`--json-schema` selects the internal check format, not the host protocol.
+These responses all exit 0. **None grants permission.**
+
+- JSON with `permissionDecision: "deny"` refuses the call. A block, deferred
+  block, required approval or acknowledgement always denies.
+- An ordinary warning defers by default. Stdout contains a JSON object with
+  only `systemMessage`; stderr also carries a notice. There is no permission
+  decision and no guarantee that the host displays the notice.
+- A clean call defers with empty stdout. Bad input and checker errors deny
+  by default. `TIRITH_FAIL_OPEN=1` can defer an error without a verdict,
+  also with empty stdout. It never overrides an established refusal.
+
+Start Codex in the intended working directory. An event `cwd` must match
+the hook process's directory; it cannot redirect policy discovery. A
+mismatch is invalid input, even for a subdirectory.
+
+Neither `setup codex` nor this command installs the native hook. A gateway
+only sees routed MCP calls, and an interactive shell hook does not cover
+native Codex launches. Set [`onFailure: block`](../mcp/clients/codex.md#opt-in-to-the-native-bash-hook)
+for handler failures. It cannot cover a missing registration or turn a
+successful deferral into a refusal. [Verify each route separately](../mcp/clients/codex.md#verify-each-path-separately).
 
 ### Per-command exit codes are deliberately distinct
 
@@ -186,6 +457,11 @@ than making the codes distinct, because a script that already handles `3` as
 "acknowledge and continue" would treat incomplete evidence as an accepted
 warning.
 
+For `tirith clipboard scan --json`, require `status: "ok"` and a verdict
+before treating content as checked. Both `empty` and `no_backend` can exit
+0 without a verdict. [Android and Termux](android-termux.md) have no clipboard
+backend; pass text directly to `tirith paste` instead.
+
 ## JSON Output
 
 - Command-check JSON defaults to `schema_version: 3` with its existing fields. `tirith check --format json --json-schema 4` explicitly adds typed recovery advice; it keeps the same decision and exit code. Other commands retain their own documented schema versions.
@@ -207,14 +483,15 @@ warning.
 
 - Both `policy.yaml` and `policy.yml` extensions are accepted (`.yaml` preferred)
 - Policy format is additive: new keys may appear
-- Existing keys will not change semantics within a major version
-- `web3_guard` and `task_gate` are new top-level sections. Both are optional and
-  both default to inert, so a policy written before they existed loads and
-  behaves identically. See
+- Existing keys keep their semantics within a major version. Check the
+  [unreleased validation changes](#unreleased-compatibility-changes) for
+  malformed package declarations that older readers accepted.
+- `web3_guard` and `task_gate` are optional top-level sections. Both default
+  to inert, so omitting them does not enable either guard. See
   [web3 command guard](security/web3-command-guard.md) and
   [task envelope](task-envelope.md) for the field references
-- Tirith does not auto-write a schema-upgraded policy file, so rolling a binary
-  back does not strand a user who never enabled the new sections
+- Loading a policy migrates it in memory, not on disk. Unchanged policy bytes
+  alone do not establish [rollback compatibility](#persisted-state-and-rollback).
 
 ## Document schemas
 
@@ -262,8 +539,24 @@ The following detection rules apply when `--shell powershell` is passed to
 
 `tirith run` and `tirith fetch` are not exposed on Windows and do not apply to
 PowerShell workflows. On Unix, `run --no-exec` is inspection-only; live
-remote-script execution is Linux-only. `tirith check`, `tirith paste`, `tirith
-score`, and the shell hook work on Windows with `pwsh`.
+remote-script execution is Linux-only. Windows supports `tirith check`,
+`tirith paste`, `tirith score` and the interactive PSReadLine handler in
+`pwsh`. The handler checks Enter and Ctrl+V before delivery; it does not
+issue protocol-v3 execution receipts.
+
+**Unreleased PowerShell changes:** setup preserves a recognized manual
+activation for the selected executable and shell without certifying it.
+A conflicting manual invocation needs review even with `--force`. Check
+the live Enter and Ctrl+V bindings after changing the profile. The hook
+captures checker diagnostics, so verdict text can be plain even when a
+direct terminal check uses color. Color does not indicate protection.
+
+Support for the handler is distinct from a recorded native Windows
+interactive qualification. Parsing PowerShell
+commands, evaluating a profile in a script host or testing `pwsh` on Unix
+does not demonstrate blocking, cursor and selection recovery, or redraw of
+wrapped and multiline input in a Windows console. No such qualification is
+claimed here. See [PowerShell troubleshooting](troubleshooting.md#powershell-psreadline-conflicts).
 
 `tirith doctor --compat` reports PowerShell hook health when `pwsh`
 (PowerShell 7+) or `powershell` (Windows PowerShell 5.1) is found on PATH:

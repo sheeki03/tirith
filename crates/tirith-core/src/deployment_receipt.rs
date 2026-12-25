@@ -496,7 +496,7 @@ fn fetch_one_route(
     remaining: &AtomicU64,
     validator: &UrlValidator,
 ) -> RouteOutcome {
-    let fetched_at = chrono::Utc::now().to_rfc3339();
+    let fetched_at = crate::utc::rfc3339(jiff::Timestamp::now());
     let mut outcome = RouteOutcome {
         build_path: build_path.to_string(),
         route: route.to_string(),
@@ -717,8 +717,7 @@ fn finish_route(
     // Claim the budget BEFORE reading, so two workers cannot both read against
     // the same remaining bytes.
     let claim = settings.max_response_bytes;
-    // Rust 1.99 deprecates `fetch_update` as a rename to `try_update`, which
-    // the 1.83 MSRV does not have.
+    // `fetch_update` works on both Rust 1.83 and 1.89; `try_update` does not.
     #[allow(deprecated)]
     let granted = remaining
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -906,7 +905,7 @@ impl DeploymentReceipt {
             schema: DEPLOYMENT_RECEIPT_SCHEMA,
             receipt_type: DEPLOYMENT_RECEIPT_TYPE.to_string(),
             receipt_id: String::new(),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: crate::utc::rfc3339(jiff::Timestamp::now()),
             tirith_version: env!("CARGO_PKG_VERSION").to_string(),
             engine_build_sha: crate::receipt::engine_build_sha().to_string(),
             policy_projection_hash: facts.policy_projection_hash,
@@ -979,7 +978,7 @@ impl DeploymentReceipt {
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
             return false;
         };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&bytes) else {
+        let Ok(signature) = ed25519_dalek::Signature::try_from(bytes.as_slice()) else {
             return false;
         };
         let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(public_key) else {
@@ -1304,7 +1303,7 @@ fn refused_routes(
     files: &[TreeFile],
     error: &DeploymentError,
 ) -> Vec<RouteOutcome> {
-    let fetched_at = chrono::Utc::now().to_rfc3339();
+    let fetched_at = crate::utc::rfc3339(jiff::Timestamp::now());
     let state = match error {
         // A private, loopback, or credential-bearing target is a positive
         // statement about the destination the operator named.
