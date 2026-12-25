@@ -897,7 +897,7 @@ fn offline_bypass_reports_sanitized_diagnostics_on_the_selected_channel() {
 
 #[cfg(unix)]
 #[test]
-fn offline_checks_fall_back_locally_on_a_legacy_daemon() {
+fn checks_fall_back_locally_on_a_daemon_from_another_version() {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::net::UnixListener;
 
@@ -912,7 +912,7 @@ fn offline_checks_fall_back_locally_on_a_legacy_daemon() {
     // The legacy dispatch accepts `check` even with offline=true, but rejects
     // unknown commands before policy discovery. Its raw Allow conflicts with
     // the client's local rule, so we can distinguish delegation from fallback.
-    let serve_legacy = || {
+    let serve = |version: Option<&str>| {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut peer = loop {
             match listener.accept() {
@@ -931,7 +931,7 @@ fn offline_checks_fall_back_locally_on_a_legacy_daemon() {
         BufReader::new(&peer).read_line(&mut line).unwrap();
         let request: Value = serde_json::from_str(&line).unwrap();
         let verb = request["command"].as_str().unwrap();
-        let response = if verb == "check" {
+        let mut response = if verb == "check" {
             json!({
                 "action": "allow", "findings": [], "exit_code": 0,
                 "raw_action": "Allow", "raw_findings": [], "policy_path_used": "legacy-daemon",
@@ -942,15 +942,22 @@ fn offline_checks_fall_back_locally_on_a_legacy_daemon() {
                 "error": format!("unknown command: {verb}"),
             })
         };
+        if let Some(version) = version {
+            response["version"] = version.into();
+        }
         writeln!(peer, "{response}").unwrap();
         request
     };
 
-    for (flag, env, closed) in [
-        (false, "0", false), // Ordinary online delegation still works.
-        (true, "0", false),
-        (false, "1", false),
-        (false, "1", true),
+    let current = Some(env!("CARGO_PKG_VERSION"));
+    for (flag, env, closed, version) in [
+        (false, "0", false, current), // Only this one may answer.
+        (false, "0", false, None),    // 0.5.1 and older name no version.
+        (false, "0", false, Some("0.0.1")),
+        (true, "0", false, None),
+        (true, "0", false, current),
+        (false, "1", false, None),
+        (false, "1", true, None),
     ] {
         let mut cmd = fixture.command();
         cmd.env("XDG_STATE_HOME", root.path())
@@ -967,7 +974,7 @@ fn offline_checks_fall_back_locally_on_a_legacy_daemon() {
             cmd.env("TIRITH", "0");
         }
         let (request, (code, verdict, stderr)) = std::thread::scope(|scope| {
-            let peer = scope.spawn(serve_legacy);
+            let peer = scope.spawn(|| serve(version));
             let result = fixture.observe(&mut cmd);
             (peer.join().unwrap(), result)
         });
@@ -975,14 +982,26 @@ fn offline_checks_fall_back_locally_on_a_legacy_daemon() {
         assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         let offline = flag || env == "1";
         assert_eq!(request["offline"], offline);
-        if !offline {
-            assert_eq!(request["command"], "check");
+        assert_eq!(
+            request["command"],
+            if offline { "check_offline" } else { "check" }
+        );
+        if !offline && version == current {
             assert_eq!(code, 0);
             assert_eq!(verdict["policy_path_used"], "legacy-daemon");
             continue;
         }
-        assert_eq!(request["command"], "check_offline");
         assert!(stderr.contains("falling back to local analysis"));
+        assert_eq!(
+            stderr.contains("tirith daemon stop"),
+            version != current,
+            "{stderr}"
+        );
+        if !offline {
+            assert_eq!(code, 2);
+            assert_eq!(verdict["findings"][0]["custom_rule_id"], "local-review");
+            continue;
+        }
         assert!(verdict["policy_diagnostics"]
             .as_array()
             .unwrap()
