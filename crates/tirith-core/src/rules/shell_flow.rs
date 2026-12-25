@@ -387,6 +387,14 @@ fn is_remote(word: &str) -> bool {
 /// The name a download gets from its address: the last part of the path.
 fn address_name(word: &str, shell: ShellType) -> Option<String> {
     let plain = normalize_shell_token(word, shell);
+    // A path on this computer is the value of an option (`--netrc-file ~/.netrc`).
+    if plain.starts_with(['~', '/', '.'])
+        || ["$HOME", "${HOME", "$PWD", "${PWD"]
+            .iter()
+            .any(|own| plain.starts_with(own))
+    {
+        return None;
+    }
     let address = plain.split(['?', '#']).next()?;
     let address = address.split_once("://").map_or(address, |(_, rest)| rest);
     let (_, name) = address.rsplit_once('/')?;
@@ -722,6 +730,28 @@ fn known_word<'a>(word: &'a str, shell: ShellType, variables: &'a Words) -> &'a 
     value.map_or(word, String::as_str)
 }
 
+/// Whether a word gets its text from a download: `<(curl …)`, `"$(wget …)"`.
+/// A name alone does not count (`$(which curl)`).
+fn word_downloads(word: &str, shell: ShellType, depth: usize) -> bool {
+    if depth >= MAX_GROUP_DEPTH || !(word.contains('(') || word.contains('`')) {
+        return false;
+    }
+    let process = word
+        .split_once("<(")
+        .map(|(_, body)| body.strip_suffix(')').unwrap_or(body).to_string());
+    substitutions(word).into_iter().chain(process).any(|text| {
+        steps(&tokenize::tokenize(&text, shell), shell)
+            .iter()
+            .filter_map(|step| effective(step, shell))
+            .any(|(base, args)| {
+                downloads(&base)
+                    || args
+                        .iter()
+                        .any(|word| word_downloads(word, shell, depth + 1))
+            })
+    })
+}
+
 /// What is known at one point of a command line while its writes are read.
 #[derive(Clone, Default)]
 struct Writes {
@@ -749,9 +779,7 @@ impl Writes {
     /// command line, so nobody can read it in between.
     fn copies_download(&self, step: &Step, shell: ShellType) -> bool {
         step.segment.args.iter().any(|word| {
-            let fetches = |text: &str| ["curl", "wget"].iter().any(|name| text.contains(name));
-            (word.contains("<(") && fetches(word))
-                || substitutions(word).iter().any(|text| fetches(text))
+            word_downloads(word, shell, 0)
                 || (self.carries_download
                     && matches!(
                         word.as_str(),
@@ -806,18 +834,26 @@ impl Writes {
     }
 }
 
-/// How a command in this group changes a start-up file, if one does.
-fn group_start_up_write(steps: &[Step], shell: ShellType, before: &Writes) -> Option<FoundWrite> {
-    let mut writes = before.clone();
+/// How a command in this group changes a start-up file, if one does. A file it
+/// downloads is known afterwards, its directory is its own.
+fn group_start_up_write(
+    steps: &[Step],
+    shell: ShellType,
+    writes: &mut Writes,
+) -> Option<FoundWrite> {
+    let directory = writes.directory.clone();
+    let carries_download = writes.carries_download;
     let mut found: Option<FoundWrite> = None;
     for step in steps {
         let inner = step
             .group
             .as_ref()
-            .and_then(|inner| group_start_up_write(inner, shell, &writes));
+            .and_then(|inner| group_start_up_write(inner, shell, writes));
         found = stronger(found, stronger(writes.start_up_write(step, shell), inner));
         writes.follow(step, shell);
     }
+    writes.directory = directory;
+    writes.carries_download = carries_download;
     found
 }
 
@@ -888,12 +924,14 @@ pub(super) fn start_up_file_writes(
     let mut moved = false;
     for (index, step) in steps(segments, shell).iter().enumerate() {
         // The commands of a group are judged as a level of their own, from
-        // the first directory. Here only the directory reached so far counts.
+        // the first directory. Here only what came before them counts: the
+        // directory reached so far, and files that were downloaded.
+        let known = moved || !writes.downloaded.is_empty();
         let inner = step
             .group
             .as_ref()
-            .filter(|_| moved)
-            .and_then(|inner| group_start_up_write(inner, shell, &writes));
+            .and_then(|inner| group_start_up_write(inner, shell, &mut writes))
+            .filter(|_| known);
         if let Some(write) = stronger(writes.start_up_write(step, shell), inner) {
             found.insert(index, write);
         }
@@ -1236,18 +1274,36 @@ fn variables_in(word: &str, shell: ShellType) -> impl Iterator<Item = String> + 
     })
 }
 
-/// Whether a printed word is a line of settings: `NAME=…`, `export NAME=…`.
+/// Whether a printed word holds only settings: `NAME=…`, `export NAME=…`, in
+/// fish also `set -gx NAME …`, one on each line.
 fn is_setting(word: &str, shell: ShellType) -> bool {
-    let plain = normalize_shell_token(word, shell);
-    let line = plain.trim_start();
-    let line = line.strip_prefix("export ").unwrap_or(line);
-    assignment(line).is_some()
+    let plain = normalize_shell_token(word, shell).replace("\\n", "\n");
+    let mut lines = plain
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    lines.peek().is_some()
+        && lines.all(|line| {
+            let set = line
+                .strip_prefix("set ")
+                .filter(|_| shell == ShellType::Fish)
+                .is_some_and(|rest| {
+                    rest.split_whitespace()
+                        .find(|word| !word.starts_with('-'))
+                        .is_some_and(|name| {
+                            name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+                        })
+                });
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            !line.contains(';') && (set || assignment(line).is_some())
+        })
 }
 
-/// Whether the text a variable is set to decodes a secret of the user: neither
-/// a download nor written out in the command line itself.
-fn is_own_secret(value: &str, shell: ShellType) -> bool {
-    substitutions(value).iter().all(|text| {
+/// Whether the substitutions a variable is set to decode a secret of the user:
+/// neither a download nor written out in the command line itself.
+fn is_own_secret(texts: &[String], shell: ShellType) -> bool {
+    texts.iter().all(|text| {
         steps(&tokenize::tokenize(text, shell), shell)
             .iter()
             .all(|step| {
@@ -1395,9 +1451,21 @@ fn runs_next_word(words: &[String], shell: ShellType) -> bool {
         return false;
     };
     let base = normalize_cmd_base(command, shell);
+    // The option that only checks the syntax, and those it can be bundled with.
+    let (check, others) = match base.as_str() {
+        "php" => ('l', ""),
+        "perl" | "ruby" => ('c', "wWtT"),
+        "node" | "nodejs" => ('c', ""),
+        _ => ('n', "aefhiklmprstuvx"),
+    };
     let checks_only = effective.args.iter().any(|arg| {
-        arg.strip_prefix('-')
-            .is_some_and(|letters| !letters.starts_with('-') && letters.contains('n'))
+        (arg == "--check" && base.starts_with("node"))
+            || arg.strip_prefix('-').is_some_and(|letters| {
+                letters.contains(check)
+                    && letters
+                        .chars()
+                        .all(|letter| letter == check || others.contains(letter))
+            })
     });
     // With a program of its own already named, the next word is its argument.
     let has_program = !scripts.is_empty()
@@ -1413,19 +1481,30 @@ fn runs_next_word(words: &[String], shell: ShellType) -> bool {
 /// put behind them when `token` is not there.
 fn runs_filled_in(words: &[String], token: &str, appended: bool, shell: ShellType) -> bool {
     match words.iter().position(|word| word.contains(token)) {
-        Some(0) => true,
+        Some(0) => {
+            // `parallel 'gzip -9 {}'`: the quoted word is a command line. A word
+            // without quotes (`$(which sh){}`) is the program itself.
+            let line = normalize_shell_token(&words[0], shell);
+            line.len() >= words[0].len()
+                || !line.contains(char::is_whitespace)
+                || tokenize::tokenize(&line, shell).into_iter().any(|segment| {
+                    let words: Vec<String> =
+                        segment.command.into_iter().chain(segment.args).collect();
+                    runs_filled_in(&words, token, false, shell)
+                })
+        }
         Some(at) => runs_next_word(&words[..at], shell),
         None => appended && runs_next_word(words, shell),
     }
 }
 
-/// Whether `xargs` or `parallel` runs a decoded file. `named` are the words the
-/// commands in front of it print.
+/// Whether `xargs` or `parallel` runs a decoded file. `named` says that the
+/// commands in front of it print the name of one.
 fn runs_given_names(
     base: &str,
     args: &[String],
     shell: ShellType,
-    named: &[String],
+    named: bool,
     holds: &dyn Fn(&str) -> bool,
 ) -> bool {
     let letters = match base {
@@ -1470,59 +1549,86 @@ fn runs_given_names(
             .and_then(|segment| interpreter_script_operands(segment, shell).ok())
             .is_some_and(|(_, scripts)| scripts.iter().any(|word| holds(word)))
     };
-    (named.iter().chain(given).any(|word| holds(word))
-        && runs_filled_in(command, &token, true, shell))
+    (runs_filled_in(command, &token, true, shell)
+        && (named || given.iter().any(|word| holds(word))))
         || runs_own()
 }
 
-/// The decoded files a `find` command names: a path it is given, or the
-/// pattern of `-name`.
-fn found_names(
+/// How often one check compares a name with a pattern of `find`. Beyond that
+/// every file counts as found, so that a long input cannot take any time it
+/// likes.
+const MAX_NAME_COMPARISONS: usize = 100_000;
+
+/// Whether a file lies below a directory that `find` searches. What cannot be
+/// told apart counts as below.
+fn lies_below(file: &str, root: Option<&str>) -> bool {
+    let from_top = |path: &str| path.starts_with(['/', '~']);
+    match root {
+        None | Some("" | "." | "/") => true,
+        Some(root) if from_top(root) != from_top(file) && root.starts_with(['/', '~', '.']) => true,
+        Some(root) => file
+            .strip_prefix(root)
+            .is_some_and(|rest| root.ends_with('/') || rest.is_empty() || rest.starts_with('/')),
+    }
+}
+
+/// Whether a `find` command names a decoded file: by a path it is given, or by
+/// the pattern of `-name`.
+fn finds_decoded_file(
     args: &[String],
     shell: ShellType,
-    holds: &dyn Fn(&str) -> bool,
+    directory: Option<&str>,
     decoded: &DecodedFiles,
-) -> Vec<String> {
-    let mut names: Vec<String> = args
+    compared: &Cell<usize>,
+) -> bool {
+    if decoded.files.is_empty() {
+        return false;
+    }
+    let paths: Vec<&String> = args
         .iter()
         .skip_while(|arg| matches!(arg.as_str(), "-L" | "-H" | "-P"))
-        .take_while(|arg| !is_option(arg, shell))
-        .filter(|path| holds(path))
-        .cloned()
-        .collect();
-    let patterns = args
-        .windows(2)
-        .filter(|pair| {
-            matches!(
-                normalize_shell_token(&pair[0], shell).as_str(),
-                "-name" | "-iname"
-            )
+        .take_while(|arg| {
+            !is_option(arg, shell) && !matches!(arg.as_str(), "(" | "\\(" | "!" | "\\!")
         })
-        .map(|pair| normalize_shell_token(&pair[1], shell));
-    for pattern in patterns {
-        names.extend(
-            decoded
-                .files
-                .iter()
-                .filter(|file| {
-                    file.rsplit('/')
-                        .next()
-                        .is_some_and(|name| matches_name(&pattern, name))
-                })
-                .cloned(),
-        );
+        .collect();
+    if paths
+        .iter()
+        .any(|path| decoded.holds(path, shell, directory))
+    {
+        return true;
     }
-    names
+    let roots: Vec<Option<String>> = paths
+        .iter()
+        .map(|path| file_key(path, shell, directory))
+        .collect();
+    let plain: Vec<String> = args
+        .iter()
+        .map(|arg| normalize_shell_token(arg, shell))
+        .collect();
+    plain.iter().enumerate().any(|(at, option)| {
+        let excluded = at > 0 && matches!(plain[at - 1].as_str(), "!" | "-not");
+        let Some(pattern) = plain
+            .get(at + 1)
+            .filter(|_| !excluded && matches!(option.as_str(), "-name" | "-iname"))
+        else {
+            return false;
+        };
+        decoded.files.iter().any(|file| {
+            compared.set(compared.get() + 1);
+            compared.get() > MAX_NAME_COMPARISONS
+                || (file
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| matches_name(pattern, name))
+                    && (roots.is_empty()
+                        || roots.iter().any(|root| lies_below(file, root.as_deref()))))
+        })
+    })
 }
 
 /// Whether `find … -exec sh {} \;` runs a decoded file.
-fn find_runs_file(
-    args: &[String],
-    shell: ShellType,
-    holds: &dyn Fn(&str) -> bool,
-    decoded: &DecodedFiles,
-) -> bool {
-    let runs = args.iter().enumerate().any(|(at, arg)| {
+fn find_runs_file(args: &[String], shell: ShellType) -> bool {
+    args.iter().enumerate().any(|(at, arg)| {
         if !matches!(
             normalize_shell_token(arg, shell).as_str(),
             "-exec" | "-execdir" | "-ok" | "-okdir"
@@ -1535,8 +1641,7 @@ fn find_runs_file(
             .cloned()
             .collect();
         runs_filled_in(&command, "{}", false, shell)
-    });
-    runs && !found_names(args, shell, holds, decoded).is_empty()
+    })
 }
 
 /// The words a command prints that may be names of files: a text split at
@@ -1595,7 +1700,8 @@ fn runs_decoded_file(
     shell: ShellType,
     decoded: &DecodedFiles,
     directory: Option<&str>,
-    named: &[String],
+    named: bool,
+    compared: &Cell<usize>,
 ) -> bool {
     if decoded.files.is_empty() || step.group.is_some() {
         return false;
@@ -1635,7 +1741,9 @@ fn runs_decoded_file(
         .as_ref()
         .is_some_and(|files| files.iter().any(|word| holds(word)))
         || runs_given_names(&base, &args, shell, named, &holds)
-        || (base == "find" && find_runs_file(&args, shell, &holds, decoded))
+        || (base == "find"
+            && find_runs_file(&args, shell)
+            && finds_decoded_file(&args, shell, directory, decoded, compared))
     {
         return true;
     }
@@ -1707,6 +1815,8 @@ struct Functions {
     bodies: BTreeMap<String, String>,
     open: RefCell<Vec<String>>,
     spent: Cell<usize>,
+    /// The comparisons of [`finds_decoded_file`] so far.
+    compared: Cell<usize>,
 }
 
 impl Functions {
@@ -1785,8 +1895,8 @@ fn follow_decoded_files(
     let mut carried = input.cloned();
     // The pipeline started with a variable the user or a build job set.
     let mut given = false;
-    // The words the current pipeline prints, which may name files.
-    let mut named: Vec<String> = Vec::new();
+    // The current pipeline prints the name of a decoded file.
+    let mut named = false;
     // The files `exec 4>FILE` opened for later commands.
     let mut opened: BTreeMap<Fd, String> = BTreeMap::new();
     // The files `exec 4<FILE` opened to be read.
@@ -1795,7 +1905,7 @@ fn follow_decoded_files(
         if !step.piped_in {
             carried = input.cloned().filter(|_| index == 0);
             given = false;
-            named.clear();
+            named = false;
         }
         if step.parsed.command_words() == ["exec"] {
             for item in &step.redirections {
@@ -1844,7 +1954,7 @@ fn follow_decoded_files(
             && (takes_input
                 || takes_carried
                 || takes_opened
-                || runs_decoded_file(step, shell, decoded, here, &named))
+                || runs_decoded_file(step, shell, decoded, here, named, &functions.compared))
         {
             followed.ran = Some((
                 decoded.decoder.clone().unwrap_or_default(),
@@ -1873,10 +1983,11 @@ fn follow_decoded_files(
             carried = inner.printed;
         } else if let Some((base, args)) = effective(step, shell) {
             if matches!(base.as_str(), "find" | "fd") {
-                let holds = |word: &str| decoded.holds(word, shell, here);
-                named.extend(found_names(&args, shell, &holds, decoded));
-            } else if NAME_PRINTERS.contains(&base.as_str()) {
-                named.extend(printed_names(&args, shell));
+                named |= finds_decoded_file(&args, shell, here, decoded, &functions.compared);
+            } else if NAME_PRINTERS.contains(&base.as_str()) && !decoded.files.is_empty() {
+                named |= printed_names(&args, shell)
+                    .iter()
+                    .any(|word| decoded.holds(word, shell, here));
             }
             if let Some(output) = decoder(&base, &args, shell) {
                 for file in &output.files {
@@ -2030,11 +2141,16 @@ fn note_decoded_variables(step: &Step, shell: ShellType, decoded: &mut DecodedFi
             .into_iter()
             .collect();
         let decoder = decoder_in_texts(&texts, shell, depth);
-        let holds = decoder.is_some()
-            || words[1..]
-                .iter()
-                .any(|word| word != name && decoded.expands_in(word, shell));
-        decoded.note_variable(name, holds, false);
+        let values = || words[1..].iter().filter(|word| *word != name);
+        let holds = decoder.is_some() || values().any(|word| decoded.expands_in(word, shell));
+        let secret = holds
+            && is_own_secret(&texts, shell)
+            && values().all(|word| {
+                variables_in(word, shell).all(|name| {
+                    !decoded.variables.contains(&name) || decoded.secrets.contains(&name)
+                })
+            });
+        decoded.note_variable(name, holds, secret);
         decoded.decoder = decoded.decoder.take().or(decoder);
         return;
     }
@@ -2053,7 +2169,7 @@ fn note_decoded_variables(step: &Step, shell: ShellType, decoded: &mut DecodedFi
             let decoder = decoder_in_texts(&substitutions(value), shell, depth);
             let copies = decoded.expands_in(value, shell);
             if decoder.is_some() || copies {
-                let secret = is_own_secret(value, shell)
+                let secret = is_own_secret(&substitutions(value), shell)
                     && variables_in(value, shell).all(|name| {
                         !decoded.variables.contains(&name) || decoded.secrets.contains(&name)
                     });
