@@ -98,9 +98,9 @@ repeat without `--dry-run` to apply. Nushell is warn-only.
 
 ## Protect a PowerShell console
 
-These instructions describe managed activation in this source tree. Installing
+These instructions describe managed activation since 0.5.3. Installing
 a package does not load or update a hook. If you already have a startup block
-from the published 0.5.0 release, [review and repair it](#refresh-a-managed-powershell-profile)
+from 0.5.0 or 0.5.1, [review and repair it](#refresh-a-managed-powershell-profile)
 before loading the profile with a replacement executable.
 
 1. Work as the profile owner. If an old profile or checker is suspect, close
@@ -312,11 +312,12 @@ them or the operation journal.
 [Save the profile first](#before-changing-a-powershell-profile). Stay in
 `-NoProfile` while reviewing the change.
 
-- **Published 0.5.0:** its saved startup block runs `init` without checking
-  the replacement. Do not load it against new bytes, even at the same path
-  and version. Inspect it as text. Ordinary setup in this tree refuses to
+- **0.5.0 and 0.5.1:** PowerShell rejects their saved startup block with
+  `Cannot convert 'System.Object[]'`, so no command was checked. The block also
+  runs `init` without checking the replacement. Do not load it against new bytes, even at the same path
+  and version. Inspect it as text. Ordinary setup refuses to
   migrate it automatically; use the explicit repair below.
-- **Managed setup in this tree:** startup refuses a missing or changed
+- **Managed setup since 0.5.3:** startup refuses a missing or changed
   executable or a changed hook. A switch of Scoop's `current` to a different
   physical target also requires review, even if the bytes are identical.
   Reopening does not approve a change. If the old path still works after a
@@ -417,7 +418,7 @@ To proceed with undo, run:
 Undo can restore an old startup command, not its executable. If it reports
 a conflict, preserve intervening edits. **Stay in `-NoProfile`** and inspect
 the resulting profile as text, comparing it with the earlier copy if
-available. The published 0.5.0 block runs `init` without verifying the
+available. The block of 0.5.0 and 0.5.1 runs `init` without verifying the
 replacement. Do not load it against changed bytes; [repair](#refresh-a-managed-powershell-profile)
 or [remove](uninstall.md#remove-managed-powershell-activation) it first.
 Open a normal console only after verifying the restored activation and its

@@ -3421,7 +3421,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tirith"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "tirith-core"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "tirith-license-server"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "tirith-policy-server"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "axum",
  "clap",
@@ -3557,7 +3557,7 @@ dependencies = [
 
 [[package]]
 name = "tirith-sign"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "tirith-test-support"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "tempfile",
  "windows",

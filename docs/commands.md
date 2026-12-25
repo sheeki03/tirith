@@ -80,7 +80,7 @@ project review, interruptions, upgrade and removal.
 
 | Command | What it does |
 |---------|-------------|
-| `tirith daemon {start,stop,status}` | Background daemon for faster checks and network enrichment (`start --detach`, Unix); `status` reports whether it is running and measures latency |
+| `tirith daemon {start,stop,status}` | Background daemon for faster checks and network enrichment (`start --detach`, Unix); after an update stop it and start it again, because only a daemon of the same version is used; `status` reports whether it is running and measures latency |
 | `tirith hooks {scan,guard,explain}` | Inventory and classify git / husky / lefthook / pre-commit hooks |
 | `tirith exec {check,provenance,guard}` | Report a binary's package owner, signature, permissions, and whether it shadows a system command |
 | `tirith env {guard,diff,explain,graph}` | Monitor sensitive env-var lifecycle (values are never stored); `graph --installed <env>` shows the same read-only provenance graph as `pkg graph --installed` |

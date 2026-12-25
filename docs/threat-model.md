@@ -1,7 +1,7 @@
 # Threat Model
 
-This document describes Tirith 0.5.x. Rows marked *unreleased* describe the next
-minor version.
+This document describes Tirith 0.5.x. Rows marked *since 0.5.3* do not apply to
+older releases.
 
 ## Assets
 
@@ -17,7 +17,7 @@ minor version.
 - **Malicious website operators**: craft copy-paste instructions with hidden payloads
 - **Typosquatters**: register domains similar to popular packages/repos
 - **Supply chain attackers**: compromise package registries, Docker registries, or Git repos
-- **Publishers of malicious agent skills** (*unreleased*): offer a folder of instructions and scripts that a coding agent installs and follows. No package registry check sees it, and the agent, not a person, reads it.
+- **Publishers of malicious agent skills** (*since 0.5.3*): offer a folder of instructions and scripts that a coding agent installs and follows. No package registry check sees it, and the agent, not a person, reads it.
 - **Social engineers**: convince developers to run commands via chat, email, or forum posts
 - **Prompt-injected or misbehaving coding agents**: an agent that follows instructions hidden in a repository, a web page or tool output, and issues the resulting commands or MCP calls. Every agent tool call is untrusted input. The identity a caller reports (`TIRITH_INTEGRATION`, MCP `clientInfo`) is recorded for the audit log and is never treated as proof of who is calling.
 - **Malicious or compromised MCP servers and clients**: both ends of `tirith gateway run` are untrusted. Requests are checked before they are forwarded. Tool output is inspected only when output filtering is enabled (`--filter-output` or the secure profile).
@@ -54,7 +54,7 @@ prints all of them (245 rule IDs in 0.5.0).
 | Prompt injection in files and in MCP tool output, including obfuscated forms | Seed matching over the raw text and its deobfuscated variants | `ignore_previous_instructions`, `prompt_injection_in_output`, `prompt_injection_obfuscated` |
 | MCP tool output that carries a secret to a remote endpoint | Output filter, when enabled | `output_data_exfiltration` |
 | CI build-artifact poisoning across workflows | Repository post-pass over `.github/workflows/` | `workflow_artifact_poisoning` |
-| A malicious agent skill (*unreleased*) | Read as data before an installer runs, during a scan, and before one of its scripts runs; compared with a reviewed list of sources and files | `skill_known_malicious`, `skill_hidden_code`, `skill_bundled_modules`, `skill_runs_on_install`, `skill_unverified`, `skill_install_blocked` |
+| A malicious agent skill (*since 0.5.3*) | Read as data before an installer runs, during a scan, and before one of its scripts runs; compared with a reviewed list of sources and files | `skill_known_malicious`, `skill_hidden_code`, `skill_bundled_modules`, `skill_runs_on_install`, `skill_unverified`, `skill_install_blocked` |
 
 ## Explicit Non-Goals
 
@@ -73,7 +73,7 @@ prints all of them (245 rule IDs in 0.5.0).
 - **Malware detection**: tirith analyzes command structure, not payload content.
   The exceptions are commands that hand it content to inspect: `tirith run`,
   `tirith scan`, `tirith pkg inspect`, the MCP output filter and the
-  [agent skill check](troubleshooting.md#agent-skills) (*unreleased*) apply
+  [agent skill check](troubleshooting.md#agent-skills) (*since 0.5.3*) apply
   static rules to that content. Tirith does not execute content to observe its
   behaviour.
 - **Privileged attacker defense**: a root/admin user can bypass tirith trivially

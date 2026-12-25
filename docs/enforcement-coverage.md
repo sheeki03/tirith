@@ -575,7 +575,7 @@ Neither receipt is anchored in the audit hash chain, for the same
 operator-chosen-path reason as the browser baseline. `BuildCoverage::audit_chain_anchored`
 is always `false` and `validate` refuses a receipt that claims otherwise.
 
-## Unreleased coverage limits
+## Coverage limits added in 0.5.3
 
 These changes are separate from the 0.5.0 matrix.
 
