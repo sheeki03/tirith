@@ -680,22 +680,55 @@ fn extract_dotnet_packages(args: &[String], packages: &mut Vec<PackageRef>) {
 
 /// `deno add npm:chalk@5`: only an `npm:` name is one of the npm registry.
 fn extract_deno_packages(args: &[String], packages: &mut Vec<PackageRef>) {
-    let fetches = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .is_some_and(|subcommand| {
-            matches!(
-                subcommand.as_str(),
-                "add" | "cache" | "compile" | "i" | "install" | "run" | "serve" | "x"
-            ) || subcommand.starts_with("npm:")
-        });
-    if fetches {
-        packages.extend(
-            args.iter()
-                .filter_map(|arg| arg.strip_prefix("npm:"))
-                .filter_map(crate::npm_command::parse_npm_package_spec),
+    let Some(at) = args.iter().position(|arg| !arg.starts_with('-')) else {
+        return;
+    };
+    // `deno npm:chalk` runs it.
+    let (runs_one, rest) = match args[at].as_str() {
+        "add" | "cache" | "i" | "install" => (false, &args[at + 1..]),
+        "compile" | "run" | "serve" | "x" => (true, &args[at + 1..]),
+        word if is_deno_script(word) => (true, &args[at..]),
+        _ => return,
+    };
+    let mut before = "";
+    for arg in rest {
+        // An option whose value looks like a script.
+        let is_value = matches!(
+            before,
+            "-c" | "--cert"
+                | "--config"
+                | "--exclude"
+                | "--import"
+                | "--import-map"
+                | "--include"
+                | "--location"
+                | "-o"
+                | "--output"
+                | "--preload"
+                | "--require"
         );
+        before = arg;
+        let package = arg.strip_prefix("npm:");
+        packages.extend(package.and_then(crate::npm_command::parse_npm_package_spec));
+        // What follows is for the script. A word that may be the value of an
+        // option does not end the search.
+        if runs_one && !is_value && is_deno_script(arg) || arg == "--" {
+            break;
+        }
     }
+}
+
+fn is_deno_script(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    !word.starts_with('-')
+        && (["npm:", "jsr:", "http://", "https://", "file://"]
+            .iter()
+            .any(|scheme| lower.starts_with(scheme))
+            || [
+                ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".wasm",
+            ]
+            .iter()
+            .any(|extension| lower.ends_with(extension)))
 }
 
 /// Extract Maven/Gradle dependency coordinates from command arguments.
@@ -2490,6 +2523,16 @@ mod tests {
             ("dotnet add reference web.csproj", ""),
             ("deno add npm:a@1 jsr:@b/c", "a"),
             ("deno run npm:a b", "a"),
+            ("deno run npm:a npm:b", "a"),
+            ("deno run -A app.ts npm:b", ""),
+            ("deno serve --port 80 https://example.com/x npm:b", ""),
+            ("deno run --preload ./x.ts --allow-net npm:a", "a"),
+            ("deno run -c deno.json npm:a", "a"),
+            ("deno compile -o a.js npm:a", "a"),
+            ("deno install -g npm:a -- npm:b", "a"),
+            ("deno cache main.ts npm:a", "a"),
+            ("deno npm:a npm:b", "a"),
+            ("deno test npm:a", ""),
             ("npm install --omit dev a", "a"),
             ("npm install --cpu x64 --loglevel silly a", "a"),
             ("npm install --save-dev a", "a"),
