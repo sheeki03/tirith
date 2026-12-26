@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Threat database: 43 npm packages are no longer blocked in every version.** Among them are `@salesforce/cli`, `@qwen-code/qwen-code`, `edgeone` and Toptal's Picasso. Releases that a source names as malicious stay blocked. The correction arrives with the next database build; installed versions of Tirith get it without an upgrade.
+- **Threat database: 43 npm packages are no longer blocked in every version.** Among them are `@salesforce/cli`, `@qwen-code/qwen-code`, `edgeone` and Toptal's Picasso. Releases that a source names as malicious stay blocked. `pillow-simd` is no longer called a typosquat of `pillow`. The correction arrives with the next database build; installed versions of Tirith get it without an upgrade.
 
 ## [0.5.3] - 2026-12-26
 
