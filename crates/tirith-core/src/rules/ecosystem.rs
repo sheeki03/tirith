@@ -2,6 +2,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 use crate::parse::UrlLike;
+use crate::tokenize::ShellType;
 use crate::util::levenshtein;
 use crate::verdict::{
     web3_address_evidence, web3_endpoint_evidence, Evidence, Finding, RuleId, Severity,
@@ -12,16 +13,46 @@ pub fn check(url: &UrlLike) -> Vec<Finding> {
     check_with_extraction_index(url, None)
 }
 
-/// Whether a command names a program that installs npm packages. Without one, a
-/// `.tgz` file is an ordinary archive (`curl -LO https://example.com/tool.tgz`).
-pub(crate) fn names_npm_client(command: &str) -> bool {
-    command
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
-        .any(|word| {
-            matches!(
-                word,
-                "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "bun" | "bunx" | "corepack" | "deno"
-            )
+/// Programs that save, unpack or show the file behind an address.
+const DOWNLOADERS: &[&str] = &[
+    "aria2c",
+    "axel",
+    "bitsadmin",
+    "certutil",
+    "curl",
+    "gh",
+    "helm",
+    "http",
+    "https",
+    "invoke-restmethod",
+    "invoke-webrequest",
+    "irm",
+    "iwr",
+    "open",
+    "start-bitstransfer",
+    "tar",
+    "wget",
+    "wget2",
+    "xdg-open",
+    "xh",
+];
+
+/// Whether only programs like `curl` get this address. A `.tgz` file is then an
+/// ordinary archive and no npm package (`curl -LO
+/// https://example.com/tool.tgz`).
+pub(crate) fn is_only_downloaded(input: &str, shell: ShellType, address: &str) -> bool {
+    let mut users = crate::tokenize::tokenize(input, shell)
+        .into_iter()
+        .filter(|segment| segment.raw.contains(address))
+        .peekable();
+    users.peek().is_some()
+        && users.all(|segment| {
+            super::command::resolve_effective_segment(&segment, shell).is_ok_and(|effective| {
+                effective.command.is_some_and(|command| {
+                    let name = super::command::normalize_cmd_base(&command, shell);
+                    DOWNLOADERS.contains(&name.to_ascii_lowercase().as_str())
+                })
+            })
         })
 }
 

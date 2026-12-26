@@ -3900,12 +3900,15 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
                 &url_info.parsed,
                 Some(extraction_index),
             );
-            if ctx.scan_context == ScanContext::Exec
-                && !crate::rules::ecosystem::names_npm_client(analyzed_input)
-            {
-                ecosystem_findings
-                    .retain(|finding| finding.rule_id != crate::verdict::RuleId::NpmUrlInstall);
-            }
+            ecosystem_findings.retain(|finding| {
+                finding.rule_id != crate::verdict::RuleId::NpmUrlInstall
+                    || ctx.scan_context != ScanContext::Exec
+                    || !crate::rules::ecosystem::is_only_downloaded(
+                        analyzed_input,
+                        ctx.shell,
+                        &url_info.raw,
+                    )
+            });
             findings.extend(ecosystem_findings);
         }
 
