@@ -527,6 +527,13 @@ the reason and any independent findings. Policy can make this warning block.
   requests share results within a check, including across shell readings,
   but each version constraint still needs its own proof. A precise version
   can avoid default-version resolution. Split long lists if a limit was hit.
+- After 0.5.3, a lookup that runs out of time is finished by a background
+  process, `tirith threat-db finish-lookups`. It asks the same services about
+  the same packages and keeps the answers for an hour. **The first check still
+  only warns.** Run it again after a few seconds to get the complete result.
+  At most four of these processes work at a time, each for two minutes at most,
+  and none starts in offline mode. In 0.5.3, a service that needs longer than
+  the limit never answers.
 - `threat_intel.osv_enabled` and `threat_intel.deps_dev_enabled` default to
   true. `auto_update_hours: 0` turns off scheduled ThreatDB updates, not
   these lookups. Updating the signed database does not populate the live
