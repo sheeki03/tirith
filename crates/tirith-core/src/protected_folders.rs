@@ -254,6 +254,22 @@ fn windows_parts(path: &str, location: Option<&[String]>) -> Option<Vec<String>>
     Some(parts)
 }
 
+/// Git Bash writes `C:\Users` as `/c/Users`.
+pub(crate) fn drive_path(path: &str) -> Option<String> {
+    let mut chars = path.strip_prefix('/')?.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let folder = chars.as_str();
+    (folder.is_empty() || folder.starts_with('/')).then(|| format!("{drive}:{folder}"))
+}
+
+/// Whether a path of Git Bash is a drive, a folder of Windows or a user's home
+/// folder.
+pub(crate) fn takes_windows_system_folder(path: &str) -> bool {
+    drive_path(path)
+        .and_then(|path| windows_parts(&path, None))
+        .is_some_and(|parts| WINDOWS.iter().any(|folder| takes(&parts[1..], folder)))
+}
+
 /// Whether a path is a drive, a folder of Windows, a user's home folder or one
 /// of the personal folders in it, itself or with a pattern for all of it.
 pub(crate) fn takes_windows_folder(path: &str, location: &Location) -> bool {

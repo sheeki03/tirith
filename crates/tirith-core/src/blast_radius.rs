@@ -18,6 +18,7 @@
 use crate::protected_folders::{self, Location};
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -149,6 +150,25 @@ pub fn env_snapshot() -> HashMap<String, String> {
         .collect()
 }
 
+/// Windows hands `HOME` over as `C:\Users\me`, also to a program that Git Bash
+/// starts. The commands name the same folder `/c/Users/me`.
+fn with_posix_home(env_map: &HashMap<String, String>) -> Cow<'_, HashMap<String, String>> {
+    let Some((drive, folder)) = env_map.get("HOME").and_then(|home| home.split_once(':')) else {
+        return Cow::Borrowed(env_map);
+    };
+    if drive.len() != 1 || !folder.starts_with(['/', '\\']) {
+        return Cow::Borrowed(env_map);
+    }
+    let home = format!(
+        "/{}{}",
+        drive.to_ascii_lowercase(),
+        folder.replace('\\', "/")
+    );
+    let mut env_map = env_map.clone();
+    env_map.insert("HOME".to_string(), home);
+    Cow::Owned(env_map)
+}
+
 const MAX_NESTED_COMMAND_DEPTH: usize = 8;
 
 /// `(segment, shell, best_effort)`. A segment of a best-effort body (a fish
@@ -232,6 +252,8 @@ pub fn cheap_check(
     env_map: &HashMap<String, String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let env_map = with_posix_home(env_map);
+    let env_map = env_map.as_ref();
     let (segments, nested_gap) = executable_segments(input, shell);
 
     if let Some(gap) = nested_gap {
@@ -1317,7 +1339,12 @@ fn is_system_path(path: &str, home: Option<&str>) -> bool {
     }
     // Below the home folder a wildcard picks some files of one folder
     // (`~/project/build/*`), so only the home folder itself counts.
-    home.is_some_and(|home| candidate == posix_lexical(home))
+    home.is_some_and(|home| {
+        candidate == posix_lexical(home)
+            // Only on Windows is `/c` a drive.
+            || protected_folders::drive_path(home).is_some()
+                && protected_folders::takes_windows_system_folder(path)
+    })
 }
 
 /// Preview has an explicit cwd, so it can safely classify relative operands and
@@ -2235,12 +2262,16 @@ mod tests {
 
     #[test]
     fn a_wildcard_below_home_is_no_system_path_unless_it_takes_a_personal_folder() {
-        let mut env = HashMap::new();
-        env.insert("HOME".to_string(), "/Users/alice".to_string());
         let blocked = |input: &str| {
-            cheap_check(input, ShellType::Posix, &env)
-                .iter()
-                .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath)
+            // The second is what Windows says, also below Git Bash.
+            let [on_unix, on_windows] = ["/Users/alice", "C:\\Users\\alice"].map(|home| {
+                let env = HashMap::from([("HOME".to_string(), home.to_string())]);
+                cheap_check(input, ShellType::Posix, &env)
+                    .iter()
+                    .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath)
+            });
+            assert_eq!(on_unix, on_windows, "{input}");
+            on_unix
         };
         for input in [
             "rm -rf ~/projects/app/build/*",
@@ -2303,6 +2334,26 @@ mod tests {
             "sudo sh -c 'cd / && rm -rf *'",
         ] {
             assert!(blocked(input), "{input}");
+        }
+    }
+
+    #[test]
+    fn git_bash_names_the_folders_of_windows_with_their_drive() {
+        let blocked = |home: &str, input: &str| {
+            let env = HashMap::from([("HOME".to_string(), home.to_string())]);
+            !cheap_check(input, ShellType::Posix, &env).is_empty()
+        };
+        for input in [
+            "rm -rf /c",
+            "rm -rf /c/*",
+            "rm -rf /c/Windows/System32",
+            "rm -rf /c/Users/alice/Documents",
+        ] {
+            assert!(blocked("C:\\Users\\alice", input), "{input}");
+            assert!(!blocked("/home/alice", input), "{input}");
+        }
+        for input in ["rm -rf /c/build", "rm -rf /d/work/*", "rm -rf /tmp/x"] {
+            assert!(!blocked("C:\\Users\\alice", input), "{input}");
         }
     }
 
