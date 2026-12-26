@@ -17,6 +17,8 @@ REPO="sheeki03/tirith"
 INSTALL_DIR="${TIRITH_INSTALL_DIR:-$HOME/.local/bin}"
 # A release installer that later crosses a sudo boundary must never let a
 # caller-writable PATH select its downloader, verifier, extractor, or copier.
+# CALLER_PATH is only compared as text for the PATH advice at the end.
+CALLER_PATH="${PATH:-}"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 export PATH
 COSIGN_BIN=""
@@ -495,6 +497,45 @@ install_package_approval_helper() {
   run_root /bin/rm -rf "$helper_stage" || warn "could not remove the helper staging directory ${helper_stage}"
 }
 
+# What to do next. A new installation still needs the shell setup. An upgrade
+# needs a new terminal, and agent hooks that setup wrote may need a refresh.
+print_next_steps() {
+  case ":${CALLER_PATH}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *)
+      info ""
+      info "${INSTALL_DIR} is not on your PATH yet."
+      case "${SHELL:-}" in
+        fish|*/fish)
+          info "Run this once:"
+          info "  fish_add_path \"${INSTALL_DIR}\""
+          ;;
+        *)
+          info "Add this line to your shell startup file, and run it here as well:"
+          info "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+          ;;
+      esac
+      ;;
+  esac
+
+  info ""
+  if [ "$PAIRED_MAIN_HAD_PREVIOUS" = "1" ]; then
+    info "This replaced the tirith that was installed before."
+    info "Open a new terminal. Terminals that are already open still use the old hook."
+    info "Then run:"
+    info "  tirith doctor"
+    info "It names the agent hooks that need a refresh."
+  else
+    info "Protect your terminal (zsh, bash or fish):"
+    info "  tirith setup recommended"
+    info "Add --dry-run to see the changes first. You can undo them later."
+    info "Then open a new terminal and run:"
+    info "  tirith status"
+    info "To see how to protect your coding agents, run:"
+    info "  tirith onboard"
+  fi
+}
+
 main() {
   detect_platform
   select_package_approval_helper
@@ -612,21 +653,11 @@ main() {
     info "The root-owned approval helper and sudo do not enable it; ordinary command checks and shell protection do not require them."
   fi
 
-  # PATH advice
-  case ":${PATH}:" in
-    *":${INSTALL_DIR}:"*) ;;
-    *)
-      info ""
-      info "Add to your shell profile:"
-      info "  export PATH=\"${INSTALL_DIR}:\$PATH\""
-      ;;
-  esac
+  print_next_steps
 
   info ""
-  info "Then activate shell integration:"
-  info "  eval \"\$(tirith init)\""
-  info ""
-  info "To uninstall:"
+  info "To uninstall, remove the shell hook first, then the program:"
+  info "  tirith setup shell --remove"
   info "  rm ${INSTALL_DIR}/tirith"
   if [ "$PAIRED_HELPER_MANAGED" = "1" ]; then
     helper_remove_command="rm"

@@ -76,3 +76,53 @@ fn installer_messages_do_not_promise_package_approval() {
         );
     }
 }
+
+/// Every channel names the setup that can be undone, a check, and what an
+/// upgrade needs. A bare `eval` line protected only the terminal it ran in, and
+/// PowerShell cannot run it at all.
+#[test]
+fn installer_messages_name_setup_check_and_upgrade_steps() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |relative: &str| {
+        std::fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("read {relative}: {error}"))
+    };
+    for relative in [
+        "scripts/install.sh",
+        "packaging/homebrew/tirith.rb",
+        "packaging/aur/tirith.install",
+        "packaging/rpm/tirith.spec",
+        "npm/tirith/README.md",
+    ] {
+        let text = read(relative);
+        for step in [
+            "tirith setup recommended",
+            "tirith status",
+            "tirith doctor",
+            "pen a new terminal",
+        ] {
+            assert!(text.contains(step), "{relative} does not say {step:?}");
+        }
+        assert!(!text.contains("tirith init"), "{relative} names init");
+    }
+    // pacman runs post_upgrade for an upgrade; it must not repeat the first setup.
+    let aur = read("packaging/aur/tirith.install");
+    let (_, upgrade) = aur.split_once("post_upgrade() {").expect("post_upgrade");
+    assert!(upgrade.contains("tirith doctor"), "{upgrade}");
+    assert!(!upgrade.contains("setup recommended"), "{upgrade}");
+    assert!(!upgrade.contains("post_install"), "{upgrade}");
+
+    for relative in [
+        "packaging/chocolatey/tools/chocolateyinstall.ps1",
+        "packaging/windows/install.ps1",
+        "packaging/scoop/tirith.json",
+    ] {
+        let text = read(relative);
+        assert!(text.contains("setup shell --shell"), "{relative}");
+        assert!(text.contains("--force"), "{relative}");
+        assert!(text.contains("agent hooks"), "{relative}");
+        for unusable in ["Invoke-Expression", "eval \"$(", "setup recommended"] {
+            assert!(!text.contains(unusable), "{relative} names {unusable:?}");
+        }
+    }
+}

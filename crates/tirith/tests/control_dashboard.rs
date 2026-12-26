@@ -679,6 +679,204 @@ fn threatdb_refresh_is_a_guarded_write_and_lifecycle_writes_are_gone() {
     }
 }
 
+/// The Overview and Integrations pages show these fields, so each keeps its
+/// name and its words, and a next command is there whenever one is needed.
+#[test]
+fn first_page_data_names_every_missing_step() {
+    let state = state();
+    std::fs::create_dir_all(state.roots().home.join(".gemini")).unwrap();
+    let (server, _) = service(&state);
+    for path in ["/api/state", "/api/integrations"] {
+        let (status, value) = server.request("GET", path, None);
+        assert_eq!(status, 200, "{value}");
+        let shells = value["shells"].as_array().unwrap();
+        assert!(!shells.is_empty(), "{path}: {value}");
+        for shell in shells {
+            let known = |key: &str, words: &[&str]| words.contains(&shell[key].as_str().unwrap());
+            assert!(!shell["name"].as_str().unwrap().is_empty(), "{shell}");
+            assert!(shell["usual"].is_boolean(), "{shell}");
+            assert!(
+                known("state", &["set_up", "broken", "not_set_up"]),
+                "{shell}"
+            );
+            assert!(
+                known("reach", &["blocks", "warns_only", "not_tested"]),
+                "{shell}"
+            );
+            // Without a command that helps there is none, and the note says
+            // what to do by hand.
+            assert!(
+                shell["command"].is_null() || shell["state"] != "set_up",
+                "{shell}"
+            );
+            assert!(
+                shell["note"].is_null()
+                    || shell["note"].as_str().is_some_and(|text| !text.is_empty()),
+                "{shell}"
+            );
+        }
+        assert!(
+            shells.iter().any(|shell| shell["command"].is_string()),
+            "{value}"
+        );
+        let agents = value["agents"].as_array().unwrap();
+        let gemini = agents
+            .iter()
+            .find(|agent| agent["tool"] == "gemini-cli")
+            .unwrap_or_else(|| panic!("{path}: {value}"));
+        assert_eq!(gemini["name"], "Gemini CLI");
+        assert_eq!(gemini["state"], "not_set_up");
+        assert_eq!(gemini["reach"], "every_command");
+        assert_eq!(gemini["scope"], "user");
+        assert!(
+            gemini["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("tirith setup gemini-cli"),
+            "{gemini}"
+        );
+        // No count where hooks leave no record: zero would be a claim.
+        assert_eq!(
+            value["terminals"],
+            if cfg!(unix) {
+                json!({"current": 0, "stale": 0, "more_possible": false})
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(value["outdated_daemon"], Value::Null);
+        assert_eq!(value["account_policy_saved"], false);
+    }
+    let config = tirith_core::policy::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("policy.yaml"), "strict_warn: true\n").unwrap();
+    let (_, value) = server.request("GET", "/api/state", None);
+    assert_eq!(value["account_policy_saved"], true, "{value}");
+}
+
+/// With an unreadable policy the page offers no change and sends people to
+/// `tirith policy validate`. Both are only right as long as this holds.
+#[test]
+fn an_unreadable_policy_refuses_changes_and_validate_names_the_mistake() {
+    let state = state();
+    let config = tirith_core::policy::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("policy.yaml");
+    std::fs::write(&file, "fail_mode: open\nparanoia: high\n").unwrap();
+    let (server, _) = service(&state);
+    let (status, policy) = server.request("GET", "/api/policy", None);
+    assert_eq!(status, 200, "{policy}");
+    assert_eq!(policy["source_path"], "fail-closed", "{policy}");
+    assert!(!policy["diagnostics"].as_array().unwrap().is_empty());
+    let id = uuid::Uuid::new_v4().to_string();
+    let plan = json!({"operation_id": id, "kind": "shell",
+        "change": {"action": "install", "shell": "zsh", "force": false}});
+    for (path, body) in [("/api/plans", plan), ("/api/threatdb/refresh", json!({}))] {
+        let (status, refused) = server.request("POST", path, Some(body));
+        assert_eq!(status, 409, "{path}: {refused}");
+        assert!(refused["error"].is_string(), "{path}: {refused}");
+        assert!(refused["diagnostics"].is_array(), "{path}: {refused}");
+    }
+    // Nothing was stored, so a retry of the same request would help nobody.
+    let (status, stored) = server.request(
+        "POST",
+        "/api/operations",
+        Some(json!({"operation_id": id, "action": "status"})),
+    );
+    assert_eq!(status, 409, "{stored}");
+    assert_eq!(stored["error"], "operation not found", "{stored}");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tirith"));
+    state.apply_to_command(&mut command);
+    let output = command
+        .current_dir(&state.roots().cwd)
+        .args(["policy", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        shown.contains("invalid type: string …, expected u8 at line 2 column 11"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn activity_can_name_every_rule_in_plain_words() {
+    let state = state();
+    let (server, _) = service(&state);
+    let (status, value) = server.request("GET", "/api/rules", None);
+    assert_eq!(status, 200, "{value}");
+    let rules = value["rules"].as_object().unwrap();
+    assert!(rules.contains_key("curl_pipe_shell"));
+    for (id, rule) in rules {
+        for key in ["title", "fix"] {
+            assert!(
+                rule[key].as_str().is_some_and(|text| !text.is_empty()),
+                "{id} has no {key}: {rule}"
+            );
+        }
+    }
+}
+
+/// The page sends these settings by name. A renamed policy field would leave
+/// the control disabled without an error.
+#[test]
+fn browser_settings_match_the_policy_fields_and_keep_their_json_type() {
+    let state = state();
+    let (server, _) = service(&state);
+    let asset = server.raw(&format!(
+        "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        server.port
+    ));
+    let (status, policy) = server.request("GET", "/api/policy", None);
+    assert_eq!(status, 200, "{policy}");
+    for (setting, field, value) in [
+        ("osv_enabled", "threat_intel.osv_enabled", json!(false)),
+        (
+            "deps_dev_enabled",
+            "threat_intel.deps_dev_enabled",
+            json!(false),
+        ),
+        (
+            "auto_update_hours",
+            "threat_intel.auto_update_hours",
+            json!(72),
+        ),
+        (
+            "iac_require_plan_before_apply",
+            "iac_require_plan_before_apply",
+            json!(true),
+        ),
+        ("block_skill_installs", "block_skill_installs", json!(true)),
+    ] {
+        assert!(asset.contains(&format!("['{setting}', ")), "{setting}");
+        assert!(asset.contains(field), "{field}");
+        let control = &policy["personal_controls"][field];
+        assert_eq!(control["personal_authority"]["state"], "effective");
+        let (status, preview) = server.request(
+            "POST",
+            "/api/settings/preview",
+            Some(json!({"setting": setting, "value": value})),
+        );
+        assert_eq!(status, 200, "{setting}: {preview}");
+        assert_eq!(preview["field"], field, "{preview}");
+        assert_eq!(preview["after"], value, "{preview}");
+    }
+    for hours in [0, 6, 24, 72, 168] {
+        let (status, preview) = server.request(
+            "POST",
+            "/api/settings/preview",
+            Some(json!({"setting": "auto_update_hours", "value": hours})),
+        );
+        assert_eq!(status, 200, "{hours}: {preview}");
+    }
+    // Every API value goes in as text, and a loaded hook is no proof of blocking.
+    for absent in ["innerHTML", "insertAdjacentHTML", "protected"] {
+        assert!(!asset.contains(absent), "{absent}");
+    }
+}
+
 #[test]
 fn browser_npm_inspection_and_comparison_are_project_scoped_and_inert() {
     let state = state();

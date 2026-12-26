@@ -47,7 +47,16 @@ tirith threat-db update
 Or use **Refresh threat DB now** on the [dashboard](dashboard.md)'s Settings
 page; it runs the same signed update. Unless `auto_update_hours` is 0, Tirith
 also refreshes the database in the background about every
-`auto_update_hours` hours.
+`auto_update_hours` hours, 24 by default. To change this for yourself:
+
+```sh
+tirith policy setting auto_update_hours 72   # every 3 days
+tirith policy setting auto_update_hours 0    # off
+```
+
+The value is a whole number of hours from 0 to 720, and counts from the next
+refresh on. Off means that Tirith learns about new malicious packages and sites
+only when you run `tirith threat-db update`.
 
 An update downloads the database, its signed source-integrity sidecar and its
 merged provenance. The pinned Ed25519 key must verify the sidecar, and its
@@ -121,7 +130,7 @@ python3 .github/scripts/update-threat-indicators.py domains --references /tmp/li
 ```
 
 Tirith 0.5.3 and older ignore records whose source they do not know, so the
-Emerging Threats, GitHub and RustSec entries work from the next release on. When
+Emerging Threats, GitHub and RustSec entries work from 0.5.4 on. When
 an older source reports the same package, its label stays and nobody loses the
 block. The hosts from incident reports work with every installed version.
 

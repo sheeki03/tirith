@@ -41,6 +41,29 @@ function Get-TirithPowerShellCommands {
     }
 }
 
+# The last lines of the installer. After an upgrade the managed profile needs
+# an approval of the new program, and agent hooks may need a refresh.
+function Get-TirithNextSteps {
+    param([string]$Executable, [bool]$ReplacesPrevious)
+    $commands = Get-TirithPowerShellCommands $Executable
+    'No profile was changed. Review and remove any old manual Tirith init line first.'
+    if ($ReplacesPrevious) {
+        'This replaced the tirith.exe that was installed before. A managed profile refuses the new program until you approve it.'
+        'If you wanted this upgrade, approve it for this PowerShell edition:'
+        "  $($commands.Setup) --force"
+    } else {
+        'To activate Tirith in this PowerShell edition, run:'
+        "  $($commands.Setup)"
+    }
+    'Open a new PowerShell window and check it with:'
+    "  $($commands.Doctor)"
+    if ($ReplacesPrevious) {
+        'It also names the agent hooks that need a refresh.'
+    }
+    'To remove the managed activation later, run:'
+    "  $($commands.Setup) --remove"
+}
+
 if ($env:TIRITH_INSTALL_PS_LIB -eq '1') {
     return
 }
@@ -154,7 +177,8 @@ if (!$cosign) {
     }
 }
 
-# Extract
+# Extract. Remember first whether this replaces an installed program.
+$replacesPrevious = Test-Path -LiteralPath ([IO.Path]::Combine($installDir, 'tirith.exe')) -PathType Leaf
 Write-Host "Extracting..."
 Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
 Remove-Item $zipPath
@@ -170,10 +194,7 @@ if ($userPath -notlike "*$installDir*") {
 Write-Host ""
 Write-Host "tirith installed successfully!"
 Write-Host ""
-$commands = Get-TirithPowerShellCommands ([IO.Path]::Combine($installDir, 'tirith.exe'))
-Write-Host "No profile was changed. Review and remove any old manual Tirith init line first."
-Write-Host "To activate in this PowerShell edition, run:"
-Write-Host "  $($commands.Setup)"
-Write-Host "After a verified upgrade, add --force to approve the new image. To remove the managed activation, add --remove."
-Write-Host "Open a fresh PowerShell session and verify with:"
-Write-Host "  $($commands.Doctor)"
+$steps = Get-TirithNextSteps ([IO.Path]::Combine($installDir, 'tirith.exe')) $replacesPrevious
+foreach ($step in $steps) {
+    Write-Host $step
+}

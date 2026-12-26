@@ -548,8 +548,8 @@ pub fn install_shell_hook(tirith_bin: &str, force: bool, dry_run: bool) -> Resul
     )?;
     apply_prepared_shell(prepared, dry_run)?;
     #[cfg(unix)]
-    if !dry_run && target.shell == "bash" {
-        let _ = crate::cli::bash_capability::run_and_cache();
+    if !dry_run && target.shell == "bash" && crate::cli::bash_capability::saved_answer().is_none() {
+        super::shell_service::test_bash_blocking_and_tell();
     }
     Ok(())
 }

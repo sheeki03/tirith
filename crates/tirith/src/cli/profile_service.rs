@@ -466,6 +466,23 @@ pub(crate) enum PersonalSettingChange {
         #[serde(deserialize_with = "required_nullable")]
         value: Option<bool>,
     },
+    IacRequirePlanBeforeApply {
+        #[serde(deserialize_with = "required_nullable")]
+        value: Option<bool>,
+    },
+    OsvEnabled {
+        #[serde(deserialize_with = "required_nullable")]
+        value: Option<bool>,
+    },
+    DepsDevEnabled {
+        #[serde(deserialize_with = "required_nullable")]
+        value: Option<bool>,
+    },
+    AutoUpdateHours {
+        // Signed, so that a negative number gets the message about the range.
+        #[serde(deserialize_with = "required_nullable")]
+        value: Option<i64>,
+    },
     BaselineEnabled {
         #[serde(deserialize_with = "required_nullable")]
         value: Option<bool>,
@@ -488,6 +505,11 @@ pub(crate) enum PersonalSettingChange {
         value: Option<tirith_core::verdict::Severity>,
     },
 }
+
+/// 0 turns the refresh off; 720 hours are 30 days.
+const AUTO_UPDATE_HOURS: std::ops::RangeInclusive<i64> = 0..=720;
+const AUTO_UPDATE_HOURS_ERROR: &str =
+    "auto_update_hours must be a whole number from 0 to 720 (0 turns the automatic refresh off)";
 
 fn required_nullable<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -513,6 +535,22 @@ impl PersonalSettingChange {
             HooksGuardEnabled { value } => ("hooks_guard_enabled", serde_json::to_value(value)),
             BlockSkillInstalls { value } => ("block_skill_installs", serde_json::to_value(value)),
             AuditFlushToDisk { value } => ("audit_flush_to_disk", serde_json::to_value(value)),
+            IacRequirePlanBeforeApply { value } => {
+                ("iac_require_plan_before_apply", serde_json::to_value(value))
+            }
+            OsvEnabled { value } => ("threat_intel.osv_enabled", serde_json::to_value(value)),
+            DepsDevEnabled { value } => {
+                ("threat_intel.deps_dev_enabled", serde_json::to_value(value))
+            }
+            AutoUpdateHours { value } => {
+                if value.is_some_and(|value| !AUTO_UPDATE_HOURS.contains(&value)) {
+                    return Err(AUTO_UPDATE_HOURS_ERROR.into());
+                }
+                (
+                    "threat_intel.auto_update_hours",
+                    serde_json::to_value(value),
+                )
+            }
             BaselineEnabled { value } => ("baseline_enabled", serde_json::to_value(value)),
             McpRedactInjection { value } => ("mcp_redact_injection", serde_json::to_value(value)),
             FailMode { value } => ("fail_mode", serde_json::to_value(value)),
@@ -772,7 +810,7 @@ pub(crate) fn setting_cli(
                 "true" => true.into(),
                 "false" => false.into(),
                 value => value
-                    .parse::<u8>()
+                    .parse::<i64>()
                     .map(serde_json::Value::from)
                     .unwrap_or_else(|_| value.into()),
             };
@@ -780,8 +818,11 @@ pub(crate) fn setting_cli(
             if let Some(rule) = rule {
                 request["rule"] = rule.into();
             }
-            let change: PersonalSettingChange = serde_json::from_value(request)
-                .map_err(|_| "unknown setting or invalid typed value")?;
+            let change: PersonalSettingChange =
+                serde_json::from_value(request).map_err(|_| match name {
+                    "auto_update_hours" if rule.is_none() => AUTO_UPDATE_HOURS_ERROR,
+                    _ => "unknown setting or invalid typed value",
+                })?;
             let prepared = PreparedSetting::capture(change, None)?;
             let output = if dry_run {
                 prepared.projection()
@@ -857,5 +898,140 @@ mod settings_input_tests {
             serde_json::json!({"setting":"rule_severity","value":"HIGH","rule":"not_a_rule"})
         )
         .is_err());
+    }
+
+    fn field_value(
+        setting: &str,
+        value: serde_json::Value,
+    ) -> Result<(String, Option<serde_json::Value>), String> {
+        serde_json::from_value::<PersonalSettingChange>(
+            serde_json::json!({"setting":setting,"value":value}),
+        )
+        .map_err(|error| error.to_string())?
+        .field_value()
+    }
+
+    #[test]
+    fn package_lookup_and_plan_switches_name_their_policy_field() {
+        for (setting, field) in [
+            ("osv_enabled", "threat_intel.osv_enabled"),
+            ("deps_dev_enabled", "threat_intel.deps_dev_enabled"),
+            (
+                "iac_require_plan_before_apply",
+                "iac_require_plan_before_apply",
+            ),
+        ] {
+            let off = serde_json::json!(false);
+            assert_eq!(
+                field_value(setting, off.clone()).unwrap(),
+                (field.to_string(), Some(off))
+            );
+            assert_eq!(
+                field_value(setting, serde_json::Value::Null).unwrap(),
+                (field.to_string(), None)
+            );
+            for wrong in [serde_json::json!("false"), serde_json::json!(0)] {
+                assert!(field_value(setting, wrong).is_err(), "{setting}");
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_interval_accepts_only_whole_hours_from_0_to_720() {
+        let hours = |value: serde_json::Value| field_value("auto_update_hours", value);
+        for value in [0_i64, 1, 24, 255, 256, 720] {
+            let value = serde_json::json!(value);
+            assert_eq!(
+                hours(value.clone()).unwrap(),
+                ("threat_intel.auto_update_hours".to_string(), Some(value))
+            );
+        }
+        assert!(hours(serde_json::Value::Null).unwrap().1.is_none());
+        for value in [-1_i64, 721, 100_000] {
+            let error = hours(serde_json::json!(value)).unwrap_err();
+            assert_eq!(error, AUTO_UPDATE_HOURS_ERROR);
+        }
+        for value in [
+            serde_json::json!(1.5),
+            serde_json::json!("24"),
+            serde_json::json!(true),
+        ] {
+            assert!(hours(value).is_err());
+        }
+    }
+
+    /// The names that `tirith policy setting` accepts, read from the CLI itself.
+    fn accepted_setting_names() -> Vec<String> {
+        use clap::CommandFactory as _;
+        // The debug command tree does not fit on a default test thread stack.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let command = crate::Cli::command();
+                let setting = command
+                    .find_subcommand("policy")
+                    .and_then(|policy| policy.find_subcommand("setting"))
+                    .expect("tirith policy setting");
+                let name = setting
+                    .get_arguments()
+                    .find(|argument| argument.get_id() == "name")
+                    .expect("the setting name");
+                name.get_possible_values()
+                    .iter()
+                    .map(|value| value.get_name().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    /// Every accepted name is a typed setting, and its field is in the list of
+    /// controls that the dashboard and `tirith policy effective` read.
+    #[test]
+    fn every_accepted_setting_is_typed_and_has_a_control() {
+        let mut fields = Vec::new();
+        for name in accepted_setting_names() {
+            if name == "rule_severity" {
+                continue;
+            }
+            let (field, value) = field_value(&name, serde_json::Value::Null)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(value.is_none(), "{name}");
+            fields.push(field);
+        }
+        fields.sort();
+        let mut controls = super::super::policy::PERSONAL_CONTROL_FIELDS.to_vec();
+        controls.sort_unstable();
+        assert_eq!(fields, controls);
+    }
+
+    /// `docs/profiles-and-settings.md` has one table row for every accepted name
+    /// and for nothing else.
+    #[test]
+    fn settings_table_lists_exactly_the_accepted_names() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/profiles-and-settings.md");
+        if !path.exists() {
+            // The published crate has no docs folder.
+            return;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut documented: Vec<String> = text
+            .lines()
+            .skip_while(|line| !line.starts_with("| Setting | Values |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| {
+                line.split('`')
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("no name in {line}"))
+                    .to_string()
+            })
+            .collect();
+        documented.sort();
+        let mut accepted = accepted_setting_names();
+        accepted.sort();
+        assert_eq!(documented, accepted);
     }
 }

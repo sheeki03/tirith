@@ -542,6 +542,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             detail: None,
+            testing_bash: false,
             steps: vec![StepStatus {
                 target: std::path::PathBuf::from("p".repeat(120000)),
                 description: "d".repeat(120000),

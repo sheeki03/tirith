@@ -787,7 +787,7 @@ _TIRITH_ENTER_CAP_FILE="$_TIRITH_STATE_DIR/bash-enter-capability"
 
 # Read the enter-mode capability cache and decide whether enter mode is proven
 # to work for THIS bash. Returns 0 only when the cache exists, parses, its
-# schema matches, its recorded bash version AND bash path match the running
+# schema matches, its recorded bash version AND bash file match the running
 # shell, and the verdict is `works`. Any other state (missing, malformed,
 # stale, broken) returns non-zero so the caller falls back to the safe
 # default. Fails closed.
@@ -827,11 +827,12 @@ _tirith_enter_capability_proven() {
 
   # The verdict is also bound to the bash *binary* the self-test measured — the
   # capability is a property of the build, not just the version string. The
-  # cache records `command -v bash`; require the running shell ($BASH) to be
-  # that same binary. A mismatch (a different bash now on PATH) is treated as
-  # stale and falls back to preexec — fail-safe.
+  # cache records the path it tested; require the running shell ($BASH) to be
+  # that same file. One file can have two names (/bin/bash and /usr/bin/bash),
+  # so compare the files. A different bash is treated as stale and falls back
+  # to preexec — fail-safe.
   [[ -n "$cache_bash_path" ]] || return 1
-  [[ "$cache_bash_path" == "${BASH:-}" ]] || return 1
+  [[ "$cache_bash_path" -ef "${BASH:-/dev/null}" ]] || return 1
 
   # repo-0211: an in-place rebuild keeps path and version — also require the
   # recorded mtime:size fingerprint to match the live binary.

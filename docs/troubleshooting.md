@@ -282,10 +282,11 @@ Line acceptance is still a property of the specific bash and readline build
 rather than the version number, so tirith keeps **proving it** per build rather
 than guessing:
 
-- `tirith setup` and `tirith doctor` run a quick disposable-PTY **self-test**
-  that checks whether enter-mode delivery and blocking actually work for your
-  bash, and cache the verdict. `tirith doctor --simulate-enter` runs it on
-  demand.
+- `tirith setup` and `tirith doctor` run a disposable-PTY **self-test** (about 10
+  seconds) that checks whether enter-mode delivery and blocking actually work for
+  your bash, and cache the verdict. They test the bash you type in, else the one
+  in `$SHELL`, else the first one in `PATH`. `tirith doctor --simulate-enter` runs
+  the test on demand.
 - On every new interactive shell, the bash hook reads that cached verdict. It
   uses enter mode **only when the self-test proved it works**; otherwise it
   falls back to preexec (warn-only). Outside SSH and with no cached verdict
@@ -395,7 +396,7 @@ bash identity only; a tirith upgrade does not by itself make the verdict stale
 (the cache `schema` number handles cross-version invalidation, and the
 recorded tirith version is diagnostic only).
 
-If you see `bash hook: not loaded in this process`, the hook did not run in the shell that invoked `doctor` — typically because `doctor` was called from a non-interactive subshell. Source the hook in your `.bashrc` and open a new interactive shell.
+If you see `bash hook: state not reported to this process`, the hook did not run in the shell that started `doctor`, for example because a script started it or the terminal is older than the setup. Run `tirith setup shell --shell bash`, then open a new terminal.
 
 ### First-use preexec banner
 
@@ -428,7 +429,7 @@ In preexec mode (including after auto-degrade from enter mode), tirith installs 
 
 ## Bash: no visible input after `ssh` / `gcloud compute ssh`
 
-tirith automatically defaults to preexec mode when `SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT` is set. If you still see input issues, force preexec explicitly:
+tirith automatically defaults to preexec mode when `SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT` is set. In this mode it only warns. To let it block over SSH too, put `export TIRITH_BASH_MODE=enter` before the `tirith init` line in `~/.bashrc`. If you see input issues, force preexec explicitly:
 
 ```bash
 export TIRITH_BASH_MODE=preexec
@@ -527,17 +528,26 @@ the reason and any independent findings. Policy can make this warning block.
   requests share results within a check, including across shell readings,
   but each version constraint still needs its own proof. A precise version
   can avoid default-version resolution. Split long lists if a limit was hit.
-- After 0.5.3, a lookup that runs out of time is finished by a background
+- Since 0.5.4, a lookup that runs out of time is finished by a background
   process, `tirith threat-db finish-lookups`. It asks the same services about
   the same packages and keeps the answers for an hour. **The first check still
   only warns.** Run it again after a few seconds to get the complete result.
   At most four of these processes work at a time, each for 30 seconds at most,
   and none starts in offline mode. In 0.5.3, a service that needs longer than
   the limit never answers.
+- **If the finished lookup finds a known vulnerability in that exact version,
+  the next check blocks the command**, whatever the score is. Install a fixed
+  version. If you only want a warning, run
+  `tirith policy setting rule_severity MEDIUM --rule threat_osv_vulnerable`.
+  This also lowers malware reports that come from OSV to a warning. Packages
+  that the signed threat database lists as malicious are still blocked.
 - `threat_intel.osv_enabled` and `threat_intel.deps_dev_enabled` default to
-  true. `auto_update_hours: 0` turns off scheduled ThreatDB updates, not
-  these lookups. Updating the signed database does not populate the live
-  providers' caches. Safe Browsing needs a separately configured key.
+  true. To turn the lookups off, run `tirith policy setting osv_enabled false`
+  and `tirith policy setting deps_dev_enabled false`. With only the second one
+  off, an install without an exact version always shows a warning. A project
+  policy cannot change them. `auto_update_hours: 0` turns off scheduled ThreatDB
+  updates, not these lookups. Updating the signed database does not populate the
+  live providers' caches. Safe Browsing needs a separately configured key.
 - `tirith check --offline` or `TIRITH_OFFLINE=1` uses existing runtime
   caches, not DNS or HTTP, for these checks. A missing or expired package
   answer remains incomplete. If the warning also says `local cache deadline
@@ -558,6 +568,24 @@ the reason and any independent findings. Policy can make this warning block.
   and audit uploads. Local logging still follows your configuration. With
   upload configured, logged records can be sent on a later online run;
   skipped webhooks are not queued.
+
+## Label your production accounts
+
+Tell Tirith which cloud account or cluster is production. Tirith then stops
+commands that could delete something there. Without a label it cannot know which
+account is production. For Terraform, OpenTofu and Pulumi it knows only the
+account that is active in your terminal, not one that the command itself chooses,
+as in `AWS_PROFILE=prod terraform destroy`.
+
+```sh
+tirith context status
+tirith context label aws:prod production --scope user
+```
+
+The first command shows the active accounts and their labels. `aws:prod` is an
+example: write the provider and the name that `tirith context status` shows. Your
+labels are saved in `~/.config/tirith/context-labels.yaml`. This check is on by
+default; `tirith policy setting context_guard_enabled false` turns it off.
 
 ## Agent skills
 

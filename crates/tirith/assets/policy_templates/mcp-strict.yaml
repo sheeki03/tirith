@@ -1,6 +1,14 @@
 # Tirith security policy — "mcp-strict" template
 # A locked-down posture for environments that lean heavily on MCP servers.
-# Documentation: https://tirith.dev/docs/policy
+# Documentation: https://tirith.sh/docs/policy/
+#
+# This file belongs to the project. It can only make checks stricter. These keys
+# have no effect in a project file: allowlist, allowlist_rules,
+# severity_overrides, scan.trusted_mcp_servers, scan.ignore_patterns and
+# threat_intel. Your own choices go to your personal policy,
+# ~/.config/tirith/policy.yaml: run `tirith dashboard` or `tirith policy setting`.
+# For a whole organization, put this file at
+# $TIRITH_POLICY_ROOT/.tirith/policy.yaml. The keys above work there too.
 
 # Fail mode: "closed" — if tirith cannot evaluate a command it blocks. An
 # environment that loads MCP servers (and therefore arbitrary tools) should not
@@ -13,8 +21,8 @@ paranoia: 3
 
 # Disable the `TIRITH=0` bypass entirely — interactive AND non-interactive.
 # A locked-down MCP profile is opting into hardened defaults, so neither a
-# human at a TTY nor a non-interactive tool/agent may skip analysis. Set
-# `allow_bypass_env: true` yourself if you want a local human escape hatch.
+# human at a TTY nor a non-interactive tool/agent may skip analysis. Remove the
+# `allow_bypass_env` line to leave the choice to each person's own policy.
 allow_bypass_env: false
 allow_bypass_env_noninteractive: false
 
@@ -51,25 +59,37 @@ allowlist: []
 # URL / host patterns that are always blocked (overrides allowlist).
 blocklist: []
 
-# `tirith scan` configuration. The MCP-specific knobs below are the heart of
-# this template — declare exactly which servers and tools you accept.
+# Optional switches, all off by default. Remove the # to turn one on.
+# block_skill_installs: true            # refuse every agent skill install
+# audit_flush_to_disk: true             # macOS: wait until the drive has each log entry
+# iac_require_plan_before_apply: true   # terraform, tofu, pulumi: apply only a checked plan
+# env_guard_enabled: true               # stop piped install scripts while secrets are set
+# exec_guard_enabled: true              # report programs in /tmp or inside the project
+# hooks_guard_enabled: true             # check repository hooks before they run
+
+# `tirith scan` configuration. `fail_on` has no effect yet. Set the level in the
+# build job instead: `tirith scan --ci --fail-on high ./` fails when a finding is
+# at that level or above.
+# The two MCP keys below are the heart of this template: list exactly which
+# servers and tools you accept.
 scan:
   fail_on: high
 
-  # MCP server names you trust. Listing a name here suppresses the per-server
-  # MCP config findings AND exempts it from drift detection — so keep it as
-  # short as you can justify. Run `tirith mcp policy init` to scaffold this
-  # from `.tirith/mcp.lock`, then prune it to only the servers you vouch for.
+  # MCP servers you trust, by exact identity. A plain server name matches
+  # nothing. Trust hides the findings about a server's configuration and its
+  # changes, so keep this list as short as you can justify.
+  # This key has no effect in a project file: put it in your personal or
+  # organization policy. `tirith mcp policy init` writes the identities for you.
   # trusted_mcp_servers:
-  #   - my-trusted-server
+  #   - "mcp:v1:<sha256>"
 
-  # Per-server allowed tools. Keys are MCP server names; values are the EXACT
-  # tool names that server may expose. A tool the lockfile records that is NOT
-  # in this set raises a High-severity `mcp_server_drift` finding, and an empty
-  # list (`[]`) forbids ANY tool on that server. This is the tightest MCP gate
-  # tirith offers — pin it for every server an agent in this environment uses.
+  # The EXACT tools that a server may offer, under the same exact identity. A
+  # tool outside the list raises a High `mcp_server_drift` finding, and an empty
+  # list (`[]`) forbids every tool of that server. An entry needs an approved
+  # live baseline. Servers without an entry are not limited, so add every server
+  # that an agent here uses. This key works in a project file too.
   # mcp_allowed_tools:
-  #   my-trusted-server:
+  #   "mcp:v1:<sha256>":
   #     - read_only
 
 # Per-agent governance (enforcement).
@@ -89,6 +109,10 @@ scan:
 # Package-policy section. An MCP-driven workflow that also installs
 # packages benefits from the same supply-chain gates the enterprise template
 # enables. Uncomment to opt in.
+#
+# These settings apply to `tirith install` and `tirith ecosystem scan`. They do
+# not change how a plain `npm install` or `pip install` is checked: a known
+# vulnerability in the exact version is blocked there, whatever its score.
 # package_policy:
 #   block_not_found: true                     # block on registry HTTP 404 (--online only)
 #   block_newer_than_days: 7
@@ -98,9 +122,9 @@ scan:
 #   block_typosquat_distance: 1
 #   block_aggregate_score: 76
 #   warn_aggregate_score: 51
-#   block_osv_min_cvss: 7.0
-#   block_repo_mismatch: true   # only `tirith package risk` compares the repository so far
+#   block_osv_min_cvss: 7.0                   # with --online: block at this CVSS score or above
+#   block_repo_mismatch: true   # no effect yet; `tirith package risk` only shows a mismatch
 #   warn_install_script_network_call: true
 #   block_dependency_confusion: true
 #   internal_package_names: []                # [{ ecosystem: npm, name: "@my-co/*" }]
-#   repo_mismatch_check_max_packages: 50
+#   repo_mismatch_check_max_packages: 50      # no effect yet

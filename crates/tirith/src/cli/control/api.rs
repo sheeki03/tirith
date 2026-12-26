@@ -561,8 +561,24 @@ fn route_for_project(service: &Service, request: &http::Request) -> Result<Value
                 &info.protection_mode,
                 &compiled,
             );
+            let clean = |text: String| {
+                tirith_core::redact::redact_sanitize_redact_with_compiled(&text, &compiled)
+            };
+            let mut shells = super::super::doctor::shell_statuses();
+            for shell in &mut shells {
+                shell.command = shell.command.take().map(clean);
+                shell.note = shell.note.take().map(clean);
+            }
+            let mut agents = super::super::doctor::agent_statuses();
+            for agent in &mut agents {
+                agent.command = agent.command.take().map(clean);
+            }
             Ok(
                 json!({"schema_version": 1, "kind": "protection_state", "shell": info,
+                "shells": shells, "agents": agents,
+                "terminals": super::super::hook_freshness::gather().open_terminals(),
+                "outdated_daemon": super::super::daemon::outdated_daemon(),
+                "account_policy_saved": super::super::doctor::personal_policy().is_some(),
                 "package_approval": super::super::package_approval_authority::availability(),
                 "audit_recording": super::super::audit_health::read().projection(),
                 "project": tirith_core::redact::redact_sanitize_redact_with_compiled(&service.record.cwd, &compiled),
@@ -592,6 +608,11 @@ fn route_for_project(service: &Service, request: &http::Request) -> Result<Value
             Ok(value)
         }
         ("GET", "/api/freshness") => freshness_projection(service),
+        // Built-in texts, so that the browser can say what a rule means.
+        ("GET", "/api/rules") => Ok(json!({"schema_version": 1, "kind": "rule_texts",
+            "rules": tirith_core::rule_explanations::list_all().iter().map(|rule| {
+                (rule.id.to_string(), json!({"title": rule.title, "fix": rule.remediation}))
+            }).collect::<serde_json::Map<_, _>>()})),
         ("POST", "/api/history") => {
             let query: HistoryRequest = body(request)?;
             if query.cursor.as_ref().is_some_and(|cursor| {

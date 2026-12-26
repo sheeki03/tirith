@@ -9,29 +9,45 @@
   // this tab's session and removed from the address bar and history.
   const code = new URLSearchParams(location.hash.slice(1)).get('code') || '';
   history.replaceState(null, '', location.pathname);
-  let token = '', csrf = '', currentPage = 'overview', generation = 0, dialogGeneration = 0, activeOperation = null, pollTimer = null, pendingPlan = null, planRequest = null, threatDbRefresh = null;
+  let token = '', csrf = '', currentPage = 'overview', generation = 0, dialogGeneration = 0, activeOperation = null, pollTimer = null, pendingPlan = null, planRequest = null, threatDbRefresh = null, opener = null, settingsChanged = false;
   const pages = {
-    overview: ['Overview', 'Protection evidence from this computer.'],
-    activity: ['Activity', 'Recorded checks and interruptions, with the limits of the available history.'],
-    protection: ['Protection', 'Choose your personal baseline and inspect the policy that actually takes effect.'],
-    exceptions: ['Exceptions', 'Specific, scoped permissions with expiry and an explanation.'],
-    integrations: ['Integrations', 'Configuration, loaded versions, and observed behavior are separate facts.'],
-    settings: ['Settings', 'Installation, freshness, compatibility, and local service controls.']
+    overview: ['Overview', 'What is set up on this computer, and what is missing.'],
+    activity: ['Activity', 'The commands that Tirith checked, and what it did.'],
+    protection: ['Protection', 'Choose how strict Tirith is.'],
+    exceptions: ['Exceptions', 'What you allow although a rule would stop it.'],
+    integrations: ['Integrations', 'Connect Tirith to your terminal and your coding agents.'],
+    settings: ['Settings', 'Version, updates, threat database and saved changes.']
   };
-  function element(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; }
-  function button(text, fn, className = '') { const node = element('button', text, className); node.type = 'button'; node.addEventListener('click', async () => { node.disabled = true; try { await fn(); } catch (error) { showError(error); } finally { node.disabled = false; } }); return node; }
-  function badge(text, warning = false) { return element('span', String(text).replace(/[_-]/g, ' '), `badge${warning ? ' warning' : ''}`); }
+  function element(tag, text, className) { const node = document.createElement(tag); if (text instanceof Node) node.append(text); else if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; }
+  // `words` between backticks become code. Everything goes in as text, never as HTML.
+  function rich(text) { const node = document.createDocumentFragment(); text.split('`').forEach((part, index) => node.append(index % 2 ? element('code', part) : part)); return node; }
+  function button(text, fn, className = '') {
+    const node = element('button', text, className); node.type = 'button';
+    node.addEventListener('click', async () => {
+      if (!dialog.contains(node)) opener = node;
+      const focused = document.activeElement === node; node.disabled = true;
+      try { await fn(); } catch (error) { showError(error); }
+      finally { node.disabled = false; if (focused && node.isConnected && document.activeElement === document.body) node.focus({ preventScroll: true }); }
+    });
+    return node;
+  }
+  function badge(text, kind = '') { return element('span', String(text).replace(/[_-]/g, ' '), `badge${kind ? ` ${kind}` : ''}`); }
+  // API values can be any text, so a name such as "constructor" must not find anything.
+  function lookup(table, key, otherwise) { return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : otherwise; }
+  function amount(number, one, many) { return `${Number(number).toLocaleString('en')} ${number === 1 ? one : many}`; }
+  function listed(names) { return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`; }
   function panel(title) { const node = element('section', undefined, 'panel'); if (title) node.append(element('h2', title)); return node; }
   function paragraph(text, className) { return element('p', text, className); }
   function rawDetails(title, value) { const node = element('details'); node.append(element('summary', title), element('pre', JSON.stringify(value, null, 2))); return node; }
-  function row(title, detail, status, actions = []) { const node = element('div', undefined, 'row'); const copy = element('div'); copy.append(element('strong', title), element('small', detail)); node.append(copy); if (status) node.append(badge(status)); if (actions.length) { const group = element('div', undefined, 'actions'); group.append(...actions); node.append(group); } return node; }
-  function commandRow(title, detail, command) {
+  function row(title, detail, status, actions = []) { const node = element('div', undefined, 'row'); const copy = element('div'); copy.append(element('strong', title), element('small', detail)); node.append(copy); if (status) node.append(status instanceof Node ? status : badge(status)); if (actions.length) { const group = element('div', undefined, 'actions'); group.append(...actions); node.append(group); } return node; }
+  function commandRow(title, detail, command, status) {
     const code = element('code', command, 'command');
     const copy = button('Copy command', async () => {
-      try { await navigator.clipboard.writeText(command); copy.textContent = 'Copied'; }
+      try { await navigator.clipboard.writeText(command); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy command'; }, 3000); }
       catch { const range = document.createRange(); range.selectNodeContents(code); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); throw new Error('Copy is unavailable here; the command is selected for manual copying.'); }
     });
-    const node = row(title, detail, undefined, [copy]); node.firstChild.append(code); return node;
+    copy.setAttribute('aria-description', command);
+    const node = row(title, detail, status, [copy]); node.firstChild.append(code); return node;
   }
   function showError(error) { notice.textContent = error.message || String(error); notice.hidden = false; }
   async function api(path, body, showDiagnostics = true, timeout = 35000) {
@@ -41,34 +57,152 @@
         headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'X-Tirith-CSRF': csrf }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       const value = await response.json();
-      if (!response.ok) { if (response.status === 401) document.querySelector('#session-state').textContent = 'Session expired — reopen with tirith dashboard'; throw new Error(value.error || 'Local request failed'); }
+      if (!response.ok) { if (response.status === 401) document.querySelector('#session-state').textContent = 'Signed out. Run tirith dashboard again.'; throw Object.assign(new Error(value.error || 'Local request failed'), { refused: response.status < 500, diagnostics: value.diagnostics || [] }); }
       if (showDiagnostics && value.diagnostics?.length) showError(new Error(value.diagnostics.join('\n')));
       return value;
-    } catch (error) { if (error.name === 'AbortError') throw new Error('The response timed out. A submitted operation may still be running; inspect its stored ID before retrying.'); throw error; }
+    } catch (error) { if (error.name === 'AbortError') throw new Error('The answer took too long. A change that you sent may still be running: look at Saved changes in Settings before you try again.'); throw error; }
     finally { clearTimeout(timer); }
+  }
+  // Bash, Zsh and Fish have a reviewed plan here. For the others the page shows the command.
+  const plannedShells = ['bash', 'zsh', 'fish'];
+  const profileNames = { comfortable: 'Comfortable', balanced: 'Balanced', strict: 'Strict' };
+  const correctFirst = 'Correct the policy file first.';
+  function policyUnreadable(policy) { return policy.source_path === 'fail-closed'; }
+  function onWindows(state) { return /^([a-z]:|\\\\)/i.test(state.project || ''); }
+  // Hooks leave no record on Windows, so the program sends no count there.
+  function cannotCount(state) { return !state.terminals; }
+  // Tirith cannot set up the Bash that comes with Git for Windows. Elsewhere
+  // both names of PowerShell stand for the same start-up file.
+  function shellsOf(state) { return (state.shells || []).filter(shell => onWindows(state) ? !plannedShells.includes(shell.shell) : shell.shell !== 'powershell'); }
+  function profileInUse(policy) { const name = (policy.resolution?.requested_profile || policy.policy?.protection_profile)?.name; return lookup(profileNames, name) ? name : ''; }
+  function managingPolicy(policy) { const authority = policy.personal_controls?.strict_warn?.personal_authority; return authority?.state === 'overridden' ? policySource(authority.governing_source) : ''; }
+  // The note of the service has the reason and the next step.
+  function brokenReason(shell) { return shell.note || `The start-up file of ${shell.name} names Tirith, but Tirith does not start from it.${shell.command ? ' The command below repairs it.' : ''}`; }
+  function shellLimit(shell) {
+    if (shell.note) return shell.note;
+    if (shell.shell === 'nushell') return 'In Nushell Tirith can only warn. It cannot block.';
+    if (shell.reach === 'warns_only') return `In this ${shell.name} Tirith can only warn, not block. Run \`tirith doctor\` in ${shell.name} to see why.`;
+    if (shell.reach === 'not_tested') return `${shell.name} only warns until a self-test has shown that Tirith can block there. The test runs when you set up ${shell.name}, or when you run \`tirith doctor\` in it.`;
+    return '';
+  }
+  // The start-up file can be right and still never run: Windows PowerShell can
+  // refuse every script. This page cannot see that, so it names the sign.
+  function scriptsDisabled() {
+    return commandRow('If a new Windows PowerShell window says that running scripts is disabled', 'Then Tirith is not active there. This command lets PowerShell run the scripts on this computer, so also your start-up file. Scripts from the internet still need a signature. Open a new window afterwards.', 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned');
   }
   async function overview() {
     const [state, policy, fresh] = await Promise.all([api('/api/state'), api('/api/policy'), api('/api/freshness')]);
-    const evidence = state.shell.protection_evidence;
-    const hero = panel(); hero.classList.add('hero'); hero.append(badge(evidence.verified_blocking ? 'Observed evidence' : 'Verification needed', !evidence.verified_blocking),
-      element('h2', evidence.verified_blocking ? 'Blocking observed on this surface' : state.shell.hook_configured ? 'Configured. Verify in your shell.' : 'Check your integration.'),
-      paragraph(evidence.invalidation_reason || `Evidence source: ${evidence.source}`),
-      button('Inspect integrations', () => navigate('integrations'), 'primary'));
-    const surfaces = panel('Your protection context');
-    surfaces.append(row('Terminal integration', 'A configured hook is not proof that a command was intercepted.', evidence.state),
-      row('Personal baseline', 'Repository, organization, remote, or incident restrictions may constrain your selection.', policy.resolution?.requested_profile?.name || policy.policy?.protection_profile?.name || 'Custom / default'),
-      row('Threat intelligence', fresh.error || 'Signature verification and source freshness are reported independently.', fresh.status),
-      row('Project', state.project, 'Service scope'));
-    if (state.audit_recording) surfaces.append(row('Audit recording', state.audit_recording.detail, state.audit_recording.state,
-      [button('Inspect activity coverage', () => navigate('activity'))]));
-    return [hero, surfaces, projectReviewPanel(), npmArtifactPanel(), rawDetails('Inspect effective policy evidence', policy)];
+    const steps = [terminalStep(state, policy), strictnessStep(state, policy), threatDbStep(fresh, policy), agentsStep(state.agents || [])];
+    const finished = steps.every(step => step.done);
+    const setup = panel('Your setup');
+    if (finished) setup.append(row('How strict', 'A project or your organization can make this stricter.', lookup(profileNames, profileInUse(policy), managingPolicy(policy) ? 'Set by your organization' : 'Your own settings')),
+      row('Threat database', threatDbText(fresh), threatDbBadge(fresh)));
+    if (state.outdated_daemon) setup.append(row('Tirith daemon', `It is still ${state.outdated_daemon}, so Tirith does not use its answers.`, badge('Restart needed', 'warning'), [button('Open Settings', () => navigate('settings'))]));
+    setup.append(row('Project folder', state.project));
+    if (state.audit_recording) setup.append(row('Log of checks', state.audit_recording.detail, recordingBadge(state.audit_recording), [button('Open Activity', () => navigate('activity'))]));
+    return [headlinePanel(state, policy), getStartedPanel(steps, finished), setup, projectReviewPanel(), npmArtifactPanel(), rawDetails('All policy details', policy)];
+  }
+  function recordingBadge(recording) {
+    if (recording.log_obstacle || recording.state === 'failure_observed') return badge('Problem', 'warning');
+    return recording.state === 'disabled' ? badge('Off') : badge('No problem seen');
+  }
+  // A loaded hook is a fact about an open terminal. It never proves that Tirith can block there.
+  function headlinePanel(state, policy) {
+    const hero = panel(); hero.classList.add('hero');
+    const show = (title, ...texts) => hero.append(element('h2', title), ...texts.filter(Boolean).map(text => paragraph(rich(text))));
+    const shells = shellsOf(state); const working = shells.filter(shell => shell.state === 'set_up'); const broken = shells.filter(shell => shell.state === 'broken');
+    const { current = 0, stale = 0, more_possible: more = false } = state.terminals || {};
+    const older = stale ? `${amount(stale, 'open terminal still uses', 'open terminals still use')} an older Tirith hook. Close ${stale === 1 ? 'it' : 'them'} and open a new one.` : '';
+    const limits = working.map(shellLimit).filter(Boolean).join(' '); const usual = shells.find(shell => shell.usual);
+    const usualOff = working.length && usual && usual.state !== 'set_up' ? `${usual.name}, your usual shell, does not start Tirith.` : '';
+    const damaged = broken.length ? `The start-up ${broken.length === 1 ? 'file' : 'files'} of ${listed(broken.map(shell => shell.name))} ${broken.length === 1 ? 'names Tirith, but does' : 'name Tirith, but do'} not start it.` : '';
+    if (policyUnreadable(policy)) {
+      hero.classList.add('problem'); const open = current + stale; const active = working.length || open;
+      show(`Tirith cannot read your policy${working.some(shell => shell.reach === 'blocks') ? ', so it refuses every command' : ''}`,
+        working.length ? '' : open ? `${amount(open, 'open terminal has', 'open terminals have')} loaded Tirith and can refuse every command. No start-up file starts Tirith, so a new terminal runs without it.` : 'No shell starts Tirith, so it does not check the commands that you type.', damaged, usualOff, limits,
+        `Usually a policy file has a mistake, for example an empty name under \`internal_package_names\`. The message at the top of this page has the details.${active ? ' Correct the file in an editor that you do not start from a terminal with Tirith.' : ''}`);
+      hero.append(commandRow('Find the mistake', `${active ? 'Run this in a terminal where Tirith is not active. ' : ''}It names the field or the line. If it finds nothing, add the path of the file that the message at the top names.`, 'tirith policy validate'));
+      return hero;
+    }
+    if (current) {
+      show(`Tirith is running in ${more ? 'at least ' : ''}${amount(current, 'open terminal', 'open terminals')}`, `${current === 1 ? 'It has' : 'They have'} loaded the current Tirith hook.`, older, working.length ? '' : 'No start-up file starts Tirith yet, so a new terminal runs without it.', usualOff, limits);
+    } else if (!working.length) {
+      hero.classList.add('problem');
+      show('Tirith is not set up in your terminal yet', 'Tirith is installed, but no shell starts it. It does not check the commands that you type.', damaged, older);
+      return hero;
+    } else if (cannotCount(state)) {
+      show(`${listed(working.map(shell => shell.name))} ${working.length === 1 ? 'starts' : 'start'} Tirith in a new terminal`, 'Terminals that you opened before the setup do not use it. This page cannot count the terminals that use Tirith here.', usualOff, limits);
+      if (working.some(shell => shell.shell === 'powershell')) hero.append(scriptsDisabled());
+    } else {
+      show('Almost done: open a new terminal', `Tirith is in the start-up file of ${listed(working.map(shell => shell.name))}. Terminals that were already open do not use it yet.`, older, usualOff, limits);
+      hero.append(button('Check again', () => navigate('overview'), 'primary'));
+    }
+    if (working.some(shell => plannedShells.includes(shell.shell))) hero.append(commandRow('See Tirith block a harmless test command', 'Only this test shows that Tirith can block in a terminal. Run it there: it explains three short steps.', 'tirith doctor --verify-shell'));
+    return hero;
+  }
+  function stepList(steps) {
+    const list = element('ol', undefined, 'steps'); list.setAttribute('role', 'list');
+    steps.forEach((step, index) => {
+      const item = element('li'); const mark = element('span', step.done ? '✓' : String(index + 1), step.done ? 'step done' : 'step'); mark.setAttribute('aria-hidden', 'true');
+      item.append(mark, step.body); list.append(item);
+    });
+    return list;
+  }
+  function getStartedPanel(steps, finished) {
+    const section = panel(finished ? '' : 'Get started');
+    const list = stepList(steps.map(step => {
+      const status = step.done ? badge('Done', 'ok') : badge('To do', 'warning');
+      const body = step.command ? commandRow(step.title, step.detail, step.command, status) : row(step.title, step.detail, status, step.action ? [step.action] : []);
+      if (step.note) body.firstChild.append(step.note);
+      return { done: step.done, body };
+    }));
+    if (!finished) { section.append(list); return section; }
+    const details = element('details', undefined, 'plain'); details.append(element('summary', `Get started: all ${steps.length} steps are done`), list); section.append(details); return section;
+  }
+  function terminalStep(state, policy) {
+    const shells = shellsOf(state); const working = shells.filter(shell => shell.state === 'set_up');
+    const missing = shells.find(shell => shell.usual && shell.state !== 'set_up') || shells.find(shell => shell.state === 'broken'); const title = 'Your terminal';
+    if (working.length && !missing) return { title, done: true, detail: `${listed(working.map(shell => shell.name))} ${working.length === 1 ? 'starts' : 'start'} Tirith.` };
+    const shell = missing || shells[0];
+    if (!shell) return { title, detail: 'Tirith found no shell that it can set up. This command says more.', command: 'tirith doctor' };
+    const others = working.length ? `${listed(working.map(entry => entry.name))} ${working.length === 1 ? 'starts' : 'start'} Tirith, but ${shell.name}${shell.usual ? ', your usual shell,' : ''} does not. ` : '';
+    if (policyUnreadable(policy)) return { title, detail: `${others}${correctFirst} Then set up ${shell.name}.` };
+    if (shell.state === 'broken') return { title, detail: rich(`${others}${brokenReason(shell)}${shell.command ? ' Then open a new terminal.' : ''}`), command: shell.command };
+    if (!shell.command) return { title, detail: rich(`${others}${shell.note || `Tirith cannot set up ${shell.name} by itself.`}`) };
+    if (!plannedShells.includes(shell.shell)) return { title, detail: `${others}This command adds Tirith to the start-up file of ${shell.name}. Then open a new terminal.`, command: shell.command };
+    // A saved policy or a managing one stays as it is: then only the shell is set up.
+    const shellOnly = state.account_policy_saved || managingPolicy(policy);
+    return { title, detail: `${others}Adds Tirith to the start-up file of ${shell.name}${shellOnly ? '' : ' and saves the Balanced profile'}. You see every change first, and you can undo it.`,
+      action: button(`Set up ${shell.name}`, () => plan(shellOnly ? { kind: 'shell', change: { action: 'install', shell: shell.shell, force: false } }
+        : { kind: 'recommended_setup', change: { shell: shell.shell, profile: 'balanced', claude_code: false } }), 'primary') };
+  }
+  function strictnessStep(state, policy) {
+    const title = 'How strict'; const managed = managingPolicy(policy); const name = profileInUse(policy);
+    if (policyUnreadable(policy)) return { title, detail: `${correctFirst} The command above names the field or the line.` };
+    if (managed) return { title, done: true, detail: `Set by ${managed}.` };
+    if (state.account_policy_saved) return { title, done: true, detail: name ? `${profileNames[name]} is in use.` : 'You use your own settings.' };
+    return { title, detail: 'Balanced is a good choice for most people: it blocks dangerous commands and asks before a few risky ones. Until you choose, Tirith uses its built-in settings.', action: button('Choose how strict', () => navigate('protection')) };
+  }
+  function threatDbStep(fresh, policy) {
+    const title = 'List of known malicious packages and sites';
+    if (threatDbStatus(fresh) === 'ok') return { title, done: true, detail: threatDbText(fresh) };
+    if (policyUnreadable(policy)) return { title, detail: `${threatDbText(fresh)} ${correctFirst}` };
+    const refresh = threatDbButton(fresh.installed ? 'Refresh the list' : 'Download the list', () => navigate('overview'));
+    return { title, detail: threatDbText(fresh), action: refresh.action, note: refresh.state };
+  }
+  function agentsStep(agents) {
+    const title = 'Coding agents'; if (!agents.length) return { title, done: true, detail: 'Tirith found no coding agent on this computer or in this project.' };
+    const ready = agents.filter(agent => agent.state === 'set_up').length; const outdated = agents.filter(agent => agent.state === 'outdated').length;
+    const asking = [...new Set(agents.filter(agent => agent.reach === 'on_request' && agent.state !== 'not_set_up').map(agent => agent.name))];
+    const limit = asking.length ? ` ${listed(asking)} can use Tirith's tools, but Tirith does not check every command that ${asking.length === 1 ? 'it runs' : 'they run'}.` : '';
+    return { title, done: ready === agents.length, detail: `${ready} of ${agents.length} set up.${outdated ? ` ${amount(outdated, 'needs', 'need')} an update.` : ''}${limit}`, action: button('Open Integrations', () => navigate('integrations')) };
   }
   function npmArtifactPanel() {
     const section = panel('Inspect a local npm package');
     const current = field('npm tarball in this project', 'text', '', 'artifacts/package.tgz');
     const previous = field('Previous npm tarball (for comparison)', 'text', '', 'artifacts/package-previous.tgz');
     for (const input of [current.input, previous.input]) input.maxLength = 512;
-    section.append(paragraph('Inspect the exact bytes of a project-relative .tgz or .tar.gz file, up to 32 MiB compressed. Static observations include script, code and native-file evidence. Nothing is installed or executed, and registry provenance is unavailable offline.'), current.label, previous.label,
+    section.append(paragraph('Reads a .tgz or .tar.gz file in this project folder, up to 32 MiB, and lists its scripts and suspicious code. Nothing is installed or started, and the registry is not asked.'), current.label, previous.label,
       button('Inspect npm tarball', async () => { const request = {action:'inspect', path:current.input.value.trim()}; await requestDialog(() => api('/api/artifacts/npm', request), value => showNpmReport(value, request)); }, 'primary'),
       button('Compare npm tarballs', async () => { const request = {action:'compare', old_path:previous.input.value.trim(), new_path:current.input.value.trim()}; await requestDialog(() => api('/api/artifacts/npm', request), value => showNpmReport(value, request)); }));
     return section;
@@ -98,27 +232,44 @@
   function projectReviewPanel() {
     const section = panel('Review this project');
     const label = element('label', 'Project-relative files (optional)'); const paths = element('textarea'); paths.rows = 3; paths.maxLength = 8192; paths.setAttribute('aria-label', 'Project-relative files (optional)'); label.append(paths);
-    section.append(paragraph('Explicitly inspect dependency declarations, known hook files, AI instructions and MCP configuration in this service’s project. No package manager, hook or server is started. Leave the list empty to review known surfaces; nested workspaces and unselected files remain uninspected.'), label,
-      button('Inspect selected project files', () => requestDialog(() => api('/api/project/review', {paths:paths.value.split('\n').map(path => path.trim()).filter(Boolean)}), showProjectReview), 'primary'));
+    section.append(paragraph('Reads the dependency lists, hooks, AI instructions and MCP settings of this project folder. It starts no package manager, hook or server. Leave the list empty to read all known files. It does not look into nested projects.'), label,
+      button('Inspect selected project files', () => requestDialog(() => withRules(api('/api/project/review', {paths:paths.value.split('\n').map(path => path.trim()).filter(Boolean)})), showProjectReview), 'primary'));
     return section;
   }
+  const fileStates = { inspected: 'Read', uninspected: 'Not read', unavailable: 'Cannot be read', unsupported: 'Not supported', changed_since_inspection: 'Changed since' };
   function showProjectReview(value) {
     showDialog('Project review', value);
     operationContent.prepend(paragraph(value.notice, 'notice'), paragraph(`${value.coverage.selected_files} selected files · ${value.coverage.inspected_bytes} inspected bytes · ${value.changed_files} identities changed since capture.`));
     if (value.presentation_incomplete) operationContent.append(paragraph('Some report details exceed the display limit. Select fewer files to inspect their evidence.', 'notice'));
-    for (const file of value.files || []) {
-      const item = panel(file.path); item.append(badge(file.status), paragraph((file.gaps || []).join(' · '), 'muted'));
-      for (const finding of file.findings || []) item.append(paragraph(`${finding.rule_id}: ${finding.description}`));
-      if (file.dependency_count) item.append(paragraph(`${file.dependencies?.length || 0} assessed among ${file.dependency_count} declared dependencies. Artifact code was not inspected.`));
+    const noFolder = file => file.status === 'unavailable' && file.gaps?.length === 1 && file.gaps[0] === 'parent_absent_unreadable_or_linked';
+    const paths = files => files.map(file => file.path).join(', '); const files = value.files || [];
+    const missing = files.filter(file => file.status === 'absent'), folders = files.filter(noFolder);
+    for (const file of files.filter(entry => !missing.includes(entry) && !folders.includes(entry))) {
+      const item = panel(file.path); item.append(badge(lookup(fileStates, file.status, file.status), ['inspected', 'uninspected'].includes(file.status) ? '' : 'warning'));
+      if (file.gaps?.length) item.append(paragraph(`Not complete: ${file.gaps.map(gap => gap.replace(/_/g, ' ')).join(', ')}.`, 'muted'));
+      for (const finding of file.findings || []) { const text = paragraph(ruleName(finding.rule_id)); text.append(`: ${finding.description}`); item.append(text); }
+      if (file.dependency_count) item.append(paragraph(`${file.dependencies?.length || 0} of ${amount(file.dependency_count, 'dependency', 'dependencies')} checked. The code of the packages was not read.`));
       operationContent.append(item);
     }
+    if (missing.length) operationContent.append(paragraph(`Not in this project: ${paths(missing)}.`, 'muted'));
+    if (folders.length) operationContent.append(paragraph(`The folder is not there, cannot be read or is a link: ${paths(folders)}.`, 'muted'));
     operationActions.append(button('Recheck retained file identities', () => requestDialog(() => api('/api/project/revalidate', {report_id:value.report_id}), showProjectReview)));
   }
+  const availabilityNames = { available: 'All entries read', partial: 'Only a part was read', empty: 'No entries', absent: 'No log yet', unreadable: 'Cannot be read', disabled: 'Log is off', refresh_required: 'Refresh needed', corrupt: 'Damaged entries' };
+  const actionNames = { allow: 'Allowed', warn: 'Warned', warnack: 'Asked first', block: 'Blocked' };
+  function actionName(action) { return lookup(actionNames, String(action || '').toLowerCase().replace(/_/g, ''), action || 'Unknown'); }
+  function localTime(value) { const time = new Date(value); return value && !Number.isNaN(time.getTime()) ? time.toLocaleString() : ''; }
+  // The built-in title and advice of every rule, loaded once and only when a page shows rules.
+  let ruleTexts = {}, ruleRequest = null;
+  function loadRules() { if (!ruleRequest) ruleRequest = api('/api/rules', undefined, false).then(value => { ruleTexts = value.rules || {}; }).catch(() => { ruleRequest = null; }); return ruleRequest; }
+  async function withRules(request) { const [value] = await Promise.all([request, loadRules()]); return value; }
+  function ruleTitle(id) { return lookup(ruleTexts, id, undefined)?.title || id; }
+  function ruleName(id) { const title = ruleTitle(id); const node = element('span', title); if (title !== id) node.append(' ', element('span', id, 'rule-id')); return node; }
   async function activity() {
     const wrapper = element('div'); const tools = element('form', undefined, 'toolbar');
     wrapper.append(await activitySummary());
-    const action = select('Action', [['', 'All actions'], ['allow', 'Allow'], ['warn', 'Warn'], ['warn_ack', 'Acknowledgement'], ['block', 'Block']]);
-    const rule = field('Rule ID', 'text', '', 'Optional exact rule ID');
+    const action = select('Action', [['', 'All actions'], ['allow', 'Allowed'], ['warn', 'Warned'], ['warn_ack', 'Asked first'], ['block', 'Blocked']]);
+    const rule = field('Rule ID', 'text', '', 'For example, curl_pipe_shell');
     const since = field('Since', 'datetime-local'); const result = element('div');
     tools.append(action.label, rule.label, since.label); const submit = element('button', 'Filter', 'primary'); submit.type = 'submit'; tools.append(submit); wrapper.append(tools, result);
     let cursor = null; let activeFilter = {}, rows = new Map(); let querySequence = 0;
@@ -127,130 +278,212 @@
       if (reset) { cursor = null; rows = new Map(); activeFilter = { action: action.input.value || null, rule: rule.input.value.trim() || null, since: since.input.value ? new Date(since.input.value).toISOString() : null, until: null }; }
       const data = await api('/api/history', { cursor, filter: activeFilter, limit: 100 });
       if (query !== querySequence) return;
-      if (data.availability === 'refresh_required') { rows.clear(); cursor = null; result.replaceChildren(paragraph('The history source changed or this cursor expired. Refresh the filter to start a new view.', 'notice')); return; }
+      if (data.availability === 'refresh_required') { rows.clear(); cursor = null; result.replaceChildren(paragraph('The log changed while this page read it. Choose Filter to start again.', 'notice')); return; }
       const annotations = new Map((data.annotations?.entries || []).map(entry => [entry.event_id, entry]));
       for (const event of [...(data.events || [])].reverse()) { event.annotation = annotations.get(event.record?.event_id); rows.set(event.record_id, event); }
       while (rows.size > 1000) rows.delete([...rows.keys()].pop());
       cursor = data.next_cursor; result.replaceChildren();
-      const coverage = panel('Collection coverage'); coverage.append(badge(data.availability), paragraph(`${[...rows.values()].filter(event => event.semantics === 'recorded_check').length} recorded checks among ${rows.size} loaded records (at most 1,000 retained in the browser). These counts do not establish execution or attacks prevented.`),
-        paragraph(data.detail || (data.earlier_history_uninspected ? 'Older history has not been inspected in this bounded view.' : 'Coverage is limited to the inspected records.')),
-        paragraph(`Malformed records: ${data.malformed_lines || 0}. Oversized records: ${data.oversized_lines || 0}. Unfinished tail: ${data.incomplete_tail ? 'yes' : 'no'}. Audit integrity: ${data.integrity || 'not verified by this reader'}.`, 'muted'));
-      if (data.audit_recording) coverage.append(paragraph(data.audit_recording.detail, data.audit_recording.log_obstacle || data.audit_recording.state === 'failure_observed' ? 'notice' : 'muted'), rawDetails('Audit writer observations', data.audit_recording));
-      result.append(coverage);
-      if (!rows.size) result.append(paragraph('No recorded activity is available for this selection.', 'empty'));
-      const list = panel('Recorded activity'); const counts = new Map();
+      const recording = data.audit_recording; const recordingProblem = recording && (recording.log_obstacle || recording.state === 'failure_observed');
+      if (recordingProblem) result.append(paragraph(recording.detail, 'notice'));
+      const checks = [...rows.values()].filter(event => event.semantics === 'recorded_check').length;
+      const list = panel('Entries, newest first'); const counts = new Map();
+      list.append(paragraph(`Showing ${amount(checks, 'check', 'checks')} in ${amount(rows.size, 'entry', 'entries')}. A check does not show that the command ran afterwards.`, 'muted'));
+      if (!rows.size) list.append(paragraph('No entries for this selection.', 'empty'));
       for (const event of rows.values()) {
         const record = event.record || event.event || event;
         if (event.semantics === 'recorded_check') for (const ruleId of new Set(record.rule_ids || [])) counts.set(ruleId, (counts.get(ruleId) || 0) + 1);
-        const item = element('div', undefined, 'row'); const copy = element('div'); copy.append(element('strong', record.timestamp || 'Timestamp unavailable'), element('code', record.command_redacted || record.input || record.command || record.command_preview || 'Command text not retained'), rawDetails('Inspect recorded evidence', record));
-        if (event.annotation?.availability === 'available') copy.append(paragraph(`Your recorded expectation: ${event.annotation.expectation}. This label does not establish safety or execution.`, 'muted'));
-        else if (event.annotation?.availability === 'unavailable') copy.append(paragraph('The saved expectation could not be read or did not match this incident.', 'muted'));
-        item.append(copy, badge(record.action || 'Unknown action'));
+        const item = element('div', undefined, 'row entry'); const copy = element('div'); copy.append(element('strong', localTime(record.timestamp) || record.timestamp || 'No time recorded'), element('code', record.command_redacted || record.input || record.command || record.command_preview || 'Command text not kept'));
+        for (const ruleId of new Set(record.rule_ids || [])) copy.append(element('small', ruleName(ruleId)));
+        copy.append(rawDetails('All details of this entry', record));
+        if (event.annotation?.availability === 'available') copy.append(paragraph(`Your label: ${event.annotation.expectation}. A label is only a note. It allows nothing.`, 'muted'));
+        else if (event.annotation?.availability === 'unavailable') copy.append(paragraph('Your label could not be read, or it belongs to another entry.', 'muted'));
+        item.append(copy, badge(actionName(record.action)));
         if (event.semantics === 'recorded_check' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(record.event_id || '')) item.append(button('Record expectation', () => {
-          showDialog('Label what you intended', {detail:'This annotation does not prove the operation was safe or executed. It cannot create an exception or approve future commands.'});
-          const expectation = select('Was this operation intended?', [['expected','Expected operation'],['unexpected','Unexpected operation'],['unsure','Unsure']]);
+          showDialog('Did you expect this command?', {detail:'Your answer is a note for later. It does not make an exception, and it does not allow future commands.'});
+          const expectation = select('Was this operation intended?', [['expected','Yes, I expected it'],['unexpected','No, I did not expect it'],['unsure','I am not sure']]);
           if (event.annotation?.availability === 'available') expectation.input.value = event.annotation.expectation;
           operationContent.prepend(expectation.label);
           operationActions.append(button('Review expectation label', () => plan({kind:'feedback', change:{event_id:record.event_id, expectation:expectation.input.value}}), 'primary'));
         }));
         list.append(item);
       }
-      if (rows.size) { const summary = panel('Rules in these loaded records'); summary.append(paragraph([...counts].sort((a,b) => b[1]-a[1]).map(([name, count]) => `${name}: ${count}`).join(' · ') || 'No rule IDs in these records.')); result.append(summary, list); }
-      result.append(button('Refresh recent activity', () => load(true)));
-      if (cursor && rows.size < 1000) result.append(button('Load older bounded page', () => load(false)));
-      else if (cursor) result.append(paragraph('The browser has reached its 1,000-record limit. Narrow the filter to inspect other records.', 'muted'));
+      result.append(list);
+      const controls = element('div', undefined, 'actions'); controls.append(button('Refresh recent activity', () => load(true)));
+      if (cursor && rows.size < 1000) controls.append(button('Show older entries', () => load(false)));
+      result.append(controls);
+      if (cursor && rows.size >= 1000) result.append(paragraph('This page shows at most 1,000 entries. Use a filter to see others.', 'muted'));
+      if (counts.size) {
+        const summary = panel('Rules in these entries');
+        for (const [name, count] of [...counts].sort((a, b) => b[1] - a[1])) summary.append(ruleEntry(name, amount(count, 'time', 'times')));
+        result.append(summary);
+      }
+      const coverage = element('details'); coverage.append(element('summary', 'How complete is this list?'),
+        paragraph(lookup(availabilityNames, data.availability, data.availability)), paragraph(data.detail || (data.earlier_history_uninspected ? 'Older entries have not been read yet.' : 'The list holds the entries that this page has read.')),
+        paragraph(`Damaged entries: ${data.malformed_lines || 0}. Entries that are too large: ${data.oversized_lines || 0}. The last entry is ${data.incomplete_tail ? 'not complete' : 'complete'}. `, 'muted'),
+        paragraph(rich('This page does not check whether somebody changed the log. `tirith audit verify` does.'), 'muted'));
+      if (recording && !recordingProblem) coverage.append(paragraph(recording.detail, 'muted'));
+      if (recording) coverage.append(rawDetails('Details about writing the log', recording));
+      result.append(coverage);
     }
     tools.addEventListener('submit', event => { event.preventDefault(); load(true).catch(showError); }); await load(true); return [wrapper];
   }
+  // One rule: its title and how often, then its ID and what to do.
+  function ruleEntry(id, often, more = []) {
+    const entry = element('details'); const fix = lookup(ruleTexts, id, undefined)?.fix;
+    entry.append(element('summary', `${ruleTitle(id)}: ${often}`), element('small', `Rule ID: ${id}`, 'rule-id'));
+    if (fix) entry.append(paragraph(rich(`What you can do: ${fix}`)));
+    entry.append(...more); return entry;
+  }
   async function activitySummary() {
-    const data = await api('/api/activity/summary'); const summary = panel('Recent checks and recurring interruptions');
-    summary.append(badge(data.availability), paragraph(`${data.window_start} to ${data.window_end} · UTC calendar days · ${data.counts.recorded_checks} collected checks`),
-      paragraph(`${data.counts.blocked_checks} blocked · ${data.counts.warning_checks} warnings · ${data.counts.acknowledgement_required_checks} acknowledgement requests · ${data.counts.bypass_honored_checks} recorded honored bypasses`),
-      paragraph(`This bounded collector has ${data.earlier_history_uninspected ? 'not inspected earlier history' : 'inspected the available source from its beginning'}. ${data.more_available ? 'More records remain to collect; refresh to continue.' : ''} Counts do not establish execution. The collector does not verify the audit chain.`, 'muted'));
-    if (['absent','unreadable','disabled','refresh_required','corrupt'].includes(data.availability)) summary.append(paragraph('Collection is unavailable or incomplete. A count of zero in this collector does not prove there were no checks.', 'notice'));
-    if (!data.rules.length) summary.append(paragraph('No rule-bearing checks in the collected window.', 'empty'));
+    const data = await withRules(api('/api/activity/summary')); const summary = panel('The last 7 days'); const counts = data.counts;
+    if (data.availability === 'absent') summary.append(paragraph('Tirith has not saved a check yet. Checks appear here after you run commands in a terminal that uses Tirith.', 'empty'));
+    else {
+      summary.append(paragraph(`${amount(counts.recorded_checks, 'check', 'checks')}: ${counts.blocked_checks} blocked, ${counts.acknowledgement_required_checks} asked first, ${counts.warning_checks} warned, ${counts.allowed_checks} allowed.${counts.bypass_honored_checks ? ` ${amount(counts.bypass_honored_checks, 'check was', 'checks were')} skipped on request (TIRITH=0).` : ''}`));
+      if (data.more_available) summary.append(paragraph('There is more to count. Choose Refresh to go on.', 'muted'));
+      else if (data.earlier_history_uninspected) summary.append(paragraph('Older entries of the log were not counted.', 'muted'));
+      if (['unreadable','disabled','refresh_required','corrupt'].includes(data.availability)) summary.append(paragraph(`${lookup(availabilityNames, data.availability, '')}. These numbers can be too low.`, 'notice'));
+    }
+    if (data.rules.length) summary.append(element('h3', 'Rules that stopped, asked or warned you most often'));
     for (const rule of data.rules.slice(0, 10)) {
-      const entry = element('details'); entry.append(element('summary', `${rule.rule_id}: ${rule.interruptions} interruptions in ${rule.recorded_checks} checks`));
-      for (const example of rule.examples) entry.append(paragraph(`${example.timestamp} · ${example.action}`), element('code', example.command_preview));
-      summary.append(entry);
+      const examples = rule.examples.flatMap(example => [paragraph(`${localTime(example.timestamp)} · ${actionName(example.action)}`, 'muted'), element('code', example.command_preview)]);
+      summary.append(ruleEntry(rule.rule_id, `${amount(rule.interruptions, 'time', 'times')}${rule.recorded_checks > rule.interruptions ? `, seen in ${amount(rule.recorded_checks, 'check', 'checks')}` : ''}`, examples));
     }
-    summary.append(rawDetails('Inspect aggregate coverage', data)); return summary;
+    summary.append(rawDetails('All numbers', data)); return summary;
   }
+  const profileTexts = [['comfortable', 'Fewer warnings and questions. Dangerous commands are still blocked.'], ['balanced', 'Blocks dangerous commands, asks before a few risky ones and warns about others. A good choice for most people.'], ['strict', 'Asks before every command with a warning, and refuses when a check could not be completed.']];
   async function protection() {
-    const effective = await api('/api/policy'); const intro = panel('Personal protection profile');
-    intro.append(paragraph('Profiles change owned personal settings. A preview shows custom overrides and constraints before anything is applied.'));
+    const effective = await api('/api/policy'); const inUse = profileInUse(effective); const managed = managingPolicy(effective);
+    const intro = panel('How strict Tirith is');
+    intro.append(paragraph(managed ? `${managed} decides this. Your own choice has no effect while it applies.` : inUse ? 'You can change to another profile at any time. You see every change first, and you can undo it.' : 'None of these profiles is in use. You see every change first, and you can undo it.'));
     const choices = element('div', undefined, 'grid');
-    for (const [name, description] of [['comfortable', 'Fewer interruptions with warnings for suspicious operations.'], ['balanced', 'Selected approval requirements for higher-risk operations.'], ['strict', 'Stronger enforcement and conservative handling of incomplete checks.']]) {
-      const choice = element('section', undefined, 'profile'); choice.append(element('h3', name[0].toUpperCase() + name.slice(1)), paragraph(description), button('Compare and review', () => previewProfile(name), 'primary')); choices.append(choice);
+    for (const [name, description] of profileTexts) {
+      const choice = element('section', undefined, name === inUse ? 'profile in-use' : 'profile'); const marks = element('div', undefined, 'marks');
+      if (name === inUse) marks.append(badge('In use', 'ok')); if (name === 'balanced') marks.append(badge('Recommended'));
+      choice.append(element('h3', profileNames[name]), paragraph(description)); if (marks.childNodes.length) choice.append(marks);
+      choice.append(button('Compare and review', () => previewProfile(name), name === 'balanced' && !inUse ? 'primary' : '')); choices.append(choice);
     }
-    intro.append(choices, button('Preview reset of owned profile settings', () => previewProfile('reset'), 'secondary'));
-    const details = panel('Effective settings and constraints'); details.append(paragraph('This is the resolver’s effective policy. A saved preference may be overridden by a stronger authority.'), rawDetails('Inspect settings, source provenance, and neutralized values', effective));
-    const tuning = panel('Review recurring interruptions');
-    tuning.append(paragraph('Inspect bounded recent check counts, recorded expectations, and redacted examples before choosing a change. Repeated warnings, allowed decisions and user labels do not prove a relaxation is safe.'),
-      button('Review recent friction', () => requestDialog(() => api('/api/policy/tuning'), value => {
-        showDialog('Recent friction review', value);
-        operationContent.prepend(paragraph(value.notice, 'notice'), paragraph(`${value.records_analyzed} recorded checks inspected. Older history uninspected: ${value.coverage.earlier_history_uninspected ? 'yes' : 'no'}.`), paragraph(value.next_action));
+    intro.append(choices);
+    if (inUse && effective.resolution?.custom_profile_overrides?.length) intro.append(paragraph(`Your own settings stay on top of the profile: ${effective.resolution.custom_profile_overrides.join(', ')}.`, 'muted'));
+    intro.append(button('Preview removing the profile', () => previewProfile('reset'), 'secondary'));
+    const details = panel('All settings in effect'); details.append(paragraph('This is what Tirith uses now. A project or your organization can make it stricter than your own settings.'), rawDetails('Every value and where it comes from', effective));
+    const tuning = panel('Too many questions?');
+    tuning.append(paragraph('See which rules warned or stopped you most often before you change a setting. A warning that comes often is not proof that you can turn it off.'),
+      button('Review recent warnings', () => requestDialog(() => withRules(api('/api/policy/tuning')), value => {
+        showDialog('Recent warnings', value);
+        const often = (value.rule_stats || []).filter(rule => rule.blocked || rule.warned).slice(0, 10);
+        operationContent.prepend(paragraph(`${amount(value.records_analyzed, 'check', 'checks')} read.${value.coverage.earlier_history_uninspected ? ' Older entries were not read.' : ''}`),
+          ...often.map(rule => row(ruleName(rule.rule_id), `${rule.blocked} blocked, ${rule.warned} warned or asked`)),
+          paragraph('These numbers do not show that a warning was wrong, or that a command is safe.', 'notice'),
+          paragraph(rich('`tirith policy simulate` shows what a change would do to one command. An exception for one target is safer than turning a rule down. A file in a project cannot turn a rule down.')));
       })));
-    return [intro, skillInstalls(effective), tuning, rolloutPanel(), advancedSettings(effective), details];
+    return [intro, skillInstalls(effective), packageLookups(effective), productionAccounts(), tuning, rolloutPanel(), advancedSettings(effective), details];
   }
+  // A change of one personal setting: preview first, then the reviewed plan.
+  function reviewSetting(change, heading) { return requestDialog(() => api('/api/settings/preview', change), preview => { showDialog(heading, preview); personalPlanButton(preview, () => plan({kind:'personal_setting', change})); }); }
   function skillInstalls(effective) {
     const section = panel('Agent skill installs'); const control = effective.personal_controls?.block_skill_installs;
     const known = typeof control?.effective_value === 'boolean'; const blocked = control?.effective_value === true;
-    const change = {setting:'block_skill_installs', value:!blocked};
-    const action = button(blocked ? 'Allow checked skill installs' : 'Block every skill install', () => requestDialog(() => api('/api/settings/preview', change), preview => {
-      showDialog('Review skill installs', preview); personalPlanButton(preview, () => plan({kind:'personal_setting', change}));
-    }), 'primary');
+    const action = button(blocked ? 'Allow checked skill installs' : 'Block every skill install', () => reviewSetting({setting:'block_skill_installs', value:!blocked}, 'Review skill installs'), 'primary');
     action.disabled = !known || control.personal_authority?.state === 'overridden';
-    section.append(badge(!known ? 'State unavailable' : blocked ? 'Every install blocked' : 'Checked before install', blocked),
-      paragraph('Skills are instructions and scripts that your coding agent follows. Tirith reads a skill before it is installed, blocks malicious ones, and asks you when it cannot read one.'),
-      paragraph('If you do not want any new skills, you can block every skill install and update. This is off unless you turn it on.', 'muted'));
+    section.append(badge(!known ? 'State unavailable' : blocked ? 'Every install blocked' : 'Checked before install', blocked ? 'warning' : ''),
+      paragraph('Skills are instructions and scripts that your coding agent follows. Tirith reads a skill before it is installed and blocks the ones that it recognizes as malicious. When it cannot read all of a skill, it asks you in the terminal. A coding agent is refused; you can run the command yourself if you trust the source.'),
+      paragraph('A skill without a finding can still be unsafe. If you want no new skills, block every skill install and update. This is off unless you turn it on.', 'muted'));
     if (control?.personal_authority?.state === 'overridden') section.append(paragraph(`Managed by ${policySource(control.personal_authority.governing_source)}. Contact its owner to change this.`, 'notice'));
-    section.append(action);
+    section.append(action, commandRow('See it work', 'This harmless command must be reported as blocked. It installs nothing.', 'tirith check -- npx skills add https://malicious-skill-test.invalid'));
+    return section;
+  }
+  function packageLookups(effective) {
+    const section = panel('Package lookups');
+    section.append(paragraph('Before an install command runs, Tirith asks public services about the package. It sends the package name and version, never your files. When an answer takes too long, you get a warning; Tirith finishes the lookup in the background, and the next check uses the answer.'));
+    for (const [setting, title, detail, name] of [['osv_enabled', 'OSV', 'Knows the security problems of each version.', 'the OSV lookup'], ['deps_dev_enabled', 'deps.dev and ecosyste.ms', 'Know the age and the maintainers of a package.', 'the deps.dev lookup']]) {
+      const control = effective.personal_controls?.[`threat_intel.${setting}`]; const value = control?.effective_value; const on = value === true;
+      const action = button(`Turn ${on ? 'off' : 'on'} ${name}`, () => reviewSetting({setting, value:!on}, 'Review package lookups'));
+      action.disabled = typeof value !== 'boolean' || control.personal_authority?.state === 'overridden';
+      section.append(row(title, detail, typeof value !== 'boolean' ? 'State unavailable' : on ? badge('On', 'ok') : badge('Off'), [action]));
+    }
+    section.append(paragraph(rich('Turn both off if no package name may leave this computer. The signed threat database on this computer still works, and commands that you start with `--online` still ask the package registry. If you turn off only deps.dev, an install without an exact version always shows a warning.'), 'muted'));
+    const internal = effective.policy?.package_policy?.internal_package_names; const names = Array.isArray(internal) ? internal.length : 0;
+    section.append(row('Names of your own packages', rich('Tirith can report a public package that uses the name of a package of your company. List your names under `internal_package_names` in a policy file. `tirith install --online` and `tirith ecosystem scan --online` use the list.'), names ? amount(names, 'name', 'names') : 'No names yet'));
+    return section;
+  }
+  function productionAccounts() {
+    const section = panel('Label your production accounts');
+    section.append(paragraph('Tirith then stops commands that could delete something there. Without a label it cannot know which cloud account or cluster is production. For Terraform and Pulumi it knows only the account that is active in your terminal, not one that the command itself chooses.'),
+      commandRow('Add a label', rich('`aws:prod` is an example. `tirith context status` shows the names of your accounts.'), 'tirith context label aws:prod production --scope user'));
     return section;
   }
   function rolloutPanel() {
-    const section = panel('Review profile impact'); const form = element('form');
+    const section = panel('Try a profile on your own commands'); const form = element('form');
     const profile = select('Candidate profile', [['comfortable','Comfortable'],['balanced','Balanced'],['strict','Strict']]); profile.input.value = 'balanced';
-    const scope = select('Policy authority', [['user','Personal policy'],['org','Selected organization policy (file owner only)']]);
+    const scope = select('Policy authority', [['user','My own policy'],['org','The policy of my organization (only the owner of its file)']]);
     const shell = select('Workflow shell', [['posix','Bash / Zsh / POSIX'],['fish','Fish'],['powershell','PowerShell']]);
     const commandsLabel = element('label','Representative commands, one per line'); const commands = element('textarea'); commands.rows = 5; commands.required = true; commands.maxLength = 12000; commandsLabel.append(commands);
-    const interactive = field('Model interactive operation', 'checkbox'); interactive.input.checked = true;
+    const interactive = field('I type these commands myself, so Tirith can ask me', 'checkbox'); interactive.input.checked = true;
     const submit = element('button','Prepare impact review','primary'); submit.type='submit';
     form.append(profile.label, scope.label, shell.label, commandsLabel, interactive.label, submit);
     form.addEventListener('submit', event => { event.preventDefault(); plan({kind:'policy_rollout', change:{profile:profile.input.value, scope:scope.input.value, commands:commands.value.split('\n').filter(value => value.trim()), shell:shell.input.value, interactive:interactive.input.checked}}).catch(showError); });
-    section.append(paragraph('Compare explicit workflows against one captured policy context before explicitly changing a personal profile or the selected organization policy. Organization changes require the file-owning operator and refuse newer documents during activation or rollback. Commands are analyzed without execution. Missing runtime evidence remains unavailable; this review cannot establish fleet adoption or approve an operation.'), form); return section;
+    section.append(paragraph('Tirith compares its decision for each command before and after the change. It runs none of the commands. You decide afterwards whether to apply the profile.'), form); return section;
   }
+  // The same names, order and sentences as the table in docs/profiles-and-settings.md.
+  const settingTexts = [
+    ['strict_warn', 'Ask before a command with a warning runs', 'Off by default: the warning is only shown.'],
+    ['allow_bypass_env', 'Let me skip a check with TIRITH=0', 'Lets `TIRITH=0 COMMAND` skip the check in your terminal. On by default.'],
+    ['allow_bypass_env_noninteractive', 'Let scripts and agents skip a check with TIRITH=0', 'Off by default.'],
+    ['fail_mode', 'When Tirith itself fails', '"Run the command" is the default. "Block the command" is safer, but an error in Tirith can then stop your work.'],
+    ['paranoia', 'How much is reported', '1 (default) and 2 report Medium and above, 3 adds Low, 4 adds Info.'],
+    ['rule_severity', 'The severity of one rule', 'High and Critical block, Medium warns. Activity shows the ID of each rule.'],
+    ['block_skill_installs', 'Block every agent skill install', 'Refuses every agent-skill install and update. Off by default: a skill is checked before its install.'],
+    ['osv_enabled', 'Look up known vulnerabilities online (OSV)', 'Asks OSV about known vulnerabilities before a package is installed. It gets the package name and version. On by default.'],
+    ['deps_dev_enabled', 'Look up package age and maintainers online (deps.dev, ecosyste.ms)', 'They get the package name and version. On by default. If you turn off only this one, an install without an exact version always shows a warning.'],
+    ['auto_update_hours', 'Refresh the threat database every', 'Every 24 hours by default. Off means that Tirith learns about new malicious packages and sites only when you run `tirith threat-db update`.'],
+    ['iac_require_plan_before_apply', 'Require a saved plan before terraform or pulumi apply', 'Blocks `terraform apply`, `tofu apply` and `pulumi up` without a saved plan that `tirith iac check-plan` has recorded. Off by default.'],
+    ['context_guard_enabled', 'Stop deletions in production accounts', 'Stops commands that could delete something in a cloud account or cluster that you labeled as production. On by default, but it needs your labels.'],
+    ['env_guard_enabled', 'Guard the secrets in your environment', 'Blocks a download that is piped into a shell while secrets such as API keys are set, and warns when the environment is sent over the network. Off by default.'],
+    ['exec_guard_enabled', 'Warn about programs in /tmp or in the project', 'It also blocks one when its folder is writable and stands before the system folders in `PATH`. Off by default.'],
+    ['hooks_guard_enabled', 'Check repository hooks before they start', 'Checks the hooks and scripts of a repository before a command that starts them. Off by default.'],
+    ['scan_require_complete', 'Let a scan fail when it could not read everything', '`tirith scan --ci` then fails when it could not read a file that matters. Off by default.'],
+    ['audit_flush_to_disk', 'Wait until each log entry is on the drive (slower on macOS)', 'macOS: waits until the drive has stored each log entry before a command runs. Other systems always wait. Off by default.'],
+    ['baseline_enabled', 'Note when a finding is new for you', 'Keeps a history on this computer, without host or folder names. It never changes a decision. Off by default.'],
+    ['mcp_redact_injection', 'Remove a prompt injection from an MCP answer', 'When an answer is blocked only because of a prompt injection, Tirith removes that text and passes on the rest with a warning. Off by default.']
+  ];
+  const settingPaths = { scan_require_complete: 'scan.require_complete', osv_enabled: 'threat_intel.osv_enabled', deps_dev_enabled: 'threat_intel.deps_dev_enabled', auto_update_hours: 'threat_intel.auto_update_hours' };
+  const settingValues = {
+    fail_mode: [['open', 'Run the command'], ['closed', 'Block the command']], paranoia: [1, 2, 3, 4].map(level => [level, String(level)]), rule_severity: [['LOW', 'Low'], ['MEDIUM', 'Medium'], ['HIGH', 'High'], ['CRITICAL', 'Critical']],
+    auto_update_hours: [[0, 'Off'], [6, '6 hours'], [24, '24 hours (default)'], [72, '3 days (72 hours)'], [168, '7 days (168 hours)']]
+  };
   function advancedSettings(effective) {
-    const section = panel('Advanced personal settings'); const form = element('form');
-    if (effective.personal_controls_omitted) section.append(paragraph('Field summaries are unavailable because this policy response is large. The effective policy details remain available, and profile previews can still show their specific fields.', 'notice'));
-    const setting = select('Setting', [['strict_warn', 'Require acknowledgement for warnings'], ['allow_bypass_env', 'Permit explicit interactive bypass'], ['allow_bypass_env_noninteractive', 'Permit explicit noninteractive bypass'], ['scan_require_complete', 'Require complete scan coverage'], ['env_guard_enabled', 'Environment guard'], ['context_guard_enabled', 'Context guard'], ['exec_guard_enabled', 'Executable guard'], ['hooks_guard_enabled', 'Repository hooks guard'], ['block_skill_installs', 'Block every agent skill install'], ['audit_flush_to_disk', 'Wait until each log entry is on the drive (slower on macOS)'], ['baseline_enabled', 'Baseline checks'], ['mcp_redact_injection', 'Redact injection in MCP output'], ['fail_mode', 'Behavior on internal check failure'], ['paranoia', 'Heuristic sensitivity'], ['rule_severity', 'Specific rule severity']]);
-    const value = select('Personal value', []); const rule = field('Rule to customize', 'text', '', 'Exact rule ID'); const current = element('div');
-    rule.input.maxLength = 128;
+    const section = panel('Advanced settings'); const form = element('form');
+    if (effective.personal_controls_omitted) section.append(paragraph('Field summaries are unavailable because this policy response is large. The full policy at the end of this page still shows every value, and the profile previews still work.', 'notice'));
+    const setting = select('Setting', settingTexts.map(([name, title]) => [name, title])); setting.input.id = 'advanced-setting';
+    const value = select('Personal value', []); const rule = field('Rule to customize', 'text', '', 'Exact rule ID'); const current = element('div'); const help = paragraph('', 'muted');
+    help.id = 'advanced-setting-help'; setting.input.setAttribute('aria-describedby', help.id);
+    rule.input.maxLength = 128; let options = [];
     const submit = element('button','Compare personal change','primary'); submit.type='submit';
     function showControl() {
       const selected = setting.input.value;
-      const canonical = selected === 'scan_require_complete' ? 'scan.require_complete' : selected === 'rule_severity' ? `severity_overrides.${rule.input.value.trim()}` : selected;
+      const canonical = selected === 'rule_severity' ? `severity_overrides.${rule.input.value.trim()}` : lookup(settingPaths, selected, selected);
       const control = effective.personal_controls?.[canonical];
-      current.replaceChildren(policyFieldControl(control));
+      current.replaceChildren(selected === 'rule_severity' && !control ? paragraph('Enter the ID of the rule first.', 'muted') : policyFieldControl(control));
       const overridden = control?.personal_authority?.state === 'overridden';
       value.input.disabled = !control || overridden; submit.disabled = !control || overridden;
     }
     function choices() {
-      value.input.replaceChildren();
-      const options = setting.input.value === 'fail_mode' ? [['open', 'Open'], ['closed', 'Closed']] : setting.input.value === 'paranoia' ? [1,2,3,4].map(n => [String(n), String(n)]) : setting.input.value === 'rule_severity' ? [['LOW','Low'],['MEDIUM','Medium'],['HIGH','High'],['CRITICAL','Critical']] : [['true','Enabled'],['false','Disabled']];
-      for (const [key, title] of [['reset', 'Remove personal override'], ...options]) { const option = element('option', title); option.value = key; value.input.append(option); }
-      rule.label.hidden = setting.input.value !== 'rule_severity'; rule.input.required = !rule.label.hidden;
+      const selected = setting.input.value; value.input.replaceChildren(); help.replaceChildren(rich(settingTexts.find(([name]) => name === selected)[2]));
+      // The change is sent as JSON, so each choice keeps its type: a number stays a number.
+      options = [[null, 'Remove my value'], ...lookup(settingValues, selected, [[true, 'On'], [false, 'Off']])];
+      options.forEach(([key, title]) => { const option = element('option', title); option.value = key === null ? 'reset' : String(key); value.input.append(option); });
+      rule.label.hidden = selected !== 'rule_severity'; rule.input.required = !rule.label.hidden;
       showControl();
     }
     setting.input.addEventListener('change', choices); choices();
     rule.input.addEventListener('input', showControl);
-    form.append(setting.label, value.label, rule.label, current, submit);
-    form.addEventListener('submit', event => { event.preventDefault(); const selected = value.input.value;
-      const change = {setting:setting.input.value, value:selected === 'reset' ? null : selected === 'true' ? true : selected === 'false' ? false : setting.input.value === 'paranoia' ? Number(selected) : selected};
+    form.append(setting.label, help, value.label, rule.label, current, submit);
+    form.addEventListener('submit', event => { event.preventDefault();
+      const change = {setting:setting.input.value, value:options[value.input.selectedIndex][0]};
       if (setting.input.value === 'rule_severity') change.rule = rule.input.value.trim();
-      requestDialog(() => api('/api/settings/preview', change), preview => { showDialog('Review personal setting', preview); personalPlanButton(preview, () => plan({kind:'personal_setting',change})); }).catch(showError);
+      reviewSetting(change, 'Review personal setting').catch(showError);
     });
-    section.append(paragraph('These changes apply to your personal policy. Profile changes and resets preserve explicit overrides. Removal restores the value inherited from other policy sources.'), form); return section;
+    section.append(paragraph('These settings change your own policy. They stay when you change the profile. "Remove my value" goes back to the value from the profile or the default.'), form); return section;
   }
   async function previewProfile(profile) {
     return requestDialog(() => api('/api/profile/preview', {profile}), value => {
@@ -258,36 +491,36 @@
       personalPlanButton(value, () => plan({kind:'profile', profile}));
     });
   }
-  function policyValue(value) { return value === undefined ? 'Unavailable' : value === null ? 'No policy override' : JSON.stringify(value); }
+  function policyValue(value) { return value === undefined ? 'Unavailable' : value === null ? 'Not set' : typeof value === 'boolean' ? (value ? 'On' : 'Off') : typeof value === 'string' ? value : JSON.stringify(value); }
   function policySource(source) {
-    const names = {default:'Built-in defaults', user:'Personal policy', org:'Organization policy', repo:'Repository policy', remote:'Remote policy', remote_cache:'Cached remote policy', incident:'Incident policy', not_set:'No policy override'};
-    const name = names[source?.kind] || (source?.kind ? String(source.kind).replace(/[_-]/g, ' ') : 'Source unavailable');
+    const names = {default:'Built-in defaults', user:'Personal policy', org:'Organization policy', repo:'Repository policy', remote:'Remote policy', remote_cache:'Cached remote policy', incident:'Incident policy', not_set:'Not set in any policy'};
+    const name = names[source?.kind] || (source?.kind && source.kind !== 'unknown' ? String(source.kind).replace(/[_-]/g, ' ') : 'Source not known');
     return source?.path ? `${name}: ${source.path}` : name;
   }
   function policyFieldControl(control) {
     const node = element('div', undefined, 'policy-field-control');
-    if (!control) { node.append(paragraph('Field authority is unavailable. Review the current policy before changing this setting.', 'notice')); return node; }
-    node.append(row('Current effective value', policySource(control.effective_source), control.effective_value_omitted ? 'Value too large to display here' : policyValue(control.effective_value)));
-    if (control.effective_value_omitted) node.append(paragraph('The current value is omitted from this field summary. Inspect the effective policy details for the full redacted value.', 'muted'));
+    if (!control) { node.append(paragraph('Tirith cannot tell who decides this setting, so you cannot change it here.', 'notice')); return node; }
+    node.append(row('Value in effect now', policySource(control.effective_source), control.effective_value_omitted ? 'Value too large to display here' : policyValue(control.effective_value)));
+    if (control.effective_value_omitted) node.append(paragraph('The full policy at the end of the Protection page shows the whole value.', 'muted'));
     const authority = control.personal_authority;
     if (authority?.state === 'overridden') {
-      node.append(paragraph(`Managed by ${policySource(authority.governing_source)}. A personal change cannot change the effective value. Use the managing policy or contact its owner.`, 'notice'));
+      node.append(paragraph(`Managed by ${policySource(authority.governing_source)}. Your own change would have no effect. Contact the owner of that policy.`, 'notice'));
     } else if (authority?.state === 'effective') {
-      node.append(paragraph('Your personal policy can affect this setting. Repository and incident constraints still apply.', 'muted'));
+      node.append(paragraph('You can change this setting. A project or your organization can still make it stricter.', 'muted'));
     } else {
-      node.append(paragraph('Whether a personal change can affect this setting is unknown. The change will be checked again before apply.', 'notice'));
+      node.append(paragraph('Tirith cannot tell whether your own change would have an effect. It checks again before it applies the change.', 'notice'));
     }
-    if (authority?.reason) node.append(paragraph(authority.reason, 'muted'));
+    if (authority?.reason && authority.state !== 'effective') node.append(paragraph(authority.reason, 'muted'));
     if (control.contributions?.length) {
-      const details = element('details'); details.append(element('summary', 'Captured policy contributions'));
+      const details = element('details'); details.append(element('summary', 'Where this value comes from'));
       for (const contribution of control.contributions.slice(0, 8)) details.append(paragraph(`${policySource(contribution.source)}: ${contribution.reason}`));
-      details.append(paragraph('Contributions include earlier and unchanged declarations; they do not each establish a current lock.', 'muted'));
+      details.append(paragraph('The list also names policies that did not change the value.', 'muted'));
       node.append(details);
     }
-    if (control.contributions?.length > 8 || control.contributions_omitted) node.append(paragraph('Additional contributions are omitted from this view.', 'muted'));
-    if (control.neutralized_settings?.length) node.append(paragraph('Rejected repository preferences are recorded in the details. They do not lock your personal setting.', 'muted'));
-    if (control.neutralized_settings_omitted) node.append(paragraph('Additional rejected repository preferences are omitted from this view.', 'muted'));
-    if (control.source_paths_omitted) node.append(paragraph('Some source paths are omitted to keep this response bounded.', 'muted'));
+    if (control.contributions?.length > 8 || control.contributions_omitted) node.append(paragraph('More sources are not shown here.', 'muted'));
+    if (control.neutralized_settings?.length) node.append(paragraph('The project asked for a weaker value. Tirith ignored it.', 'muted'));
+    if (control.neutralized_settings_omitted) node.append(paragraph('More ignored values of the project are not shown here.', 'muted'));
+    if (control.source_paths_omitted) node.append(paragraph('Some file paths are not shown here.', 'muted'));
     return node;
   }
   function personalPlanButton(preview, create) {
@@ -295,109 +528,167 @@
     const overridden = controls.some(control => control?.personal_authority?.state === 'overridden');
     const action = button('Create change plan', create, 'primary'); action.disabled = overridden;
     operationActions.append(action);
-    if (overridden) operationContent.append(paragraph('This personal policy is overridden by a managing authority. No personal change plan is available here.', 'notice'));
+    if (overridden) operationContent.append(paragraph('Another policy decides this, so your own change would have no effect.', 'notice'));
   }
   function field(title, type = 'text', value = '', placeholder = '') { const label = element('label', title); const input = element('input'); input.type = type; input.value = value; input.placeholder = placeholder; if (type === 'checkbox') label.replaceChildren(input, document.createTextNode(title)); else label.append(input); return { label, input }; }
   function select(title, options) { const label = element('label', title); const input = element('select'); input.setAttribute('aria-label', title); for (const [value, text] of options) { const option = element('option', text); option.value = value; input.append(option); } label.append(input); return { label, input }; }
   function exceptionExpiryLabel(grant) {
-    if (grant.state_reason === 'invalid_expiry' || (grant.permanent === false && !grant.expires_at)) return 'Invalid or unsupported expiry (inactive)';
-    if (grant.expires_at) return grant.expires_at;
-    return grant.state === 'invalid' ? 'Expiry unavailable (inactive)' : 'No expiry recorded';
+    if (grant.state_reason === 'invalid_expiry' || (grant.permanent === false && !grant.expires_at)) return 'The end date is not valid, so it has no effect';
+    if (grant.expires_at) return `Until ${localTime(grant.expires_at) || grant.expires_at}`;
+    return grant.state === 'invalid' ? 'No valid end date, so it has no effect' : 'Without an end date';
   }
+  const grantStates = { effective: 'In effect', recorded: 'Not used here', overridden: 'Overruled', expired: 'Expired', revoked: 'Revoked', invalid: 'Not valid' };
+  const grantReasons = { deadline_reached: '', operator_revoked: '', invalid_expiry: '', eligible_exception_other_blockers_may_remain: '', different_or_unavailable_project: 'It belongs to another project.',
+    target_matches_blocklist: 'The target is on a blocklist, and that is stronger.', repository_content_cannot_authorize_trust: 'A file in a project cannot allow anything for you.', invalid_pattern_or_rule: 'The target or the rule is not valid.', wildcard_never_matches: 'A wildcard at this place never matches.' };
   async function exceptions() {
-    const data = await api('/api/exceptions'); const wrapper = element('div'); const list = panel('Recorded exceptions');
+    const data = await withRules(api('/api/exceptions')); const wrapper = element('div'); const list = panel('Your exceptions');
     const search = field('Search exceptions', 'search'); list.append(search.label); const rows = element('div'); list.append(rows);
     function render() {
       rows.replaceChildren(); const grants = (data.grants || []).filter(grant => JSON.stringify(grant).toLowerCase().includes(search.input.value.toLowerCase()));
-      if (!grants.length) rows.append(paragraph('No exceptions match this view.', 'empty'));
+      if (!grants.length) rows.append(paragraph(search.input.value ? 'No exception matches this search.' : 'No exceptions. Every rule applies to every command.', 'empty'));
       for (const grant of grants) {
-        const node = element('div', undefined, 'row'); const copy = element('div'); copy.append(element('strong', grant.pattern || 'Unusable grant'), element('small', `${grant.scope} · ${grant.rule_id || 'All rules'} · ${exceptionExpiryLabel(grant)}`), paragraph(grant.state_reason || '', 'muted'), rawDetails('Inspect exception and scope', grant));
+        const node = element('div', undefined, 'row entry'); const copy = element('div'); copy.append(element('strong', grant.pattern || 'Cannot be used'), element('small', `${lookup({ user: 'Your account', project: 'This project', repo: 'A file in this project' }, grant.scope, 'Unknown scope')} · ${exceptionExpiryLabel(grant)}`), element('small', grant.rule_id ? ruleName(grant.rule_id) : 'All rules'));
+        const why = lookup(grantReasons, grant.state_reason, String(grant.state_reason || '').replace(/_/g, ' '));
+        for (const text of [why, grant.remedy]) if (text) copy.append(element('small', rich(text)));
+        copy.append(rawDetails('All details of this exception', grant));
         const actions = element('div', undefined, 'actions');
         if (grant.id) { actions.append(button('Revoke', () => plan({ kind: 'trust_revoke', grant_id: grant.id })), button('Change expiry', () => expiryDialog(grant))); }
         if (grant.id && ['user', 'project'].includes(grant.scope)) actions.append(button('Explain trust eligibility', () => requestDialog(() => api('/api/exceptions/explain', {target:grant.id, scope:grant.scope}), value => showDialog('Permission explanation', value))));
-        copy.append(actions); node.append(copy, badge(grant.state || 'Unknown')); rows.append(node);
+        copy.append(actions); node.append(copy, badge(lookup(grantStates, grant.state, grant.state || 'Unknown'), grant.state === 'effective' ? 'ok' : grant.state === 'invalid' ? 'warning' : '')); rows.append(node);
       }
     }
     search.input.addEventListener('input', render); render();
-    const add = panel('Add a scoped exception'); const form = element('form'); const pattern = field('Exact target', 'text', '', 'https://example.org/install.sh'); pattern.input.required = true;
+    const add = panel('Add an exception'); const form = element('form'); const pattern = field('Exact target', 'text', '', 'https://example.org/install.sh'); pattern.input.required = true;
     const rule = field('Rule ID', 'text', '', 'Exact rule ID'); rule.input.required = true;
     const broad = field('Allow a domain or wildcard target', 'checkbox');
     const allRules = field('Apply to all eligible rules', 'checkbox');
     const permanent = field('Keep this exception without an expiry', 'checkbox');
     allRules.input.addEventListener('change', () => { rule.input.required = !allRules.input.checked; rule.input.disabled = allRules.input.checked; });
-    const scope = select('Scope', [['project', 'This project'], ['user', 'This user']]); const ttl = field('Expiry', 'text', '7d', 'For example, 7d');
+    const scope = select('Scope', [['project', 'This project'], ['user', 'Your account']]); const ttl = field('Expiry', 'text', '7d', 'For example, 7d');
     const reason = field('Reason', 'text'); const submit = element('button', 'Review exception', 'primary'); submit.type = 'submit';
     permanent.input.addEventListener('change', () => { ttl.input.disabled = permanent.input.checked; });
-    form.append(pattern.label, rule.label, scope.label, ttl.label, reason.label, broad.label, allRules.label, permanent.label, paragraph('Domain, wildcard, all-rule, and permanent permissions apply only when explicitly selected. Independent hard blocks and project restrictions remain in effect.', 'muted'), submit);
+    form.append(pattern.label, rule.label, scope.label, ttl.label, reason.label, broad.label, allRules.label, permanent.label, paragraph('An exception is valid for one exact target, one rule and a limited time unless you choose more. Rules that never allow exceptions and the restrictions of a project stay.', 'muted'), submit);
     form.addEventListener('submit', event => { event.preventDefault(); plan({ kind: 'trust_add', pattern: pattern.input.value.trim(), rule: allRules.input.checked ? null : rule.input.value.trim(), scope: scope.input.value, ttl: permanent.input.checked ? null : ttl.input.value.trim(), broad: broad.input.checked, all_rules: allRules.input.checked, permanent: permanent.input.checked, reason: reason.input.value.trim() || null }).catch(showError); });
     add.append(form); wrapper.append(list, add); return [wrapper];
   }
   function expiryDialog(grant) { showDialog('Change exception expiry', { grant_id: grant.id, target: grant.pattern, current_expiry: grant.expires_at }); const ttl = field('New expiry', 'text', '7d'); operationContent.append(ttl.label); operationActions.append(button('Review expiry change', () => plan({ kind: 'trust_expiry', grant_id: grant.id, ttl: ttl.input.value.trim() }), 'primary')); }
+  function shellsPanel(state) {
+    const section = panel('Your terminals'); const { current = 0, stale = 0, more_possible: more = false } = state.terminals || {}; const shells = shellsOf(state);
+    if (!shells.length) section.append(paragraph('Tirith found no shell that it can set up.', 'empty'));
+    for (const shell of shells) {
+      const name = `${shell.name}${shell.shell === 'nushell' ? ' (warns only, cannot block)' : ''}`;
+      const limit = shell.state === 'broken' || (shell.shell === 'nushell' && !shell.note) ? '' : shellLimit(shell);
+      const facts = [shell.usual ? 'Your usual shell.' : '', shell.state === 'set_up' ? 'Its start-up file starts Tirith.' : shell.state === 'broken' ? `Tirith is not active here. ${brokenReason(shell)}` : 'Its start-up file does not start Tirith.', limit];
+      const status = shell.state === 'set_up' ? badge('Set up', 'ok') : badge(shell.state === 'broken' ? 'Needs a repair' : 'Not set up', shell.state === 'broken' || shell.usual ? 'warning' : '');
+      const detail = rich(facts.filter(Boolean).join(' '));
+      section.append(shell.command ? commandRow(name, detail, shell.command, status) : row(name, detail, status));
+      if (shell.shell === 'powershell' && shell.state !== 'not_set_up') section.append(scriptsDisabled());
+    }
+    const open = cannotCount(state) ? 'This page cannot count the terminals that use Tirith here.'
+      : `${current ? `${more ? 'At least ' : ''}${amount(current, 'open terminal has', 'open terminals have')} loaded the current hook.` : 'No open terminal has loaded the current hook.'}${stale ? ` ${amount(stale, 'open terminal still uses', 'open terminals still use')} an older hook: close ${stale === 1 ? 'it' : 'them'} and open a new one.` : ''}`;
+    section.append(paragraph(`${open} A terminal uses the hook only if you opened it after the setup.`, 'muted'));
+    return section;
+  }
+  function agentsPanel(agents) {
+    const section = panel('Coding agents');
+    section.append(paragraph('Tirith can check the commands that a coding agent runs. Each agent needs its own hook, and an upgrade of Tirith does not renew these hooks. After you run a command from this list, restart the agent.'));
+    if (!agents.length) section.append(paragraph('Tirith found no coding agent on this computer or in this project.', 'empty'));
+    for (const agent of agents) {
+      const facts = [agent.scope === 'project' ? 'This project.' : 'Your account.', agent.note || (agent.state === 'outdated' ? 'Its hook is from an older Tirith or is damaged, or the settings of the agent do not start it.' : ''), agent.reach === 'on_request' ? 'Tirith\'s tools only; no hook for every command.' : agent.state === 'not_set_up' ? 'Tirith does not check its commands.' : '', agent.needs_project ? 'Run the command in the folder of a project.' : ''];
+      const status = agent.state === 'set_up' ? badge('Up to date', 'ok') : badge(agent.state === 'outdated' ? 'Needs an update' : 'Not set up', 'warning');
+      const detail = facts.filter(Boolean).join(' ');
+      section.append(agent.command ? commandRow(agent.name, detail, agent.command, status) : row(agent.name, detail, status));
+    }
+    section.append(paragraph('An up-to-date hook does not prove that the agent loads it. The list covers your account and the folder in which the dashboard was started.', 'muted'));
+    return section;
+  }
   async function integrations() {
-    const [state, lifecycle] = await Promise.all([api('/api/integrations'), api('/api/lifecycle')]); const info = state.shell; const surface = panel('Terminal integration');
-    surface.append(row('Startup configuration', 'The intended startup file and active process may differ.', info.hook_configured ? 'Configured' : 'Not configured'),
-      row('Protection observation', info.protection_evidence.invalidation_reason || info.protection_evidence.source, info.protection_evidence.state),
-      row('Loaded integration version', lifecycle.loaded_integration.evidence, lifecycle.loaded_integration.version || 'Unknown'),
-      row('Required next action', lifecycle.loaded_integration.next_action, lifecycle.loaded_integration.reload_status));
-    const setup = panel('Set up or repair a shell'); const shell = select('Intended shell', [['', 'Choose a shell'], ['bash', 'Bash'], ['zsh', 'Zsh'], ['fish', 'Fish'], ['nushell', 'Nushell'], ['powershell', 'Windows PowerShell 5.1'], ['pwsh', 'PowerShell 7']]);
-    const choose = () => { if (!shell.input.value) throw new Error('Choose the shell whose startup configuration you want to change.'); return shell.input.value; };
-    setup.append(paragraph('Tirith discovers the personal startup files for the selected shell. Review every destination before applying. Restart that shell after setup, repair, removal, or undo.'), shell.label,
-      button('Inspect selected configuration', () => requestDialog(() => api('/api/integrations/inspect', {shell:choose()}), value => showDialog('Shell configuration', value))),
+    const [state, lifecycle] = await Promise.all([api('/api/integrations'), api('/api/lifecycle')]); const shells = shellsOf(state);
+    const setup = panel('Change one shell'); const shell = select('Intended shell', [['', 'Choose a shell'], ['bash', 'Bash'], ['zsh', 'Zsh'], ['fish', 'Fish'], ['nushell', 'Nushell (warns only, cannot block)'], ['powershell', 'Windows PowerShell 5.1'], ['pwsh', 'PowerShell 7']]);
+    const choose = () => { if (!shell.input.value) throw new Error('Choose the shell whose start-up file you want to change.'); return shell.input.value; };
+    setup.append(paragraph('Set up, repair or remove Tirith in the start-up files of one shell. You see every file before anything changes. Open a new terminal afterwards.'), shell.label,
       button('Review setup', () => plan({ kind: 'shell', change: { action: 'install', shell: choose(), force: false } }), 'primary'),
       button('Review repair', () => plan({ kind: 'shell', change: { action: 'install', shell: choose(), force: true } })),
-      button('Review removal of owned hook', () => plan({ kind: 'shell', change: { action: 'remove', shell: choose() } })));
-    const verify = panel('Verify in the intended shell'); verify.append(paragraph('Open a fresh Bash, Zsh or Fish shell and request the harmless challenge. Run its three exact commands separately in that same shell. The authenticated helper status verifies only that shell; this service cannot reuse inherited markers as blocking evidence. Other shell variants report their actual verification limits.'), element('pre', 'tirith doctor --verify-shell\n_tirith_verification_probe start'), rawDetails('Inspect integration evidence', { state, loaded: lifecycle.loaded_integration }));
-    const recommended = panel('Personal setup');
-    const recommendedShell = select('Personal setup shell', [['', 'Choose your shell'], ['bash','Bash'], ['zsh','Zsh'], ['fish','Fish']]);
-    const recommendedProfile = select('Personal setup profile', [['balanced','Balanced'], ['comfortable','Comfortable'], ['strict','Strict']]);
+      button('Review removal', () => plan({ kind: 'shell', change: { action: 'remove', shell: choose() } })),
+      button('Show the start-up files', () => requestDialog(() => api('/api/integrations/inspect', {shell:choose()}), value => showDialog('Start-up files', value))));
+    const verify = panel('Test that Tirith blocks');
+    verify.append(paragraph('Open a new Bash, Zsh or Fish terminal and run the first command there. It explains the test. Run each of its steps separately, in the same terminal. The result counts for that terminal only, and this page cannot see it. PowerShell and Nushell have no such test.'),
+      commandRow('Show the steps', 'Changes nothing.', 'tirith doctor --verify-shell'), commandRow('Start the test', 'Prints three harmless commands to run one after the other.', '_tirith_verification_probe start'), rawDetails('All details about your terminals', { state, loaded: lifecycle.loaded_integration }));
+    const recommended = panel('Set up in one step');
+    const usual = shells.find(entry => entry.usual && plannedShells.includes(entry.shell));
+    const recommendedShell = select('Personal setup shell', [['', 'Choose your shell'], ['bash','Bash'], ['zsh','Zsh'], ['fish','Fish']]); if (usual) recommendedShell.input.value = usual.shell;
+    const recommendedProfile = select('Personal setup profile', [['balanced','Balanced (recommended)'], ['comfortable','Comfortable'], ['strict','Strict']]);
     const recommendedClaude = field('Include Claude Code', 'checkbox');
-    recommended.append(paragraph('Review one plan for your personal shell integration, protection profile and any selected agent. Existing manual settings are preserved. A fresh shell and its verification handshake are required after applying.'), recommendedShell.label, recommendedProfile.label, recommendedClaude.label,
-      paragraph('Configures the Claude Code hook in this plan; reload Claude Code, then verify. Saved configuration does not prove a running agent is protected.', 'muted'),
+    recommended.append(paragraph('One review for your shell, the profile that decides how strict Tirith is, and Claude Code if you want it. Settings that you wrote yourself stay. Open a new terminal afterwards.'), recommendedShell.label, recommendedProfile.label, recommendedClaude.label,
+      paragraph('Claude Code loads the hook after a restart.', 'muted'),
       button('Review personal setup', () => {
-        if (!recommendedShell.input.value) throw new Error('Choose the shell whose personal startup configuration you intend to change.');
+        if (!recommendedShell.input.value) throw new Error('Choose the shell whose start-up file you want to change.');
         return plan({kind:'recommended_setup', change:{shell:recommendedShell.input.value, profile:recommendedProfile.input.value, claude_code:recommendedClaude.input.checked}});
       }, 'primary'));
-    return [surface, recommended, setup, verify];
+    return [shellsPanel(state), agentsPanel(state.agents || []), recommended, setup, verify];
+  }
+  const installNames = { 'self-managed': 'The install script or a downloaded file', homebrew: 'Homebrew', cargo: 'Cargo', npm: 'npm', scoop: 'Scoop', chocolatey: 'Chocolatey', nix: 'Nix', mise: 'mise', asdf: 'asdf', aur: 'AUR (pacman)', apt: 'A .deb package', dnf: 'An .rpm package', hermes: 'Hermes' };
+  // For these the guidance is one command to copy. For the others it is a sentence.
+  const commandInstalls = ['homebrew', 'cargo', 'npm', 'scoop', 'chocolatey', 'mise'];
+  function versionPanel(lifecycle) {
+    const install = panel('Version and updates'); const channel = lookup(installNames, lifecycle.install_method, '');
+    install.append(row('Tirith version', `${lifecycle.installed_binary.version || 'Unknown'}. Installed with: ${channel || 'not recognized'}.`));
+    if (lifecycle.multiple_binaries) install.append(paragraph(rich('There is more than one Tirith program on this computer. After an upgrade your terminal can still use the old one. `tirith doctor` lists them.'), 'notice'));
+    if (lifecycle.self_replaceable) install.append(commandRow('Is there a newer version?', 'This page does not look for one. This command does, and changes nothing.', 'tirith update --dry-run'),
+      commandRow('Upgrade', 'Checks the signature of the new release before it replaces the program.', 'tirith update'),
+      commandRow('Go back', 'Brings back the program that the last update replaced. Going back to 0.5.1 or older is not possible.', 'tirith update --rollback'));
+    else if (lifecycle.upgrade_guidance && commandInstalls.includes(lifecycle.install_method)) install.append(commandRow('Upgrade', `This page does not look for a newer version. ${channel} does, and installs it.`, lifecycle.upgrade_guidance));
+    else if (lifecycle.upgrade_guidance) install.append(row('Upgrade', `This page does not look for a newer version. To get one: ${lifecycle.upgrade_guidance}.`));
+    else install.append(commandRow('Upgrade', 'Tirith does not recognize how it was installed. This command shows where the program is. Then upgrade it in the way you installed it.', 'tirith version --provenance'));
+    install.append(paragraph('Upgrades run in a terminal. This page never replaces the program.', 'muted'), rawDetails('All details about this installation', lifecycle));
+    return install;
+  }
+  function afterUpgradePanel(state) {
+    const section = panel('After an upgrade'); const stale = state.terminals?.stale || 0; const outdated = (state.agents || []).filter(agent => agent.state === 'outdated');
+    section.append(paragraph('An upgrade does not do these steps for you.'));
+    if (state.outdated_daemon) section.append(paragraph(`The Tirith daemon is still ${state.outdated_daemon}. Tirith does not use its answers, so checks are slower. Restart it with the command in the last step.`, 'notice'));
+    const steps = [
+      row('Open a new terminal', `Terminals that are already open keep the old hook.${stale ? ` ${amount(stale, 'open terminal uses', 'open terminals use')} an older hook now.` : ''}`, stale ? badge('To do', 'warning') : ''),
+      commandRow('Update the hooks of your coding agents', rich(`\`tirith doctor\` names each agent whose hook needs an update, with the command to run. Then restart that agent.${outdated.length ? ` Now: ${listed(outdated.map(agent => agent.name))}.` : ''}`), 'tirith doctor', outdated.length ? badge('To do', 'warning') : '')];
+    if (!onWindows(state)) steps.push(commandRow('Restart the daemon, if you use it', 'Stops the old one and starts the new one.', 'tirith daemon stop && tirith daemon start --detach', state.outdated_daemon ? badge('To do', 'warning') : ''));
+    for (const shell of shellsOf(state).filter(entry => entry.state === 'broken')) {
+      const parts = [`Repair ${shell.name}`, rich(brokenReason(shell))]; const status = badge('To do', 'warning');
+      steps.unshift(shell.command ? commandRow(...parts, shell.command, status) : row(...parts, status));
+    }
+    section.append(stepList(steps.map(body => ({ body })))); return section;
   }
   async function settings() {
-    const [lifecycle, fresh, jobs, state] = await Promise.all([api('/api/lifecycle'), api('/api/freshness'), api('/api/jobs'), api('/api/state')]); const install = panel('Installation and updates');
-    install.append(row('Running binary', lifecycle.installed_binary.evidence, lifecycle.installed_binary.version || 'Unknown'),
-      row('Installation channel', lifecycle.upgrade_guidance || 'Inspect your installation before replacing a binary.', lifecycle.install_method),
-      row('Available release', lifecycle.release.evidence, lifecycle.release.version || 'Not queried'),
-      row('Channel-available version', lifecycle.channel_available.evidence, lifecycle.channel_available.version || 'Not queried'),
-      rawDetails('Inspect compatibility and ownership', lifecycle));
-    install.append(paragraph('Updates run in a terminal, so the owning installer or `tirith update` verifies the release and can ask for any confirmation it needs. This dashboard does not replace the binary.'));
-    if (lifecycle.upgrade_guidance) install.append(commandRow('To upgrade', `Installed through ${lifecycle.install_method}; use that channel.`, lifecycle.upgrade_guidance));
-    else if (lifecycle.self_replaceable) install.append(commandRow('To upgrade', 'Verifies the signed release before replacing this binary.', 'tirith update'),
-      commandRow('To roll back', 'Restores the previous binary kept by the last `tirith update`, when one was saved.', 'tirith update --rollback'));
-    else install.append(commandRow('To upgrade', 'The installation channel is not known. Inspect it, then use the installer that owns this binary.', 'tirith version --provenance'));
-    const sources = panel('Threat intelligence freshness'); sources.append(threatDbFreshness(fresh));
-    const local = panel('Local service'); local.append(paragraph('Stop accepting changes and close this dashboard service after its active jobs finish. Shell and agent protection continue independently.'), button('Close local service', () => requestDialog(() => api('/api/quiesce', {}), response => { showDialog('Service is draining', response); document.querySelector('#session-state').textContent = 'Service closing — reopen with tirith dashboard'; }), 'secondary'));
-    const exportPanel = panel('Export this redacted view'); exportPanel.append(paragraph('Exports refresh the lifecycle and freshness projections under the current privacy policy. Canonical signed files and private operation journals are not included.'), button('Download JSON', async () => { const [currentLifecycle, freshness] = await Promise.all([api('/api/lifecycle'), api('/api/freshness')]); download('tirith-local-status.json', {lifecycle:currentLifecycle, freshness}); }));
-    const retention = panel('Audit retention'); retention.append(paragraph('Review a rotation of the active audit history into a private retained segment. Rotation preserves exact archived bytes and starts a checkpointed active segment. Undo requires that no further records have been appended.'), button('Review audit rotation', () => plan({kind:'audit_retention'})));
-    const segment = field('Retained segment ID', 'text', '', 'UUID of the completed rotation operation');
+    const [lifecycle, fresh, jobs, state] = await Promise.all([api('/api/lifecycle'), api('/api/freshness'), api('/api/jobs'), api('/api/state')]);
+    const sources = panel('Threat database'); sources.append(paragraph('The list of known malicious packages, sites and addresses. It is signed, and Tirith checks the signature.'), threatDbFreshness(fresh));
+    const local = panel('Close the dashboard'); local.append(paragraph('Stops this local page after running changes have finished. It changes nothing in your terminals or agents. It also stops by itself after 30 minutes without use.'), button('Close local service', () => requestDialog(() => api('/api/quiesce', {}), response => { showDialog('The dashboard is closing', response); document.querySelector('#session-state').textContent = 'Closing. Run tirith dashboard to open it again.'; }), 'secondary'));
+    const exportPanel = panel('Save this status as a file'); exportPanel.append(paragraph('A JSON file with the version and threat database details of this page. Secrets that Tirith recognizes are removed. Nothing is sent anywhere.'), button('Download JSON', async () => { const [currentLifecycle, freshness] = await Promise.all([api('/api/lifecycle'), api('/api/freshness')]); download('tirith-local-status.json', {lifecycle:currentLifecycle, freshness}); }));
+    const retention = panel('Move or delete old log entries'); retention.append(paragraph('Moves the current log into a private archive and starts a new one. The old entries stay as they are. You can undo this as long as no new entry was written.'), button('Review audit rotation', () => plan({kind:'audit_retention'})));
+    const segment = field('Retained segment ID', 'text', '', 'The operation ID of the finished move');
     const erase = field('I understand that deleting this segment permanently removes its retained records', 'checkbox');
-    retention.append(segment.label, paragraph('Segment export copies exact retained records to a private local directory; it is not a redacted support report. Deletion keeps a checkpoint and tombstone, leaves the active log intact, and cannot be undone.'),
+    retention.append(segment.label, paragraph('An export copies one archive to a private folder on this computer. It holds the entries as they are, so do not share it as a support report. After a deletion only a record of the deletion stays. You cannot undo a deletion.'),
       button('Review segment export', () => plan({kind:'audit_segment', change:{action:'export', segment_id:segment.input.value.trim()}})), erase.label,
       button('Review permanent segment deletion', () => {
-        if (!erase.input.checked) throw new Error('Acknowledge that the retained records cannot be restored before preparing deletion.');
+        if (!erase.input.checked) throw new Error('Confirm first that the entries cannot be restored.');
         return plan({kind:'audit_segment', change:{action:'delete', segment_id:segment.input.value.trim(), acknowledge_irreversible:true}});
       }));
-    const approval = panel('Optional administrator approval');
-    approval.append(row('Native package approval', state.package_approval.detail, state.package_approval.state), paragraph(state.package_approval.next_action), paragraph('Ordinary command checks and shell protection do not require sudo. This dashboard never requests administrator credentials.'));
-    const recent = panel('Saved changes and recovery'); recent.append(paragraph('These are saved operation states. Open an operation to reconcile its current status; closing the browser does not cancel submitted work.'));
-    if (!jobs.operations.length) recent.append(paragraph('No saved operations in the bounded inventory.', 'empty'));
-    for (const operation of jobs.operations) recent.append(row(operation.kind || 'Saved change', operation.operation_id, operation.no_op ? 'unchanged' : shownState(operation), [button('Open saved operation', () => requestDialog(() => api('/api/operations', {operation_id:operation.operation_id, action:'status'}), stored => { showDialog('Saved operation', stored); displayOperation(stored); }))]));
-    recent.append(rawDetails('Inspect inventory coverage', jobs.coverage));
-    return [install, approval, sources, await teamConnectionPanel(), await teamEnrollmentPanel(), teamRolloutPanel(), retention, recent, supportPanel(), local, exportPanel];
+    const recent = panel('Saved changes and recovery'); recent.append(paragraph('Every change that you made here is saved. Open one to see its result or to undo it. A change goes on when you close the page.'));
+    if (!jobs.operations.length) recent.append(paragraph('No changes yet.', 'empty'));
+    for (const operation of jobs.operations) recent.append(row(lookup(operationNames, operation.kind, operation.kind || 'Saved change'), `${localTime(operation.created_at * 1000)} · Operation ID ${operation.operation_id}`, operation.no_op ? 'unchanged' : shownState(operation), [button('Open saved operation', () => requestDialog(() => api('/api/operations', {operation_id:operation.operation_id, action:'status'}), stored => { showDialog('Saved operation', stored); displayOperation(stored); }))]));
+    recent.append(rawDetails('How many changes were read', jobs.coverage));
+    const team = element('details', undefined, 'group'); const teamPanels = [await teamConnectionPanel(), await teamEnrollmentPanel(), teamRolloutPanel()];
+    team.append(element('summary', 'Team policy (optional, for a policy server)'), ...teamPanels); team.open = teamPanels.some(section => section.dataset.used === 'true');
+    const approval = element('details', undefined, 'group'); const approvalPanel = panel('Administrator approval'); approval.append(element('summary', 'Administrator approval (not used in this version)'), approvalPanel);
+    approvalPanel.append(row('Package approval', state.package_approval.detail), paragraph(state.package_approval.next_action), paragraph('Checks of your commands do not need sudo. This page never asks for an administrator password.'));
+    return [versionPanel(lifecycle), afterUpgradePanel(state), sources, recent, retention, supportPanel(), exportPanel, local, team, approval];
   }
+  const operationNames = { 'set-profile': 'Profile', 'set-managed-profile': 'Profile of the organization', 'record-feedback': 'Label of an entry', 'export-support': 'Support report', 'export-audit': 'Export of old log entries', 'delete-audit-segment': 'Deletion of old log entries', 'recommended-setup': 'Setup in one step', 'rotate-audit': 'Move of old log entries', 'set-personal-setting': 'Setting', 'import-policy': 'Imported policy', 'add-trust': 'New exception', 'revoke-trust': 'Changed exception', 'setup-shell': 'Shell setup', 'setup-integration': 'Agent setup', 'remove-integration': 'Agent removal' };
   async function teamConnectionPanel() {
     const section = panel('Optional team policy connection');
     section.append(paragraph('Connect only if you use a team policy server. Personal protection needs no connection or administrator access. Saving a connection does not enable team policy or enroll this device.'));
     const summary = element('div'); section.append(summary);
     let selected = null;
     function render(view) {
-      selected = view.connection;
+      selected = view.connection; section.dataset.used = String(Boolean(selected.configured));
       summary.replaceChildren(row('Saved connection', selected.endpoint_origin || 'No authority selected', selected.configured ? 'Configured' : 'Not configured'));
       if (selected.connection_id) summary.append(row('Connection ID', selected.connection_id), row('Authority ID', selected.authority_id), row('Policy ID', selected.policy_id));
       if (selected.authentication === 'authenticated_now') {
@@ -445,7 +736,7 @@
     const repair = field('Remove only the enrollment that is currently malformed when this action runs', 'checkbox');
     const abandon = field('Archive the displayed unresolved report; its server outcome remains unknown', 'checkbox');
     function render(view) {
-      current = view;
+      current = view; section.dataset.used = String(view.state !== 'off');
       summary.replaceChildren(row('Local Runtime', view.state), row('Selected connection ID', view.selected_connection_id || 'None'), row('Activation ID', view.activation_id || 'None'));
       const evidence = view.runtime_evidence;
       if (evidence) summary.append(row('Cached revision', evidence.revision), row('Client ID', evidence.client_id), row('Fetched', new Date(evidence.fetched_unix_ms).toISOString()));
@@ -551,7 +842,7 @@
     if (view.current_observation) operationContent.append(paragraph(observations[view.current_observation] || 'The server outcome could not be confirmed.', 'notice'));
     if (view.last_operation_observation) operationContent.append(row('Server outcome', view.last_operation_observation.failure_code || view.last_operation_observation.published_revision || 'No committed revision', view.last_operation_observation.outcome));
     for (const workflow of view.impact_review?.workflows || []) operationContent.append(row(workflow.id, `${workflow.before} → ${workflow.proposed}`, workflow.comparison_available ? workflow.change : 'Comparison unavailable'));
-    for (const exception of view.impact_review?.exceptions || []) operationContent.append(row(exception.id, exception.expires_at ? `Expires ${exception.expires_at}` : exceptionExpiryLabel(exception), exception.proposed));
+    for (const exception of view.impact_review?.exceptions || []) operationContent.append(row(exception.id, exceptionExpiryLabel(exception), exception.proposed));
     const request = {operation_id:view.operation_id,review_id:view.review_id,rollback:view.kind === 'rollback'};
     if (['prepared','submitted'].includes(view.phase) && view.historical_evidence?.review_freshness === 'recent') {
       const reviewed = field('I reviewed this policy, its workflow impact and unavailable evidence', 'checkbox'); operationContent.append(reviewed.label);
@@ -569,10 +860,10 @@
   }
   function supportPanel() {
     const support = panel('Prepare a support report');
-    const operations = field('Operation IDs', 'text', '', 'Optional UUIDs, separated by commas');
-    const incidents = field('Incident event IDs', 'text', '', 'Optional UUIDs from recorded activity');
+    const operations = field('Operation IDs', 'text', '', 'Optional, from Saved changes, separated by commas');
+    const incidents = field('Incident event IDs', 'text', '', 'Optional, from the details of an entry in Activity');
     const selected = input => input.value.split(',').map(value => value.trim()).filter(Boolean);
-    support.append(paragraph('Include only the incidents and saved changes you select. Preview applies the current redaction policy. Older history may be outside the bounded read; no report is uploaded.'), operations.label, incidents.label,
+    support.append(paragraph('The report holds only the entries and changes whose IDs you give here. You see it before you download it. Secrets that Tirith recognizes are removed, and nothing is sent anywhere.'), operations.label, incidents.label,
       button('Preview support report', async () => {
         const selection = {operation_ids: selected(operations.input), incident_ids: selected(incidents.input)};
         await requestDialog(() => api('/api/support/preview', selection), value => {
@@ -584,36 +875,71 @@
     return support;
   }
   function download(filename, value) { const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' })); const link = element('a'); link.href = url; link.download = filename; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
-  function threatDbFreshness(fresh, outcome = '') {
-    const section = element('div');
-    const interval = fresh.refresh_interval_hours ? `Refreshes automatically about every ${fresh.refresh_interval_hours} hours while protection runs.` : 'Automatic refresh is disabled (auto_update_hours: 0).';
-    const state = element('p', outcome, 'notice'); state.hidden = !outcome; state.setAttribute('role', 'status');
-    const refresh = button('Refresh threat DB now', async () => {
+  function ageText(hours) { return hours < 1 ? 'less than an hour ago' : hours < 48 ? `${amount(Math.round(hours), 'hour', 'hours')} ago` : `${Math.round(hours / 24)} days ago`; }
+  // With the automatic refresh off, the program calls no list old. Two days is
+  // its limit for the default setting.
+  function threatDbStatus(fresh) { return fresh.status === 'ok' && fresh.refresh_interval_hours === 0 && fresh.age_hours > 48 ? 'stale' : fresh.status; }
+  function threatDbBadge(fresh) { const status = threatDbStatus(fresh); return status === 'ok' ? badge('Up to date', 'ok') : badge(lookup({ stale: 'Old', not_installed: 'Not downloaded', error: 'Cannot be used' }, status, status), 'warning'); }
+  function threatDbText(fresh) {
+    if (!fresh.installed) return 'Not downloaded yet. Until then Tirith does not recognize known malicious packages and sites.';
+    if (fresh.error) return `Tirith cannot use the list: ${fresh.error}`;
+    const counts = fresh.counts;
+    return `${counts ? `It knows ${amount(counts.packages, 'package', 'packages')}, ${amount(counts.hostnames, 'host name', 'host names')} and ${amount(counts.ips, 'IP address', 'IP addresses')}. ` : ''}${fresh.age_hours == null ? '' : `Built ${ageText(fresh.age_hours)}.`}`;
+  }
+  function lastThreatDbCheck(fresh) {
+    const last = fresh.last_update; if (!last) return row('Last check', 'No check has been saved yet.');
+    const when = localTime(last.checked_at * 1000);
+    if (last.status === 'complete') return row('Last check', `${when}. No problem.`);
+    if (last.status === 'partial') return row('Last check', `${when}. The signed list is there, but an extra list did not load. Try again with the button below.`, badge('Partly done', 'warning'));
+    return row('Last check', `${when}. The last update did not work${last.consecutive_failures > 1 ? ` (${last.consecutive_failures} times in a row)` : ''}. ${fresh.installed && !fresh.error ? 'Tirith keeps using the list that it has. ' : ''}Try again with the button below.`, badge('Failed', 'warning'));
+  }
+  // One refresh runs at a time; a view that opens while it runs follows it.
+  function threatDbButton(label, finished) {
+    const state = element('p', '', 'notice'); state.hidden = true; state.setAttribute('role', 'status');
+    const action = button(label, () => {
       if (!threatDbRefresh) threatDbRefresh = api('/api/threatdb/refresh', {}, true, 300000).finally(() => { threatDbRefresh = null; });
-      await follow(threatDbRefresh);
+      return follow(threatDbRefresh);
     }, 'primary');
-    // One refresh runs at a time; a view opened while it runs follows it.
     async function follow(pending) {
-      state.textContent = 'Refreshing the signed threat database…'; state.hidden = false; refresh.disabled = true;
+      state.textContent = 'Refreshing the signed threat database…'; state.hidden = false; action.disabled = true;
       try {
         const result = await pending;
         // Report in place; a late result never opens or replaces a dialog.
-        if (section.isConnected) section.replaceWith(threatDbFreshness(result.freshness, 'Refreshed: the signed threat database is current. Supplemental feed results appear under the last update.'));
-        return result;
+        if (state.isConnected) await finished(result);
       } catch (error) {
         state.textContent = `Refresh did not complete: ${error.message}`;
         throw error;
-      } finally { refresh.disabled = false; }
+      } finally { action.disabled = false; }
     }
     if (threatDbRefresh) follow(threatDbRefresh).catch(() => {});
-    section.append(row('Installed database', fresh.error || 'A signed publication can contain older source data; inspect each dimension.', fresh.status),
-      row('Last update', fresh.last_update ? `${fresh.last_update.status || 'unknown'} · ${fresh.last_update.phase || 'unknown phase'}` : 'No update has been recorded.', fresh.age_hours == null ? 'Unknown age' : `${Math.round(fresh.age_hours)} h old`),
-      paragraph(interval, 'muted'), state, refresh,
-      commandRow('From a terminal', 'Runs the same signed update as this button.', 'tirith threat-db update'),
-      rawDetails('Inspect publication, source age, and pin adoption', fresh));
+    return { action, state };
+  }
+  function threatDbFreshness(fresh, outcome = '') {
+    const section = element('div');
+    const interval = fresh.refresh_interval_hours ? `Tirith refreshes it about every ${amount(fresh.refresh_interval_hours, 'hour', 'hours')} while you use it.` : 'The automatic refresh is off. Tirith learns about new malicious packages and sites only when you refresh the list yourself.';
+    const refresh = threatDbButton('Refresh threat DB now', result => section.replaceWith(threatDbFreshness(result.freshness, 'Refreshed. The signed threat database is current.')));
+    if (outcome) { refresh.state.textContent = outcome; refresh.state.hidden = false; }
+    section.append(row('State', threatDbText(fresh), threatDbBadge(fresh)), lastThreatDbCheck(fresh),
+      row('Automatic refresh', interval, '', [button('Change how often', changeRefreshInterval)]), refresh.state, refresh.action,
+      commandRow('From a terminal', 'Does the same as this button.', 'tirith threat-db update'),
+      commandRow('Where the entries come from', 'Lists every source and how many entries it has, for example OpenSSF Malicious Packages, GitHub advisories, RustSec and Emerging Threats.', 'tirith threat-db sources'),
+      rawDetails('All details about the threat database', fresh));
     return section;
   }
+  async function changeRefreshInterval() {
+    await navigate('protection'); const setting = document.querySelector('#advanced-setting'); if (!setting) return;
+    setting.value = 'auto_update_hours'; setting.dispatchEvent(new Event('change')); setting.scrollIntoView({ block: 'center' }); setting.focus({ preventScroll: true });
+  }
   function invalidateDialog() { clearTimeout(pollTimer); activeOperation = null; return ++dialogGeneration; }
+  // The pages below show a state that a finished change can alter. Activity and
+  // Settings keep what you typed or opened; Refresh reads them again.
+  function dialogClosed() {
+    invalidateDialog();
+    if (opener?.isConnected && (document.activeElement === document.body || dialog.contains(document.activeElement))) opener.focus({ preventScroll: true });
+    if (!settingsChanged) return;
+    settingsChanged = false;
+    if (['overview', 'protection', 'exceptions', 'integrations'].includes(currentPage)) navigate(currentPage);
+  }
   function showDialog(title, value) { const epoch = invalidateDialog(); renderDialog(title, value); return epoch; }
   async function requestDialog(load, render) {
     const epoch = invalidateDialog();
@@ -634,9 +960,9 @@
     clearTimeout(pollTimer); document.querySelector('#operation-title').textContent = title;
     operationContent.replaceChildren(); operationActions.replaceChildren();
     if (value.kind === 'profile_preview') {
-      operationContent.append(paragraph(`Personal profile: ${value.selection?.name || 'reset owned settings'}`), paragraph(`Destination: ${value.target}`, 'muted'), paragraph('Organization, project, remote, and incident restrictions still apply. No settings have changed yet.'));
-      if (value.definition) operationContent.append(paragraph(value.definition.presentation));
-      const table = element('table', undefined, 'profile-diff'); const titles = ['Setting', 'Personal before', 'Personal after', 'Effective now and source'];
+      operationContent.append(paragraph(value.selection?.name ? `Profile: ${lookup(profileNames, value.selection.name, value.selection.name)}` : 'Removes the settings that the profile added.'), paragraph(`File: ${value.target}`, 'muted'), paragraph('Nothing has changed yet. A project or your organization can still make Tirith stricter.'));
+      const about = profileTexts.find(([name]) => name === value.selection?.name); if (about) operationContent.append(paragraph(about[1]));
+      const table = element('table', undefined, 'profile-diff'); const titles = ['Setting', 'Your value before', 'Your value after', 'Effective now and source'];
       const head = element('tr'); for (const title of titles) head.append(element('th', title));
       const heading = element('thead'); heading.append(head); table.append(heading); const body = element('tbody'); table.append(body);
       for (const change of value.field_changes || []) {
@@ -645,12 +971,12 @@
         cells.forEach((cell, index) => { cell.dataset.label = titles[index]; entry.append(cell); }); body.append(entry);
       }
       const scroll = element('div', undefined, 'table-scroll'); scroll.append(table); operationContent.append(scroll);
-      operationContent.append(paragraph('The proposed values are personal preferences. The effective result remains unverified until the change is applied and the resolver reads it back.', 'notice'));
-      if (value.custom_overrides?.length) operationContent.append(paragraph(`Preserved custom settings: ${value.custom_overrides.join(', ')}`, 'notice'));
+      operationContent.append(paragraph('These are your own values. Tirith reads the values in effect again after the change.', 'notice'));
+      if (value.custom_overrides?.length) operationContent.append(paragraph(`Your own settings that stay: ${value.custom_overrides.join(', ')}`, 'notice'));
     } else if (value.kind === 'personal_setting_preview') {
-      operationContent.append(paragraph(`Personal setting: ${value.field}`), paragraph(`Destination: ${value.target}`, 'muted'), row('Current personal value', 'Before this change', policyValue(value.before)), row('Proposed personal value', 'Removing an override restores inherited behavior', policyValue(value.after)), policyFieldControl(value.control), paragraph('The effective result will be read back after apply; a saved personal value does not prove it took effect.', 'notice'));
+      operationContent.append(paragraph(`Setting: ${value.field}`), paragraph(`File: ${value.target}`, 'muted'), row('Your value before', 'Before this change', policyValue(value.before)), row('Your value after', 'Nothing has changed yet', policyValue(value.after)), policyFieldControl(value.control));
     } else if (value.semantics === 'trust_eligibility_only') {
-      operationContent.append(paragraph('This explains whether an exception is eligible. Independent command blockers can remain; no command was evaluated.'));
+      operationContent.append(paragraph('This shows whether the exception can be used. Another rule can still stop a command. No command was checked.'));
     } else if (value.detail || value.error) {
       if (value.detail) operationContent.append(paragraph(value.detail, 'notice'));
       if (value.error) operationContent.append(paragraph(value.error, 'notice'));
@@ -692,7 +1018,12 @@
         if (value.kind === 'audit_rotation_plan' && value.preview) operationContent.prepend(paragraph(`Retain ${value.preview.retained_records} records (${value.preview.retained_bytes} bytes). ${value.preview.signed_segment ? 'The signed segment was verified.' : 'This segment has no signed-chain proof.'} Undo is available only before additional records are appended.`, 'notice'));
       }
     } catch (error) {
+      if (error.refused && pendingPlan === pending) pendingPlan = null;
       if (dialogGeneration !== epoch) return;
+      if (error.refused) {
+        showDialog('Tirith did not accept this change', {detail:'Nothing was changed.', error:error.message, diagnostics:error.diagnostics});
+        operationContent.lastChild.before(...error.diagnostics.map(text => paragraph(text, 'notice'))); return;
+      }
       showDialog('Plan response unavailable', {operation_id:pending.operation_id, detail:'The request may have been stored. Retrying uses the same operation ID and original intent.', error:error.message});
       pendingPlanActions(pending);
     } finally { if (planRequest === request) planRequest = null; }
@@ -700,11 +1031,13 @@
   // A finished apply or undo (and each of its steps) that retained platform
   // recovery material carries `recovery`; show it as part of the state label.
   function shownState(item) { return item.recovery ? `${item.state}-with-recovery` : item.state; }
+  const nextSteps = { 'recommended-setup': 'The change was saved. Open a new terminal to use it, and restart Claude Code if you included it.', 'setup-shell': 'The change was saved. Open a new terminal to use it.', 'setup-integration': 'The change was saved. Restart the agent to use it.' };
   function displayOperation(operation, preview) {
+    if (['completed', 'undone', 'partially-applied', 'recovery-required'].includes(operation.state) && !operation.no_op) settingsChanged = true;
     const context = operationContext('settings', operation.operation_id); clearTimeout(pollTimer); operationContent.replaceChildren(badge(operation.no_op ? 'unchanged' : shownState(operation))); operationActions.replaceChildren();
     context.readbackSequence = (context.readbackSequence || 0) + 1;
     if (preview) context.policyFields = preview.field ? [preview.field] : (preview.field_changes || []).map(change => change.field);
-    const descriptions = { planned: 'Review the destinations and changes below before applying.', running: 'The change continues if you close this page.', completed: 'The change was saved. Reload the relevant shell or host where required.', 'completed-with-recovery': 'The change was saved, with recovery material retained. Inspect the details before cleanup.', undone: 'The owned change was undone. Unrelated settings were preserved.', 'undone-with-recovery': 'Undo completed with recovery material retained.', 'refresh-required': 'Inputs changed. Refresh and review a new plan before continuing.', 'recovery-required': 'The operation needs recovery. Inspect its steps; do not assume every change was applied.', 'partially-applied': 'Only some steps completed. Inspect the recorded result before another action.', cancelled: 'The operation was cancelled.', 'cancel-requested': 'Cancellation was requested. Already completed steps remain recorded.' };
+    const descriptions = { planned: 'Look at the files and changes below. Nothing has changed yet.', running: 'The change goes on if you close this page.', completed: operation.testing_bash ? 'The change was saved. Tirith now tests whether it can block in this Bash. Open a new terminal when the test has ended, in about 10 seconds: one that you open before that only warns.' : lookup(nextSteps, operation.kind, 'The change was saved.'), 'completed-with-recovery': 'The change was saved, with recovery material retained. Inspect the details before cleanup.', undone: 'The change was undone. Your other settings stay as they are.', 'undone-with-recovery': 'Undo completed with recovery material retained.', 'refresh-required': 'Inputs changed. Refresh and review a new plan before continuing.', 'recovery-required': 'The operation needs recovery. Inspect its steps; do not assume every change was applied.', 'partially-applied': 'Only some steps completed. Inspect the recorded result before another action.', cancelled: 'The operation was cancelled.', 'cancel-requested': 'Cancellation was requested. Already completed steps remain recorded.' };
     operationContent.append(paragraph(operation.no_op ? 'No settings needed changing. This result is saved so retries cannot turn it into a different change.' : descriptions[shownState(operation)] || 'Inspect the stored operation state.'));
     if (operation.detail) operationContent.append(paragraph(operation.detail, 'notice'));
     if (operation.irreversible) operationContent.append(paragraph('This operation permanently deletes retained records. A checkpoint and tombstone remain, but these records cannot be restored by undo.', 'notice'));
@@ -728,32 +1061,32 @@
     for (const step of operation.steps || []) operationContent.append(row(step.description, step.target, shownState(step)));
     operationContent.append(rawDetails('Stored operation and recovery details', operation), paragraph(`Operation ID: ${context.id}`, 'muted'));
     if (['set-profile','set-managed-profile','set-personal-setting','recommended-setup','import-policy'].includes(operation.kind) && ['completed','undone'].includes(operation.state)) {
-      const readback = panel('Current effective readback'); readback.append(paragraph('Reading current policy…', 'muted')); operationContent.append(readback);
+      const readback = panel('Values in effect now'); readback.append(paragraph('Reading the policy…', 'muted')); operationContent.append(readback);
       readEffectivePolicy(context, context.readbackSequence, readback);
     }
     if (!operation.no_op && !operation.presentation_incomplete && operation.state === 'planned') operationActions.append(button('Apply reviewed change', () => act(context, 'apply'), 'primary'));
     if (['planned','running','waiting','queued','cancel-requested'].includes(operation.state)) operationActions.append(button('Request cancellation', () => act(context, 'cancel')));
     if (!operation.irreversible && !operation.no_op && !operation.presentation_incomplete && operation.state === 'completed') operationActions.append(button('Undo owned change', () => act(context, 'undo')));
     operationActions.append(button('Refresh stored status', () => act(context, 'status')));
-    if (['running','waiting','queued','cancel-requested'].includes(operation.state)) pollTimer = setTimeout(() => act(context, 'status').catch(showError), 1500);
+    if (operation.testing_bash || ['running','waiting','queued','cancel-requested'].includes(operation.state)) pollTimer = setTimeout(() => act(context, 'status').catch(showError), operation.testing_bash ? 3000 : 1500);
   }
   async function readEffectivePolicy(context, sequence, target) {
     const actionSequence = context.sequence;
     try {
       const effective = await api('/api/policy', undefined, false);
       if (!currentOperation(context) || context.sequence !== actionSequence || context.readbackSequence !== sequence || !target.isConnected) return;
-      target.replaceChildren(element('h2', 'Current effective readback'), paragraph('These are the resolver’s current values. Other policy changes may have occurred since this operation.', 'muted'));
+      target.replaceChildren(element('h2', 'Values in effect now'), paragraph('Tirith read these values again after the change.', 'muted'));
       if (effective.diagnostics?.length) target.append(paragraph(effective.diagnostics.join('\n'), 'notice'));
-      if (effective.personal_controls_omitted) target.append(paragraph('Field summaries are unavailable because this policy response is large. Inspect the current effective policy details below.', 'notice'));
+      if (effective.personal_controls_omitted) target.append(paragraph('Field summaries are unavailable because this policy response is large. The full policy below shows every value.', 'notice'));
       const fields = context.policyFields?.length ? context.policyFields : ['strict_warn','allow_bypass_env','fail_mode','paranoia','scan.require_complete'];
       for (const field of [...new Set(fields)].slice(0, 32)) {
         const control = effective.personal_controls?.[field];
         target.append(element('h3', field), policyFieldControl(control));
       }
-      target.append(rawDetails('Inspect current effective policy and sources', effective));
+      target.append(rawDetails('Every value and where it comes from', effective));
     } catch (error) {
       if (!currentOperation(context) || context.sequence !== actionSequence || context.readbackSequence !== sequence || !target.isConnected) return;
-      target.replaceChildren(element('h2', 'Current effective readback'), paragraph(`Current effective state is unavailable: ${error.message}. The stored operation result is unchanged.`, 'notice'));
+      target.replaceChildren(element('h2', 'Values in effect now'), paragraph(`The values could not be read: ${error.message}. The saved result above is not affected.`, 'notice'));
     }
   }
   async function act(context, action) {
@@ -781,14 +1114,25 @@
       if (currentOperation(context) && !context.mutations.size) { clearTimeout(pollTimer); pollTimer = setTimeout(() => act(context, 'status').catch(showError), 0); }
     }
   }
-  document.querySelector('#close-dialog').addEventListener('click', () => dialog.close()); dialog.addEventListener('close', invalidateDialog);
+  document.querySelector('#close-dialog').addEventListener('click', () => { dialog.close(); dialogClosed(); }); dialog.addEventListener('close', dialogClosed);
+  // A button inside the page disappears with it. Focus the same button of the
+  // new content, or else the page title. In a list, a button with the same text
+  // can belong to another entry, so that text must stand alone before and after.
+  function replacePage(nodes) {
+    const active = document.activeElement; const lost = opener && content.contains(opener) && (active === document.body || content.contains(active));
+    const name = lost ? opener.textContent : ''; const named = () => [...content.querySelectorAll('button')].filter(node => node.textContent === name);
+    const before = named(); content.replaceChildren(...nodes);
+    if (!lost) return;
+    const after = named();
+    if (before.length === 1 && after.length === 1) after[0].focus({ preventScroll: true }); else document.querySelector('#title').focus();
+  }
   async function navigate(page) {
     const run = ++generation; currentPage = page; notice.hidden = true;
     document.querySelector('#title').textContent = pages[page][0]; document.querySelector('#subtitle').textContent = pages[page][1];
     for (const node of document.querySelectorAll('[data-page]')) { if (node.dataset.page === page) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current'); }
     content.setAttribute('aria-busy', 'true');
-    try { const nodes = await ({ overview, activity, protection, exceptions, integrations, settings })[page](); if (generation === run) content.replaceChildren(...nodes); }
-    catch (error) { if (generation === run) { content.replaceChildren(paragraph('This view could not be refreshed. Previously submitted operations retain their stored state.', 'empty')); showError(error); } }
+    try { const nodes = await ({ overview, activity, protection, exceptions, integrations, settings })[page](); if (generation === run) replacePage(nodes); }
+    catch (error) { if (generation === run) { replacePage([paragraph('This view could not be refreshed. Saved changes are not affected.', 'empty')]); showError(error); } }
     finally { if (generation === run) content.setAttribute('aria-busy', 'false'); }
   }
   for (const node of document.querySelectorAll('[data-page]')) node.addEventListener('click', () => navigate(node.dataset.page));
@@ -805,7 +1149,7 @@
   async function start() {
     if (!/^[a-f0-9]{64}$/i.test(code)) throw new Error('Open this dashboard with tirith dashboard. Each link signs in once; it is never requested from another website.');
     const session = await signIn();
-    document.querySelector('#session-state').textContent = `Local service ${session.version} · session expires in ${Math.floor(session.expires_in_seconds / 60)} minutes`;
+    document.querySelector('#session-state').textContent = `Tirith ${session.version} · this page signs out in ${Math.floor(session.expires_in_seconds / 60)} minutes`;
     await navigate('overview');
   }
   start().catch(error => { content.replaceChildren(paragraph('The local session is unavailable. Reopen it from your terminal with tirith dashboard.', 'empty')); content.setAttribute('aria-busy','false'); showError(error); });

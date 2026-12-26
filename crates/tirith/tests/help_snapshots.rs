@@ -102,6 +102,9 @@ help_example_tests! {
     help_fetch      => (["fetch", "--help"], "tirith fetch");
     help_fix        => (["fix", "--help"], "tirith fix --");
     help_setup      => (["setup", "--help"], "tirith setup claude-code");
+    // A new user needs the terminal setup first, before the list of AI tools.
+    help_setup_terminal_first => (["setup", "--help"], "Examples: tirith setup recommended --dry-run tirith setup recommended tirith setup shell --shell pwsh tirith setup claude-code --with-mcp");
+    help_setup_description    => (["setup", "--help"], "Protect your terminal or an AI coding tool");
     help_init       => (["init", "--help"], "tirith init --shell");
     help_init_prompt_status_flag => (["init", "--help"], "tirith init --shell zsh --prompt-status");
     help_prompt_status            => (["prompt-status", "--help"], "tirith prompt-status --short");
@@ -109,6 +112,7 @@ help_example_tests! {
     help_doctor     => (["doctor", "--help"], "tirith doctor --fix");
     help_warnings   => (["warnings", "--help"], "tirith warnings");
     help_policy     => (["policy", "--help"], "tirith policy init");
+    help_policy_setting => (["policy", "setting", "--help"], "tirith policy setting block_skill_installs true");
     help_ai                => (["ai", "--help"], "tirith ai diff");
     help_ai_scan           => (["ai", "scan", "--help"], "tirith ai scan");
     help_ai_diff           => (["ai", "diff", "--help"], "tirith ai diff --json");

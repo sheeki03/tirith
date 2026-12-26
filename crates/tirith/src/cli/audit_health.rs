@@ -148,7 +148,7 @@ impl AuditHealth {
         let observed = match self.state {
             HealthState::FailureObserved => "A writer reported an earlier append failure; recorded history may be incomplete. This observation does not establish the current recording state.",
             HealthState::Disabled => "Logging is disabled; new checks are not being recorded by this process.",
-            HealthState::Unknown => "No valid append-failure observation is available. Complete recording has not been established.",
+            HealthState::Unknown => "No problem seen. Tirith notices a failed write, but it does not prove that every check was recorded.",
         };
         match self.log_obstacle {
             Some(obstacle) => format!(

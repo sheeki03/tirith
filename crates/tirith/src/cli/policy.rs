@@ -9,7 +9,13 @@ use tirith_core::tokenize::ShellType;
 use tirith_core::verdict::Severity;
 
 const FULL_TEMPLATE: &str = r#"# Tirith security policy
-# Documentation: https://tirith.dev/docs/policy
+# Documentation: https://tirith.sh/docs/policy/
+#
+# This file belongs to the project. It can only make checks stricter. These keys
+# have no effect in a project file: allowlist, allowlist_rules,
+# severity_overrides, scan.trusted_mcp_servers, scan.ignore_patterns and
+# threat_intel. Your own choices go to your personal policy,
+# ~/.config/tirith/policy.yaml: run `tirith dashboard` or `tirith policy setting`.
 
 # Fail mode: "open" (allow on error) or "closed" (block on error)
 fail_mode: open
@@ -17,7 +23,9 @@ fail_mode: open
 # Paranoia level (1-4): higher = more sensitive detection
 paranoia: 1
 
-# Allow TIRITH=0 bypass in interactive terminals
+# Allow TIRITH=0 bypass in interactive terminals.
+# In a project file this line turns the bypass OFF, whatever its value. Remove it
+# to leave the choice to each person's own policy.
 allow_bypass_env: true
 
 # Require explicit acknowledgement for warn findings in interactive mode
@@ -47,16 +55,25 @@ blocklist: []
 #     min_findings: 3
 #     action: block
 
+# Optional switches, all off by default. Remove the # to turn one on.
+# block_skill_installs: true            # refuse every agent skill install
+# audit_flush_to_disk: true             # macOS: wait until the drive has each log entry
+# iac_require_plan_before_apply: true   # terraform, tofu, pulumi: apply only a checked plan
+# env_guard_enabled: true               # stop piped install scripts while secrets are set
+# exec_guard_enabled: true              # report programs in /tmp or inside the project
+# hooks_guard_enabled: true             # check repository hooks before they run
+
 # Scan configuration overrides.
 scan:
-  # Glob patterns to ignore during scan
+  # Glob patterns to ignore during scan (no effect in a project file)
   ignore_patterns: []
 
   # Exact MCP server identities you trust. Each mcp:v1 key binds source path,
   # name, and transport; bare names intentionally match nothing. Trust suppresses
   # per-server config findings and ordinary drift, but never structural ambiguity
   # or an explicit tool-policy violation. Run `tirith mcp policy init` to scaffold
-  # these keys from `.tirith/mcp.lock`.
+  # these keys from `.tirith/mcp.lock`. This list has no effect in a project
+  # file: put it in your personal or organization policy.
   # trusted_mcp_servers:
   #   - "mcp:v1:<sha256>"
 
@@ -109,7 +126,9 @@ scan:
 #       name: untrusted-tool
 "#;
 
-const MINIMAL_TEMPLATE: &str = r#"fail_mode: open
+const MINIMAL_TEMPLATE: &str = r#"# Tirith project policy. It can only make checks stricter.
+# Documentation: https://tirith.sh/docs/policy/
+fail_mode: open
 paranoia: 1
 allowlist: []
 blocklist: []
@@ -154,8 +173,8 @@ const TEMPLATE_INDIVIDUAL: &str = include_str!(concat!(
     "/assets/policy_templates/individual.yaml"
 ));
 
-/// `ci-strict` — locked-down CI settings: fail-closed, no bypass, strict warn,
-/// and a `scan.fail_on` threshold that fails the build on high-severity findings.
+/// `ci-strict` — locked-down CI settings: fail-closed, no bypass, strict warn.
+/// (`tirith scan` does not read `scan.fail_on`; its comment names `--fail-on`.)
 const TEMPLATE_CI_STRICT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/policy_templates/ci-strict.yaml"
@@ -382,6 +401,10 @@ fn init_with_template(force: bool, minimal: bool, template: Option<PolicyTemplat
         "tirith policy init: created {}{label}",
         policy_path.display()
     );
+    eprintln!(
+        "  This is a project policy. It can only make checks stricter. For your own choices \
+         run `tirith dashboard` or `tirith policy setting`."
+    );
     0
 }
 
@@ -410,7 +433,7 @@ pub fn validate(path: Option<&str>, json: bool) -> i32 {
     if json {
         print_validate_json(&policy_path, &issues);
     } else {
-        print_validate_human(&policy_path, &issues);
+        print_validate_human(&policy_path, &yaml, &issues);
     }
 
     if issues.iter().any(|i| i.level == IssueLevel::Error) {
@@ -464,7 +487,11 @@ fn print_validate_json(path: &std::path::Path, issues: &[policy_validate::Policy
     println!();
 }
 
-fn print_validate_human(path: &std::path::Path, issues: &[policy_validate::PolicyIssue]) {
+fn print_validate_human(
+    path: &std::path::Path,
+    yaml: &str,
+    issues: &[policy_validate::PolicyIssue],
+) {
     let display_path = bounded_human_value(&path.display().to_string(), 512);
     if issues.is_empty() {
         eprintln!(
@@ -496,17 +523,62 @@ fn print_validate_human(path: &std::path::Path, issues: &[policy_validate::Polic
         };
         eprintln!(
             "  {prefix}: {}",
-            human_validation_issue(issue, index.saturating_add(1))
+            human_validation_issue(&with_yaml_position(issue, yaml), index.saturating_add(1))
         );
     }
 }
 
-/// Render a validation issue without ever echoing an attacker-controlled policy
-/// value. Projected structured diagnostics remain available through `--json`;
-/// human output exposes only a fixed category plus its non-secret ordinal in the
-/// structured issue list.
+/// The policy is read in two steps, and the second one, which checks the types,
+/// has no positions. Read the text once more to find the line of such a mistake.
+fn with_yaml_position(
+    issue: &policy_validate::PolicyIssue,
+    yaml: &str,
+) -> policy_validate::PolicyIssue {
+    let mut issue = issue.clone();
+    let Some(reason) = issue.message.strip_prefix("YAML parse error: ") else {
+        return issue;
+    };
+    if reason.contains(" at line ") {
+        return issue;
+    }
+    if let Err(error) = serde_yaml::from_str::<Policy>(yaml) {
+        // An old schema can fail here for another reason, at another line.
+        // `clone` applies the same redaction as `validate`.
+        let again = policy_validate::PolicyIssue {
+            level: issue.level,
+            message: error.to_string(),
+            field: None,
+        }
+        .clone()
+        .message;
+        if let Some(place) = error.location().filter(|_| again.contains(reason)) {
+            issue.message = format!(
+                "{} at line {} column {}",
+                issue.message,
+                place.line(),
+                place.column()
+            );
+        }
+    }
+    issue
+}
+
+/// Render a validation issue: the field, the kind of mistake and the reason.
+/// The file can come from somebody else, so its own text appears only where it
+/// is a plain name. Everything else becomes `…`; `--json` has the projected text.
 fn human_validation_issue(issue: &policy_validate::PolicyIssue, ordinal: usize) -> String {
-    let category = if issue.message.starts_with("YAML parse error") {
+    let field = issue.field.as_deref().and_then(plain_field);
+    let field = field.map(|field| field + ": ").unwrap_or_default();
+    let category = human_validation_category(issue);
+    let reason = human_validation_reason(issue);
+    let reason = reason
+        .map(|reason| format!(": {reason}"))
+        .unwrap_or_default();
+    format!("{field}{category}{reason} (issue #{ordinal}; details available with --json)")
+}
+
+fn human_validation_category(issue: &policy_validate::PolicyIssue) -> &'static str {
+    if issue.message.starts_with("YAML parse error") {
         "YAML parse error"
     } else if issue.message.starts_with("Policy migration error") {
         "policy migration error"
@@ -528,9 +600,119 @@ fn human_validation_issue(issue: &policy_validate::PolicyIssue, ordinal: usize) 
             IssueLevel::Error => "invalid policy value",
             IssueLevel::Warning => "policy validation warning",
         }
-    };
+    }
+}
 
-    format!("{category} (issue #{ordinal}; details available with --json)")
+/// Why the value is wrong, without the value. `None` when the category says all.
+fn human_validation_reason(issue: &policy_validate::PolicyIssue) -> Option<String> {
+    let message = issue.message.as_str();
+    let field = issue.field.as_deref().unwrap_or_default();
+    if is_dead_list_entry(issue) || message.starts_with("unknown field") {
+        return None;
+    }
+    let reason = if let Some(reason) = message.strip_prefix("Policy migration error: ") {
+        // Names schema keys and never a value (see `MigrationError`).
+        let named = format!("policy `{field}` ");
+        reason.strip_prefix(&named).unwrap_or(reason).to_string()
+    } else if let Some(reason) = message.strip_prefix("YAML parse error: ") {
+        // The one text in double quotes that is a name.
+        let twice = reason.strip_prefix("duplicate entry with key \"");
+        match twice.and_then(|key| key.strip_suffix('"')) {
+            Some(key) if is_plain_name(key) => format!("duplicate entry with key `{key}`"),
+            _ => hide_values(reason),
+        }
+    } else if message.contains("invalid regex") {
+        // The regex error repeats the pattern; only its last part is the reason.
+        // A long message is cut, and then that part is missing.
+        let (_, reason) = message.rsplit_once("error: ")?;
+        Some(reason)
+            .filter(|reason| !reason.ends_with("..."))?
+            .to_string()
+    } else {
+        // Most messages repeat the field or the start of it.
+        let mut path = field;
+        let rest = loop {
+            if let Some(rest) = message
+                .strip_prefix(path)
+                .and_then(|m| m.strip_prefix(": "))
+            {
+                break rest;
+            }
+            match path.rsplit_once('.') {
+                Some((parent, _)) => path = parent,
+                // The ID of a custom rule stands in the message without quotes.
+                None if message.starts_with("custom_rules.") => return None,
+                None => break message,
+            }
+        };
+        hide_values(rest)
+    };
+    Some(bounded_human_value(&reason, 512)).filter(|reason| !reason.is_empty())
+}
+
+/// A name that a policy can use for a key, a rule or an option.
+fn is_plain_name(text: &str) -> bool {
+    (1..=48).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// A field path with `…` for each part that is not a plain name.
+fn plain_field(field: &str) -> Option<String> {
+    let parts: Vec<_> = field
+        .split('.')
+        .map(|part| {
+            let name =
+                part.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '[' | ']'));
+            let plain = is_plain_name(part) || (part.ends_with(']') && is_plain_name(name));
+            if plain {
+                part
+            } else {
+                "…"
+            }
+        })
+        .collect();
+    parts
+        .iter()
+        .any(|part| *part != "…")
+        .then(|| parts.join("."))
+}
+
+/// Replaces quoted text of the policy by `…`. Text in double quotes is always a
+/// value; the other quotes also hold rule IDs and options, which stay.
+fn hide_values(text: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(['"', '\'', '`']) {
+        let quote = rest.as_bytes()[start] as char;
+        let inner = &rest[start + 1..];
+        let after_word = rest[..start].ends_with(|c: char| c.is_alphanumeric());
+        // An apostrophe is no quote, and a value can hold the quote character.
+        let end = (!after_word).then(|| {
+            inner
+                .match_indices(quote)
+                .map(|(index, _)| index)
+                .find(|index| {
+                    !inner[..*index].ends_with('\\')
+                        && !inner[index + 1..].starts_with(|c: char| c.is_alphanumeric())
+                })
+                .unwrap_or(inner.len())
+        });
+        shown.push_str(&rest[..start]);
+        let Some(end) = end else {
+            shown.push(quote);
+            rest = inner;
+            continue;
+        };
+        let quoted = rest.get(start..start + end + 2);
+        match quoted.filter(|_| quote != '"' && is_plain_name(&inner[..end])) {
+            Some(name) => shown.push_str(name),
+            None => shown.push('…'),
+        }
+        rest = inner.get(end + 1..).unwrap_or_default();
+    }
+    shown + rest
 }
 
 /// An allowlist, `allowlist_rules` or blocklist entry the runtime can never
@@ -1072,7 +1254,7 @@ pub(crate) struct PersonalControlDisplay<'a> {
     authority: serde_json::Value,
 }
 
-const PERSONAL_CONTROL_FIELDS: &[&str] = &[
+pub(super) const PERSONAL_CONTROL_FIELDS: &[&str] = &[
     "strict_warn",
     "allow_bypass_env",
     "allow_bypass_env_noninteractive",
@@ -1083,6 +1265,10 @@ const PERSONAL_CONTROL_FIELDS: &[&str] = &[
     "hooks_guard_enabled",
     "block_skill_installs",
     "audit_flush_to_disk",
+    "iac_require_plan_before_apply",
+    "threat_intel.osv_enabled",
+    "threat_intel.deps_dev_enabled",
+    "threat_intel.auto_update_hours",
     "baseline_enabled",
     "mcp_redact_injection",
     "fail_mode",
@@ -1977,6 +2163,89 @@ mod tests {
         assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
     }
 
+    fn plain_validation(yaml: &str) -> Vec<String> {
+        policy_validate::validate(yaml)
+            .iter()
+            .map(|issue| human_validation_issue(&with_yaml_position(issue, yaml), 1))
+            .collect()
+    }
+
+    /// The dashboard sends people with an unreadable policy to this output.
+    #[test]
+    fn human_validation_names_the_place_and_the_reason_of_a_mistake() {
+        for (yaml, expected) in [
+            (
+                "package_policy:\n  internal_package_names: [\"\"]\n",
+                "package_policy.internal_package_names[0]: policy migration error: must be ",
+            ),
+            (
+                "fail_mode: open\nallowlist: [a,\n",
+                "YAML parse error: did not find expected node content at line 3 column 1",
+            ),
+            (
+                "fail_mode: open\nparanoia: high\n",
+                "YAML parse error: invalid type: string …, expected u8 at line 2 column 11",
+            ),
+            (
+                "fail_mode: opne\n",
+                "YAML parse error: unknown variant `opne`, expected `open` or `closed` at line 1 column 12",
+            ),
+            (
+                "paranoia: 2\nparanoia: 3\n",
+                "YAML parse error: duplicate entry with key `paranoia` (issue",
+            ),
+            (
+                "paranoia: 9\n",
+                "paranoia: invalid policy value: paranoia must be 1-4, got 9",
+            ),
+            (
+                "severity_overrides:\n  curl_pipe_shel: HIGH\n",
+                "severity_overrides.curl_pipe_shel: invalid policy value: unknown rule ID 'curl_pipe_shel'",
+            ),
+            (
+                "custom_rules:\n  - {id: my-rule, title: x, pattern: \"(foo\", context: [exec]}\n",
+                "custom_rules.my-rule.pattern: invalid regular expression: unclosed group",
+            ),
+            (
+                "network_deny: [\"exa mple.org/99\"]\n",
+                "network_deny[0]: invalid policy value: … is not a valid hostname or CIDR",
+            ),
+            ("paranioa: 2\n", "paranioa: unknown policy field"),
+            (
+                "allowlist: [\"registry.example.com/*\"]\n",
+                "allowlist: allowlist or blocklist entry never matches: its '*' is not a wildcard there",
+            ),
+        ] {
+            let shown = plain_validation(yaml);
+            assert_eq!(shown.len(), 1, "{yaml}: {shown:?}");
+            assert!(shown[0].starts_with(expected), "{yaml}: {}", shown[0]);
+            assert!(
+                shown[0].ends_with(" (issue #1; details available with --json)"),
+                "{}",
+                shown[0]
+            );
+        }
+    }
+
+    #[test]
+    fn human_validation_hides_every_value_that_is_not_a_plain_name() {
+        for yaml in [
+            "paranoia: \"FORGED \\\"x\\\" \\e[31m\\nFORGED\"\n",
+            "fail_mode: \"FOR`GED FORGED\"\n",
+            "severity_overrides: {\"FORGED: \\u202eFORGED\": HIGH}\n",
+            "\"FORGED\\nFORGED\": 1\n",
+            "network_deny: [\"FORGED's FORGED\"]\n",
+            "custom_rules:\n  - {id: \"FORGED: x.FORGED y\", title: x, pattern: \"(FORGED error: FORGED\", context: [exec, \"FORGED FORGED\"]}\n",
+        ] {
+            let shown = plain_validation(yaml);
+            assert!(!shown.is_empty(), "{yaml}");
+            for line in shown {
+                assert!(!line.contains("FOR"), "{yaml}: {line}");
+                assert!(!line.contains(char::is_control), "{yaml}: {line:?}");
+            }
+        }
+    }
+
     #[test]
     fn validation_presenters_project_paths_and_nested_json_before_rendering() {
         let canary = format!("ghp_canary_{}", "A".repeat(30));
@@ -2099,6 +2368,75 @@ mod tests {
         // Guards the unchanged default + minimal templates alongside the new ones.
         assert_template_valid("full", FULL_TEMPLATE);
         assert_template_valid("minimal", MINIMAL_TEMPLATE);
+    }
+
+    /// Every template names the working documentation page and says what a
+    /// project file cannot do.
+    #[test]
+    fn templates_say_that_a_project_policy_only_tightens() {
+        for body in PolicyTemplate::ALL
+            .iter()
+            .map(|template| template.body())
+            .chain([FULL_TEMPLATE, MINIMAL_TEMPLATE])
+        {
+            assert!(
+                body.contains("# Documentation: https://tirith.sh/docs/policy/\n"),
+                "{body}"
+            );
+            assert!(!body.contains("tirith.dev"), "{body}");
+            assert!(body.contains("can only make checks stricter"), "{body}");
+        }
+        for body in PolicyTemplate::ALL
+            .iter()
+            .map(|template| template.body())
+            .chain([FULL_TEMPLATE])
+        {
+            assert!(body.contains("have no effect in a project file"), "{body}");
+            // Trust is given to an exact identity; a plain name matches nothing.
+            assert!(!body.contains("MCP server names"), "{body}");
+            assert!(body.contains("#   - \"mcp:v1:<sha256>\""), "{body}");
+        }
+    }
+
+    /// The commented switches are real keys: with the `#` removed, each template
+    /// is still valid and every switch is on.
+    #[test]
+    fn optional_switches_of_every_template_work_when_uncommented() {
+        const SWITCHES: [&str; 6] = [
+            "block_skill_installs",
+            "audit_flush_to_disk",
+            "iac_require_plan_before_apply",
+            "env_guard_enabled",
+            "exec_guard_enabled",
+            "hooks_guard_enabled",
+        ];
+        for body in PolicyTemplate::ALL
+            .iter()
+            .map(|template| template.body())
+            .chain([FULL_TEMPLATE])
+        {
+            let off: tirith_core::policy::Policy = serde_yaml::from_str(body).unwrap();
+            let mut edited = body.to_string();
+            for switch in SWITCHES {
+                let commented = format!("\n# {switch}: true ");
+                assert_eq!(edited.matches(&commented).count(), 1, "{switch}: {body}");
+                edited = edited.replace(&commented, &format!("\n{switch}: true "));
+            }
+            assert_template_valid("with switches", &edited);
+            let on: tirith_core::policy::Policy = serde_yaml::from_str(&edited).unwrap();
+            let switches = |policy: &tirith_core::policy::Policy| {
+                [
+                    policy.block_skill_installs,
+                    policy.audit_flush_to_disk,
+                    policy.iac_require_plan_before_apply,
+                    policy.env_guard_enabled,
+                    policy.exec_guard_enabled,
+                    policy.hooks_guard_enabled,
+                ]
+            };
+            assert_eq!(switches(&off), [false; 6], "{body}");
+            assert_eq!(switches(&on), [true; 6], "{body}");
+        }
     }
 
     #[test]

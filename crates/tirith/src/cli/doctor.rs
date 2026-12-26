@@ -1,7 +1,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use super::setup::startup_file::{self, Startup};
 use super::write_json_stdout;
+
+mod agents;
+mod shells;
+use agents::HookStart;
+pub(crate) use agents::{agent_statuses, AgentReach, AgentState, AgentStatus, TOOLS_ONLY};
+pub(crate) use shells::{shell_startup, shell_state, shell_statuses, ShellState};
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -73,21 +80,32 @@ fn run_fix(yes: bool) -> i32 {
     let mut fixed = 0;
     let mut failed = 0;
 
-    if !hooks_installed() {
-        println!("Fix: Install shell hooks");
-        if confirm("  Install hooks?", yes) {
-            let rc = crate::cli::init::run(None, false);
+    let shell = crate::cli::init::detect_shell();
+    let startup = shell_startup(shell, "tirith: doctor:");
+    if startup.state != ShellState::SetUp && startup.command.is_none() {
+        // Setup would refuse, so say what it needs from the person first.
+        println!(
+            "For you to do: {}",
+            startup.note.as_deref().unwrap_or_default()
+        );
+        println!();
+    } else if startup.state != ShellState::SetUp {
+        println!("Fix: Add Tirith to the start-up file of {shell}");
+        if confirm("  Change the file? You can undo it.", yes) {
+            // The same reviewed plan as `tirith setup shell`: it changes the
+            // file, and it says how to take the change back.
+            let repair = startup.state == ShellState::Broken;
+            let rc = crate::cli::setup::shell_service::run_cli(Some(shell), false, repair, false);
             if rc == 0 {
-                println!("  Hooks installed.");
+                println!("  Done. Open a new terminal to use it.");
                 fixed += 1;
             } else {
-                eprintln!("  Hook installation failed (exit code {rc}).");
+                eprintln!("  The start-up file was not changed (exit code {rc}).");
                 failed += 1;
             }
         }
     }
 
-    let shell = crate::cli::init::detect_shell();
     if crate::cli::init::find_hook_dir_readonly(shell).0 == super::init::HookSource::Stale {
         println!("Fix: Re-materialize stale hook assets");
         if confirm("  Re-materialize hooks?", yes) {
@@ -105,28 +123,33 @@ fn run_fix(yes: bool) -> i32 {
     }
 
     if policy_missing() {
-        println!("Fix: Create starter policy");
-        if confirm("  Create .tirith/policy.yaml?", yes) {
-            match create_default_policy() {
-                Ok(path) => {
-                    println!("  Created {}", path.display());
-                    fixed += 1;
-                }
-                Err(e) => {
-                    eprintln!("  Failed to create policy: {e}");
-                    failed += 1;
-                }
+        // As `tirith onboard` and `tirith setup recommended` do. A policy for a
+        // project stays the job of `tirith policy init`.
+        println!("Fix: Save the Balanced profile for your account");
+        if confirm("  Save it? You can undo it.", yes) {
+            let rc = crate::cli::policy::apply_profile("balanced", false, false);
+            if rc == 0 {
+                fixed += 1;
+            } else {
+                eprintln!("  The profile was not saved (exit code {rc}).");
+                failed += 1;
             }
         }
     }
 
     {
-        // A stale adapter (installed by an earlier release) is repaired like a
-        // broken one: setup refuses to overwrite it without force.
+        // A stale adapter (installed by an earlier release), and one that the
+        // agent's settings do not start, is repaired like a broken one: setup
+        // refuses to overwrite it without force.
         let (stale, elsewhere): (Vec<_>, Vec<_>) = gather_agent_adapters()
             .into_iter()
-            .filter(|adapter| adapter.state == AdapterState::Stale)
+            .filter(|adapter| adapter.remedy.is_some())
             .partition(|adapter| adapter.setup_dir.is_none());
+        let needs_settings: Vec<_> = stale
+            .iter()
+            .filter(|adapter| adapter.needs_settings)
+            .map(|adapter| (adapter.tool, Some(adapter.scope)))
+            .collect();
         // Setup writes these project adapters where it runs, so repairing one
         // found in an ancestor from here would install a second adapter
         // instead. Print the command that refreshes it in place.
@@ -140,7 +163,7 @@ fn run_fix(yes: bool) -> i32 {
         }
         let mut tools: Vec<_> = detect_ai_tools()
             .into_iter()
-            .filter(|tool| tool.hook_state != HookInstallState::Effective)
+            .filter(|tool| tool.hook_state == HookInstallState::Broken)
             .filter(|tool| !stale.iter().any(|adapter| adapter.tool == tool.name))
             .collect();
         for adapter in &stale {
@@ -154,12 +177,33 @@ fn run_fix(yes: bool) -> i32 {
                 });
             }
         }
+        let agents = agent_statuses();
+        tools.extend(
+            agents
+                .iter()
+                .filter(|agent| agent.state == AgentState::NotSetUp && agent.can_be_set_up_here())
+                .map(|agent| DetectedTool {
+                    name: agent.tool,
+                    configured_scope: Some(agent.scope),
+                    hook_state: HookInstallState::Absent,
+                }),
+        );
         if !tools.is_empty() {
-            println!("Fix: Configure tirith for AI coding tools");
+            println!("Fix: Check the commands of your coding agents");
             for tool in &tools {
                 let repair = tool.hook_state == HookInstallState::Broken;
-                let verb = if repair { "Repair" } else { "Configure" };
-                if confirm(&format!("  {verb} tirith for {}?", tool.name), yes) {
+                let verb = if repair { "Repair" } else { "Set up" };
+                let reach = if tool.configured_scope == Some("project") {
+                    "this project"
+                } else {
+                    "your account"
+                };
+                let name = crate::cli::setup::host_label(tool.name);
+                if confirm(&format!("  {verb} {name} ({reach})?"), yes) {
+                    // The short repair leaves the agent's settings alone. Here
+                    // they are what is missing.
+                    let only_the_hook =
+                        repair && !needs_settings.contains(&(tool.name, tool.configured_scope));
                     let rc = crate::cli::setup::run(
                         tool.name,
                         tool.configured_scope,
@@ -167,14 +211,14 @@ fn run_fix(yes: bool) -> i32 {
                         false,
                         false,
                         repair,
-                        repair,
+                        only_the_hook,
                     );
                     if rc == 0 {
-                        let completed = if repair { "Repaired" } else { "Configured" };
-                        println!("  {completed} {}.", tool.name);
+                        let completed = if repair { "Repaired" } else { "Set up" };
+                        println!("  {completed} {name}. Restart it to load the hook.");
                         fixed += 1;
                     } else {
-                        eprintln!("  Failed to {} {}.", verb.to_ascii_lowercase(), tool.name);
+                        eprintln!("  Failed to {} {name}.", verb.to_ascii_lowercase());
                         failed += 1;
                     }
                 }
@@ -200,7 +244,11 @@ fn run_fix(yes: bool) -> i32 {
                 "stale"
             };
             println!("Fix: Download threat DB ({reason})");
-            if confirm("  Download threat DB?", yes) {
+            if tirith_core::network::offline_env_active() {
+                println!(
+                    "  Skipped: TIRITH_OFFLINE is set. To download it, run `tirith threat-db update`."
+                );
+            } else if confirm("  Download threat DB?", yes) {
                 let force = tdb.signature_valid == Some(false) || tdb.error.is_some();
                 let rc = crate::cli::threatdb_cmd::update(force, false);
                 if rc == 0 {
@@ -303,13 +351,6 @@ fn run_fix(yes: bool) -> i32 {
     }
 }
 
-/// Check whether shell hooks are configured in the user's profile.
-fn hooks_installed() -> bool {
-    let shell = crate::cli::init::detect_shell().to_string();
-    let (_profile, configured) = check_shell_profile(&shell, "tirith: doctor:");
-    configured
-}
-
 /// Whether NO policy file can be discovered via the engine's local discovery
 /// (TIRITH_POLICY_ROOT → walk-up to `.git` → user config dir). Existence-based.
 fn policy_missing() -> bool {
@@ -317,6 +358,15 @@ fn policy_missing() -> bool {
         .ok()
         .map(|p| p.display().to_string());
     tirith_core::policy::discover_local_policy_path(cwd.as_deref()).is_none()
+}
+
+/// The policy file of this account, if there is one.
+pub(crate) fn personal_policy() -> Option<PathBuf> {
+    let config = tirith_core::policy::config_dir()?;
+    ["policy.yaml", "policy.yml"]
+        .iter()
+        .map(|name| config.join(name))
+        .find(|path| path.exists())
 }
 
 /// De-duplicated list of policy paths `doctor` displays. First entry (if any)
@@ -397,6 +447,7 @@ fn detect_ai_tools_with(
     home: &std::path::Path,
     cwd: Option<&std::path::Path>,
 ) -> Vec<DetectedTool> {
+    let project = agents::project_folder(home, cwd);
     let mut tools = Vec::new();
 
     if home.join(".claude").exists() {
@@ -458,7 +509,7 @@ fn detect_ai_tools_with(
     #[cfg(unix)]
     let openhands_work_dir = match std::env::var_os("OPENHANDS_WORK_DIR") {
         Some(value) if !value.is_empty() => Some(std::path::PathBuf::from(value)),
-        _ => cwd.map(std::path::Path::to_path_buf),
+        _ => project.map(std::path::Path::to_path_buf),
     };
     #[cfg(unix)]
     let grok_repo_root = tirith_core::policy::find_repo_root(None);
@@ -469,11 +520,11 @@ fn detect_ai_tools_with(
 
     let mut blocking_candidates: Vec<BlockingToolCandidates> = Vec::new();
     let mut pi = Vec::new();
-    if let Some(cwd) = cwd {
+    if let Some(project) = project {
         pi.push((
             "project",
-            cwd.join(".pi/extensions/tirith-guard.ts"),
-            cwd.join(".pi"),
+            project.join(".pi/extensions/tirith-guard.ts"),
+            project.join(".pi"),
         ));
     }
     if let Some(path) = pi_user {
@@ -517,11 +568,8 @@ fn detect_ai_tools_with(
                 root.join(".grok"),
             ));
         }
-        grok.push((
-            "user",
-            home.join(".grok/hooks/tirith.json"),
-            home.join(".grok"),
-        ));
+        let grok_home = agents::grok_home(home);
+        grok.push(("user", grok_home.join("hooks/tirith.json"), grok_home));
         blocking_candidates.push(("grok-build", grok));
 
         let mut openhands = Vec::new();
@@ -561,7 +609,9 @@ fn detect_ai_tools_with(
     //   2. user configured
     //   3. project bootstrap
     //   4. user bootstrap
-    let project_kiro_dir = cwd.and_then(tirith_core::policy::find_workspace_kiro_dir);
+    let project_kiro_dir = project
+        .and_then(tirith_core::policy::find_workspace_kiro_dir)
+        .filter(|dir| !agents::same_place(dir, home));
     let project_managed = project_kiro_dir
         .as_ref()
         .map(|d| d.join(".kiro/agents/tirith-security.json").exists())
@@ -617,6 +667,10 @@ fn cline_hook_artifact(home: &std::path::Path) -> std::path::PathBuf {
 enum AdapterState {
     Current,
     Stale,
+    /// The agent's own settings do not start the adapter. They belong to the
+    /// person and `--update-configs` leaves them alone, so refreshing the
+    /// adapter does not repair this; the whole setup does.
+    NotStarted,
 }
 
 /// One installed agent hook adapter and its currency against the embedded asset.
@@ -626,15 +680,23 @@ struct AgentAdapterReport {
     scope: &'static str,
     path: String,
     state: AdapterState,
-    /// The command that refreshes a stale adapter; absent when current.
+    /// The command that repairs the adapter; absent when current, or when no
+    /// command can repair it.
     #[serde(skip_serializing_if = "Option::is_none")]
     remedy: Option<String>,
+    /// Why the agent does not start the adapter, when setup cannot change it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
     /// The directory `tirith setup` must run in to refresh this project
     /// adapter, when it is not the current directory (the adapter was found
     /// in an ancestor up to the repository root). `doctor --fix` leaves such
     /// an adapter to the printed remedy rather than installing a new one here.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_dir: Option<String>,
+    /// The person's own settings lack an entry, or have one for another place.
+    /// `--update-configs` leaves them alone, so only the whole setup helps.
+    #[serde(skip)]
+    needs_settings: bool,
 }
 
 /// The asset setup renders into an adapter, and the placeholders it substitutes.
@@ -674,9 +736,13 @@ fn candidate(
 /// `cwd`: the nearest one from `cwd` up to the repository root (the `.git`
 /// boundary where policy discovery also stops), or `cwd` itself when none
 /// does. Setup writes these adapters in the directory it runs in, so doctor
-/// run from a subdirectory must still find the project's adapters.
-fn project_adapter_dir(cwd: &std::path::Path, relative: &str) -> PathBuf {
+/// run from a subdirectory must still find the project's adapters. The home
+/// folder is no project: an adapter there belongs to nothing below it.
+fn project_adapter_dir(home: &std::path::Path, cwd: &std::path::Path, relative: &str) -> PathBuf {
     for dir in cwd.ancestors() {
+        if agents::same_place(dir, home) {
+            break;
+        }
         if std::fs::symlink_metadata(dir.join(relative)).is_ok() {
             return dir.to_path_buf();
         }
@@ -691,11 +757,11 @@ fn project_adapter_dir(cwd: &std::path::Path, relative: &str) -> PathBuf {
 /// ancestor, since setup writes this host's project adapter where it runs.
 fn walked_project_candidate(
     tool: &'static str,
-    cwd: &std::path::Path,
+    (home, cwd): (&std::path::Path, &std::path::Path),
     relative: &str,
     template: AdapterTemplate,
 ) -> AdapterCandidate {
-    let dir = project_adapter_dir(cwd, relative);
+    let dir = project_adapter_dir(home, cwd, relative);
     AdapterCandidate {
         tool,
         scope: "project",
@@ -715,33 +781,35 @@ fn agent_adapter_candidates(
     let check_py = (assets::TIRITH_CHECK_PY, VERBATIM);
     let pi_guard = (assets::TIRITH_GUARD_TS, PI_GUARD_PLACEHOLDERS);
     let mut candidates = Vec::new();
-    if let Some(cwd) = cwd {
+    if let Some(cwd) = agents::project_folder(home, cwd) {
+        let folders = (home, cwd);
         // Kiro's own discovery (and setup's) already walks up to the nearest
         // `.kiro/`, so its refresh command works from here.
-        let kiro_root =
-            tirith_core::policy::find_workspace_kiro_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        let kiro_root = tirith_core::policy::find_workspace_kiro_dir(cwd)
+            .filter(|dir| !agents::same_place(dir, home))
+            .unwrap_or_else(|| cwd.to_path_buf());
         candidates.extend([
             walked_project_candidate(
                 "claude-code",
-                cwd,
+                folders,
                 ".claude/hooks/tirith-check.py",
                 check_py,
             ),
             walked_project_candidate(
                 "cursor",
-                cwd,
+                folders,
                 ".cursor/hooks/tirith-hook.sh",
                 (assets::CURSOR_HOOK_SH, SHELL_HOOK_PLACEHOLDERS),
             ),
             walked_project_candidate(
                 "vscode",
-                cwd,
+                folders,
                 ".vscode/hooks/tirith-hook.sh",
                 (assets::VSCODE_HOOK_SH, SHELL_HOOK_PLACEHOLDERS),
             ),
             walked_project_candidate(
                 "gemini-cli",
-                cwd,
+                folders,
                 ".gemini/hooks/tirith-security-guard-gemini.py",
                 (assets::GEMINI_HOOK_PY, VERBATIM),
             ),
@@ -753,11 +821,16 @@ fn agent_adapter_candidates(
             ),
             walked_project_candidate(
                 "openclaw",
-                cwd,
+                folders,
                 ".openclaw/extensions/tirith-security/index.ts",
                 (assets::OPENCLAW_GUARD_TS, VERBATIM),
             ),
-            walked_project_candidate("pi-cli", cwd, ".pi/extensions/tirith-guard.ts", pi_guard),
+            walked_project_candidate(
+                "pi-cli",
+                folders,
+                ".pi/extensions/tirith-guard.ts",
+                pi_guard,
+            ),
         ]);
         #[cfg(unix)]
         {
@@ -770,7 +843,7 @@ fn agent_adapter_candidates(
                     PathBuf::from(value).join(relative),
                     check_py,
                 ),
-                _ => walked_project_candidate("openhands", cwd, relative, check_py),
+                _ => walked_project_candidate("openhands", folders, relative, check_py),
             });
         }
     }
@@ -865,7 +938,7 @@ fn agent_adapter_candidates(
         candidate(
             "grok-build",
             "user",
-            home.join(".grok/hooks/tirith-check.py"),
+            agents::grok_home(home).join("hooks/tirith-check.py"),
             check_py,
         ),
         candidate(
@@ -1032,30 +1105,41 @@ fn gather_agent_adapters_with(
             template: (template, placeholders),
             setup_dir,
         } = candidate;
+        let start = agents::hook_start(tool, scope, &path, home);
+        let shared = agents::shares_settings(tool);
         // A registration without its script is an install that broke, too.
-        let registrations = registrations_of(tool, &path);
-        let exists = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok();
-        if !exists(&path) && !registrations.iter().any(exists) {
+        if std::fs::symlink_metadata(&path).is_err()
+            && !(shared && start != HookStart::No)
+            && !agents::has_own_registration(tool, scope, &path, home)
+        {
             continue;
         }
-        let current = read_hook_text(&path).is_some_and(|installed| {
+        let matches = read_hook_text(&path).is_some_and(|installed| {
             rendered_adapter_matches(Some(tool), &installed, template, placeholders)
-        }) && !(tool == "claude-code" && claude_registration_is_partial(&path))
-            && registrations.iter().all(|file| names_script(file, &path));
-        let path = path.display().to_string();
-        let state = if current {
+        });
+        let note = if tool == "claude-code" {
+            agents::claude_obstacle(scope, &path, home)
+        } else {
+            None
+        };
+        let state = if note.is_some() || (shared && start == HookStart::No) {
+            AdapterState::NotStarted
+        } else if matches && start == HookStart::Yes {
             AdapterState::Current
         } else {
             AdapterState::Stale
         };
+        let path = path.display().to_string();
         let report = AgentAdapterReport {
             tool,
             scope,
-            remedy: (state == AdapterState::Stale)
+            remedy: (state != AdapterState::Current && note.is_none())
                 .then(|| adapter_remedy(tool, scope, setup_dir.as_deref())),
+            note,
             setup_dir: setup_dir.map(|dir| dir.display().to_string()),
             path,
             state,
+            needs_settings: shared && start != HookStart::Yes,
         };
         match reports
             .iter_mut()
@@ -1068,46 +1152,86 @@ fn gather_agent_adapters_with(
     reports
 }
 
-/// The files that make a host run this script, where setup owns the whole file.
-/// The script alone cannot show that one of them is gone.
-fn registrations_of(tool: &str, script: &std::path::Path) -> Vec<PathBuf> {
-    let Some(hooks) = script.parent() else {
-        return Vec::new();
-    };
-    match tool {
-        "copilot-cli" => vec![hooks.join("tirith-security.json")],
-        // The hook file is for every agent of Kiro CLI 3, the agent for Kiro CLI 2.
-        "kiro" => vec![
-            hooks.join("tirith-security.json"),
-            hooks.with_file_name("agents").join("tirith-security.json"),
-        ],
-        _ => Vec::new(),
-    }
-}
+/// The coding agents in the human report: what is missing first, then who has
+/// only Tirith's tools, then every installed hook.
+fn agent_lines(agents: &[AgentStatus], adapters: &[AgentAdapterReport]) -> String {
+    use std::fmt::Write as _;
 
-fn names_script(registration: &std::path::Path, script: &std::path::Path) -> bool {
-    let name = script.file_name().and_then(std::ffi::OsStr::to_str);
-    read_hook_text(registration)
-        .zip(name)
-        .is_some_and(|(text, name)| text.contains(name))
-}
-
-/// Whether the settings beside this Claude Code hook register it for only some
-/// of the shell tools, as setup did up to 0.5.0. The script alone cannot show it.
-fn claude_registration_is_partial(hook: &std::path::Path) -> bool {
-    let Some(settings) = hook
-        .parent()
-        .and_then(std::path::Path::parent)
-        .map(|dir| dir.join("settings.json"))
-    else {
-        return false;
+    let mut out = String::new();
+    let mut section = |label: &str, rows: Vec<(String, Option<String>)>| {
+        for (index, (row, next)) in rows.into_iter().enumerate() {
+            let label = if index == 0 { label } else { "" };
+            let _ = writeln!(out, "  {label:<13} {row}");
+            if let Some(next) = next {
+                let _ = writeln!(out, "                {next}");
+            }
+        }
     };
-    std::fs::metadata(&settings)
-        .is_ok_and(|file| file.is_file() && file.len() <= MAX_DOCTOR_HOOK_BYTES)
-        && std::fs::read_to_string(&settings).is_ok_and(|text| {
-            crate::cli::setup::unregistered_claude_shell_matchers(&text)
-                .is_ok_and(|missing| !missing.is_empty())
+    let named = |agent: &AgentStatus| format!("{} ({})", agent.name, agent.scope_text());
+    let next = |agent: &AgentStatus| {
+        let command = agent.command_text()?;
+        Some(if agent.needs_project {
+            command
+        } else {
+            format!("run {command}")
         })
+    };
+    let missing = agents
+        .iter()
+        .filter(|agent| agent.state == AgentState::NotSetUp)
+        .map(|agent| {
+            let limit = match agent.reach {
+                AgentReach::OnRequest => {
+                    "it can use Tirith's tools, but has no hook for every command"
+                }
+                AgentReach::EveryCommand => "Tirith does not check its commands",
+            };
+            (format!("{} — {limit}", named(agent)), next(agent))
+        });
+    section("not set up:", missing.collect());
+    let tools_only = agents
+        .iter()
+        .filter(|agent| agent.reach == AgentReach::OnRequest && agent.state == AgentState::SetUp)
+        .map(|agent| (format!("{} — {}", named(agent), TOOLS_ONLY), None));
+    section("agent tools:", tools_only.collect());
+    let hooks = adapters.iter().map(|adapter| {
+        let run = |reason: &str| {
+            adapter
+                .remedy
+                .as_ref()
+                .map(|remedy| format!("{reason}; run `{remedy}`"))
+        };
+        let (state, reason) = match adapter.state {
+            AdapterState::Current => ("current", None),
+            AdapterState::Stale => (
+                "STALE",
+                run("it is not from this release of Tirith, or a part of it is missing"),
+            ),
+            AdapterState::NotStarted => (
+                "NOT STARTED",
+                adapter
+                    .note
+                    .map(str::to_string)
+                    .or_else(|| run("the agent's own settings do not start it")),
+            ),
+        };
+        let row = format!(
+            "{} ({}): {state} — {}",
+            adapter.tool, adapter.scope, adapter.path
+        );
+        (row, reason)
+    });
+    // A hook can be broken where its script is not even there.
+    let broken = agents
+        .iter()
+        .filter(|agent| agent.state == AgentState::Outdated)
+        .filter(|agent| !adapters.iter().any(|adapter| adapter.tool == agent.tool))
+        .map(|agent| {
+            let row = format!("{} ({}): BROKEN", agent.tool, agent.scope);
+            (row, next(agent))
+        });
+    section("agent hooks:", hooks.chain(broken).collect());
+    out
 }
 
 fn gather_agent_adapters() -> Vec<AgentAdapterReport> {
@@ -1407,107 +1531,41 @@ fn bash_blocking_remediation_needed(
     preexec_selected || !enter_is_proven
 }
 
+/// How to get blocking in a Bash that only warns now, when it takes no more than
+/// this: `Some` lines to print. The caller has other advice for the rest.
+#[cfg(unix)]
+fn bash_blocks_after_a_restart() -> Option<&'static [&'static str]> {
+    use crate::cli::bash_capability::{read_cache, same_bash, NextTerminal, WarnsBecause};
+    let running = crate::cli::init::detect_shell_identity().executable?;
+    if !same_bash(&running, std::path::Path::new(&read_cache()?.bash_path)) {
+        return None;
+    }
+    match NextTerminal::expected() {
+        // This one started before the self-test had an answer.
+        NextTerminal::Blocks => Some(&[
+            "start this Bash again, for example in a new terminal.",
+            "Blocking works in it.",
+        ]),
+        NextTerminal::WarnsOnly(WarnsBecause::Ssh) => Some(&[
+            "over SSH Tirith only warns, unless you put",
+            "'export TIRITH_BASH_MODE=enter' before the",
+            "'eval \"$(tirith init --shell bash)\"' line. Then",
+            "start a new shell.",
+        ]),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn bash_blocks_after_a_restart() -> Option<&'static [&'static str]> {
+    None
+}
+
 /// True when a persisted bash safe-mode flag is overridden by
 /// `TIRITH_BASH_MODE=enter` (so the hook re-attempts enter mode despite the
 /// recorded failure). Case-sensitive — mirrors the hook's `== "enter"` test.
 fn safe_mode_overridden_by_env(bash_safe_mode: bool, requested_mode: Option<&str>) -> bool {
     bash_safe_mode && requested_mode == Some("enter")
-}
-
-/// Create a minimal starter policy at `.tirith/policy.yaml` in the repo root,
-/// falling back to the user config dir.
-fn create_default_policy() -> Result<PathBuf, String> {
-    let content = "\
-# tirith policy — see https://github.com/sheeki03/tirith for options
-fail_mode: open
-allow_bypass_env: true
-paranoia: 1
-strict_warn: false
-allowlist: []
-blocklist: []
-";
-
-    if let Some(repo_root) = tirith_core::policy::find_repo_root(None) {
-        let path = repo_root.join(".tirith").join("policy.yaml");
-        match create_policy_contained(&repo_root, &path, content) {
-            Ok(()) => return Ok(path),
-            Err(e) => return Err(e),
-        }
-    }
-
-    if let Some(config) = tirith_core::policy::config_dir() {
-        let path = config.join("policy.yaml");
-        match create_policy_contained(&config, &path, content) {
-            Ok(()) => return Ok(path),
-            Err(e) => return Err(e),
-        }
-    }
-
-    Err("could not determine a location for policy file".to_string())
-}
-
-/// Publish `content` to `path` (a policy file directly beneath `root` or one
-/// directory down) with create-new, no-follow semantics (repo-0378).
-///
-/// `util::ContainedAtomicFile` binds `path` beneath `root` through retained
-/// directory capabilities: every intermediate component is traversed without
-/// following attacker-controlled symlinks (a planted `.tirith` symlink that
-/// escapes the repo is refused, closing the old `create_dir_all` +
-/// `std::fs::write` follow), a symlinked or non-regular final component is
-/// rejected, and the write is an atomic same-directory temp-then-rename.
-/// `overwrite = false` gives create-new semantics: anything already at `path`
-/// (including a dangling symlink the old `exists()` check could not see) fails
-/// with `AlreadyExists` instead of being clobbered or followed.
-pub(super) fn create_policy_contained(
-    root: &std::path::Path,
-    path: &std::path::Path,
-    content: &str,
-) -> Result<(), String> {
-    // Preserve the create-new UX before attempting to parse the policy that is
-    // already present.  In particular, a malformed existing policy must be
-    // reported as an existing destination, not allowed to turn this no-clobber
-    // operation into a task-gate error.  This is only an early diagnostic: the
-    // retained publisher below still enforces create-new atomically, closing a
-    // race where the destination appears after this check.
-    match tirith_core::util::ContainedAtomicFile::prepare(root, path, false) {
-        Ok(destination) => match destination.read_capped(0) {
-            Ok(_)
-            | Err(tirith_core::util::OpenRegularError::TooLarge)
-            | Err(tirith_core::util::OpenRegularError::NotRegularFile) => {
-                return Err(format!(
-                    "policy already exists at {} — not overwriting",
-                    path.display()
-                ));
-            }
-            Err(tirith_core::util::OpenRegularError::NotFound) => {}
-            Err(tirith_core::util::OpenRegularError::Io(error)) => {
-                return Err(format!("failed to inspect {}: {error}", path.display()));
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("failed to inspect {}: {error}", path.display())),
-    }
-
-    let policy = tirith_core::policy::Policy::discover_local_only(root.to_str());
-    super::write_config_file_permitted_with_parent_creation(
-        root,
-        path,
-        content.as_bytes(),
-        false,
-        &policy,
-        true,
-        true,
-    )
-    .map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            format!(
-                "policy already exists at {} — not overwriting",
-                path.display()
-            )
-        } else {
-            format!("failed to write {}: {e}", path.display())
-        }
-    })
 }
 
 /// Findings hidden by the current paranoia level.
@@ -1716,6 +1774,17 @@ struct DoctorInfo {
     /// Installed agent hook adapters and whether each matches this binary's
     /// embedded asset; a stale adapter predates this release's checks.
     agent_adapters: Vec<AgentAdapterReport>,
+    /// Every coding agent found here, with the command that sets it up.
+    agents: Vec<AgentStatus>,
+    /// The version of a running daemon that this program does not use.
+    outdated_daemon: Option<String>,
+    /// Why the detected shell does not start Tirith, when there is more to say
+    /// than that its start-up file does not name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_setup_note: Option<String>,
+    /// The command that makes the detected shell start Tirith.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_setup_command: Option<String>,
     /// Detection gap analysis from audit log data.
     #[serde(skip_serializing_if = "Option::is_none")]
     detection_gaps: Option<DetectionGapInfo>,
@@ -1746,14 +1815,44 @@ struct BaselineDoctorInfo {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-struct ThreatDbDoctorInfo {
-    installed: bool,
+pub(crate) struct ThreatDbDoctorInfo {
+    pub(crate) installed: bool,
     path: Option<String>,
     age_hours: Option<f64>,
     total_entries: Option<u32>,
     signature_valid: Option<bool>,
     stale: bool,
     error: Option<String>,
+}
+
+impl ThreatDbDoctorInfo {
+    /// One line for a person who is setting Tirith up.
+    pub(crate) fn summary(&self) -> String {
+        if !self.installed {
+            return "not downloaded yet".into();
+        }
+        if self.error.is_some() || self.signature_valid == Some(false) {
+            return "cannot be used; download it again with `tirith threat-db update --force`"
+                .into();
+        }
+        let entries = self.total_entries.unwrap_or_default();
+        match self.age_hours {
+            Some(age) if age >= 48.0 => {
+                format!("{entries} entries, {:.0} days old", age / 24.0)
+            }
+            Some(age) => format!("{entries} entries, {age:.0} hours old"),
+            None => format!("{entries} entries"),
+        }
+    }
+}
+
+/// The threat database on this computer, judged by the account's own settings.
+pub(crate) fn installed_threat_db() -> Option<ThreatDbDoctorInfo> {
+    gather_threat_db_info(
+        tirith_core::policy::Policy::discover_partial(None)
+            .threat_intel
+            .auto_update_hours,
+    )
 }
 
 /// Minimal, stable status payload for `tirith doctor --quick --format json` —
@@ -1961,6 +2060,9 @@ fn gather_info() -> DoctorInfo {
             .as_deref()
             .or(tirith_status.as_deref()),
     );
+    let startup = shell_startup(&detected_shell, "tirith: doctor:");
+    let hook_configured = hook_configured && startup.state == ShellState::SetUp;
+    let shell_setup_command = startup.first_command(&detected_shell);
     DoctorInfo {
         protection_evidence: crate::cli::protection_evidence::gather(
             &reported_mode,
@@ -1998,6 +2100,10 @@ fn gather_info() -> DoctorInfo {
         webhooks_available: cfg!(unix),
         shadow_binaries,
         agent_adapters: gather_agent_adapters(),
+        agents: agent_statuses(),
+        outdated_daemon: super::daemon::outdated_daemon(),
+        shell_setup_note: startup.note,
+        shell_setup_command,
         detection_gaps,
         threat_db,
         baseline,
@@ -3088,7 +3194,7 @@ fn hook_source_label(source: super::init::HookSource) -> &'static str {
         }
         HookSource::ExplicitUnavailable => "requested hook unavailable in TIRITH_SHELL_DIR",
         HookSource::Materialized => "materialized, up to date",
-        HookSource::Stale => "STALE — re-run tirith init (or tirith doctor --fix)",
+        HookSource::Stale => "STALE — run `tirith doctor --fix`",
         HookSource::Unavailable => "no matching hooks found",
     }
 }
@@ -3097,9 +3203,6 @@ fn print_human(info: &DoctorInfo) {
     println!("tirith {}", info.version);
     println!("  audit recording: {}", info.audit_recording.summary());
     println!("  binary:       {}", info.binary_path);
-    println!("  pkg approval: {} (optional)", info.package_approval.state);
-    println!("    {}", info.package_approval.detail);
-    println!("    {}", info.package_approval.next_action);
     // Low-value advisory: the noisy shadow-binary warning is suppressed under
     // `--quiet` (the `--fix` guidance block remains a separate, always-shown path).
     if !info.shadow_binaries.is_empty() && !crate::cli::is_quiet() {
@@ -3128,43 +3231,20 @@ fn print_human(info: &DoctorInfo) {
     } else {
         println!("  hook status:  NOT CONFIGURED");
         println!();
-        println!("  WARNING: tirith shell hook is not configured!");
-        println!("  Commands will NOT be intercepted until you add to your shell profile:");
-        println!();
-        match info.detected_shell.as_str() {
-            "zsh" => {
-                println!("    echo 'eval \"$(tirith init --shell zsh)\"' >> ~/.zshrc");
-                println!("    source ~/.zshrc");
-            }
-            "bash" => {
-                println!("    echo 'eval \"$(tirith init --shell bash)\"' >> ~/.bashrc");
-                println!("    source ~/.bashrc");
-            }
-            "fish" => {
-                println!(
-                    "    echo 'tirith init --shell fish | source' >> ~/.config/fish/config.fish"
-                );
-                println!("    source ~/.config/fish/config.fish");
-            }
-            "nushell" => {
-                println!("    # First, materialize hooks:");
-                println!("    tirith init --shell nushell");
-                println!("    # Then add to ~/.config/nushell/config.nu:");
-                if let Some(ref dir) = info.hook_dir {
-                    // Escape for a Nushell double-quoted string.
-                    let escaped = dir.replace('\\', r"\\").replace('"', r#"\""#);
-                    println!(r#"    source "{escaped}/lib/nushell-hook.nu""#);
-                } else {
-                    println!("    source <hook-dir>/lib/nushell-hook.nu");
-                    println!(
-                        "    # (run 'tirith init --shell nushell' first to determine the path)"
-                    );
-                }
-            }
-            _ => {
-                println!("    eval \"$(tirith init)\"");
-            }
+        if let Some(note) = &info.shell_setup_note {
+            println!("  WARNING: Tirith is NOT active here. {note}");
+        } else {
+            println!(
+                "  WARNING: Tirith is not in your shell's start-up file yet, so it does not check"
+            );
+            println!("  the commands you type. Add it (you can undo it):");
         }
+        println!();
+        if let Some(command) = &info.shell_setup_command {
+            println!("    {command}");
+            println!();
+        }
+        println!("  Then open a new terminal.");
         println!();
     }
     println!("{}", format_protection_evidence(&info.protection_evidence));
@@ -3269,7 +3349,15 @@ fn print_human(info: &DoctorInfo) {
             info.bash_enter_capability.as_deref(),
             info.bash_enter_capability_fresh,
         );
-        if blocking_remediation_needed {
+        let restart = blocking_remediation_needed
+            .then(bash_blocks_after_a_restart)
+            .flatten();
+        if let Some([first, rest @ ..]) = restart {
+            println!("  to block on bash:     {first}");
+            for line in rest {
+                println!("                        {line}");
+            }
+        } else if blocking_remediation_needed {
             let forced_enter = info
                 .bash_requested_mode
                 .as_deref()
@@ -3363,24 +3451,11 @@ fn print_human(info: &DoctorInfo) {
         }
     );
 
-    for (index, adapter) in info.agent_adapters.iter().enumerate() {
-        let label = if index == 0 { "agent hooks:" } else { "" };
-        match adapter.remedy.as_deref() {
-            None => println!(
-                "  {label:<13} {} ({}): current — {}",
-                adapter.tool, adapter.scope, adapter.path
-            ),
-            Some(remedy) => {
-                println!(
-                    "  {label:<13} {} ({}): STALE — {}",
-                    adapter.tool, adapter.scope, adapter.path
-                );
-                println!(
-                    "                installed adapter does not match this tirith release; run `{remedy}`"
-                );
-            }
-        }
+    if let Some(other) = &info.outdated_daemon {
+        println!("  daemon:       still {other}, so its answers are not used");
+        println!("                run `tirith daemon stop`, then start it again");
     }
+    print!("{}", agent_lines(&info.agents, &info.agent_adapters));
 
     if let Some(ref tdb) = info.threat_db {
         if !tdb.installed {
@@ -3598,16 +3673,23 @@ fn unreadable_profile_msg(
     )
 }
 
-/// Whether the user's shell profile contains tirith init config. Returns
-/// `(profile_path, is_configured)`. `pub(crate)` so the `tirith onboard`
-/// detector reuses the same check. `command_label` is the caller's log prefix
-/// (so the shared path doesn't surface a misleading "doctor:" elsewhere).
+/// Whether a start-up file of this shell starts Tirith: `(profile_path,
+/// is_configured)`. Cheap enough for callers that poll, so it does not notice a
+/// PowerShell block that refuses an upgraded program; [`shell_state`] does.
 pub(crate) fn check_shell_profile(shell: &str, command_label: &str) -> (Option<PathBuf>, bool) {
+    let (profile, startup) = read_startup(shell, command_label, false);
+    (profile, startup == Startup::Starts)
+}
+
+/// Judge every start-up file of this shell, and name the one that decides.
+/// `command_label` is the caller's log prefix (so the shared path doesn't
+/// surface a misleading "doctor:" elsewhere).
+fn read_startup(shell: &str, command_label: &str, thorough: bool) -> (Option<PathBuf>, Startup) {
     let target = match crate::cli::shell_target::resolve_for_shell(shell) {
         Ok(target) => target,
         Err(error) => {
             eprintln!("{command_label} shell target unavailable: {error}");
-            return (None, false);
+            return (None, Startup::Absent);
         }
     };
     let mut profile_candidates: Vec<PathBuf> =
@@ -3635,6 +3717,7 @@ pub(crate) fn check_shell_profile(shell: &str, command_label: &str) -> (Option<P
 
     // Scan ALL candidates — the first existing file may not be the configured one.
     let mut first_existing = None;
+    let mut failing = None;
     for profile in &profile_candidates {
         if profile.exists() {
             if first_existing.is_none() {
@@ -3642,11 +3725,17 @@ pub(crate) fn check_shell_profile(shell: &str, command_label: &str) -> (Option<P
             }
             match std::fs::read_to_string(profile) {
                 Ok(contents) => {
-                    let configured = contents.contains("tirith init")
-                        || contents.contains("tirith-hook")
-                        || contents.contains("_tirith_");
-                    if configured {
-                        return (Some(profile.clone()), true);
+                    match startup_file::judge(
+                        shell,
+                        &contents,
+                        Some(&target.operator_home),
+                        thorough,
+                    ) {
+                        Startup::Starts => return (Some(profile.clone()), Startup::Starts),
+                        failure @ Startup::Fails(_) if failing.is_none() => {
+                            failing = Some((Some(profile.clone()), failure));
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) => {
@@ -3656,8 +3745,10 @@ pub(crate) fn check_shell_profile(shell: &str, command_label: &str) -> (Option<P
         }
     }
 
-    let primary = first_existing.or_else(|| profile_candidates.into_iter().next());
-    (primary, false)
+    failing.unwrap_or_else(|| {
+        let primary = first_existing.or_else(|| profile_candidates.into_iter().next());
+        (primary, Startup::Absent)
+    })
 }
 
 /// `tirith doctor --simulate-enter`: run the bash enter-mode delivery self-test
@@ -3871,6 +3962,36 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_settings(path: &std::path::Path, settings: serde_json::Value) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, settings.to_string()).unwrap();
+    }
+
+    /// Claude Code settings that start the script below `folder` for every
+    /// shell tool, as releases before the `|| exit 2` guard wrote them.
+    fn claude_settings(folder: &str) -> serde_json::Value {
+        let entry = |matcher: &str| {
+            serde_json::json!({"matcher": matcher, "hooks": [{
+                "type": "command",
+                "command": format!("python3 \"{folder}/.claude/hooks/tirith-check.py\""),
+            }]})
+        };
+        serde_json::json!({"hooks": {
+            "PreToolUse": [entry("Bash"), entry("Monitor|PowerShell")]
+        }})
+    }
+
+    /// Gemini CLI project settings, as 0.4.2 and older wrote them.
+    fn gemini_settings() -> serde_json::Value {
+        serde_json::json!({"hooks": {"BeforeTool": [{
+            "matcher": "run_shell_command",
+            "hooks": [{
+                "type": "command",
+                "command": "python3 \"$GEMINI_PROJECT_DIR/.gemini/hooks/tirith-security-guard-gemini.py\"",
+            }],
+        }]}})
     }
 
     fn write_effective_wrapper(path: &std::path::Path, protocol: &str) {
@@ -4170,10 +4291,21 @@ mod tests {
                     "/usr/bin/python3",
                 ),
             );
+            write_settings(
+                &home.join(".cursor/hooks.json"),
+                serde_json::json!({"version": 1, "hooks": {"beforeShellExecution": [
+                    {"command": cursor, "type": "command", "timeout": 15}
+                ]}}),
+            );
             let claude = home.join(".claude/hooks/tirith-check.py");
             write_executable(&claude, "#!/usr/bin/env python3\n# adapter from 0.4.x\n");
+            write_settings(
+                &home.join(".claude/settings.json"),
+                claude_settings("$HOME"),
+            );
             let gemini = cwd.join(".gemini/hooks/tirith-security-guard-gemini.py");
             write_executable(&gemini, crate::assets::GEMINI_HOOK_PY);
+            write_settings(&cwd.join(".gemini/settings.json"), gemini_settings());
             let omp = crate::cli::setup::omp_user_guard_path(home).unwrap();
             write_executable(&omp, &rendered_guard("omp"));
 
@@ -4223,35 +4355,57 @@ mod tests {
             };
             let kiro = home.join(".kiro");
             let copilot = crate::cli::setup::copilot_home(home);
+            let run = |script: &std::path::Path| {
+                format!(
+                    "python3 {}",
+                    crate::cli::setup::shell_quote(script.to_str().unwrap(), "bash")
+                )
+            };
+            let kiro_script = kiro.join("hooks/kiro-hook.py");
+            let copilot_script = copilot.join("hooks/copilot-cli-hook.py");
             for (tool, script, text, registrations) in [
                 (
                     "kiro",
-                    kiro.join("hooks/kiro-hook.py"),
+                    kiro_script.clone(),
                     crate::assets::KIRO_HOOK_PY,
                     vec![
-                        kiro.join("hooks/tirith-security.json"),
-                        kiro.join("agents/tirith-security.json"),
+                        (
+                            kiro.join("hooks/tirith-security.json"),
+                            serde_json::json!({"hooks": [{
+                                "trigger": "PreToolUse",
+                                "action": {"type": "command", "command": run(&kiro_script)},
+                            }]}),
+                        ),
+                        (
+                            kiro.join("agents/tirith-security.json"),
+                            serde_json::json!({"hooks": {"preToolUse": [
+                                {"matcher": "execute_bash", "command": run(&kiro_script)}
+                            ]}}),
+                        ),
                     ],
                 ),
                 (
                     "copilot-cli",
-                    copilot.join("hooks/copilot-cli-hook.py"),
+                    copilot_script.clone(),
                     crate::assets::COPILOT_HOOK_PY,
-                    vec![copilot.join("hooks/tirith-security.json")],
+                    vec![(
+                        copilot.join("hooks/tirith-security.json"),
+                        serde_json::json!({"hooks": {"preToolUse": [
+                            {"type": "command", "bash": run(&copilot_script)}
+                        ]}}),
+                    )],
                 ),
             ] {
                 assert_eq!(state(tool), None, "{tool}: nothing installed");
                 write_executable(&script, text);
-                let name = script.file_name().unwrap().to_str().unwrap().to_string();
                 let restore = || {
-                    for file in &registrations {
-                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                        std::fs::write(file, format!(r#"{{"command":"python3 {name}"}}"#)).unwrap();
+                    for (file, settings) in &registrations {
+                        write_settings(file, settings.clone());
                     }
                 };
                 restore();
                 assert_eq!(state(tool), Some(AdapterState::Current), "{tool}");
-                for file in &registrations {
+                for (file, _) in &registrations {
                     std::fs::write(file, "{}").unwrap();
                     assert_eq!(state(tool), Some(AdapterState::Stale), "{tool}: emptied");
                     std::fs::remove_file(file).unwrap();
@@ -4283,7 +4437,7 @@ mod tests {
                 }]})
             };
             for (entries, expected) in [
-                (vec![], AdapterState::Current),
+                (vec![], AdapterState::NotStarted),
                 (vec![entry("Bash")], AdapterState::Stale),
                 (
                     vec![entry("Bash"), entry("Monitor|PowerShell")],
@@ -4312,10 +4466,15 @@ mod tests {
                 &repo.join(".claude/hooks/tirith-check.py"),
                 "#!/usr/bin/env python3\n# adapter from an earlier release\n",
             );
+            write_settings(
+                &repo.join(".claude/settings.json"),
+                claude_settings("${CLAUDE_PROJECT_DIR:-.}"),
+            );
             write_executable(
                 &repo.join(".gemini/hooks/tirith-security-guard-gemini.py"),
                 crate::assets::GEMINI_HOOK_PY,
             );
+            write_settings(&repo.join(".gemini/settings.json"), gemini_settings());
             write_executable(
                 &outer.join(".cursor/hooks/tirith-hook.sh"),
                 "#!/bin/sh\n# not this repository's adapter\n",
@@ -4390,10 +4549,73 @@ mod tests {
     }
 
     #[test]
+    fn agent_lines_name_the_limit_the_reason_and_the_place() {
+        with_fake_env(true, |home, _cwd| {
+            let _env = [
+                EnvGuard::remove("CLAUDE_CONFIG_DIR"),
+                EnvGuard::remove("CODEX_HOME"),
+            ];
+            let lines = || {
+                let agents = agents::agent_statuses_with(home, Some(home));
+                agent_lines(&agents, &gather_agent_adapters_with(home, Some(home)))
+            };
+            std::fs::create_dir_all(home.join(".vscode")).unwrap();
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            let text = lines();
+            assert!(
+                text.contains("go to a project folder and run `tirith setup vscode` there"),
+                "{text}"
+            );
+            assert!(text.contains("run `tirith setup codex`"), "{text}");
+            assert!(!text.contains("agent tools:"), "{text}");
+
+            // Registered, Codex still has no hook, and the report says so.
+            std::fs::write(
+                home.join(".codex/config.toml"),
+                "[mcp_servers.tirith-gateway]\ncommand = \"/opt/tirith\"\n",
+            )
+            .unwrap();
+            let text = lines();
+            assert!(
+                text.contains(&format!(
+                    "agent tools:  Codex (your account) — {TOOLS_ONLY}"
+                )),
+                "{text}"
+            );
+
+            // A script that nothing starts, and a wrapper without its script.
+            write_executable(
+                &home.join(".claude/hooks/tirith-check.py"),
+                crate::assets::TIRITH_CHECK_PY,
+            );
+            write_executable(&cline_hook_artifact(home), "#!/bin/sh\n");
+            let text = lines();
+            assert!(text.contains("claude-code (user): NOT STARTED"), "{text}");
+            assert!(
+                text.contains(
+                    "the agent's own settings do not start it; \
+                     run `tirith setup claude-code --scope user --force`"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("cline (user): BROKEN"), "{text}");
+            assert!(
+                text.contains("run `tirith setup cline --scope user --force`"),
+                "{text}"
+            );
+        });
+    }
+
+    #[test]
     fn agent_adapter_shared_by_both_scopes_is_reported_once_as_user() {
         with_fake_env(false, |home, _| {
+            let _config_dir = EnvGuard::remove("CLAUDE_CONFIG_DIR");
             let adapter = home.join(".claude/hooks/tirith-check.py");
             write_executable(&adapter, crate::assets::TIRITH_CHECK_PY);
+            write_settings(
+                &home.join(".claude/settings.json"),
+                claude_settings("$HOME"),
+            );
             let reports = gather_agent_adapters_with(home, Some(home));
             let claude: Vec<_> = reports
                 .iter()
@@ -5860,71 +6082,5 @@ mod tests {
             // The entry itself returns success in JSON mode.
             assert_eq!(run_quick(true), 0, "run_quick(json=true) must exit 0");
         });
-    }
-
-    /// repo-0378: the starter policy is created beneath the repo root with
-    /// create-new semantics through the contained writer.
-    #[test]
-    fn create_policy_contained_creates_policy() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let repo = tempfile::tempdir().unwrap();
-        let path = repo.path().join(".tirith").join("policy.yaml");
-        create_policy_contained(repo.path(), &path, "fail_mode: open\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fail_mode: open\n");
-    }
-
-    /// repo-0378: an existing policy is never clobbered — the friendly
-    /// "already exists" error is preserved.
-    #[test]
-    fn create_policy_contained_refuses_to_clobber_existing() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let repo = tempfile::tempdir().unwrap();
-        let dir = repo.path().join(".tirith");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("policy.yaml");
-        std::fs::write(&path, "SENTINEL\n").unwrap();
-
-        let err = create_policy_contained(repo.path(), &path, "fail_mode: open\n").unwrap_err();
-        assert!(err.contains("already exists"), "{err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "SENTINEL\n");
-    }
-
-    /// repo-0378: a SYMLINKED `.tirith` directory escaping the repo is refused
-    /// (the old `create_dir_all` + `std::fs::write` followed it and created the
-    /// file OUTSIDE the repo).
-    #[test]
-    fn create_policy_contained_refuses_symlinked_tirith_dir() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let repo = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), repo.path().join(".tirith")).unwrap();
-
-        let path = repo.path().join(".tirith").join("policy.yaml");
-        assert!(create_policy_contained(repo.path(), &path, "fail_mode: open\n").is_err());
-        assert!(
-            !outside.path().join("policy.yaml").exists(),
-            "no file may be created outside the repo"
-        );
-    }
-
-    /// repo-0378: a DANGLING symlink at the final component is invisible to
-    /// `exists()`; the old code followed it and created an external file. The
-    /// contained writer refuses it.
-    #[test]
-    fn create_policy_contained_refuses_dangling_symlink_at_final_component() {
-        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let repo = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("victim.yaml");
-        let dir = repo.path().join(".tirith");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("policy.yaml");
-        std::os::unix::fs::symlink(&victim, &path).unwrap();
-
-        assert!(create_policy_contained(repo.path(), &path, "fail_mode: open\n").is_err());
-        assert!(
-            !victim.exists(),
-            "no external file may be created through the dangling symlink"
-        );
     }
 }

@@ -186,7 +186,13 @@ security_projection_hash = "3c6db0581ec9a6beab368502810e8faa273916e55f19a20eb21f
 # `capability_manifest_covers_every_pkg_subcommand` now pins the row set. It
 # replaces digest
 # 2c6beaf4148a87f79b86d1ae6503cd4fe44fc6b3dd983cd7e5c82a8255a795a2.
-sha256 = "4ce4ecbe4dcfad4d228a8a8af65ca1fa68a763ff865602a9a062a71a18369de3"
+#
+# The 0.5.4 change rewords three coverage descriptions and nothing else: `onboard`
+# (lists coding agents and names, or with --apply does, each missing setup step),
+# `install` and `ecosystem` (--online also asks about known vulnerabilities and
+# internal package names). It replaces digest
+# 4ce4ecbe4dcfad4d228a8a8af65ca1fa68a763ff865602a9a062a71a18369de3.
+sha256 = "fd33aec755baabe843e753807ef89d9f8b003c87d228915029fff3fc15f66f03"
 
 [mcp]
 default_tools = [

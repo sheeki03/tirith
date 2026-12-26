@@ -1,6 +1,14 @@
 # Tirith security policy — "ci-strict" template
 # Locked-down settings for an automated CI environment.
-# Documentation: https://tirith.dev/docs/policy
+# Documentation: https://tirith.sh/docs/policy/
+#
+# This file belongs to the project. It can only make checks stricter. These keys
+# have no effect in a project file: allowlist, allowlist_rules,
+# severity_overrides, scan.trusted_mcp_servers, scan.ignore_patterns and
+# threat_intel. Your own choices go to your personal policy,
+# ~/.config/tirith/policy.yaml: run `tirith dashboard` or `tirith policy setting`.
+# For a whole organization, put this file at
+# $TIRITH_POLICY_ROOT/.tirith/policy.yaml. The keys above work there too.
 
 # Fail mode: "closed" — if tirith cannot evaluate a command it blocks rather
 # than allowing it. CI should never silently let an unanalysed command run.
@@ -41,19 +49,34 @@ allowlist: []
 # URL / host patterns that are always blocked (overrides allowlist).
 blocklist: []
 
-# `tirith scan` configuration. fail_on sets the severity threshold at which
-# a scan exits non-zero and fails the CI job.
+# Optional switches, all off by default. Remove the # to turn one on.
+# block_skill_installs: true            # refuse every agent skill install
+# audit_flush_to_disk: true             # macOS: wait until the drive has each log entry
+# iac_require_plan_before_apply: true   # terraform, tofu, pulumi: apply only a checked plan
+# env_guard_enabled: true               # stop piped install scripts while secrets are set
+# exec_guard_enabled: true              # report programs in /tmp or inside the project
+# hooks_guard_enabled: true             # check repository hooks before they run
+
+# `tirith scan` configuration. `fail_on` has no effect yet. Set the level in the
+# build job instead: `tirith scan --ci --fail-on high ./` fails when a finding is
+# at that level or above.
 scan:
   fail_on: high
 
-  # MCP server names CI considers trusted. Keep this tight — a trusted name
-  # silences every per-server MCP config finding and exempts the server
-  # from drift detection in CI. Generate from `tirith mcp policy init`.
-  # trusted_mcp_servers: []
+  # MCP servers you trust, by exact identity. A plain server name matches
+  # nothing. Trust hides the findings about a server's configuration and its
+  # changes, so keep this list short.
+  # This key has no effect in a project file: put it in your personal or
+  # organization policy. `tirith mcp policy init` writes the identities for you.
+  # trusted_mcp_servers:
+  #   - "mcp:v1:<sha256>"
 
-  # Per-server allowed tools — a CI guardrail against an agent or merge
-  # smuggling a new MCP tool past the lockfile. See `tirith mcp policy init`.
-  # mcp_allowed_tools: {}
+  # The tools that a server may offer, under the same exact identity. An entry
+  # needs an approved live baseline. Servers without an entry are not limited.
+  # This key works in a project file too.
+  # mcp_allowed_tools:
+  #   "mcp:v1:<sha256>":
+  #     - read_only
 
 # Per-agent governance (enforcement).
 # A CI policy that wants to declare which callers are expected can list
@@ -74,6 +97,10 @@ scan:
 # Package-policy section. CI baseline tightens several knobs:
 # strict environments typically want the block-on-not-found / install-script
 # / aggregate-score elevations on by default. Uncomment to opt in.
+#
+# These settings apply to `tirith install` and `tirith ecosystem scan`. They do
+# not change how a plain `npm install` or `pip install` is checked: a known
+# vulnerability in the exact version is blocked there, whatever its score.
 # package_policy:
 #   block_not_found: true                     # block on registry HTTP 404 (--online only)
 #   block_newer_than_days: 3                  # CI rejects brand-new packages
@@ -83,9 +110,9 @@ scan:
 #   block_typosquat_distance: 1
 #   block_aggregate_score: 76
 #   warn_aggregate_score: 51
-#   block_osv_min_cvss: 7.0
-#   block_repo_mismatch: true   # only `tirith package risk` compares the repository so far
+#   block_osv_min_cvss: 7.0                   # with --online: block at this CVSS score or above
+#   block_repo_mismatch: true   # no effect yet; `tirith package risk` only shows a mismatch
 #   warn_install_script_network_call: true
 #   block_dependency_confusion: true
 #   internal_package_names: []
-#   repo_mismatch_check_max_packages: 50
+#   repo_mismatch_check_max_packages: 50      # no effect yet

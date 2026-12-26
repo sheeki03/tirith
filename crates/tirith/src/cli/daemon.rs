@@ -1407,6 +1407,57 @@ pub fn stop() -> i32 {
     1
 }
 
+/// Ask a running daemon for its version.
+#[cfg(unix)]
+fn ping(sock: &std::path::Path, patience: std::time::Duration) -> Option<DaemonResponse> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let request = DaemonRequest {
+        command: "ping".to_string(),
+        input: String::new(),
+        context: "exec".to_string(),
+        cwd: None,
+        shell: None,
+        interactive: false,
+        bypass_requested: false,
+        offline: false,
+        python_inspect_inherited: false,
+        cdpath_inherited: Some(false),
+        interactive_comments: true,
+    };
+    let mut payload = serde_json::to_string(&request).ok()?;
+    payload.push('\n');
+
+    let mut stream = UnixStream::connect(sock).ok()?;
+    stream.set_read_timeout(Some(patience)).ok()?;
+    stream.set_write_timeout(Some(patience)).ok()?;
+    stream.write_all(payload.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .take(4096)
+        .read_line(&mut line)
+        .ok()?;
+    serde_json::from_str(line.trim()).ok()
+}
+
+/// The version of a running daemon that does not match this program, for people
+/// who have just upgraded. Its answers are not used, so checks are only slower.
+#[cfg(unix)]
+pub(crate) fn outdated_daemon() -> Option<String> {
+    let sock = socket_path();
+    if !sock.exists() {
+        return None;
+    }
+    from_another_version(&ping(&sock, std::time::Duration::from_millis(250))?)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn outdated_daemon() -> Option<String> {
+    None
+}
+
 #[cfg(unix)]
 pub fn status() -> i32 {
     let sock = socket_path();
@@ -1444,45 +1495,7 @@ pub fn status() -> i32 {
     }
 
     let start = Instant::now();
-    let ping_req = DaemonRequest {
-        command: "ping".to_string(),
-        input: String::new(),
-        context: "exec".to_string(),
-        cwd: None,
-        shell: None,
-        interactive: false,
-        bypass_requested: false,
-        offline: false,
-        python_inspect_inherited: false,
-        cdpath_inherited: Some(false),
-        interactive_comments: true,
-    };
-
-    let answer = (|| -> Option<DaemonResponse> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        let stream = UnixStream::connect(&sock).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(1)))
-            .ok()?;
-
-        let mut payload = serde_json::to_string(&ping_req).ok()?;
-        payload.push('\n');
-
-        let mut sw = stream.try_clone().ok()?;
-        sw.write_all(payload.as_bytes()).ok()?;
-        sw.flush().ok()?;
-
-        let reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.take(4096).read_line(&mut line).ok()?;
-
-        serde_json::from_str(line.trim()).ok()
-    })();
-
+    let answer = ping(&sock, std::time::Duration::from_secs(2));
     let latency = start.elapsed();
 
     if let Some(answer) = answer {

@@ -1852,10 +1852,23 @@ fn run_update(
             "  previous:      kept at {} — run `tirith update --rollback` to revert",
             swap.previous_backup.display()
         );
-        println!("  reload:        open a fresh shell or reload the owning host, then inspect tirith status --json (configuration alone does not prove blocking)");
+        println!();
+        print!("{AFTER_AN_UPDATE}");
     }
     0
 }
+
+/// What another version does not change by itself. The dashboard shows the same.
+const AFTER_AN_UPDATE: &str = "\
+After the change:
+  1. Open a new terminal. Terminals that are open now keep the old hook.
+  2. Run `tirith doctor`. It names each coding agent whose hook needs an update,
+     with the command to run. Then restart that agent.
+  3. If you use `tirith daemon`, run `tirith daemon stop` and start it again.
+  4. PowerShell refuses to start the new program until you approve it:
+     `tirith setup shell --shell pwsh --force`
+     (or `--shell powershell` for Windows PowerShell 5.1).
+";
 
 /// Print the package-manager upgrade command for a PM-managed install and
 /// explain tirith will not self-modify it. Exit `0` — the intended outcome.
@@ -1911,6 +1924,8 @@ fn advise_package_manager(prov: &Provenance, json: bool) -> i32 {
                 println!();
                 println!("To update, run:");
                 println!("  {c}");
+                println!();
+                print!("{AFTER_AN_UPDATE}");
             }
         }
     }
@@ -2296,7 +2311,8 @@ fn run_rollback(prov: &CliProvenance, dry_run: bool, yes: bool, json: bool) -> i
                 println!("tirith: rolled back to the previously-installed binary.");
                 println!("  binary: {}", binary_path.display());
                 println!("  run `tirith version` to confirm the version.");
-                println!("  open a fresh shell or reload the owning host, then inspect tirith status --json (configuration alone does not prove blocking).");
+                println!();
+                print!("{AFTER_AN_UPDATE}");
             }
             0
         }
@@ -3769,7 +3785,7 @@ fn dir_is_writable(dir: &Path) -> bool {
 use tirith_core::util::sha256_hex as hex_sha256;
 
 /// SHA-256 of a file's contents, lowercase hex; `None` if it cannot be read.
-fn hash_file_opt(path: &Path) -> Option<String> {
+pub(crate) fn hash_file_opt(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(hex_sha256(&bytes))
 }

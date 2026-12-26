@@ -105,6 +105,15 @@ Custom-rule compilation, regex retention, recent-log reads, and legacy session
 correlation perform less repeated work. The
 [0.4.2 release notes](release-notes-0.4.2.md) describe the fixes and upgrade steps.
 
+## Published: 0.5.4
+
+Finds packages with known vulnerabilities, reads more threat sources, refuses
+fewer everyday commands, and leads from the installation to a working setup, in
+the terminal and in the dashboard. The
+[0.5.4 release notes](release-notes-0.5.4.md) describe the upgrade steps, and
+[compatibility](compatibility.md#compatibility-changes-in-054) what Rust callers
+have to do.
+
 ## Published: 0.5.3
 
 Agent skill protection, more command forms, less work before each command, and

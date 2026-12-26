@@ -119,7 +119,7 @@ pub(crate) fn prepare(
         "scope":"user","profile":profile.projection(),"shell":shell.projection(),
         "selected_agents":if request.claude_code { &["claude-code"][..] } else { &[] },"agent":agent.as_ref().map(|agent| agent.projection()),"step_count":changes.len(),"applied":false,
         "activation_required":true,"current_shell_verified":false,
-        "next_action":"Open a fresh terminal and run the current-shell verification handshake after loading the configured integration."});
+        "next_action":"Open a new terminal, then run `tirith status`."});
     if dry_run {
         return Ok(preview);
     }

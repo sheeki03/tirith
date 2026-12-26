@@ -4,14 +4,14 @@
 //! package managers, lockfiles, CI, MCP configs, tirith install state) that
 //! prints integration inventory separately from the recommended personal
 //! Balanced protection profile. Explicit team/agent modes retain their legacy
-//! template choice. Personal writes use the shared mutation service. It Reuses existing helpers (`init::detect_shell`,
-//! `doctor::check_shell_profile`, `policy::discover_local_policy_path`,
-//! `path_audit::which_all`).
+//! template choice. Shells, agents and the threat database are judged by the
+//! same helpers as in `tirith doctor` and the dashboard.
 //!
-//! `--apply` (off by default) performs the recommended SAFE actions with
-//! per-step stdin confirmation, refusing non-interactively (it prints what it
-//! WOULD do) so a piped/CI run never silently mutates the tree.
+//! `--apply` (off by default) performs the recommended steps with one question
+//! each, through the same reviewed plans as `tirith setup`. It refuses
+//! non-interactively, so a piped/CI run never silently mutates the tree.
 
+use crate::cli::doctor::{AgentReach, AgentState, AgentStatus, ShellState, TOOLS_ONLY};
 use std::path::{Path, PathBuf};
 
 /// Repo-local MCP config files `onboard` probes for. Mirrors core's
@@ -39,8 +39,23 @@ const PACKAGE_MANAGERS: &[(&str, &str)] = &[
     ("yarn", "yarn"),
     ("cargo", "cargo"),
     ("pip", "pip"),
+    // macOS and most Linux systems have only this name.
+    ("pip3", "pip"),
     ("uv", "uv"),
     ("go", "go"),
+    ("bun", "bun"),
+    ("deno", "deno"),
+    ("pipx", "pipx"),
+    ("poetry", "poetry"),
+    ("pdm", "pdm"),
+    ("pipenv", "pipenv"),
+    ("rye", "rye"),
+    ("gem", "gem"),
+    ("bundle", "bundle"),
+    ("composer", "composer"),
+    ("dotnet", "dotnet"),
+    ("mvn", "mvn"),
+    ("gradle", "gradle"),
 ];
 
 /// Lockfiles `onboard` looks for in the repo root. `(relative_path, label)`.
@@ -52,6 +67,15 @@ const LOCKFILES: &[(&str, &str)] = &[
     ("requirements.txt", "requirements.txt"),
     ("uv.lock", "uv.lock"),
     ("go.sum", "go.sum"),
+    ("bun.lock", "bun.lock"),
+    ("bun.lockb", "bun.lockb"),
+    ("deno.lock", "deno.lock"),
+    ("poetry.lock", "poetry.lock"),
+    ("pdm.lock", "pdm.lock"),
+    ("Pipfile.lock", "Pipfile.lock"),
+    ("Gemfile.lock", "Gemfile.lock"),
+    ("composer.lock", "composer.lock"),
+    ("packages.lock.json", "packages.lock.json"),
 ];
 
 /// Schema version of the `onboard --json` envelope. Stable; bump on breaking changes.
@@ -83,6 +107,9 @@ struct OnboardReport {
     ci_detected: bool,
     /// MCP config files (repo-local plus the home Windsurf config).
     mcp_configs: Vec<String>,
+    /// Coding agents on this computer, and whether Tirith checks their commands.
+    agents: Vec<AgentStatus>,
+    threat_db: Option<crate::cli::doctor::ThreatDbDoctorInfo>,
     tirith: TirithState,
     recommended_template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +124,18 @@ struct OnboardReport {
 #[derive(Debug, Clone, serde::Serialize)]
 struct TirithState {
     hook_installed: bool,
+    /// The start-up file names Tirith, and the shell does not start it.
+    hook_broken: bool,
+    /// Why it does not, or what only the person can do first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_note: Option<String>,
+    /// The command that adds or repairs the shell hook, unless there is nothing
+    /// to do or setup would refuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_command: Option<String>,
     policy_present: bool,
+    /// The account's own policy. A project's policy covers that project only.
+    personal_policy_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_path: Option<String>,
     /// Whether the policy refuses every agent-skill install. Optional, off by
@@ -141,7 +179,9 @@ pub fn run(mode: Option<&str>, apply: bool, json: bool) -> i32 {
     }
     // Discoverability: `--apply` already performs the steps, but the report never
     // named it, so users didn't know it existed.
-    crate::cli::note("Run `tirith onboard --apply` to perform the recommended safe actions.");
+    crate::cli::note(
+        "Run `tirith onboard --apply` to do these steps now. It asks before each one.",
+    );
     0
 }
 
@@ -162,6 +202,8 @@ fn gather_report(
     let ci_detected = detect_ci(detect_root);
     let mcp_configs = detect_mcp_configs(detect_root);
     let tirith = detect_tirith_state(cwd, &detected_shell);
+    let agents = crate::cli::doctor::agent_statuses();
+    let threat_db = crate::cli::doctor::installed_threat_db();
 
     let requested_mode = mode.unwrap_or("auto").to_string();
 
@@ -172,7 +214,13 @@ fn gather_report(
         ci_detected,
     };
     let (recommended_template, recommendation_reason) = recommend_template(&signals);
-    let next_actions = build_next_actions(&tirith, &recommended_template);
+    let next_actions = build_next_actions(
+        &tirith,
+        &recommended_template,
+        &detected_shell,
+        &agents,
+        threat_db.as_ref().is_none_or(|db| db.installed),
+    );
     let recommended_profile = (recommended_template == "balanced").then(|| "balanced".to_string());
     let recommended_profile_version = recommended_profile
         .as_ref()
@@ -198,6 +246,8 @@ fn gather_report(
         lockfiles,
         ci_detected,
         mcp_configs,
+        agents,
+        threat_db,
         tirith,
         recommended_template,
         recommended_profile,
@@ -304,11 +354,13 @@ fn detect_ai_config(root: &Path) -> Vec<String> {
 /// shelling out). PATH-dependent, so tests do NOT assert on this list.
 fn detect_package_managers() -> Vec<String> {
     let path_value = std::env::var("PATH").unwrap_or_default();
-    PACKAGE_MANAGERS
+    let mut found: Vec<String> = PACKAGE_MANAGERS
         .iter()
         .filter(|(binary, _)| !tirith_core::path_audit::which_all(binary, &path_value).is_empty())
         .map(|(_, label)| (*label).to_string())
-        .collect()
+        .collect();
+    found.dedup();
+    found
 }
 
 /// Detect lockfiles present at the repo root.
@@ -396,13 +448,16 @@ fn detect_mcp_configs(root: &Path) -> Vec<String> {
 /// `doctor::check_shell_profile`) and policy discoverability from `cwd`. Never
 /// materializes hooks.
 fn detect_tirith_state(cwd: &Path, detected_shell: &str) -> TirithState {
-    let (_profile, hook_installed) =
-        crate::cli::doctor::check_shell_profile(detected_shell, "tirith: onboard:");
+    let hook = crate::cli::doctor::shell_startup(detected_shell, "tirith: onboard:");
     let cwd_str = cwd.display().to_string();
     let policy_path = tirith_core::policy::discover_local_policy_path(Some(&cwd_str));
     TirithState {
-        hook_installed,
+        hook_installed: hook.state == ShellState::SetUp,
+        hook_broken: hook.state == ShellState::Broken,
+        hook_note: hook.note,
+        hook_command: hook.command,
         policy_present: policy_path.is_some(),
+        personal_policy_present: crate::cli::doctor::personal_policy().is_some(),
         policy_path: policy_path.map(|p| p.display().to_string()),
         skill_installs_blocked: tirith_core::policy::Policy::discover_local_only(Some(&cwd_str))
             .block_skill_installs,
@@ -428,30 +483,100 @@ fn recommend_template(signals: &RecommendationSignals) -> (String, String) {
             "startup".into(), "explicitly requested --team legacy template".into()),
         _ => (
             "balanced".into(),
-            format!("personal Balanced v1 defaults; integration inventory: {} AI config(s), {} MCP config(s), CI {}",
-                signals.ai_config_count, signals.mcp_config_count, signals.ci_detected)),
+            format!(
+                "good defaults for one person; the {} AI config(s), {} MCP config(s) and {} found here do not change them",
+                signals.ai_config_count,
+                signals.mcp_config_count,
+                if signals.ci_detected { "the CI pipeline" } else { "no CI pipeline" },
+            ),
+        ),
     }
 }
 
-/// Build the ordered next-actions list from tirith's state and the template.
-fn build_next_actions(tirith: &TirithState, template: &str) -> Vec<String> {
+/// Whether the missing policy is one this run would write.
+fn needs_policy(tirith: &TirithState, personal: bool) -> bool {
+    if personal {
+        !tirith.personal_policy_present
+    } else {
+        !tirith.policy_present
+    }
+}
+
+/// The steps that are left, each with the command that does it.
+fn build_next_actions(
+    tirith: &TirithState,
+    template: &str,
+    shell: &str,
+    agents: &[AgentStatus],
+    threat_db_installed: bool,
+) -> Vec<String> {
     let mut actions = Vec::new();
+    let personal = template == "balanced";
+    let mut policy_left = needs_policy(tirith, personal);
     if !tirith.hook_installed {
+        match &tirith.hook_command {
+            Some(_)
+                if personal
+                    && policy_left
+                    && !tirith.hook_broken
+                    && matches!(shell, "bash" | "zsh" | "fish") =>
+            {
+                actions.push(format!(
+                    "add Tirith to {shell} and save the Balanced profile: `tirith setup recommended --shell {shell}`"
+                ));
+                policy_left = false;
+            }
+            Some(command) => {
+                let verb = if tirith.hook_broken {
+                    "start the installed Tirith from"
+                } else {
+                    "add Tirith to"
+                };
+                actions.push(format!("{verb} {shell}: `{command}`"));
+            }
+            None => actions.extend(tirith.hook_note.clone()),
+        }
+    }
+    if policy_left {
+        actions.push(if personal {
+            "save the Balanced profile for your account: `tirith policy profile balanced`".into()
+        } else {
+            format!(
+                "create the {template} policy for this project: `tirith policy init --template {template}`"
+            )
+        });
+    }
+    for agent in agents {
+        if let Some(note) = agent.note {
+            actions.push(format!("change the settings of {}: {note}", agent.name));
+        }
+        if let Some(command) = agent
+            .command_text()
+            .filter(|_| agent.reach == AgentReach::EveryCommand)
+        {
+            let verb = if agent.not_started {
+                "repair the hook of"
+            } else if agent.state == AgentState::Outdated {
+                "update the hook of"
+            } else {
+                "check the commands of"
+            };
+            actions.push(format!("{verb} {}: {command}", agent.name));
+        }
+    }
+    if !threat_db_installed {
         actions.push(
-            "run `tirith init` and add the printed line to your shell profile to install the hook"
+            "download the list of known malicious packages and sites: `tirith threat-db update`"
                 .to_string(),
         );
-    }
-    if !tirith.policy_present {
-        actions.push(if template == "balanced" {
-            "run `tirith policy profile balanced` to record personal settings through the shared change plan".into()
-        } else { format!("run `tirith policy init --template {template}` for the explicitly selected legacy template") });
     }
     if actions.is_empty() {
         actions.push(
             "tirith is already set up here — run `tirith doctor` to confirm protection status"
                 .to_string(),
         );
+    } else if !tirith.hook_installed {
+        actions.push("open a new terminal and run `tirith status`".to_string());
     }
     actions
 }
@@ -488,12 +613,23 @@ fn print_human(report: &OnboardReport) {
         if report.tirith.hook_installed {
             "installed"
         } else {
-            "not installed"
+            // Without a command the note is the next step, further below.
+            match (&report.tirith.hook_note, &report.tirith.hook_command) {
+                (Some(note), Some(_)) => note,
+                (Some(_), None) => "not active",
+                (None, _) => "not installed",
+            }
         }
     );
     match &report.tirith.policy_path {
         Some(p) => println!("  policy:      {p}"),
         None => println!("  policy:      none"),
+    }
+    if report.tirith.policy_present && !report.tirith.personal_policy_present {
+        println!("               this project only; your account has no policy yet");
+    }
+    if let Some(db) = &report.threat_db {
+        println!("  threat DB:   {}", db.summary());
     }
     println!(
         "  skills:      {}",
@@ -504,6 +640,26 @@ fn print_human(report: &OnboardReport) {
         }
     );
     println!();
+
+    if !report.agents.is_empty() {
+        println!("Coding agents");
+        for agent in &report.agents {
+            println!(
+                "  {:<20} {} ({})",
+                agent.name,
+                match agent.state {
+                    AgentState::SetUp => "set up",
+                    AgentState::Outdated => "needs an update",
+                    AgentState::NotSetUp => "not set up",
+                },
+                agent.scope_text(),
+            );
+            if let Some(line) = agent_limit(agent) {
+                println!("    {line}");
+            }
+        }
+        println!();
+    }
 
     if let Some(profile) = &report.recommended_profile {
         println!(
@@ -526,6 +682,22 @@ fn print_human(report: &OnboardReport) {
         println!();
         println!("Optional: to block every agent skill install, run `{BLOCK_SKILLS_COMMAND}`.");
     }
+    println!("To see and change all of this in your browser, run `tirith dashboard`.");
+}
+
+/// What the state of `agent` alone would hide.
+fn agent_limit(agent: &AgentStatus) -> Option<String> {
+    if agent.not_started {
+        let reason = agent.note.unwrap_or("its settings do not start the hook");
+        return Some(format!("Tirith does not check its commands: {reason}"));
+    }
+    match (agent.reach, agent.command_text()) {
+        (AgentReach::EveryCommand, _) => None,
+        (AgentReach::OnRequest, None) => Some(TOOLS_ONLY.to_string()),
+        (AgentReach::OnRequest, Some(command)) => Some(format!(
+            "has no hook for every command; to offer it Tirith's tools: {command}"
+        )),
+    }
 }
 
 /// Render a string list for the human report, or `(none)` when empty.
@@ -539,8 +711,8 @@ fn fmt_list(items: &[String]) -> String {
 
 /// `--apply`: perform the recommended SAFE actions with per-step stdin
 /// confirmation. Refuses (exit 1) when stdin/stderr aren't a TTY so a piped/CI
-/// run doesn't look like a success. Only invokes safe ops (`policy init`,
-/// `init`); never overwrites an existing policy without confirmation.
+/// run doesn't look like a success. Every step can be taken back, and none
+/// overwrites an existing policy.
 fn apply_actions(report: &OnboardReport) -> i32 {
     apply_actions_with_interactivity(report, is_tty_pair())
 }
@@ -556,11 +728,18 @@ fn apply_actions_with_interactivity(report: &OnboardReport, interactive: bool) -
     // non-interactive refusal (else a piped CI run on a configured repo would
     // exit 1 and masquerade as failure, R12-6).
     let needs_hook = !report.tirith.hook_installed;
-    let needs_policy = !report.tirith.policy_present;
+    let personal = report.recommended_profile.is_some();
+    let needs_policy = needs_policy(&report.tirith, personal);
     // An optional choice is not work left to do: it only keeps an interactive
     // run open, so that a configured user can still find it.
     let offers_choice = interactive && !report.tirith.skill_installs_blocked;
-    if !needs_hook && !needs_policy && !offers_choice {
+    let agents: Vec<_> = report
+        .agents
+        .iter()
+        .filter(|agent| interactive && agent.can_be_set_up_here())
+        .collect();
+    let offers_download = interactive && report.threat_db.as_ref().is_some_and(|db| !db.installed);
+    if !needs_hook && !needs_policy && !offers_choice && agents.is_empty() && !offers_download {
         println!("tirith onboard: no actions applied.");
         return 0;
     }
@@ -581,69 +760,93 @@ fn apply_actions_with_interactivity(report: &OnboardReport, interactive: bool) -
     // it as success (finding N).
     let mut failed = false;
 
-    // 1. Install the shell hook (idempotent; `init` prints the eval line and
-    //    materializes assets — it does not edit the profile).
-    if !report.tirith.hook_installed
-        && confirm_stdin("Show the `tirith init` shell-hook line to install?")
+    let mut finish = |rc: i32, what: &str| {
+        if rc == 0 {
+            performed += 1;
+        } else {
+            eprintln!("  {what} failed (exit code {rc}).");
+            failed = true;
+        }
+    };
+
+    // 1. The shell, through the reviewed plan of `tirith setup shell`.
+    let shell = report.detected_shell.as_str();
+    if needs_hook && report.tirith.hook_command.is_none() {
+        // Setup would refuse, so say what it needs from the person first.
+        println!("{}", report.tirith.hook_note.as_deref().unwrap_or_default());
+    } else if needs_hook
+        && confirm_stdin(&format!(
+            "Add Tirith to the start-up file of {shell}? You can undo it."
+        ))
     {
-        let rc = crate::cli::init::run(None, false);
-        if rc == 0 {
-            println!(
-                "  Add the line above to your shell profile, then restart your shell or `source` it."
-            );
-            performed += 1;
-        } else {
-            eprintln!("  `tirith init` failed (exit code {rc}).");
-            failed = true;
-        }
-    }
-
-    // 2. Create the recommended policy — only when none exists (never clobber).
-    if report.tirith.policy_present {
-        println!(
-            "  A policy already exists at {} — leaving it untouched.",
-            report.tirith.policy_path.as_deref().unwrap_or("<unknown>")
+        finish(
+            crate::cli::setup::shell_service::run_cli(
+                Some(shell),
+                false,
+                report.tirith.hook_broken,
+                false,
+            ),
+            "Setting up the shell",
         );
-    } else if confirm_stdin(&if let Some(profile) = &report.recommended_profile {
-        format!("Apply personal {profile} settings using a revision-checked change plan?")
-    } else {
-        format!(
-            "Run `tirith policy init --template {}`?",
-            report.recommended_template
-        )
-    }) {
-        let rc = if let Some(profile) = &report.recommended_profile {
-            crate::cli::policy::apply_profile(profile, false, false)
-        } else {
-            crate::cli::policy::init(false, false, Some(&report.recommended_template))
-        };
-        if rc == 0 {
-            performed += 1;
-        } else {
-            eprintln!("  Policy setup failed (exit code {rc}).");
-            failed = true;
+    }
+
+    // 2. The recommended policy — only when there is none (never clobber).
+    if !needs_policy {
+        println!("  There is a policy already. It stays as it is.");
+    } else if personal {
+        if confirm_stdin("Save the Balanced profile for your account? You can undo it.") {
+            finish(
+                crate::cli::policy::apply_profile("balanced", false, false),
+                "Saving the profile",
+            );
+        }
+    } else if confirm_stdin(&format!(
+        "Run `tirith policy init --template {}`?",
+        report.recommended_template
+    )) {
+        finish(
+            crate::cli::policy::init(false, false, Some(&report.recommended_template)),
+            "Policy setup",
+        );
+    }
+
+    // 3. Agents that have a hook for every command.
+    for agent in agents {
+        if confirm_stdin(&format!(
+            "Check the commands of {} ({})?",
+            agent.name,
+            agent.scope_text()
+        )) {
+            finish(agent.set_up(), "Setting up the agent");
         }
     }
 
-    // 3. Optional and off by default: refuse every agent-skill install.
-    if offers_choice && !failed {
+    // 4. The signed list of known malicious packages and sites.
+    if offers_download
+        && confirm_stdin("Download the signed list of known malicious packages and sites?")
+    {
+        finish(
+            crate::cli::threatdb_cmd::update(false, false),
+            "The download",
+        );
+    }
+
+    // 5. Optional and off by default: refuse every agent-skill install.
+    if offers_choice {
         eprintln!(
             "  Tirith checks an agent skill before it is installed. You can also block them all."
         );
         if confirm_stdin("Block every agent skill install and update?") {
-            let rc = crate::cli::profile_service::setting_cli(
-                "block_skill_installs",
-                "true",
-                None,
-                false,
-                false,
+            finish(
+                crate::cli::profile_service::setting_cli(
+                    "block_skill_installs",
+                    "true",
+                    None,
+                    false,
+                    false,
+                ),
+                "Changing the setting",
             );
-            if rc == 0 {
-                performed += 1;
-            } else {
-                eprintln!("  Changing the setting failed (exit code {rc}).");
-                failed = true;
-            }
         }
     }
 
@@ -651,6 +854,7 @@ fn apply_actions_with_interactivity(report: &OnboardReport, interactive: bool) -
         println!("tirith onboard: no actions applied.");
     } else {
         println!("tirith onboard: applied {performed} action(s).");
+        println!("  Open a new terminal, then run `tirith status`.");
     }
     // Propagate any step failure as a non-zero exit.
     if failed {
@@ -767,33 +971,127 @@ mod tests {
 
     #[test]
     fn next_actions_reflect_install_state() {
-        // Fresh machine: both hook and policy actions.
-        let fresh = build_next_actions(
-            &TirithState {
-                hook_installed: false,
-                policy_present: false,
-                policy_path: None,
-                skill_installs_blocked: false,
-            },
-            "balanced",
-        );
-        assert!(fresh.iter().any(|a| a.contains("tirith init")));
-        assert!(fresh
-            .iter()
-            .any(|a| a.contains("tirith policy profile balanced")));
+        let state = |hook_installed, hook_broken, personal_policy_present| TirithState {
+            hook_installed,
+            hook_broken,
+            hook_note: None,
+            hook_command: Some("tirith setup shell --shell pwsh --force".into()),
+            policy_present: true,
+            personal_policy_present,
+            policy_path: Some("/repo/.tirith/policy.yaml".to_string()),
+            skill_installs_blocked: false,
+        };
+        let actions = |state: &TirithState, shell: &str, agents: &[AgentStatus], db: bool| {
+            build_next_actions(state, "balanced", shell, agents, db)
+        };
 
-        // Fully set up: a single "already set up" line.
-        let done = build_next_actions(
-            &TirithState {
-                hook_installed: true,
-                policy_present: true,
-                policy_path: Some("/repo/.tirith/policy.yaml".to_string()),
-                skill_installs_blocked: false,
-            },
-            "ci-strict",
+        // A new computer gets one command for the shell and the profile, even
+        // inside a project that has a policy of its own.
+        let fresh = actions(&state(false, false, false), "zsh", &[], true);
+        assert!(fresh[0].contains("`tirith setup recommended --shell zsh`"));
+        assert!(fresh.last().unwrap().contains("new terminal"));
+        assert_eq!(fresh.len(), 2);
+
+        // PowerShell and Nushell have no recommended setup.
+        let pwsh = actions(&state(false, true, false), "pwsh", &[], true);
+        assert!(pwsh[0].contains("setup shell --shell pwsh --force"));
+        assert!(pwsh[1].contains("`tirith policy profile balanced`"));
+
+        // Where setup would refuse, the note says what to do instead.
+        let own_line = TirithState {
+            hook_note: Some("Delete the line `x`.".into()),
+            hook_command: None,
+            ..state(false, true, true)
+        };
+        let own_line = actions(&own_line, "pwsh", &[], true);
+        assert_eq!(own_line[0], "Delete the line `x`.");
+        assert!(!own_line.iter().any(|step| step.contains("setup shell")));
+
+        // A legacy mode asks for the project's policy, which is there.
+        let legacy = build_next_actions(&state(true, false, false), "ci-strict", "zsh", &[], true);
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy[0].contains("already set up"));
+
+        // With the shell done, a missing agent hook or list is still a step.
+        let agent = AgentStatus {
+            tool: "claude-code",
+            name: "Claude Code",
+            state: AgentState::NotSetUp,
+            scope: "user",
+            reach: AgentReach::EveryCommand,
+            command: Some("tirith setup claude-code --scope user".into()),
+            note: None,
+            needs_project: false,
+            elsewhere: false,
+            not_started: false,
+            needs_settings: false,
+        };
+        let tools_only = AgentStatus {
+            reach: AgentReach::OnRequest,
+            ..agent.clone()
+        };
+        let rest = actions(
+            &state(true, false, true),
+            "zsh",
+            &[agent.clone(), tools_only.clone()],
+            false,
         );
-        assert_eq!(done.len(), 1);
-        assert!(done[0].contains("already set up"));
+        assert_eq!(rest.len(), 2, "{rest:?}");
+        assert!(rest[0].contains("`tirith setup claude-code --scope user`"));
+        assert!(rest[1].contains("`tirith threat-db update`"));
+
+        // The home folder is no project, and no command turns hooks back on.
+        let at_home = AgentStatus {
+            needs_project: true,
+            ..agent.clone()
+        };
+        let off = AgentStatus {
+            state: AgentState::Outdated,
+            command: None,
+            note: Some("its settings turn every hook off"),
+            not_started: true,
+            needs_settings: true,
+            ..agent.clone()
+        };
+        let unregistered = AgentStatus {
+            state: AgentState::Outdated,
+            command: Some("tirith setup claude-code --scope user --force".into()),
+            not_started: true,
+            needs_settings: true,
+            ..agent.clone()
+        };
+        for (agent, reason) in [
+            (&off, "its settings turn every hook off"),
+            (&unregistered, "its settings do not start the hook"),
+        ] {
+            assert_eq!(
+                agent_limit(agent),
+                Some(format!("Tirith does not check its commands: {reason}"))
+            );
+        }
+        let agents = [at_home, off, unregistered];
+        let rest = actions(&state(true, false, true), "zsh", &agents, true);
+        assert_eq!(
+            rest,
+            [
+                "check the commands of Claude Code: go to a project folder and run \
+                 `tirith setup claude-code --scope user` there",
+                "change the settings of Claude Code: its settings turn every hook off",
+                "repair the hook of Claude Code: `tirith setup claude-code --scope user --force`",
+            ]
+        );
+
+        // An agent that only has tools is never just "set up".
+        assert_eq!(agent_limit(&agent), None);
+        let limit = agent_limit(&tools_only).unwrap();
+        assert!(limit.contains("no hook for every command"), "{limit}");
+        assert!(limit.contains("`tirith setup"), "{limit}");
+        let registered = AgentStatus {
+            state: AgentState::SetUp,
+            command: None,
+            ..tools_only
+        };
+        assert_eq!(agent_limit(&registered).as_deref(), Some(TOOLS_ONLY));
     }
 
     /// Minimal [`OnboardReport`] for `apply_actions` tests, varying only the
@@ -811,9 +1109,15 @@ mod tests {
             lockfiles: vec![],
             ci_detected: false,
             mcp_configs: vec![],
+            agents: vec![],
+            threat_db: None,
             tirith: TirithState {
                 hook_installed,
+                hook_broken: false,
+                hook_note: None,
+                hook_command: None,
                 policy_present,
+                personal_policy_present: policy_present,
                 policy_path: policy_present.then(|| "/repo/.tirith/policy.yaml".to_string()),
                 skill_installs_blocked: false,
             },

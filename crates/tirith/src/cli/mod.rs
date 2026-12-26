@@ -803,11 +803,6 @@ mod write_json_tests {
         fn iac_plan(path: &std::path::Path) -> std::io::Result<()> {
             super::iac::update_policy_key(path, "iac_require_plan_before_apply", "true")
         }
-        fn doctor(path: &std::path::Path) -> std::io::Result<()> {
-            let root = path.parent().and_then(std::path::Path::parent).unwrap();
-            super::doctor::create_policy_contained(root, path, "replacement\n")
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))
-        }
 
         let surfaces: &[(&str, Mutator)] = &[
             ("context guard", context),
@@ -821,7 +816,6 @@ mod write_json_tests {
             ("ssh guard", ssh),
             ("iac guard", iac_guard),
             ("iac require-plan", iac_plan),
-            ("doctor policy create", doctor),
         ];
         let denied = b"task_gate:\n  mode: enforce\n  effects_denied_for_untrusted_sources: [policy_change]\n";
 

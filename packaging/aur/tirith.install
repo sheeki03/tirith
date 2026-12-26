@@ -1,18 +1,28 @@
-post_install() {
-  echo ""
-  echo "Activate tirith by adding to your shell profile:"
-  echo ""
-  echo "  zsh  (~/.zshrc):                        eval \"\$(tirith init --shell zsh)\""
-  echo "  bash (~/.bashrc):                       eval \"\$(tirith init --shell bash)\""
-  echo "  fish (~/.config/fish/config.fish):      tirith init --shell fish | source"
-  echo ""
-  echo "Then restart your terminal. Verify: tirith doctor"
+_approval_note() {
   echo "Package approval is disabled in this release: 'tirith pkg approve' issues no approvals and never elevates."
   echo "The installed approval helper and sudo do not enable it; ordinary checks and shell protection remain available."
   echo "Package execution remains disabled pending native qualification."
+}
+
+post_install() {
+  echo ""
+  echo "Protect your terminal (zsh, bash or fish). Run this as your own user, without sudo:"
+  echo "  tirith setup recommended"
+  echo "Add --dry-run to see the changes first. You can undo them later."
+  echo "Then open a new terminal and run:"
+  echo "  tirith status"
+  echo ""
+  _approval_note
   echo ""
 }
 
 post_upgrade() {
-  post_install
+  echo ""
+  echo "Open a new terminal. Terminals that are already open still use the old tirith hook."
+  echo "Then run this as your own user, without sudo:"
+  echo "  tirith doctor"
+  echo "It names the agent hooks that need a refresh."
+  echo ""
+  _approval_note
+  echo ""
 }

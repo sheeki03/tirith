@@ -55,9 +55,10 @@ If you prefer to configure manually:
 2. Enable shell hooks (interactive terminal path):
 
    ```bash
-   # ~/.zshrc (or ~/.bashrc for bash)
-   eval "$(tirith init --shell zsh)"
+   tirith setup shell
    ```
+
+   It changes the start-up file of your shell. Then open a new terminal.
 
    This protects commands run in Cursor's integrated terminal.
 

@@ -974,21 +974,21 @@ Examples:
         prompt_status: bool,
     },
 
-    /// Detect your environment and recommend a tirith setup
+    /// Show what is set up here and what is missing (--apply does it)
     #[command(
         after_help = "\
 Scans the current repo for the signals that should shape your tirith setup —
 shell, IDE configs (.cursor/.vscode), AI-config files (CLAUDE.md, .cursorrules,
 AGENTS.md, .claude/, .cursor/rules/), package managers on PATH, lockfiles, a
-.github/workflows CI pipeline, and MCP configs — and lists them as an
-integration inventory. It then RECOMMENDS the personal Balanced protection
-profile (`tirith policy profile balanced`) and the next steps to get protected.
-The detected integrations do not change that recommendation.
+.github/workflows CI pipeline, and MCP configs. It also lists the coding agents
+on this computer and whether Tirith checks their commands. It then names one
+command for each missing step: your shell, the personal Balanced protection
+profile (`tirith policy profile balanced`), the agents and the threat database.
 
-Detection is read-only and never materializes hooks. --apply performs the
-recommended SAFE steps (the init hook line, then the recommended profile or
-template when no policy exists) with per-step confirmation on stdin; it refuses to act when run
-non-interactively (piped / CI), printing what it WOULD do instead. The mode
+Detection is read-only and never materializes hooks. --apply does these steps
+through the same plans as `tirith setup`, with one question each on stdin; it
+refuses to act when run non-interactively (piped / CI), printing what it WOULD
+do instead. The mode
 flags are mutually exclusive: --repo gives the same recommendation as the
 default, while --team and --ai-agent-heavy select the legacy `startup` and
 `ai-agent-heavy` policy templates (`tirith policy init --template <name>`).
@@ -1018,9 +1018,8 @@ Examples:
         /// Perform the recommended SAFE actions (with per-step stdin
         /// confirmation). Refuses to act when not an interactive terminal.
         ///
-        /// Mutually exclusive with `--json`: `--apply` prints interactive prompts
-        /// and may invoke `tirith init`, whose output would corrupt the JSON
-        /// document. clap rejects the combination at parse time with a usage error
+        /// Mutually exclusive with `--json`: `--apply` prints interactive prompts,
+        /// which would corrupt the JSON document. clap rejects the combination at parse time with a usage error
         /// (exit 2).
         // Internal: CodeRabbit M13 PR #132 R12-7 (kept out of `--help`).
         #[arg(long, conflicts_with = "json")]
@@ -1030,8 +1029,12 @@ Examples:
         json: bool,
     },
 
-    /// Local security dashboard: export an HTML report or serve it on loopback
+    /// Open the local dashboard in your browser, or export an HTML report
     #[command(after_help = "\
+Without a subcommand, `tirith dashboard` opens the interactive dashboard: what is
+set up and what is missing, your settings, exceptions and recent activity. The
+subcommands below make the older read-only report.
+
 Builds a LOCAL-ONLY security snapshot from your audit log (7-day window), policy,
 threat DB, trust store, canaries, and shell-hook state, then either writes it as a
 self-contained HTML file or serves it over a loopback-only HTTP server.
@@ -1420,9 +1423,17 @@ refuses before reading the run config or starting the upstream process;
         action: GatewayAction,
     },
 
-    /// Configure tirith protection for an AI coding tool
+    /// Protect your terminal or an AI coding tool
     #[command(after_help = "\
+`recommended` adds Tirith to your Bash, Zsh or Fish startup file and saves the
+Balanced profile, as one plan that you can undo. `shell` changes only the
+startup file; use it for PowerShell and Nushell. Any other name sets up that
+AI coding tool.
+
 Examples:
+  tirith setup recommended --dry-run
+  tirith setup recommended
+  tirith setup shell --shell pwsh
   tirith setup claude-code --with-mcp
   tirith setup cursor
   tirith setup cline
@@ -6907,8 +6918,23 @@ Examples:
         json: bool,
     },
     /// Change a typed personal setting (use reset to remove the override)
+    #[command(after_help = "\
+Values: true or false for a switch, open or closed for fail_mode, 1 to 4 for
+paranoia, 0 to 720 hours for auto_update_hours (0 = off), a severity for
+rule_severity, or reset to remove your value.
+
+Examples:
+  tirith policy setting block_skill_installs true    # refuse every agent skill install
+  tirith policy setting audit_flush_to_disk true     # wait until the drive has each audit entry
+  tirith policy setting osv_enabled false            # do not ask OSV about known vulnerabilities
+  tirith policy setting deps_dev_enabled false       # do not ask deps.dev and ecosyste.ms
+  tirith policy setting auto_update_hours 72         # refresh the threat database every 3 days
+  tirith policy setting rule_severity MEDIUM --rule threat_osv_vulnerable
+  tirith policy setting strict_warn true --dry-run   # show the change, do not make it
+
+docs/profiles-and-settings.md explains every setting.")]
     Setting {
-        #[arg(value_parser = ["strict_warn", "allow_bypass_env", "allow_bypass_env_noninteractive", "scan_require_complete", "env_guard_enabled", "context_guard_enabled", "exec_guard_enabled", "hooks_guard_enabled", "block_skill_installs", "audit_flush_to_disk", "baseline_enabled", "mcp_redact_injection", "fail_mode", "paranoia", "rule_severity"])]
+        #[arg(value_parser = ["strict_warn", "allow_bypass_env", "allow_bypass_env_noninteractive", "scan_require_complete", "env_guard_enabled", "context_guard_enabled", "exec_guard_enabled", "hooks_guard_enabled", "block_skill_installs", "audit_flush_to_disk", "iac_require_plan_before_apply", "osv_enabled", "deps_dev_enabled", "auto_update_hours", "baseline_enabled", "mcp_redact_injection", "fail_mode", "paranoia", "rule_severity"])]
         name: String,
         value: String,
         #[arg(long)]

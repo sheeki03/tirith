@@ -262,15 +262,11 @@ current embedded adapter.
 ## Notes
 
 - The hook intercepts both canonical `execute_bash` and the `shell` alias.
-- Detection precedence in `tirith doctor --fix`:
-  project-configured > user-configured > project-bootstrap > user-bootstrap.
-  The "bootstrap" path runs setup with the default scope when only `.kiro/`
-  exists with no managed file.
-- When `tirith doctor --fix` bootstraps from a coarse `~/.kiro/` signal
-  (no managed file anywhere), it defaults to project scope and may write
-  `.kiro/agents/tirith-security.json` under whichever directory `doctor`
-  was invoked from. For predictable user-scope setup, run
-  `tirith setup kiro --scope user` directly.
+- `tirith doctor --fix` and `tirith onboard --apply` keep the scope of an
+  installed hook; a hook in the project comes before one for your account. When
+  only a `.kiro/` folder exists, they ask and then set Kiro up for your account,
+  like `tirith setup kiro --scope user`. For one project only, run
+  `tirith setup kiro --scope project` in it.
 - Setup validates Python once and records its absolute path. Re-run setup if
   that interpreter moves; Kiro does not resolve `python3` from its runtime
   PATH.
