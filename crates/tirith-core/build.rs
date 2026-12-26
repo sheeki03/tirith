@@ -935,7 +935,8 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         // a coarse hit on `mv` in prose is harmless.
         tier1_exec_fragments: &[
             r"\b(?:rm|mv|chmod|find|rsync)\b",
-            r"(?i-u:\b(?:remove-item|ri|rd|rmdir|del|erase)\s)",
+            // `rmdir/s/q C:\` needs no space in `cmd`.
+            r"(?i-u:\b(?:remove-item|ri|rd|rmdir|del|erase)[\s/])",
         ],
         tier1_paste_only_fragments: &[],
         notes: "Destructive filesystem ops for blast-radius cheap check (M10 ch1)",
