@@ -380,6 +380,7 @@ deadline=$(command -v gtimeout || command -v timeout)
 exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
 """)
         for name in ("Cargo.lock", "Cargo.toml", ".github/scripts/hash-threatdb-tree.py",
+                     ".github/threatdb-confirmed-blocks.txt",
                      "crates/tirith/src/bin/tirith_threatdb_compile.rs", "crates/tirith-core/src/threatdb.rs",
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_inventory.rs",
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
