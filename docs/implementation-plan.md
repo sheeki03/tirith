@@ -1233,6 +1233,19 @@ Plain Rust enumeration can cover every member of a declared finite domain. It do
 
 The comparison was tried on the change between the databases of 25 and 26 December, which covers about 103 days of OpenSSF reports: 304 hosts, 73 addresses and 6,346 packages. Three packages with 50,000 or more monthly downloads would have needed a look. One of them, `@salesforce/cli`, was a real mistake that had gone out to users. A search of the whole database then found 43 npm packages that were blocked in every version without good reason, and one PyPI package wrongly called a typosquat. The compiler corrects them. Packages with fewer than 5,000 downloads a month were not reviewed.
 
+**2026-12-26 UTC · more sources.** About 70 public lists were checked for licence, accuracy, age and overlap, and each result was checked a second time. Four were added as [lists in the repository](threatdb-freshness.md#lists-kept-in-this-repository):
+
+| Source | Records | Effect |
+|---|---|---|
+| Emerging Threats Open, rules of the last 365 days | 1,513 host names | Warns; refreshed every night |
+| GitHub reviewed advisories about malicious code | 465 packages | Blocks |
+| RustSec, crates removed as malicious | 93 packages | Blocks |
+| Talos, Huntress and Datadog incident reports | 203 hosts, read one by one | Blocks |
+
+Nineteen package records were left out because people can still install an affected release or the record names no exact one, among them MetaMask's SDK, Bruno and OpenCV. The first three sources need a client that knows them, so they take effect with the release after 0.5.3. A warn-only name never hides a blocking entry for its parent domain or one from the user's own feeds, and custom rules and skill checks do not treat it as malicious.
+
+Not added: crypto-phishing lists with too many wrong entries, lists without a licence or with a licence that does not allow redistribution, and lists of removed editor extensions, which nobody can install any more. NetAPI (#292) lists machines that attacked its sensors, not servers that commands fetch from. It includes addresses of cloud customers and of GitHub's own runners, so it is not used either.
+
 **2026-12-26 UTC · the new publisher refused its first live run.** The [daily build](https://github.com/sheeki03/tirith/actions/runs/51895653200) with the adopted pins fetched every source, then stopped at the snapshot, before any write. Both discovery pointers stayed at the generation of 25 December. The publisher required `push: true` among the repository roles, but GitHub reports every role as false for a job token, whether or not the job can write. The fixtures had assumed another answer.
 
 The publisher now identifies the job token by its installation, which must cover this repository only, and confirms write access with a dry-run push of the commit `main` already has. Tried on GitHub with real tokens, it accepted `contents: write` and refused `contents: read`; `main` did not move. The other policy checks are unchanged and passed against live answers. Upload, exchange, the cold client check and cleanup then ran live on 26 December in the [first successful build](https://github.com/sheeki03/tirith/actions/runs/51919688947) with this publisher.

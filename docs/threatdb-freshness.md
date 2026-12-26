@@ -102,6 +102,29 @@ never enter a database. A wrong entry for a less used package can still get in.
 The trials cover the v1 database. While the v2 threat feed is enabled, revisions
 are only adopted by hand.
 
+### Lists kept in this repository
+
+Some sources are read into a small text file here instead of being fixed to a
+revision. A comment at the top of each file names its sources and licences.
+
+| File | Contents | How it changes |
+|---|---|---|
+| [`malware_domains.txt`](../crates/tirith/assets/data/malware_domains.txt) | Host names from Emerging Threats rules of the last 365 days. Tirith only **warns** about them. | [Every night](../.github/workflows/threatdb-watch-list.yml) at 02:52 UTC. A list that changes by more than a quarter, or has fewer than 700 names, is refused and the run fails. The daily health report raises an alert after the second failed night in a row. |
+| [`advisory_packages.txt`](../crates/tirith/assets/data/advisory_packages.txt) | Malicious packages from reviewed GitHub advisories and RustSec | By a pull request with the output of `update-threat-indicators.py packages`. It leaves out and prints every record that would block a release people can still install. |
+| [`reported_hosts.txt`](../crates/tirith/assets/data/reported_hosts.txt) | Hosts from Talos, Huntress and Datadog reports. Tirith **blocks** them. | By a pull request, one host at a time. No shared services, hacked businesses or addresses. |
+
+To accept a large change of the first list, read the difference and run:
+
+```sh
+python3 .github/scripts/threatdb_adoption.py references --output /tmp/lists
+python3 .github/scripts/update-threat-indicators.py domains --references /tmp/lists --large-change
+```
+
+Tirith 0.5.3 and older ignore records whose source they do not know, so the
+Emerging Threats, GitHub and RustSec entries work from the next release on. When
+an older source reports the same package, its label stays and nobody loses the
+block. The hosts from incident reports work with every installed version.
+
 ## Limits
 
 - Freshness reads work offline and never infer fresh source content from a

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **More threat sources.** Tirith blocks about 200 hosts from Cisco Talos, Huntress and Datadog incident reports; installed versions get them with the next database. From this version on it also blocks malicious packages from GitHub's reviewed advisories and RustSec, and warns about some 1,500 recent malware and phishing host names from Emerging Threats, refreshed every night. See [the lists and their rules](docs/threatdb-freshness.md#lists-kept-in-this-repository).
+
+### Changed
+
+- **Breaking for `tirith-core` callers:** `ThreatSource` has the new variants `GithubAdvisory`, `RustSec` and `EmergingThreats`. Exhaustive matches need new arms. The source with the ID `exfil_endpoint` is now shown as "Tirith Reviewed List"; the ID is unchanged.
+
 ### Fixed
 
 - **Threat database: 43 npm packages are no longer blocked in every version.** Among them are `@salesforce/cli`, `@qwen-code/qwen-code`, `edgeone` and Toptal's Picasso. Releases that a source names as malicious stay blocked. `pillow-simd` is no longer called a typosquat of `pillow`. The correction arrives with the next database build; installed versions of Tirith get it without an upgrade.

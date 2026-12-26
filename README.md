@@ -346,6 +346,9 @@ Tirith ships a signed local threat database for package, hostname, and IP reputa
 - Known-malicious packages from [OpenSSF Malicious Packages](https://github.com/ossf/malicious-packages) and [Datadog Security Labs](https://github.com/DataDog/malicious-software-packages-dataset)
 - Malicious IP infrastructure from [Feodo Tracker](https://feodotracker.abuse.ch/) (abuse.ch)
 - Confirmed typosquats and popular-package baselines from [ecosyste.ms](https://ecosyste.ms/)
+- Malicious packages from reviewed advisories of the [GitHub Advisory Database](https://github.com/advisories) and from [RustSec](https://rustsec.org/), left out when they would also block a release that people can still install
+- Hosts from [Cisco Talos](https://github.com/Cisco-Talos/IOCs), [Huntress](https://github.com/huntresslabs/threat-intel) and [Datadog](https://github.com/DataDog/indicators-of-compromise) incident reports, picked one by one
+- Recent malware, fake-update and phishing host names from [Emerging Threats Open](https://rules.emergingthreats.net/open/), which only warn
 - [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog for runtime advisory correlation
 
 ThreatDB v2 adds exact artifact SHA-256 values, installed-file hashes,
