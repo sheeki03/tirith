@@ -433,14 +433,42 @@ fn sensitive_volume(spec: &str) -> Option<String> {
         .split_once(':')
         .map(|(_, options)| options.split(',').collect())
         .unwrap_or_default();
-    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
+    exposes_host(&source, &options).then_some(source)
+}
+
+/// Files a container is often given to agree with the host on the time and on
+/// trusted certificates. Reading them tells nothing secret.
+const PUBLIC_READ_ONLY_SOURCES: &[&str] = &[
+    "/etc/localtime",
+    "/etc/timezone",
+    "/etc/ssl/certs",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ca-certificates",
+    "/etc/pki/ca-trust",
+    "/etc/pki/tls/certs",
+];
+
+fn exposes_host(source: &str, options: &[&str]) -> bool {
+    let mut access = options.iter().map(|option| option.trim()).filter(|option| {
+        ["ro", "rw", "readonly"].contains(&option.split('=').next().unwrap_or_default())
+    });
+    // Told twice (`readonly,readonly=false`), it depends on the version.
+    let read_only = access
+        .next()
+        .is_some_and(|option| matches!(option, "ro" | "readonly" | "readonly=true" | "ro=true"))
+        && access.next().is_none();
+    let public = read_only
+        && normalize_bind_source(source)
+            .is_ok_and(|path| PUBLIC_READ_ONLY_SOURCES.contains(&path.as_str()));
+    (matches_sensitive(source) && !public) || mounts_writable_root(source, options)
 }
 
 /// The source of a `type=bind,source=…,target=…` mount if it is sensitive.
 fn sensitive_mount(spec: &str) -> Option<String> {
-    let source = extract_mount_source(spec)?;
     let options: Vec<&str> = spec.split(',').collect();
-    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
+    mount_sources(spec)
+        .find_map(|source| exposes_host(source, &options).then(|| source.to_string()))
 }
 
 /// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
@@ -483,17 +511,12 @@ fn sensitive_bind_mount(args: &[String]) -> Option<String> {
     None
 }
 
-fn extract_mount_source(spec: &str) -> Option<String> {
-    for part in spec.split(',') {
+fn mount_sources(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split(',').filter_map(|part| {
         let part = part.trim();
-        if let Some(v) = part.strip_prefix("source=") {
-            return Some(v.to_string());
-        }
-        if let Some(v) = part.strip_prefix("src=") {
-            return Some(v.to_string());
-        }
-    }
-    None
+        part.strip_prefix("source=")
+            .or_else(|| part.strip_prefix("src="))
+    })
 }
 
 fn matches_sensitive(src: &str) -> bool {
@@ -677,6 +700,30 @@ mod tests {
                 .any(|f| matches!(f.rule_id, RuleId::DockerRunPrivileged)),
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn the_time_and_the_certificates_may_be_shown_to_a_container() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = Policy::default();
+        for (mount, sensitive) in [
+            ("-v /etc/localtime:/etc/localtime:ro", false),
+            ("-v /etc/timezone:/etc/timezone:ro", false),
+            ("--volume=/etc/ssl/certs:/etc/ssl/certs:ro,z", false),
+            (
+                "--mount type=bind,source=/etc/localtime,target=/etc/localtime,readonly",
+                false,
+            ),
+            ("-v /etc/localtime:/etc/localtime", true),
+            ("-v /etc/ssl/private:/keys:ro", true),
+            ("-v /etc/ssl/certs/../private:/keys:ro", true),
+            ("-v /etc/shadow:/shadow:ro", true),
+            ("-v /etc:/etc:ro", true),
+        ] {
+            let command = format!("docker run {mount} alpine");
+            let findings = check(&command, ShellType::Posix, &policy);
+            assert_eq!(!findings.is_empty(), sensitive, "{command}: {findings:?}");
+        }
     }
 
     #[test]
