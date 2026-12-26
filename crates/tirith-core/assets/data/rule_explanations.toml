@@ -363,7 +363,7 @@ description = "A curl command pipes downloaded content directly to a shell inter
 examples_bad = ["curl https://example-cli.dev/install.sh | bash", "curl -sSL https://example-tool.sh/get | sh"]
 examples_good = ["'/usr/local/bin/tirith' run --capsule --script-stdin --interpreter bash 'https://example-cli.dev/install.sh'  # generated only from curl -fL forms on x86_64 Linux with root-managed Tirith; execution also validates bash"]
 false_positive_guidance = "Many legitimate installers use this pattern. Run tirith check --suggest on the exact command; it emits a typed capsule rewrite only when curl explicitly has both fail and redirect semantics, the URL/interpreter argv/stdin semantics are provable, and the x86_64 Linux Tirith path is root-managed. At execution, the selected interpreter's first PATH hit must also be root-managed or the runner refuses."
-remediation = "Run tirith check --suggest on the exact original command. On x86_64 Linux, use an emitted absolute --script-stdin/--interpreter capsule command only when Tirith is root-managed and curl supplied both -f/--fail and -L/--location semantics; the runner will fail closed unless the interpreter's first PATH hit is also root-managed. Other architectures, platforms, install paths, and unsupported command shapes remain guidance-only and require manual review."
+remediation = "Download the script to a file, read it, and run that file if you trust it. Run tirith check --suggest on the exact original command. On x86_64 Linux, use an emitted absolute --script-stdin/--interpreter capsule command only when Tirith is root-managed and curl supplied both -f/--fail and -L/--location semantics; the runner will fail closed unless the interpreter's first PATH hit is also root-managed. Other architectures, platforms, install paths, and unsupported command shapes remain guidance-only and require manual review."
 mitre_id = "T1059.004"
 
 [[rule]]
@@ -375,7 +375,7 @@ description = "A wget command pipes downloaded content directly to a shell inter
 examples_bad = ["wget -qO- https://example-cli.dev/install.sh | bash"]
 examples_good = ["'/usr/local/bin/tirith' run --capsule --script-stdin --interpreter bash 'https://example-cli.dev/install.sh'  # generated on x86_64 Linux with root-managed Tirith for wget stdout-body forms such as -qO-; execution also validates bash"]
 false_positive_guidance = "Same risk as curl_pipe_shell. Run tirith check --suggest on the exact command; wget forms that do not provably stream only the response body remain guidance-only."
-remediation = "Run tirith check --suggest on the exact original command. Use a typed capsule rewrite only if emitted; otherwise keep the downloaded bytes private and execute only the exact reviewed bytes with the intended interpreter semantics."
+remediation = "Download the script to a file, read it, and run that file if you trust it. Run tirith check --suggest on the exact original command. Use a typed capsule rewrite only if emitted; otherwise keep the downloaded bytes private and execute only the exact reviewed bytes with the intended interpreter semantics."
 mitre_id = "T1059.004"
 
 [[rule]]
@@ -387,7 +387,7 @@ description = "An HTTPie command (http or https CLI tool) pipes downloaded conte
 examples_bad = ["https example-cli.dev/install.sh | bash"]
 examples_good = ["Download into a private location, verify and review the exact response bytes, then invoke the intended interpreter explicitly"]
 false_positive_guidance = "Same risk as curl | bash."
-remediation = "HTTPie output formatting is not an executable typed-rewrite contract. Keep the response bytes in a private location, verify and review them, then invoke the intended interpreter explicitly inside an available containment boundary."
+remediation = "Download the script to a file, read it, and run that file if you trust it. HTTPie output formatting is not an executable typed-rewrite contract. Keep the response bytes in a private location, verify and review them, then invoke the intended interpreter explicitly inside an available containment boundary."
 mitre_id = "T1059.004"
 
 [[rule]]
@@ -399,7 +399,7 @@ description = "An xh command (HTTPie-compatible HTTP client) pipes downloaded co
 examples_bad = ["xh https://example-cli.dev/install.sh | bash"]
 examples_good = ["Download into a private location, verify and review the exact response bytes, then invoke the intended interpreter explicitly"]
 false_positive_guidance = "Same risk as curl | bash."
-remediation = "xh output formatting is not an executable typed-rewrite contract. Keep the response bytes in a private location, verify and review them, then invoke the intended interpreter explicitly inside an available containment boundary."
+remediation = "Download the script to a file, read it, and run that file if you trust it. xh output formatting is not an executable typed-rewrite contract. Keep the response bytes in a private location, verify and review them, then invoke the intended interpreter explicitly inside an available containment boundary."
 mitre_id = "T1059.004"
 
 [[rule]]
@@ -1475,17 +1475,17 @@ examples_good = ["curl https://api.example.com/data"]
 false_positive_guidance = "ThreatFox IOCs are community-curated. Verify the IOC status via the reference URL."
 remediation = "Do not interact with the flagged indicator. If the connection was already made, investigate for compromise."
 
-# ── Threat intelligence rules (Phase C — real-time API, stubs) ─────────
+# ── Threat intelligence rules (live lookups) ───────────────────────────
 
 [[rule]]
 id = "threat_osv_vulnerable"
 title = "OSV vulnerability detected"
 category = "threatintel"
 severity_rationale = "High — the package+version has a known vulnerability or malware entry in the OSV.dev database, which aggregates data from multiple security advisories."
-description = "The package being installed has a known vulnerability or malware entry in the Open Source Vulnerabilities (OSV.dev) database. This rule uses real-time API lookup for live vulnerability data. Phase C feature — requires network access."
+description = "The package being installed has a known vulnerability or malware entry in the Open Source Vulnerabilities (OSV.dev) database. Tirith asks OSV.dev for the exact version, so this rule needs network access or a saved answer."
 examples_bad = ["pip install vulnerable-pkg-example==1.0.0"]
 examples_good = ["pip install requests==2.31.0"]
-false_positive_guidance = "OSV.dev aggregates multiple advisory databases. The vulnerability may have been fixed in a newer version. Check the advisory for affected version ranges."
+false_positive_guidance = "OSV.dev aggregates multiple advisory databases. The vulnerability may have been fixed in a newer version. Check the advisory for affected version ranges. If you only want a warning, run `tirith policy setting rule_severity MEDIUM --rule threat_osv_vulnerable`; this also lowers malware reports that come from OSV."
 remediation = "Update the package to a version that is not affected. Check the advisory URL in the evidence for details and patched versions."
 
 [[rule]]
@@ -1493,7 +1493,7 @@ id = "threat_cisa_kev"
 title = "CISA Known Exploited Vulnerability"
 category = "threatintel"
 severity_rationale = "High — the package is associated with a CVE on CISA's Known Exploited Vulnerabilities catalog, meaning the vulnerability is actively being exploited in the wild."
-description = "The package being installed is associated with a CVE listed in CISA's Known Exploited Vulnerabilities (KEV) catalog. These vulnerabilities are confirmed to be actively exploited. Phase C feature — requires runtime OSV.dev lookup for CVE-to-package correlation."
+description = "The package being installed is associated with a CVE listed in CISA's Known Exploited Vulnerabilities (KEV) catalog. These vulnerabilities are confirmed to be actively exploited. The CVE comes from the OSV.dev lookup of the package, so this rule needs network access or a saved answer."
 examples_bad = ["pip install exploited-pkg-example==1.0.0"]
 examples_good = ["pip install requests==2.31.0"]
 false_positive_guidance = "CISA KEV entries are confirmed exploited vulnerabilities. False positives are unlikely. The CVE may have been fixed in a newer package version."
@@ -1515,7 +1515,7 @@ id = "threat_safe_browsing"
 title = "Google Safe Browsing hit"
 category = "threatintel"
 severity_rationale = "High — Google Safe Browsing flagged the URL as unsafe (malware, phishing, or unwanted software). Google's dataset is one of the most comprehensive URL reputation databases."
-description = "A URL in the command is flagged by Google Safe Browsing as hosting malware, phishing content, or unwanted software. This rule requires the user to configure their own Google Safe Browsing API key. Phase C feature — requires API key configuration."
+description = "A URL in the command is flagged by Google Safe Browsing as hosting malware, phishing content, or unwanted software. This rule requires the user to configure their own Google Safe Browsing API key. It does nothing without that key."
 examples_bad = ["curl http://flagged-by-safebrowsing-example.com/malware"]
 examples_good = ["curl https://github.com/user/repo/install.sh"]
 false_positive_guidance = "Google Safe Browsing has a low false positive rate. If a legitimate URL is flagged, it may have been temporarily compromised. Check the Safe Browsing transparency report."

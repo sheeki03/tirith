@@ -1,6 +1,12 @@
 # Tirith security policy — "ai-agent-heavy" template
 # Tuned for environments where AI agents run many shell commands.
-# Documentation: https://tirith.dev/docs/policy
+# Documentation: https://tirith.sh/docs/policy/
+#
+# This file belongs to the project. It can only make checks stricter. These keys
+# have no effect in a project file: allowlist, allowlist_rules,
+# severity_overrides, scan.trusted_mcp_servers, scan.ignore_patterns and
+# threat_intel. Your own choices go to your personal policy,
+# ~/.config/tirith/policy.yaml: run `tirith dashboard` or `tirith policy setting`.
 
 # Fail mode: "open" — an internal tirith error should not wedge an agent
 # mid-task. Risk is managed below via paranoia, approval, and escalation.
@@ -12,8 +18,8 @@ paranoia: 3
 
 # Disable the `TIRITH=0` bypass entirely — interactive AND non-interactive.
 # An agent-heavy profile is opting into hardened defaults, so neither a human
-# at a TTY nor a non-interactive agent may skip analysis. Set
-# `allow_bypass_env: true` yourself if you want a local human escape hatch.
+# at a TTY nor a non-interactive agent may skip analysis. Remove the
+# `allow_bypass_env` line to leave the choice to each person's own policy.
 allow_bypass_env: false
 allow_bypass_env_noninteractive: false
 
@@ -110,18 +116,31 @@ allowlist: []
 # URL / host patterns that are always blocked (overrides allowlist).
 blocklist: []
 
+# Optional switches, all off by default. Remove the # to turn one on.
+# block_skill_installs: true            # refuse every agent skill install
+# audit_flush_to_disk: true             # macOS: wait until the drive has each log entry
+# iac_require_plan_before_apply: true   # terraform, tofu, pulumi: apply only a checked plan
+# env_guard_enabled: true               # stop piped install scripts while secrets are set
+# exec_guard_enabled: true              # report programs in /tmp or inside the project
+# hooks_guard_enabled: true             # check repository hooks before they run
+
 # `tirith scan` configuration.
 scan:
-  # MCP server names you trust. Agents that load arbitrary MCP servers from
-  # their environment make a tight `trusted_mcp_servers` list especially
-  # valuable — every untrusted server raises findings, and drift on a
-  # trusted server is silent. Scaffold from `tirith mcp policy init`.
-  # trusted_mcp_servers: []
+  # MCP servers you trust, by exact identity. A plain server name matches
+  # nothing. Trust hides the findings about a server's configuration and its
+  # changes. Agents can load any server from their environment, so keep this
+  # list short.
+  # This key has no effect in a project file: put it in your personal or
+  # organization policy. `tirith mcp policy init` writes the identities for you.
+  # trusted_mcp_servers:
+  #   - "mcp:v1:<sha256>"
 
-  # Per-server allowed tools — pin the exact tool set you accept for each
-  # MCP server an agent may use. A new tool outside the set surfaces as a
-  # High-severity drift finding. See `tirith mcp policy init`.
-  # mcp_allowed_tools: {}
+  # The tools that a server may offer, under the same exact identity. An entry
+  # needs an approved live baseline. Servers without an entry are not limited.
+  # This key works in a project file too.
+  # mcp_allowed_tools:
+  #   "mcp:v1:<sha256>":
+  #     - read_only
 
 # Per-agent governance (enforcement).
 # An agent-heavy environment benefits most from per-origin policy.
@@ -149,6 +168,10 @@ scan:
 # tight package-reputation gates: agents are most likely to hallucinate
 # package names that don't exist, or to grab brand-new packages without
 # vetting. Recommended thresholds below.
+#
+# These settings apply to `tirith install` and `tirith ecosystem scan`. They do
+# not change how a plain `npm install` or `pip install` is checked: a known
+# vulnerability in the exact version is blocked there, whatever its score.
 # package_policy:
 #   block_not_found: true
 #   block_newer_than_days: 7
@@ -158,9 +181,9 @@ scan:
 #   block_typosquat_distance: 2
 #   block_aggregate_score: 76
 #   warn_aggregate_score: 51
-#   block_osv_min_cvss: 7.0
-#   block_repo_mismatch: true   # only `tirith package risk` compares the repository so far
+#   block_osv_min_cvss: 7.0                   # with --online: block at this CVSS score or above
+#   block_repo_mismatch: true   # no effect yet; `tirith package risk` only shows a mismatch
 #   warn_install_script_network_call: true
 #   block_dependency_confusion: true
 #   internal_package_names: []                # [{ ecosystem: npm, name: "@my-co/*" }]
-#   repo_mismatch_check_max_packages: 50
+#   repo_mismatch_check_max_packages: 50      # no effect yet

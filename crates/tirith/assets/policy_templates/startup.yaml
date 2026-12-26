@@ -1,6 +1,12 @@
 # Tirith security policy — "startup" template
 # For a small team moving fast — balanced, a little stricter than "individual".
-# Documentation: https://tirith.dev/docs/policy
+# Documentation: https://tirith.sh/docs/policy/
+#
+# This file belongs to the project. It can only make checks stricter. These keys
+# have no effect in a project file: allowlist, allowlist_rules,
+# severity_overrides, scan.trusted_mcp_servers, scan.ignore_patterns and
+# threat_intel. Your own choices go to your personal policy,
+# ~/.config/tirith/policy.yaml: run `tirith dashboard` or `tirith policy setting`.
 
 # Fail mode: "open" (allow on error) so a tirith hiccup never wedges a teammate
 # mid-task. The risk is managed below by raising paranoia and escalating the
@@ -13,6 +19,9 @@ paranoia: 2
 
 # Allow the per-command `TIRITH=0` bypass in interactive terminals so a teammate
 # can knowingly run something tirith flags.
+#
+# In a project file this line turns the bypass OFF, whatever its value. Remove it
+# to leave the choice to each person's own policy.
 allow_bypass_env: true
 
 # Do NOT allow the bypass in non-interactive shells (scripts, local CI runs).
@@ -33,8 +42,8 @@ severity_overrides:
   pipe_to_interpreter: HIGH
   docker_untrusted_registry: HIGH
 
-# URL / host patterns that always pass analysis. Add the install sources your
-# team trusts here instead of reaching for `TIRITH=0`. Examples:
+# URL / host patterns that always pass analysis. Only your personal or
+# organization policy can use this key. Examples:
 #   - "sh.rustup.rs"
 #   - "get.docker.com"
 allowlist: []
@@ -48,14 +57,30 @@ blocklist: []
 #     patterns:
 #       - "get.docker.com"
 
+# Optional switches, all off by default. Remove the # to turn one on.
+# block_skill_installs: true            # refuse every agent skill install
+# audit_flush_to_disk: true             # macOS: wait until the drive has each log entry
+# iac_require_plan_before_apply: true   # terraform, tofu, pulumi: apply only a checked plan
+# env_guard_enabled: true               # stop piped install scripts while secrets are set
+# exec_guard_enabled: true              # report programs in /tmp or inside the project
+# hooks_guard_enabled: true             # check repository hooks before they run
+
 # Scan configuration.
 scan:
-  # MCP server names the team trusts — suppresses per-server MCP config
-  # findings and drift detection for those names. See `tirith mcp policy init`.
-  # trusted_mcp_servers: []
+  # MCP servers you trust, by exact identity. A plain server name matches
+  # nothing. Trust hides the findings about a server's configuration and its
+  # changes.
+  # This key has no effect in a project file: put it in your personal or
+  # organization policy. `tirith mcp policy init` writes the identities for you.
+  # trusted_mcp_servers:
+  #   - "mcp:v1:<sha256>"
 
-  # Per-server allowed tools — see `tirith mcp policy init` to scaffold.
-  # mcp_allowed_tools: {}
+  # The tools that a server may offer, under the same exact identity. An entry
+  # needs an approved live baseline. Servers without an entry are not limited.
+  # This key works in a project file too.
+  # mcp_allowed_tools:
+  #   "mcp:v1:<sha256>":
+  #     - read_only
 
 # Per-agent governance (enforcement).
 # `tirith agent sessions` shows which AgentOrigin variants you see in
@@ -72,6 +97,10 @@ scan:
 # Package-policy section. A startup pulling dependencies quickly
 # benefits from a light dep-reputation gate: warn on brand-new / low-download
 # packages, block obvious typosquats. Tighten further as the team matures.
+#
+# These settings apply to `tirith install` and `tirith ecosystem scan`. They do
+# not change how a plain `npm install` or `pip install` is checked: a known
+# vulnerability in the exact version is blocked there, whatever its score.
 # package_policy:
 #   block_not_found: false                    # block on registry HTTP 404 (--online only)
 #   block_newer_than_days:                    # block when first publication is <= N days
@@ -81,9 +110,9 @@ scan:
 #   block_typosquat_distance: 1               # block one-character typosquats
 #   block_aggregate_score: 76                 # baseline; lower to tighten
 #   warn_aggregate_score: 51                  # baseline; lower to surface earlier
-#   block_osv_min_cvss: 7.0                   # any OSV >= this CVSS escalates to Block
-#   block_repo_mismatch: false   # only `tirith package risk` compares the repository so far
+#   block_osv_min_cvss: 7.0                   # with --online: block at this CVSS score or above
+#   block_repo_mismatch: false   # no effect yet; `tirith package risk` only shows a mismatch
 #   warn_install_script_network_call: true    # disable to silence install-script signal
 #   block_dependency_confusion: true          # disable to demote dep-confusion to Warn
 #   internal_package_names: []                # [{ ecosystem: npm, name: "@my-co/*" }]
-#   repo_mismatch_check_max_packages: 50      # cap on packages checked under --online
+#   repo_mismatch_check_max_packages: 50      # no effect yet
