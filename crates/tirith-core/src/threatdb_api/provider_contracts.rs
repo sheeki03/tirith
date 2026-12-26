@@ -1244,8 +1244,19 @@ fn timeouts_preserve_first_evidence_and_a_fresh_later_slice() {
 
 const PINNED: &str = "npm install probe@1.2.3";
 
-fn late(sample: &Sample, config: &ThreatIntelConfig) -> Option<LateLookups> {
-    LateLookups::after(&sample.findings, PINNED, None, ShellType::Posix, config)
+fn late(
+    sample: &Sample,
+    config: &ThreatIntelConfig,
+    network: RuntimeThreatNetwork,
+) -> Option<LateLookups> {
+    LateLookups::after(
+        &sample.findings,
+        PINNED,
+        None,
+        ShellType::Posix,
+        config,
+        network,
+    )
 }
 
 #[test]
@@ -1256,7 +1267,9 @@ fn a_late_lookup_is_finished_for_the_next_check() {
 
     let first = measure(PINNED, &config, Inline, Online, stalled);
     assert_eq!(first.rules(), [PackageLookupIncomplete]);
-    let request = serde_json::to_string(&late(&first, &config).unwrap()).unwrap();
+    // An offline check can run out of time too, while it reads its cache.
+    assert_eq!(late(&first, &config, CacheOnly), None);
+    let request = serde_json::to_string(&late(&first, &config, Online).unwrap()).unwrap();
     let request: LateLookups = serde_json::from_str(&request).unwrap();
 
     let finish = |offline| {
@@ -1272,7 +1285,7 @@ fn a_late_lookup_is_finished_for_the_next_check() {
     let next = measure(PINNED, &config, Inline, Online, stalled);
     next.assert_no_http();
     assert_eq!(next.rules(), [ThreatOsvVulnerable, ThreatCisaKev]);
-    assert_eq!(late(&next, &config), None);
+    assert_eq!(late(&next, &config, Online), None);
 }
 
 #[test]
@@ -1308,7 +1321,7 @@ fn only_a_lack_of_time_leaves_lookups_to_finish() {
         let _guard = GlobalStateGuard::new().unwrap();
         let sample = measure(PINNED, &config, Inline, network, |_, _| Reply::Unavailable);
         assert_eq!(sample.rules(), [PackageLookupIncomplete]);
-        assert_eq!(late(&sample, &config), None);
+        assert_eq!(late(&sample, &config, Online), None);
     }
 }
 

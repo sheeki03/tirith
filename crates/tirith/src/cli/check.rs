@@ -576,6 +576,7 @@ fn run_inner(request: Request, network: RuntimeThreatNetwork, hook: Option<Agent
             interactive_comments_reading.as_deref(),
             shell_type,
             &policy.threat_intel,
+            network,
         ) {
             crate::cli::late_lookups::start(&late);
         }

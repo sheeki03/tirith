@@ -955,13 +955,16 @@ pub struct LateLookups {
 
 impl LateLookups {
     /// `None` unless an online lookup in `findings` ran out of time. Another
-    /// failure, such as an error status, would only repeat itself.
+    /// failure, such as an error status, would only repeat itself. An offline
+    /// check also runs out of time, while it reads its cache. The process that
+    /// finishes lookups does not know about `--offline`, so it must not start.
     pub fn after(
         findings: &[Finding],
         input: &str,
         interactive_comments_reading: Option<&str>,
         shell: ShellType,
         config: &ThreatIntelConfig,
+        network: RuntimeThreatNetwork,
     ) -> Option<Self> {
         let late = |finding: &Finding| {
             finding.rule_id == RuleId::PackageLookupIncomplete
@@ -969,7 +972,7 @@ impl LateLookups {
                     .description
                     .contains(LookupFailure::Deadline.label())
         };
-        findings.iter().any(late).then(|| Self {
+        (network.allows_network() && findings.iter().any(late)).then(|| Self {
             input: input.to_owned(),
             interactive_comments_reading: interactive_comments_reading.map(str::to_owned),
             shell,
