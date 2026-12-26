@@ -1760,10 +1760,13 @@ mod open_pipe_tests {
     #[test]
     #[allow(clippy::zombie_processes)] // The check ends before the background process.
     fn a_background_process_does_not_keep_the_caller_waiting() {
+        use std::io::{copy, sink};
+        use std::net::{Shutdown, TcpListener, TcpStream};
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
         const ROLE: &str = "TIRITH_TEST_OPEN_PIPE_ROLE";
+        const TEST: &str = "TIRITH_TEST_OPEN_PIPE_ADDRESS";
         const BACKGROUND: Duration = Duration::from_secs(20);
         let start = |role: &str| {
             let mut command = Command::new(std::env::current_exe().unwrap());
@@ -1776,7 +1779,12 @@ mod open_pipe_tests {
             command
         };
         match std::env::var(ROLE).as_deref() {
-            Ok("background") => std::thread::sleep(BACKGROUND),
+            Ok("background") => {
+                // It works until the test closes the connection.
+                let mut test = TcpStream::connect(std::env::var(TEST).unwrap()).unwrap();
+                test.set_read_timeout(Some(BACKGROUND)).unwrap();
+                let _ = copy(&mut test, &mut sink());
+            }
             Ok(_) => {
                 keep_open_pipes_from_children();
                 start("background")
@@ -1787,10 +1795,16 @@ mod open_pipe_tests {
                     .unwrap();
             }
             Err(_) => {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap().to_string();
                 let started = Instant::now();
-                let output = start("check").output().unwrap();
+                let output = start("check").env(TEST, address).output().unwrap();
                 assert!(output.status.success(), "{output:?}");
                 assert!(started.elapsed() < BACKGROUND / 2);
+                // The test leaves no process behind.
+                let (mut background, _) = listener.accept().unwrap();
+                background.shutdown(Shutdown::Write).unwrap();
+                let _ = copy(&mut background, &mut sink());
             }
         }
     }
