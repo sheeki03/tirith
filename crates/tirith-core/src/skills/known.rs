@@ -96,7 +96,9 @@ pub(crate) fn host(host: &str) -> bool {
 /// ordinary host rules; a bare host in an install command is no URL to them.
 pub(crate) fn site(name: &str) -> bool {
     host(name)
-        || crate::threatdb::ThreatDb::cached().is_some_and(|db| db.check_hostname(name).is_some())
+        || crate::threatdb::ThreatDb::cached()
+            .and_then(|db| db.check_hostname(name))
+            .is_some_and(|listed| !listed.source.only_warns())
 }
 
 pub(crate) fn repository(owner: &str, name: &str) -> bool {

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 
+import threatdb_adoption as adoption
 import threatdb_source_pins as pins
 
 MAX_DB = 256 << 20
@@ -34,8 +35,8 @@ NOTICE = ROOT / "NOTICE"
 FETCH = SCRIPTS / "fetch-threatdb-sources.sh"
 PIN_TOOL = SCRIPTS / "threatdb_source_pins.py"
 BUILD_INPUTS = (
-    MANIFEST, NOTICE, FETCH, PIN_TOOL, Path(__file__).resolve(),
-    SCRIPTS / "hash-threatdb-tree.py", ROOT / "Cargo.lock", ROOT / "Cargo.toml",
+    MANIFEST, NOTICE, FETCH, PIN_TOOL, Path(__file__).resolve(), adoption.CONFIRMED,
+    SCRIPTS / "threatdb_adoption.py", SCRIPTS / "hash-threatdb-tree.py", ROOT / "Cargo.lock", ROOT / "Cargo.toml",
     ROOT / "crates/tirith/src/bin/tirith_threatdb_compile.rs",
     ROOT / "crates/tirith/src/bin/tirith_threatdb_compile/go_inventory.rs",
     ROOT / "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
@@ -297,11 +298,12 @@ def parser_evidence(sources, report):
     # records and pseudo-packages are deliberate exclusions, not parse errors.
     ossf, dd, typo = (sources[key]["details"] for key in pins.SOURCE_ORDER)
     excluded = ("withdrawn", "non_malicious", "unknown_ecosystem")
+    withheld = ("unsupported_ecosystem", "pseudo_package", "withheld_by_review")
     require(0 < ossf["input_records"] <= report["immutable"][OSSF]["files"] and
             ossf["unsupported_confirmed_shapes"] == ossf["snapshot_failures"] == 0 and
             counts[OSSF]["rejected"] == sum(ossf[key] for key in excluded) and
             dd["files_read"] == 2 and dd["files_rejected"] == counts[DD]["rejected"] == 0 and
-            counts[TYPO]["rejected"] == typo["unsupported_ecosystem"] + typo["pseudo_package"] and
+            counts[TYPO]["rejected"] == sum(typo[key] for key in withheld) and
             counts[TYPO]["accepted"] + counts[TYPO]["rejected"] + typo["deduplicated"] ==
             report["immutable"][TYPO]["rows"] and
             all(counts[key]["rejected"] == 0 for key in (FEODO, CISA, POPULAR)),
@@ -310,7 +312,7 @@ def parser_evidence(sources, report):
         OSSF: {k: ossf[k] for k in ("input_records", "reviewed_partial_records",
                                  "shared_service_indicators_withheld", *excluded)},
         DD: {"files_read": dd["files_read"]},
-        TYPO: {k: typo[k] for k in ("unsupported_ecosystem", "pseudo_package", "deduplicated")},
+        TYPO: {k: typo[k] for k in (*withheld, "deduplicated")},
     }
 
 
@@ -420,7 +422,8 @@ def trial_inputs(work, cache, manifest, report):
     cache.update(qualified)
 
 
-def trial(work, reports, compiler, label, path, manifest, control=None, *, cache, proof=None, expected=None):
+def trial(work, reports, compiler, label, path, manifest, control=None, *, cache, proof=None, expected=None,
+          references=None):
     report = {"schema_version": 1, "trial": label, "phase": "inputs"}
     baseline = work / "reviewed.dat"
     sequence = 1 if control is None else 2
@@ -468,6 +471,10 @@ def trial(work, reports, compiler, label, path, manifest, control=None, *, cache
                 # Include parser-only feeds (e.g. KEV) absent from the v1 sections.
                 require(all(row["accepted"] * 2 >= control["counts"][key]["accepted"]
                             for key, row in report["counts"].items()), "source_loss")
+            if references is not None:
+                # Both databases use the reviewed compiler. This decides only
+                # whether a person has to look, never whether the trial passed.
+                report["adoption"] = adoption.judge(baseline, database, references)
         report.update(status="passed", phase="complete")
     except INPUT_ERRORS as error:
         failure(report, error)
@@ -475,7 +482,7 @@ def trial(work, reports, compiler, label, path, manifest, control=None, *, cache
     return report
 
 
-def validate(compiler, candidates, work, stage, result):
+def validate(compiler, candidates, work, stage, result, references=None):
     result["phase"] = "discovery"
     approved, singles = load_trials(candidates, result)
     result["phase"] = "attribution"
@@ -521,15 +528,19 @@ def validate(compiler, candidates, work, stage, result):
     path, combined = combine(candidates, work, successful)
     require(combined["sources"] == proposed, "combined_pins_changed")
     matched = proposed_notice(approved, combined)
-    final = trial(work, reports, compiler, "combined", path, combined, control, cache=cache, expected=expected)
+    final = trial(work, reports, compiler, "combined", path, combined, control, cache=cache, expected=expected,
+                  references=references)
     require(final["status"] == "passed", "combined_failed")
     proposal = pins.read_bytes(path)
     require(inputs() == result["inputs_sha256"] and hashlib.sha256(proposal).hexdigest() == final["pins_sha256"] and
             digest(MANIFEST) == result["baseline_sha256"], "inputs_changed")
     result.update(phase="complete",
                   status="partial" if result["failed_sources"] or result["skipped_sources"] else "eligible",
+                  hold=final["adoption"]["hold"] if references is not None else
+                  [{"reason": "not_compared", "examples": []}],
                   proposal_sources=successful, pins_sha256=final["pins_sha256"],
                   notice_sha256=hashlib.sha256(matched.encode()).hexdigest())
+    result["automatic"] = result["status"] == "eligible" and result["hold"] == []
     return proposal, matched
 
 
@@ -537,6 +548,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "candidates", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--references", type=Path, help="lists from threatdb_adoption.py; without them a person decides")
     args = parser.parse_args()
     output = args.output.absolute()
     try:
@@ -553,9 +565,11 @@ def main():
             if pins.HEX_COMMIT.fullmatch(revision):
                 result["checkout"] = revision
             try:
-                pair = validate(args.compiler, args.candidates.absolute(), work, stage, result)
+                pair = validate(args.compiler, args.candidates.absolute(), work, stage, result,
+                                args.references and args.references.absolute())
             except INPUT_ERRORS as error:
                 failure(result, error)
+                result["automatic"] = False
                 pair = None
             if pair is not None:
                 (stage / "pins.json").write_bytes(pair[0])

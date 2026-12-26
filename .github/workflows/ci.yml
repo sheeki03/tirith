@@ -145,6 +145,8 @@ jobs:
           python3 .github/scripts/test_threatdb_source_pins.py
           python3 .github/scripts/test-threatdb-operations.py
           python3 -B .github/scripts/test-threatdb-source-health.py
+          python3 -B .github/scripts/test-threatdb-adoption.py
+          python3 -B .github/scripts/test-update-threat-indicators.py
           python3 -B .github/scripts/test-threatdb-publication-transaction.py
       - name: Enforce RustSec exception parity and review deadlines
         # Release dispatches already require the independent policy lane.

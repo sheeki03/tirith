@@ -31,6 +31,7 @@ RECENT = "2026-09-09T22:00:00Z"
 LATER = "2026-09-09T23:00:00Z"
 FIRST_BREACH = "2026-09-02T18:32:58Z"
 BASE = MANIFEST.read_bytes()
+WATCH_LIST = ".github/workflows/threatdb-watch-list.yml"
 
 
 def workflow_run(number, *, watcher=False, **changes):
@@ -83,6 +84,7 @@ class LocalActions:
         self.bodies = {}
         self.calls = []
         self.unavailable = set()
+        self.watch_list = [workflow_run(900, path=WATCH_LIST)]
 
     def add(self, run, observation=None, *, job=None, review=None, base=BASE):
         number = run["id"]
@@ -133,6 +135,7 @@ class LocalActions:
             rows = [r for r in self.runs.values() if is_watcher(r) == ("pins" in workflow)
                     and (status == "completed" or r["conclusion"] == "success")]
             page(f"workflows/{workflow}/runs?branch=main&status={status}", "workflow_runs", rows)
+        page("workflows/threatdb-watch-list.yml/runs?branch=main&status=success", "workflow_runs", self.watch_list)
         for number, jobs in self.jobs.items():
             page(f"runs/{number}/jobs?filter=all", "jobs", jobs)
             page(f"runs/{number}/artifacts", "artifacts", self.artifacts.get(number, []))
@@ -381,6 +384,24 @@ class SourceHealthTests(unittest.TestCase):
                 self.assertIsNone(result["consecutive_watcher_failures"])
                 self.assertEqual(result["alerts"], [{"kind": "lag_budget_exceeded", "source": OSSF}])
 
+    def test_a_watch_list_without_a_recent_refresh_is_reported(self):
+        def refreshed(when):
+            return [workflow_run(901, path=WATCH_LIST, updated_at=when)]
+
+        for runs, alerts, errors in ((refreshed("2026-09-09T00:00:00Z"), [], []),
+                                     (refreshed("2026-09-08T00:00:00Z"), ["stale_watch_list"], []),
+                                     ([], [], ["watch_list"])):
+            with self.subTest(runs=runs):
+                api = LocalActions()
+                api.watch_list = runs
+                api.add(workflow_run(22), self.measurement(NOW))
+                api.add(workflow_run(1, watcher=True))
+                result = api.report()
+                self.assertEqual([a["kind"] for a in result["alerts"] if a["kind"].endswith("watch_list")], alerts)
+                self.assertEqual([name for name in result["collection_errors"] if name == "watch_list"], errors)
+                if alerts or errors:
+                    self.assertEqual(result["status"], "alert")
+
     def test_no_successful_publication_still_evaluates_lag_and_watcher_streak(self):
         api = LocalActions()
         for i in (2, 3):
@@ -510,12 +531,12 @@ class SourceHealthTests(unittest.TestCase):
         self.assertEqual(result["sources"][DATADOG]["lag_observation"]["producer"], "publisher")
         self.assertIsNone(result["last_adoption_at"])
 
-    def test_late_trial_completion_and_untrusted_or_scheduled_runs_do_not_replace_newer_measurements(self):
+    def test_late_trial_completion_and_untrusted_runs_do_not_replace_newer_measurements(self):
         api = LocalActions()
         api.add(workflow_run(20, updated_at=RECENT), self.measurement(RECENT, FIRST_BREACH))
         trial = workflow_run(30, watcher=True)
         api.add(trial, self.measurement(YESTERDAY), job=evidence_job(trial, checked=YESTERDAY, completed=LATER))
-        api.add(workflow_run(31, watcher=True, event="schedule"), self.measurement(LATER))
+        api.add(workflow_run(31, watcher=True, event="pull_request"), self.measurement(LATER))
         api.add(workflow_run(32, watcher=True, head_repository={"full_name": "other/project"}), self.measurement(NOW))
         result = api.report()
         self.assertEqual(result["collection_errors"], {})
@@ -577,7 +598,7 @@ class SourceHealthTests(unittest.TestCase):
                     for number in range(30, 80):
                         api.add(workflow_run(number, watcher=True))
                 result = api.report()
-                self.assertLessEqual(len(api.calls), HEALTH.MAX_QUERIES + 5)
+                self.assertLessEqual(len(api.calls), HEALTH.MAX_QUERIES + 6)
                 self.assertIn("watcher", result["collection_errors"])
                 self.assertEqual(result["status"], "alert")
                 self.assertEqual(result["publisher_observation"]["run_id"], 20)

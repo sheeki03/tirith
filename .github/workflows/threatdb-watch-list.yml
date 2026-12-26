@@ -1,0 +1,42 @@
+name: ThreatDB watch list
+
+# The host names that clients only warn about. A wrong one cannot block anyone, so
+# the list is refreshed every night without a person. The job has no signing key.
+# After the source pin watcher (01:37 UTC), before the daily build (04:15 UTC).
+on:
+  schedule:
+    - cron: '52 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  domains:
+    name: Refresh the malware watch list
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Never move main while the publisher is working on it.
+    concurrency:
+      group: threatdb-build
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      THREATDB_REF_PROTECTED: ${{ github.ref_protected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the reader
+        run: python3 .github/scripts/test-update-threat-indicators.py
+
+      - name: Fetch comparison lists
+        run: python3 .github/scripts/threatdb_adoption.py references --output "$RUNNER_TEMP/threatdb-references"
+
+      - name: Read, check and push the new list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/update-threat-indicators.py domains --references "$RUNNER_TEMP/threatdb-references" --commit

@@ -1032,8 +1032,9 @@ impl Proof {
         let excluded = detail(OSSF, "withdrawn")?
             .checked_add(detail(OSSF, "non_malicious")?)
             .and_then(|n| n.checked_add(*self.parser_details[OSSF].get("unknown_ecosystem")?));
-        let rejected =
-            detail(TYPOS, "unsupported_ecosystem")?.checked_add(detail(TYPOS, "pseudo_package")?);
+        let rejected = detail(TYPOS, "unsupported_ecosystem")?
+            .checked_add(detail(TYPOS, "pseudo_package")?)
+            .and_then(|n| n.checked_add(*self.parser_details[TYPOS].get("withheld_by_review")?));
         let rows = self.counts[TYPOS]
             .accepted
             .checked_add(self.counts[TYPOS].rejected)
@@ -2250,7 +2251,7 @@ mod tests {
             "parser_details":{
                 (OSSF):{"input_records":110,"withdrawn":0,"non_malicious":0,"unknown_ecosystem":0},
                 (DD):{"files_read":2},
-                (TYPOS):{"unsupported_ecosystem":0,"pseudo_package":0,"deduplicated":0}
+                (TYPOS):{"unsupported_ecosystem":0,"pseudo_package":0,"withheld_by_review":0,"deduplicated":0}
             }
         })
     }

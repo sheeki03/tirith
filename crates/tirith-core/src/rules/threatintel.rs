@@ -776,6 +776,12 @@ fn hostname_rule_for_source(source: threatdb::ThreatSource) -> (RuleId, Severity
         threatdb::ThreatSource::ThreatFoxIoc => {
             (RuleId::ThreatThreatFoxIoc, Severity::High, "IOC hostname")
         }
+        // An automatic list that nobody reviewed name by name must not block.
+        threatdb::ThreatSource::EmergingThreats => (
+            RuleId::ThreatMaliciousUrl,
+            Severity::Medium,
+            "hostname on a malware watch list",
+        ),
         // Enumerated explicitly (no `_` arm) so the compiler flags any new variant.
         threatdb::ThreatSource::OssfMalicious
         | threatdb::ThreatSource::DatadogMalicious
@@ -785,6 +791,8 @@ fn hostname_rule_for_source(source: threatdb::ThreatSource) -> (RuleId, Severity
         | threatdb::ThreatSource::FireholIp
         | threatdb::ThreatSource::TorExit
         | threatdb::ThreatSource::ExfilEndpoint
+        | threatdb::ThreatSource::GithubAdvisory
+        | threatdb::ThreatSource::RustSec
         | threatdb::ThreatSource::DigitalSide => (
             RuleId::ThreatMaliciousUrl,
             Severity::High,
@@ -812,6 +820,9 @@ fn ip_rule_for_source(source: threatdb::ThreatSource) -> (RuleId, Severity, &'st
         | threatdb::ThreatSource::PhishTank
         | threatdb::ThreatSource::FireholIp
         | threatdb::ThreatSource::ExfilEndpoint
+        | threatdb::ThreatSource::GithubAdvisory
+        | threatdb::ThreatSource::RustSec
+        | threatdb::ThreatSource::EmergingThreats
         | threatdb::ThreatSource::DigitalSide => {
             (RuleId::ThreatMaliciousIp, Severity::High, "malicious IP")
         }
@@ -2716,6 +2727,30 @@ mod tests {
             crate::verdict::action_from_findings(&findings),
             crate::verdict::Action::Block
         );
+    }
+
+    #[test]
+    fn an_emerging_threats_hostname_warns_and_a_reviewed_one_blocks() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let key = test_signing_key();
+        let mut writer = ThreatDbWriter::new(1_700_000_000, 97);
+        writer.add_hostname("watched.example", ThreatSource::EmergingThreats);
+        writer.add_hostname("reviewed.example", ThreatSource::ExfilEndpoint);
+        writer.add_hostname("cdn.reviewed.example", ThreatSource::EmergingThreats);
+        let db = ThreatDb::from_bytes(writer.build(&key).expect("build"), 0).expect("load");
+        for (host, action) in [
+            ("cdn.watched.example", crate::verdict::Action::Warn),
+            ("reviewed.example", crate::verdict::Action::Block),
+            ("a.cdn.reviewed.example", crate::verdict::Action::Block),
+        ] {
+            let command = format!("curl https://{host}/update");
+            let extracted = crate::extract::extract_urls(&command, ShellType::Posix);
+            let findings = check(&command, ShellType::Posix, &extracted, Some(&db));
+            assert!(findings
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::ThreatMaliciousUrl));
+            assert_eq!(crate::verdict::action_from_findings(&findings), action);
+        }
     }
 
     #[test]

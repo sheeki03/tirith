@@ -103,7 +103,7 @@ states and outstanding runs; stop and reconcile any change to that baseline.
 | Workflow | Trigger and authority | During the window |
 |---|---|---|
 | [Upstream pin watcher](https://github.com/sheeki03/tirith/blob/6f406e88267e0b658eae5820fcc6a7bd73b6a6ee/.github/workflows/threatdb-source-pins.yml) | Daily `37 2 * * *` UTC. Builds `tirith-threatdb-compile` and can push a branch and open or refresh a pin PR. | Pause the deployed writer. Never dispatch it as a read-only test or reuse an existing proposal. |
-| [This branch's replacement](../.github/workflows/threatdb-source-pins.yml) | Same filename, **manual only**, `main` only, `contents: read`. Produces test-key review artifacts, not a PR, accepted pins or a database for clients. | No schedule to resume. A branch dispatch cannot exercise the `main` job. |
+| [This branch's replacement](../.github/workflows/threatdb-source-pins.yml) | Same filename, daily `37 1 * * *` UTC or manual, `main` only. The trial job has `contents: read` and a test key. A second job with `contents: write` commits only the tested pins and `NOTICE`. See [how new source data gets in](threatdb-freshness.md#how-new-source-data-gets-in). | Pause it with the publisher: it can move `main`. A branch dispatch cannot exercise either job. |
 | [Production publisher](../.github/workflows/threatdb.yml) | Daily `15 4 * * *` UTC or manual on `main`. Fetches again, signs and can change `threatdb-current` and `main`. | Pause separately. A manual run is a production write, not a dry run. |
 | [Source health](../.github/workflows/threatdb-source-health.yml) | This branch defines daily `23 6 * * *` UTC and manual monitoring on `main`, read-only. | Leave monitoring in place where deployed. Neither a health report nor a new signature proves source adoption. |
 
@@ -134,12 +134,11 @@ states and outstanding runs; stop and reconcile any change to that baseline.
    external network.
 5. **Keep the writers paused through review and any authorized merge.**
    Recheck the deployed workflow bytes and effective permissions at the new
-   head. If the scheduled writer is still deployed, leave it disabled.
-   Only after confirming the manual replacement has no schedule, write
-   job, signing credentials or PR action may the owner authorize enabling
-   that replacement and dispatching it on `main` while publication stays
-   paused. Require artifact-only output for a valid proposal and no proposal
-   for a stale one. Do not restore the old PR writer or add a schedule.
+   head. If the old scheduled writer is still deployed, leave it disabled.
+   The replacement's trial job must have no write access and neither job a
+   signing key or PR action. Its second job may change only the pin file and
+   `NOTICE`, only after every trial passed on the current `main`. Require no
+   commit for a stale or unusual proposal. Do not restore the old PR writer.
 6. **Resume publication only by separate owner decision.** Require reviewed
    revisions, counts, signing configuration and an independently rehearsed
    [publication and rollback route](release-checklist.md#release-authority-prerequisites).

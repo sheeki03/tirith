@@ -91,6 +91,7 @@ def local_revision(parent, key, timestamp, previous=None):
             for index in [*range(count), 0]:
                 writer.writerow([f"fixture-{index}", "other", "npm", "registry", "other", "fixture"])
             writer.writerow(["same", "same", "npm", "registry", "other", "fixture"])
+            writer.writerow(["reviewed-real-package", "other", "pypi", "registry", "other", "fixture"])
     git("add", "--all")
     git("commit", "-qm", "Assign IDs" if key == OSSF else "fixture revision")
     revision, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
@@ -230,6 +231,7 @@ def contract_artifacts(args, sequence):
     with Path(args["--typosquats"]).open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     accepted = {r["malicious_package"] for r in rows if r["malicious_package"] != r["target_package"]}
+    accepted.remove("reviewed-real-package")
     ips = sum(not line.startswith("#") for line in Path(args["--feodo"]).read_text().splitlines())
     kev = len(load(Path(args["--cisa-kev"]))["vulnerabilities"])
 
@@ -245,7 +247,8 @@ def contract_artifacts(args, sequence):
                          unsupported_confirmed_shapes=0, reviewed_partial_records=0, snapshot_failures=0,
                          shared_service_indicators_withheld=0, direct_whole_package_claims=ossf),
             DD: counts(dd, files_read=2, files_rejected=0),
-            TYPO: counts(len(accepted), 1, unsupported_ecosystem=0, pseudo_package=1, deduplicated=1),
+            TYPO: counts(len(accepted), 2, unsupported_ecosystem=0, pseudo_package=1, withheld_by_review=1,
+                         deduplicated=1),
             FEODO: counts(ips), CISA: counts(kev), POPULAR: counts(50),
         },
     }
@@ -366,7 +369,7 @@ class CandidateValidationTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.scripts = self.root / ".github/scripts"
         self.scripts.mkdir(parents=True)
-        for name in ("threatdb_source_pins.py", "validate-threatdb-candidates.py"):
+        for name in ("threatdb_source_pins.py", "threatdb_adoption.py", "validate-threatdb-candidates.py"):
             shutil.copyfile(SCRIPTS / name, self.scripts / name)
         self.compiler = self.scripts / "fixture-compiler"
         shutil.copyfile(__file__, self.compiler)
@@ -380,6 +383,7 @@ deadline=$(command -v gtimeout || command -v timeout)
 exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
 """)
         for name in ("Cargo.lock", "Cargo.toml", ".github/scripts/hash-threatdb-tree.py",
+                     ".github/threatdb-confirmed-blocks.txt",
                      "crates/tirith/src/bin/tirith_threatdb_compile.rs", "crates/tirith-core/src/threatdb.rs",
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_inventory.rs",
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
@@ -449,7 +453,7 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
                         "--output-dir", self.candidates, "--api-fixture", api, "--now", WHEN, *options],
                        check=True, cwd=self.root, capture_output=True, timeout=10)
 
-    def validate(self, faults=None, expected=0):
+    def validate(self, faults=None, expected=0, options=()):
         pins.write_json(self.root / "faults.json", faults or {})
         pins.write_json(self.root / "history.json", [])
         startup = self.scripts / "startup"
@@ -458,7 +462,8 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
                    PATH=f".:{self.scripts}", BASH_ENV=str(startup), GIT_DIR="wrong", HTTPS_PROXY="inert",
                    TIRITH_THREATDB_SIGNING_KEY="inert", TIRITH_WATCHER_SIGNING_KEY="wrong", GITHUB_OUTPUT="inert")
         result = subprocess.run([sys.executable, self.scripts / "validate-threatdb-candidates.py",
-                                 "--compiler", self.compiler, "--candidates", self.candidates, "--output", self.output],
+                                 "--compiler", self.compiler, "--candidates", self.candidates, "--output", self.output,
+                                 *options],
                                 cwd=self.scripts, env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         self.assertNotIn(UNTRUSTED, result.stdout + result.stderr)
@@ -481,6 +486,9 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
         self.assertEqual(result["status"], "eligible")
         self.assertEqual(result["stale_sources"], [OSSF])
         self.assertEqual(result["proposal_sources"], [OSSF, DD])
+        # Without comparison lists the trial can pass, but a person decides.
+        self.assertFalse(result["automatic"])
+        self.assertEqual(result["hold"], [{"reason": "not_compared", "examples": []}])
         self.assertEqual([row["changes"] for row in self.history if row["compiled"]], [[], [OSSF], [DD], [OSSF, DD]])
         self.assertEqual([row["borrowed"] for row in self.history], [[], [DD, TYPO], [OSSF, TYPO], [OSSF, DD, TYPO]])
         reports = [load(self.output / f"reports/{key}.json") for key in ("baseline", OSSF, DD, "combined")]
@@ -635,7 +643,10 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
                 (checkout, 0, None)):
             with self.subTest(head=head, status=status):
                 summary.write_text("")
+                outputs = self.root / "outputs"
+                outputs.write_text("")
                 env = dict(PATH=str(self.scripts), RUNNER_TEMP=str(self.root), GITHUB_STEP_SUMMARY=str(summary),
+                           GITHUB_OUTPUT=str(outputs),
                            GITHUB_REPOSITORY="owner/project", GITHUB_SHA=checkout,
                            FIXTURE_HEAD=head, FIXTURE_STATUS=str(status))
                 result = subprocess.run(["/bin/bash", "-c", script], env=env, cwd=self.root,
@@ -648,10 +659,22 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
                     self.assertIn(reason, text)
                     self.assertNotIn("validation: partial", text)
                     self.assertNotIn("Reviewable:", text)
+                    self.assertEqual(outputs.read_text(), "")
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("validation: partial", text)
                     self.assertIn(f"Reviewable: {OSSF}", text)
+                    self.assertIn("Needs a person: not_compared", text)
+                    self.assertEqual(outputs.read_text(), "automatic=false\n")
+
+    def test_missing_comparison_lists_leave_the_trials_valid_and_the_decision_to_a_person(self):
+        self.discover(changed=(TYPO,))
+        result = self.validate(options=("--references", self.root / "missing"))
+        self.assertEqual((result["status"], result["proposal_sources"]), ("eligible", [TYPO]))
+        self.assertIs(result["automatic"], False)
+        self.assertTrue(result["hold"][0]["reason"].startswith("no_comparison:"))
+        report = load(self.output / "reports/combined.json")
+        self.assertEqual((report["status"], report["adoption"]["hold"]), ("passed", result["hold"]))
 
     def test_no_changes_needs_neither_network_nor_compiler(self):
         self.discover(changed=())

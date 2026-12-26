@@ -1,0 +1,234 @@
+# Hosts from incident reports that a person read and picked one by one.
+# A match blocks the command. Never add a shared service, a hacked business or an
+# address, and never import a report as a whole.
+#
+# Cisco Talos, https://github.com/Cisco-Talos/IOCs, CC0-1.0
+# Huntress, https://github.com/huntresslabs/threat-intel, MIT, see NOTICE
+# Datadog, https://github.com/DataDog/indicators-of-compromise, Apache-2.0, see NOTICE
+#
+# source host NAME report
+
+# Talos, fake job interviews with a GolangGhost infostealer, June 2025.
+reviewed host api.auto-fixer.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.autocamfixer.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.autodriverfix.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.camdriversupport.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.camera-drive.org talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.camtechdrivers.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.camtuneup.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.drive-release.cloud talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.drivercams.cloud talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.driversofthub.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.fixdiskpro.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.nvidia-drive.cloud talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.nvidia-release.org talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.nvidia-release.us talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.quickcamfix.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.quickdriverupdate.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.smartdriverfix.cloud talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.vcamfixer.online talos/2025/06/python-version-of-golangghost-rat
+reviewed host api.web-cam.cloud talos/2025/06/python-version-of-golangghost-rat
+reviewed host assesstrack.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host coinbase.talenthiringtool.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host coinbase.talentmonitoringtool.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host crosstheages.skillence360.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host digitaltalent.review talos/2025/06/python-version-of-golangghost-rat
+reviewed host doodles.skillquestions.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host evalassesso.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host evalswift.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host fast-video-recording.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host kraken.livehiringpro.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host krakenhire.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host livetalentpro.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host parallel.eskillora.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host parallel.eskillprov.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host provevidskillcheck.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host quantumnodespro.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host quiz-nest.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host robinhood.ecareerscan.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host skill.vidintermaster.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host talent-hiringtalk.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host uniswap.prehireiq.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host uniswap.speakure.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host uniswap.testforhire.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host www.hireviavideo.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host www.smartvideohire.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host www.talent-hiringstep.com talos/2025/06/python-version-of-golangghost-rat
+reviewed host yuga.skillquestions.com talos/2025/06/python-version-of-golangghost-rat
+
+# Talos, n8n webhooks that deliver malware, April 2026.
+reviewed host majormetalcsorp.com talos/2026/04/n8n-n8mare
+reviewed host monicasue.app.n8n.cloud talos/2026/04/n8n-n8mare
+reviewed host onedrivedownload.zoholandingpage.com talos/2026/04/n8n-n8mare
+reviewed host pagepoinnc.app.n8n.cloud talos/2026/04/n8n-n8mare
+
+# Talos, Starland RAT and fake developer sites, July 2026. Names of legitimate sites that were abused are left out.
+reviewed host aipythondevs.com talos/2026/07/new-starland-rat-and-WLDR-implant-campaign
+reviewed host web-devtools.com talos/2026/07/new-starland-rat-and-WLDR-implant-campaign
+reviewed host zynaris.io talos/2026/07/new-starland-rat-and-WLDR-implant-campaign
+
+# Talos, ClearFake with WebDAV, September 2026.
+reviewed host br.hugo-lapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host dau.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host dmt.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host doh.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host en.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd-api-irc.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd-api-iris.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd-api-irs.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd-api-rop.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd-api-zog.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd.gstats-api-contact.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fd.gstats-api-contd.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fgp.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host fr.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host geo.estimator-undermostshelving.in.net talos/2026/09/clearfake-webdav-infection-chain
+reviewed host jup.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host kffd3.vexlatech.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host kffd3.vogueatelier.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host kr.cedar2glanz.ru talos/2026/09/clearfake-webdav-infection-chain
+reviewed host lb.propertyfind.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host leaguejazire.com talos/2026/09/clearfake-webdav-infection-chain
+reviewed host metrics.demobunfiber.top talos/2026/09/clearfake-webdav-infection-chain
+reviewed host mgo.gstats-api-contact.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host paf.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host paternal-angrily.com talos/2026/09/clearfake-webdav-infection-chain
+reviewed host pf.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host phys.stunned-amniotic.com talos/2026/09/clearfake-webdav-infection-chain
+reviewed host pkg.vogueatelier.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host pt.hugo-lapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host riyazinikokar.xyz talos/2026/09/clearfake-webdav-infection-chain
+reviewed host sdx.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host smart.hugo-mapp.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host sp1.gstats-api-coni.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host sp13.gstats-api-coni.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host sp13.gstats-api-cont.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host static.quorashift.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host tnt.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host update.dubbedmuch.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host wdm.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host wdm.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host wdx.unguidedfreewill.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host wdx.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host wix.velqo7.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host xn--b1ahgbfifq.gstats-api-cont.co talos/2026/09/clearfake-webdav-infection-chain
+reviewed host xn--b1aluem3j.gstats-api-contd.cc talos/2026/09/clearfake-webdav-infection-chain
+reviewed host xn--i-ctbr1afp.gstats-api-contd.cc talos/2026/09/clearfake-webdav-infection-chain
+
+# Talos, Silent Lynx, October 2026. Only the names that imitate an update service or a tool.
+reviewed host auth-update-check.myddns.me talos/2026/10/uat-6275-silent-lynx
+reviewed host blog-tecnet-microsoft.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host blog-tecnet-microsoft.servegame.com talos/2026/10/uat-6275-silent-lynx
+reviewed host blog-tecnet-microsoft.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host catalog-update-microsoft.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host catalog-update-microsoft.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host catalog-update-unix-systems.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host catalog-update-update-microsoft.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host cdn-redhatcom.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host cdn-redhatupdate.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host ctldl-windowsupdate.ddns.net talos/2026/10/uat-6275-silent-lynx
+reviewed host debian-update-system.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host drivers-microsoft-catalog.serveirc.com talos/2026/10/uat-6275-silent-lynx
+reviewed host drivers-windows-update.serveirc.com talos/2026/10/uat-6275-silent-lynx
+reviewed host gptbot.sytes.net talos/2026/10/uat-6275-silent-lynx
+reviewed host licensing-mp-microsoft.serveexchange.com talos/2026/10/uat-6275-silent-lynx
+reviewed host linux-update-system.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host microsoft-secure-login.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host microsoft-service-manager.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host microsoft-update-catalog.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host microsoft-updates-check-windows.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host microsoft-updates-windows.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host microsoft-ws-updates.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host mirror-centos-vault.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host msedge-api-cdp-microsoft.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host msws-updates.ddns.me talos/2026/10/uat-6275-silent-lynx
+reviewed host n8nbot.sytes.net talos/2026/10/uat-6275-silent-lynx
+reviewed host ntservicepack-update-microsoft.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host repo-centos-webstatic-world.securitytactics.com talos/2026/10/uat-6275-silent-lynx
+reviewed host repo-centos-webtatic.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host repo-ubuntu-webstatic-world.securitytactics.com talos/2026/10/uat-6275-silent-lynx
+reviewed host security-updates-microsoft.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host serviceupdate.dynns.com talos/2026/10/uat-6275-silent-lynx
+reviewed host support-service-update.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host sysupdate.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host telecommand-telemetry-microsoft.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host update-service-host.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host updates-check-microsoft.ddns.net talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-config-update.myddns.me talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-rms.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-update-catalog.serveftp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-update-server-microsoft.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-update-ws.servehttp.com talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-update.damnserver.com talos/2026/10/uat-6275-silent-lynx
+reviewed host windows-updates-check.ddns.net talos/2026/10/uat-6275-silent-lynx
+reviewed host windowsupdate-microsoft-com.servehttp.com talos/2026/10/uat-6275-silent-lynx
+
+# Huntress, fake Google and DocuSend tools, August 2026.
+reviewed host 1foqo.lat huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host 2fksf.lat huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host 3pqow.lat huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host apple-googleapi.com huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host docsend.online huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host eu03hub.com huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host gapidriver.com huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host microsoft.eu02hub.com huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host msedgewebview1.pro huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host msedgewebview2.pro huntress/2026-08/20260819_google-maldoc-defcon-ta
+reviewed host web12api.com huntress/2026-08/20260819_google-maldoc-defcon-ta
+
+# Huntress, ClickFix with macOS and Windows payloads, October 2026.
+reviewed host embersandbites.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host grillmasterchef.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host grillrecipespro.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host homelygrill.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host kiriosyka.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host liokida.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host orders-amazon-com.advancedfences.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host perfectgrillrecipes.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+reviewed host thegrilljournal.com huntress/2026-10/20261021_IoC_finger-lickin-bad
+
+# Huntress, fake game installers, September 2026.
+reviewed host a0700877.xsph.ru huntress/2026-09/20260909_fake_GTA6_installer
+
+# Huntress, fake game installers, December 2026.
+reviewed host 24hocst.help huntress/2026-12/20261204_IoC_GTA6
+reviewed host afforabl3.com huntress/2026-12/20261204_IoC_GTA6
+reviewed host bl4ckyhills.com huntress/2026-12/20261204_IoC_GTA6
+reviewed host bugerror.info huntress/2026-12/20261204_IoC_GTA6
+reviewed host chalx.live huntress/2026-12/20261204_IoC_GTA6
+reviewed host devpse.wiki huntress/2026-12/20261204_IoC_GTA6
+reviewed host fforket.shop huntress/2026-12/20261204_IoC_GTA6
+reviewed host fightwa.biz huntress/2026-12/20261204_IoC_GTA6
+reviewed host heaucts.click huntress/2026-12/20261204_IoC_GTA6
+reviewed host iniiniiniiniiniini.duckdns.org huntress/2026-12/20261204_IoC_GTA6
+reviewed host keyw0rd.com huntress/2026-12/20261204_IoC_GTA6
+reviewed host lavlavlavlavlavlav.duckdns.org huntress/2026-12/20261204_IoC_GTA6
+reviewed host lloomify.com huntress/2026-12/20261204_IoC_GTA6
+reviewed host moooooooooooops.cv huntress/2026-12/20261204_IoC_GTA6
+reviewed host mopsteam.cc huntress/2026-12/20261204_IoC_GTA6
+reviewed host registry.grove-canvas.work huntress/2026-12/20261204_IoC_GTA6
+reviewed host shortgala.top huntress/2026-12/20261204_IoC_GTA6
+reviewed host tefhvibe.com huntress/2026-12/20261204_IoC_GTA6
+reviewed host ventuxe.biz huntress/2026-12/20261204_IoC_GTA6
+reviewed host voltolse.com huntress/2026-12/20261204_IoC_GTA6
+reviewed host warnoff5.info huntress/2026-12/20261204_IoC_GTA6
+
+# Huntress, payload hosts of the NemesIIS attacks, December 2026.
+reviewed host kaquanhao.oss-cn-hongkong.aliyuncs.com huntress/2026-12/20261210_IoC_NemesIIS
+reviewed host pub-9156483da38d45109355f96a7ae12cc1.r2.dev huntress/2026-12/20261210_IoC_NemesIIS
+reviewed host td-pool-01.f1push-eino.workers.dev huntress/2026-12/20261210_IoC_NemesIIS
+
+# Datadog Security Labs, fake 1Password sign-in pages, September 2025 to February 2026.
+reviewed host 0nepass-word.com datadog/1Phish/iocs.csv
+reviewed host 1pass-wrd.com datadog/1Phish/iocs.csv
+reviewed host 1passwod.net datadog/1Phish/iocs.csv
+reviewed host 1passwords.co datadog/1Phish/iocs.csv
+reviewed host 1possword.com datadog/1Phish/iocs.csv
+reviewed host login-1password.com datadog/1Phish/iocs.csv
+reviewed host lon-pass-word.com datadog/1Phish/iocs.csv
+reviewed host lpasswod.com datadog/1Phish/iocs.csv
+reviewed host on-pass-word.com datadog/1Phish/iocs.csv
+reviewed host on-pssword.com datadog/1Phish/iocs.csv
+reviewed host one-passw0rd.com datadog/1Phish/iocs.csv
+reviewed host onepass-word.com datadog/1Phish/iocs.csv
+reviewed host signin-1psswoord.com datadog/1Phish/iocs.csv

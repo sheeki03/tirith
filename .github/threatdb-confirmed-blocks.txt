@@ -1,0 +1,6 @@
+# Blocks that the nightly source watcher held and a person then found to be right.
+# A line lets the next run adopt them. It never adds or removes a block itself.
+#
+#   host NAME | address IPV4 | npm NAME | pypi NAME | rubygems NAME | ...
+#
+# Write the date and the evidence above each entry.
