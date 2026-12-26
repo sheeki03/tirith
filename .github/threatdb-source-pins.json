@@ -19,11 +19,11 @@
     },
     "ossf_malicious_packages": {
       "candidate_policy": "latest_assign_ids",
-      "commit": "2b36acc0b51619efa7388dbba332284e6b577b1b",
-      "commit_timestamp": "2026-12-23T12:42:45Z",
+      "commit": "39f2da0fc849c17303283ebe49aa8af2e79056f8",
+      "commit_timestamp": "2026-12-26T02:23:42Z",
       "max_lag_hours": 48,
       "repository": "ossf/malicious-packages",
-      "selected_at": "2026-12-23T16:22:05Z"
+      "selected_at": "2026-12-26T11:26:43Z"
     }
   }
 }
