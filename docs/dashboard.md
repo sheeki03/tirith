@@ -1,8 +1,9 @@
 # Local dashboard
 
-The dashboard is a local web page for checking and changing your own Tirith
-setup. It runs on your computer only, needs no account, and loads no fonts,
-scripts or other content from the network.
+The dashboard is a local web page. It shows what is set up on this computer,
+what is missing, and the one command or button for each missing step. It runs on
+your computer only, needs no account, and loads no fonts, scripts or other
+content from the network.
 
 ## Open it
 
@@ -26,35 +27,110 @@ again. The service stops on its own after 30 minutes without activity.
 
 ## Pages
 
-- **Overview:** what is configured and what has actually been observed, with
-  the next action to take. Run an explicit [project review](project-review.md)
-  or [inspect an npm tarball](npm-inspection.md) in the service's project
-  directory.
-- **Activity:** recent recorded checks, newest first, with older pages on
-  request. Label an operation as expected or unexpected; a label is review
-  metadata and never grants trust.
-- **Protection:** compare the Comfortable, Balanced and Strict profiles and
-  change personal settings. Every change shows a preview first. See
-  [profiles and settings](profiles-and-settings.md). An optional switch, off by
-  default, blocks every [agent skill](troubleshooting.md#agent-skills) install.
-- **Exceptions:** list, explain, shorten and revoke [trust grants](trust-grants.md).
-- **Integrations:** shell and agent integrations and their state.
-- **Settings:**
-  - the running version and install channel, with the exact upgrade and
-    rollback command to copy into a terminal;
-  - **Refresh threat DB now**, which runs the same signed update as
-    `tirith threat-db update` and shows [freshness](threatdb-freshness.md);
-  - [team policy](team-policy.md) connection, activation, rollout review and
-    reports;
-  - saved changes and recovery (status, retry, cancel and undo of every saved
-    operation);
-  - a support report built only from the incidents and saved changes you
-    select, previewed and downloaded with fresh redaction;
-  - audit segment retention: rotate, export and delete retained segments.
+### Overview
 
-Every change goes through a typed plan that you review and apply, and is saved
-with an operation ID. Closing the tab does not cancel an accepted job; inspect
-the saved operation before retrying (`tirith policy operation OPERATION_ID`).
+The headline says one of these things:
+
+- **Tirith is not set up in your terminal yet:** no shell starts Tirith.
+- **Almost done: open a new terminal:** a shell starts Tirith, but no open
+  terminal has loaded it.
+- **PowerShell starts Tirith in a new terminal** (on Windows): the start-up file
+  is right. The page cannot count open terminals there, and it cannot see whether
+  Windows PowerShell runs start-up files at all. If a new Windows PowerShell
+  window says that running scripts is disabled, Tirith is not active there. Run
+  `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` and open a new window.
+- **Tirith is running in N open terminals:** that many open terminals have
+  loaded the current hook. The page also says when terminals still use an older
+  hook.
+- **Tirith cannot read your policy:** a policy file has a mistake. The headline
+  adds **so it refuses every command** when a shell that can block starts Tirith.
+  `tirith policy validate` names the field or the line. It checks one file, so
+  give it a path when another file has the mistake: `tirith policy validate PATH`.
+
+A loaded hook does not prove that Tirith can block in that terminal. Only
+`tirith doctor --verify-shell`, run in the terminal itself, tests that. See
+[caller-shell verification](caller-shell-verification.md).
+
+**Get started** has four steps. Each open step has one button or one command, or
+says what you have to do by hand:
+
+1. Your terminal: adds Tirith to the start-up file of your shell. This step stays
+   open until your usual shell starts Tirith, also when another shell does.
+2. How strict: choose a profile. Balanced is recommended.
+3. The list of known malicious packages and sites: download or refresh it.
+4. Coding agents: how many of the agents on this computer are set up, and which
+   of them only get Tirith's tools.
+
+While Tirith cannot read your policy, it refuses changes. Correct the policy file
+first; then the steps have their buttons again.
+
+When all four are done, the list becomes one line that you can open. Below it
+you can start a [project review](project-review.md) or
+[inspect an npm tarball](npm-inspection.md) in the project folder.
+
+### Activity
+
+The commands that Tirith checked, newest first, and what it did: allowed, warned,
+asked first or blocked. Each rule has its title, its ID and advice. **Show older
+entries** reads further back. You can label a command as expected or unexpected.
+A label is only a note and never allows a command.
+
+### Protection
+
+- The Comfortable, Balanced and Strict profiles. The page marks the one in use.
+- **Agent skill installs:** a switch, off by default, that blocks every
+  [agent skill](troubleshooting.md#agent-skills) install.
+- **Package lookups:** what Tirith sends to OSV, deps.dev and ecosyste.ms before
+  a package install, and how to turn it off.
+- **Label your production accounts:** the command that tells Tirith which cloud
+  account or cluster is production.
+- **Try a profile on your own commands:** compares the decisions before and after
+  a change. It runs none of the commands.
+- **Advanced settings:** every personal setting of
+  [profiles and settings](profiles-and-settings.md), with its value now and where
+  that value comes from.
+
+### Exceptions
+
+List, explain, shorten and revoke [trust grants](trust-grants.md).
+
+### Integrations
+
+- **Your terminals:** each shell on this computer, whether it starts Tirith, and
+  the command to set it up or repair it. In Nushell Tirith can only warn. Bash
+  blocks only after a self-test, which runs when you set up Bash or run
+  `tirith doctor` in it.
+- **Coding agents:** each agent that Tirith found, for your account or this
+  project: up to date, needs an update, or not set up, with the command to run.
+  Some agents, such as Codex, get Tirith's tools but no hook for every command.
+  An up-to-date hook does not prove that the agent loads it.
+- Reviewed setup, repair and removal for one shell, and the steps of the blocking
+  test.
+
+### Settings
+
+- **Version and updates:** the running version and the command that upgrades it.
+  The page does not look for a newer version and never replaces the program. It
+  says when this computer has more than one Tirith program.
+- **After an upgrade:** open a new terminal, update the hooks of your coding
+  agents, and restart the daemon if you use it.
+- **Threat database:** how many entries it has, the last check, and how often it
+  is refreshed. When the automatic refresh is off, the page calls a list **Old**
+  after two days. **Refresh threat DB now** runs the same signed update as
+  `tirith threat-db update`. See [freshness](threatdb-freshness.md).
+- **Saved changes and recovery:** open, retry, cancel or undo a saved change.
+- Move, export or delete old log entries.
+- A support report with only the entries and changes that you select. You see it
+  before you download it.
+- [Team policy](team-policy.md) and administrator approval, both closed until you
+  open them. Team policy is open when this computer uses a policy server.
+
+## Changes
+
+You see every change before it is applied, and it is saved with an operation ID.
+Closing the tab does not cancel a change that is running. Look at the saved
+change before you try again: open it in Settings, or run
+`tirith policy operation OPERATION_ID`.
 
 ## The older HTML report
 
@@ -84,9 +160,10 @@ are not affected. See `tirith dashboard --help`.
 
 ## Limits
 
-- The dashboard is a configuration view. It cannot observe that the shell you
-  are typing in blocks commands; run `tirith doctor --verify-shell` in that
-  shell for that.
+- The dashboard cannot see whether Tirith blocks commands in a terminal. Run
+  `tirith doctor --verify-shell` in that terminal for that.
+- The list of coding agents covers your account and the folder in which the
+  dashboard was started.
 - It never replaces the Tirith binary, asks for credentials or elevates. Binary
   updates stay in the terminal.
 - "Refresh threat DB now" refuses a redirected database path, an

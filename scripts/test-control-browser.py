@@ -346,6 +346,108 @@ def request(origin, token, csrf, path, body=None):
         return json.loads(body)
 
 
+def check_page_states(page):
+    """Change single fields of real answers: the page may claim only what they say."""
+    changed = {}
+    names = {"zsh": "Zsh", "bash": "Bash", "pwsh": "PowerShell 7", "powershell": "Windows PowerShell"}
+    watched = ("/api/state", "/api/integrations", "/api/policy", "/api/freshness", "/api/plans")
+
+    def matches(url):
+        return urllib.parse.urlsplit(url).path in watched
+
+    def answer(route):
+        path = urllib.parse.urlsplit(route.request.url).path
+        if path == "/api/plans":
+            route.fulfill(status=409, content_type="application/json",
+                          body=json.dumps({"error": "fixture refusal", "diagnostics": ["fixture reason"]}))
+            return
+        response = route.fetch(timeout=40000)
+        route.fulfill(response=response, body=json.dumps({**response.json(), **changed.get(path, {})}))
+
+    def shell(name, state="set_up", reach="blocks", **fields):
+        command = None if state == "set_up" else f"tirith setup shell --shell {name}"
+        return {"shell": name, "name": names[name], "usual": False, "state": state, "reach": reach, "command": command, **fields}
+
+    def show(shells, terminals=0, policy=None, freshness=None, view="Overview", **state):
+        count = None if terminals is None else {"current": terminals, "stale": 0, "more_possible": False}
+        state = {"shells": shells, "terminals": count, **state}
+        changed.update({"/api/state": state, "/api/integrations": state, "/api/policy": policy or {}, "/api/freshness": freshness or {}})
+        page.get_by_role("button", name=view, exact=True).click()
+        page.locator('#content[aria-busy="false"]').wait_for()
+        return page.locator("#content .hero").inner_text() if view == "Overview" else page.locator("#content").inner_text()
+
+    def step(number, state, *texts, buttons):
+        row = page.locator("#content .steps > li").nth(number - 1)
+        assert row.locator(".row > .badge").inner_text() == state, row.inner_text()
+        for text in texts:
+            assert text in row.inner_text(), (text, row.inner_text())
+        assert row.get_by_role("button").all_text_contents() == buttons, row.inner_text()
+
+    page.route(matches, answer)
+    zsh_missing = shell("zsh", "not_set_up", usual=True)
+    unreadable = {"source_path": "fail-closed"}
+    first = "Correct the policy file first."
+
+    # An unreadable policy stops commands only where a shell that can block starts Tirith.
+    hero = show([zsh_missing], policy=unreadable)
+    assert "does not check the commands that you type" in hero and "refuses every command" not in hero, hero
+    step(1, "To do", first, buttons=[])
+    step(2, "To do", first, buttons=[])
+    step(3, "To do", first, buttons=[])
+    hero = show([shell("zsh", usual=True)], policy=unreadable)
+    assert "so it refuses every command" in hero and "does not check" not in hero, hero
+    hero = show([shell("bash", reach="warns_only", usual=True)], policy=unreadable)
+    assert "refuses every command" not in hero and "can only warn" in hero, hero
+
+    # An open terminal of another shell does not finish the usual one.
+    hero = show([zsh_missing, shell("bash")], terminals=1)
+    assert "Tirith is running in 1 open terminal" in hero and "Zsh, your usual shell, does not start Tirith." in hero, hero
+    step(1, "To do", "Bash starts Tirith, but Zsh, your usual shell, does not.", buttons=["Set up Zsh"])
+    show([shell("zsh", usual=True), shell("bash", "not_set_up", "not_tested")], terminals=1)
+    step(1, "Done", "Zsh starts Tirith.", buttons=[])
+
+    # The service knows more about a shell than the page; without a command there is none to copy.
+    hero = show([shell("bash", reach="warns_only", usual=True, note="Fixture limit with `code`.")])
+    assert "Fixture limit with code." in hero and "can only warn" not in hero, hero
+    by_hand = shell("pwsh", "broken", usual=True, command=None, note="Fixture manual step.")
+    show([by_hand])
+    step(1, "To do", "Fixture manual step.", buttons=[])
+    integrations = show([by_hand], view="Integrations")
+    assert "Fixture manual step." in integrations, integrations
+    terminals = page.locator("#content section").filter(has=page.get_by_role("heading", name="Your terminals", exact=True))
+    assert terminals.get_by_role("button").count() == 0
+
+    # Windows PowerShell can refuse the start-up file; the page names the sign and the command.
+    windows = {"project": "C:\\shop", "terminals": None}
+    allow = "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"
+    assert allow in show([shell("powershell", usual=True)], **windows)
+    assert allow in show([shell("powershell", usual=True)], view="Integrations", **windows)
+    assert allow not in show([shell("pwsh", usual=True)], **windows)
+    elsewhere = show([shell("pwsh", usual=True), shell("powershell")])
+    assert "start-up file of PowerShell 7." in elsewhere and "Windows PowerShell" not in elsewhere, elsewhere
+
+    # Without an automatic refresh an old list is still old.
+    ready = {"installed": True, "status": "ok", "refresh_interval_hours": 0, "error": None, "counts": None}
+    codex = {"tool": "codex", "name": "Codex", "scope": "user", "state": "set_up", "reach": "on_request"}
+    show([zsh_missing], freshness={**ready, "age_hours": 49.0}, agents=[codex])
+    step(3, "To do", buttons=["Refresh the list"])
+    step(4, "Done", "Codex can use Tirith's tools, but Tirith does not check every command that it runs.", buttons=["Open Integrations"])
+    show([zsh_missing], freshness={**ready, "age_hours": 47.0})
+    step(3, "Done", buttons=[])
+
+    # A refusal is an answer: there is nothing to retry and nothing pending.
+    for _ in range(2):
+        page.get_by_role("button", name="Set up Zsh", exact=True).click()
+        page.get_by_role("heading", name="Tirith did not accept this change", exact=True).wait_for()
+        details = page.locator("#operation-content").inner_text()
+        assert "fixture refusal" in details and "fixture reason" in details, details
+        assert page.locator("#operation-actions button").count() == 0
+        page.get_by_role("button", name="Close change details").click()
+    page.unroute(matches, answer)
+    page.get_by_role("button", name="Refresh", exact=True).click()
+    page.locator('#content[aria-busy="false"]').wait_for()
+
+
 def run(binary, output):
     report = {"schema_version": 1, "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "checks": [], "operation_observations": [], "api_observations": [],
@@ -416,9 +518,19 @@ def run(binary, output):
                     page.get_by_role("heading", name="Overview", exact=True).wait_for()
                     page.locator('#content[aria-busy="false"]').wait_for()
                     assert "token=" not in page.url and "code=" not in page.url
-                    assert page.get_by_text("Configured. Verify in your shell.").count() or page.get_by_text("Check your integration.").count()
+                    page.get_by_role("heading", name="Tirith is not set up in your terminal yet", exact=True).wait_for()
+                    page.get_by_role("heading", name="Get started", exact=True).wait_for()
+                    steps = page.locator("#content .steps > li")
+                    assert steps.count() == 4
+                    for index in range(4):
+                        state = steps.nth(index).locator(".row > .badge").inner_text()
+                        assert state in ("Done", "To do"), state
+                        assert steps.nth(index).get_by_role("button").count() == 1 or state == "Done"
+                    assert "protected" not in page.locator("#content").inner_text().lower()
                     page.screenshot(path=str(output / "overview-wide.png"), full_page=True)
                     report["checks"].append("overview_uses_evidence_not_assumed_blocking")
+                    check_page_states(page)
+                    report["checks"].append("overview_and_integrations_claim_only_what_the_answers_say")
                     page.get_by_label("Project-relative files (optional)", exact=True).fill("package.json")
                     page.get_by_role("button", name="Inspect selected project files", exact=True).click()
                     page.get_by_role("button", name="Recheck retained file identities", exact=True).wait_for()
@@ -463,13 +575,13 @@ def run(binary, output):
                     assert activity_rows.first.inner_text() == hostile
                     assert activity_rows.nth(1).inner_text() == "history-check-599"
                     assert activity_rows.count() == 100
-                    page.get_by_role("button", name="Load older bounded page", exact=True).click()
+                    page.get_by_role("button", name="Show older entries", exact=True).click()
                     page.get_by_text("history-check-401", exact=True).wait_for()
                     assert activity_rows.count() == 200
                     assert activity_rows.first.inner_text() == hostile
                     assert activity_rows.nth(100).inner_text() == "history-check-500"
                     page.get_by_role("button", name="Refresh recent activity", exact=True).click()
-                    page.get_by_text("100 recorded checks among 100 loaded records", exact=False).wait_for()
+                    page.get_by_text("Showing 100 checks in 100 entries", exact=False).wait_for()
                     assert activity_rows.count() == 100
                     report["checks"].append("activity_opens_newest_pages_older_and_refreshes_without_reordering")
                     page.get_by_role("button", name="Record expectation", exact=True).click()
@@ -488,8 +600,8 @@ def run(binary, output):
                     page.get_by_role("button", name="Close change details").click()
                     report["checks"].append("incident_annotation_is_reviewed_metadata_and_undoable")
                     page.get_by_role("button", name="Protection", exact=True).click()
-                    page.get_by_role("button", name="Review recent friction", exact=True).click()
-                    page.get_by_role("heading", name="Recent friction review", exact=True).wait_for()
+                    page.get_by_role("button", name="Review recent warnings", exact=True).click()
+                    page.get_by_role("heading", name="Recent warnings", exact=True).wait_for()
                     page.get_by_role("button", name="Close change details").click()
                     report["checks"].append("bounded_tuning_review_loads_without_mutating_policy")
                     large_org_policy = managed_root / ".tirith/policy.yaml"
@@ -526,7 +638,7 @@ def run(binary, output):
                     page.get_by_role("button", name="Compare and review").nth(1).click()
                     page.get_by_role("columnheader", name="Effective now and source", exact=True).wait_for()
                     assert page.locator("#operation-content .policy-field-control").count() > 0
-                    assert "effective result remains unverified" in page.locator("#operation-content").inner_text()
+                    assert "Tirith reads the values in effect again after the change." in page.locator("#operation-content").inner_text()
                     page.get_by_role("button", name="Create change plan", exact=True).click()
                     page.get_by_role("button", name="Apply reviewed change", exact=True).wait_for()
                     assert "protection_profile" not in policy.read_text()
@@ -535,15 +647,18 @@ def run(binary, output):
                     assert "balanced" in policy.read_text()
                     assert not (config / "policy.yaml").exists()
                     assert "preserve-browser-fixture" in policy.read_text()
-                    page.get_by_text("These are the resolver’s current values.", exact=False).wait_for()
+                    page.get_by_text("Tirith read these values again after the change.", exact=False).wait_for()
                     page.get_by_role("heading", name="approval_rules", exact=True).wait_for()
                     page.screenshot(path=str(output / "profile-completed.png"), full_page=True)
                     page.get_by_role("button", name="Undo owned change", exact=True).click()
                     page.locator("#operation-content .badge").filter(has_text="undone").wait_for(timeout=40000)
                     assert "protection_profile" not in policy.read_text()
-                    page.get_by_text("These are the resolver’s current values.", exact=False).wait_for()
+                    page.get_by_text("Tirith read these values again after the change.", exact=False).wait_for()
                     report["checks"].append("profile_preview_apply_readback_undo_preserves_yml")
                     page.get_by_role("button", name="Close change details").click()
+                    # Three buttons have this name, so the focus goes to the title and not to another profile.
+                    page.locator('#content[aria-busy="false"]').wait_for()
+                    assert page.evaluate("document.activeElement.id") == "title"
                     page.get_by_role("button", name="Protection", exact=True).click()
                     page.locator('#content[aria-busy="false"]').wait_for()
                     page.get_by_label("Setting", exact=True).select_option("strict_warn")
@@ -554,16 +669,32 @@ def run(binary, output):
                     page.get_by_role("button", name="Create change plan", exact=True).click()
                     page.get_by_role("button", name="Apply reviewed change", exact=True).click()
                     page.get_by_role("button", name="Undo owned change", exact=True).wait_for(timeout=40000)
-                    page.get_by_text("These are the resolver’s current values.", exact=False).wait_for()
-                    readback = page.locator("#operation-content section").filter(has=page.get_by_role("heading", name="Current effective readback", exact=True))
+                    page.get_by_text("Tirith read these values again after the change.", exact=False).wait_for()
+                    readback = page.locator("#operation-content section").filter(has=page.get_by_role("heading", name="Values in effect now", exact=True))
                     assert readback.get_by_role("heading", name="strict_warn", exact=True).count() == 1
-                    assert readback.get_by_text("true", exact=True).count() == 1
+                    assert readback.get_by_text("On", exact=True).count() == 1
                     page.get_by_role("button", name="Undo owned change", exact=True).click()
                     page.locator("#operation-content > .badge").filter(has_text="undone").wait_for(timeout=40000)
-                    page.get_by_text("These are the resolver’s current values.", exact=False).wait_for()
-                    assert readback.get_by_text("false", exact=True).count() == 1
+                    page.get_by_text("Tirith read these values again after the change.", exact=False).wait_for()
+                    assert readback.get_by_text("Off", exact=True).count() == 1
                     page.get_by_role("button", name="Close change details").click()
                     report["checks"].append("personal_setting_preview_apply_and_undo_show_fresh_effective_values")
+
+                    # The new settings keep their JSON type: hours are a number.
+                    page.locator('#content[aria-busy="false"]').wait_for()
+                    page.get_by_label("Setting", exact=True).select_option("auto_update_hours")
+                    page.get_by_label("Personal value", exact=True).select_option("72")
+                    with page.expect_request(lambda sent: urllib.parse.urlsplit(sent.url).path == "/api/settings/preview") as hours:
+                        page.get_by_role("button", name="Compare personal change", exact=True).click()
+                    assert hours.value.post_data_json == {"setting":"auto_update_hours", "value":72}
+                    page.get_by_role("heading", name="Review personal setting", exact=True).wait_for()
+                    page.get_by_role("button", name="Close change details").click()
+                    lookups = page.locator("#content section").filter(has=page.get_by_role("heading", name="Package lookups", exact=True))
+                    lookups.get_by_role("button", name="Turn off the OSV lookup", exact=True).click()
+                    page.get_by_role("heading", name="Review package lookups", exact=True).wait_for()
+                    page.get_by_role("button", name="Close change details").click()
+                    assert "threat_intel" not in policy.read_text()
+                    report["checks"].append("lookup_and_refresh_settings_are_previewed_with_their_json_type")
 
                     # The switch that refuses every agent-skill install is off
                     # until a person turns it on, here or in onboarding.
@@ -616,7 +747,7 @@ def run(binary, output):
                     page.get_by_label("Setting", exact=True).select_option("rule_severity")
                     page.get_by_label("Rule to customize", exact=True).fill("curl_pipe_shell")
                     assert page.get_by_label("Personal value", exact=True).is_disabled()
-                    assert "No policy override" in page.locator("#content .policy-field-control").inner_text()
+                    assert "Not set" in page.locator("#content .policy-field-control").inner_text()
                     page.get_by_role("button", name="Compare and review", exact=True).nth(2).click()
                     page.get_by_role("heading", name="Review personal profile", exact=True).wait_for()
                     assert page.get_by_role("button", name="Create change plan", exact=True).is_disabled()
@@ -740,6 +871,10 @@ def run(binary, output):
                     assert all("BEGIN tirith-hook" not in path.read_text() for path in profiles if path.exists())
                     page.get_by_role("button", name="Close change details").click()
                     report["checks"].append("shell_setup_plan_apply_undo_uses_owned_startup_blocks")
+                    # A finished change renders the page again.
+                    page.locator('#content[aria-busy="false"]').wait_for()
+                    for panel_name in ("Your terminals", "Coding agents"):
+                        page.get_by_role("heading", name=panel_name, exact=True).wait_for()
                     page.get_by_label("Personal setup shell", exact=True).select_option("bash")
                     selected_agent = page.get_by_label("Include Claude Code", exact=True)
                     assert not selected_agent.is_checked(), "agent configuration requires explicit selection"
@@ -779,6 +914,8 @@ def run(binary, output):
                     assert all("BEGIN tirith-hook" not in path.read_text() for path in (root / "home").glob(".bash*"))
                     report["checks"].append("explicit_claude_selection_plans_applies_and_undoes_the_personal_claude_hook")
                     page.get_by_role("button", name="Close change details").click()
+                    page.locator('#content[aria-busy="false"]').wait_for()
+                    page.get_by_label("Personal setup shell", exact=True).select_option("bash")
                     selected_agent.uncheck()
                     with page.expect_response(lambda response: urllib.parse.urlsplit(response.url).path == "/api/plans") as shell_only_plan:
                         page.get_by_role("button", name="Review personal setup", exact=True).click()
@@ -969,7 +1106,7 @@ def run_response_order(binary, output, app_js=None):
                     delayed("old-effective-readback")
                     page.get_by_role("button", name="Undo owned change", exact=True).click()
                     page.locator("#operation-content > .badge").filter(has_text="undone").wait_for(timeout=40000)
-                    page.get_by_text("These are the resolver’s current values.", exact=False).wait_for()
+                    page.get_by_text("Tirith read these values again after the change.", exact=False).wait_for()
                     assert stored()["operation_id"] == readback_id
                     current_readback = page.locator("#operation-content").inner_text()
                     current_notice = page.locator("#notice").inner_text()
