@@ -1405,7 +1405,7 @@ fn option_files(base: &str, args: &[String], shell: ShellType) -> Option<Vec<Str
 
 /// Whether a command that is no interpreter runs what its standard input says:
 /// `at now`, `crontab -`, `make -f -`.
-fn takes_job(base: &str, args: &[String], shell: ShellType) -> bool {
+pub(super) fn takes_job(base: &str, args: &[String], shell: ShellType) -> bool {
     let is_input = |word: &String| {
         matches!(
             normalize_shell_token(word, shell).as_str(),

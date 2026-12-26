@@ -38,6 +38,7 @@ pub const INTERPRETERS: &[&str] = &[
     "elixir",
     "rscript",
     "pwsh",
+    "powershell",
     "iex",
     "invoke-expression",
     "cmd",
@@ -1665,15 +1666,18 @@ fn check_depth(
                 nested_inspect,
                 levels,
             );
-            if body.best_effort {
-                findings.extend(
-                    body_findings
-                        .into_iter()
-                        .filter(|finding| !crate::extract::is_incompleteness_finding(finding)),
-                );
-            } else {
-                findings.extend(body_findings);
+            // The upload check of this level reads `$(…)` and `sh -c`, but not a
+            // called function, a heredoc, backticks or `x=$(…)`. An upload it
+            // found already is not reported twice.
+            let known = findings.iter().any(is_upload_finding);
+            if !known && !body_findings.iter().any(is_upload_finding) {
+                let reroute = nested_inspect.may_reroute_uploads;
+                findings.extend(proven_uploads(&body.input, body.shell, depth + 1, reroute));
             }
+            findings.extend(body_findings.into_iter().filter(|finding| {
+                !(known && is_upload_finding(finding)
+                    || body.best_effort && crate::extract::is_incompleteness_finding(finding))
+            }));
         }
     }
 
@@ -4522,6 +4526,59 @@ fn current_shell_name(shell: ShellType) -> &'static str {
 /// fetch (`curl … | gunzip | source /dev/stdin`) or prints downloaded bytes
 /// (`echo "$(curl …)" | source /dev/stdin`). `None` when no stage of that
 /// pipeline downloads.
+/// The command word of a pipeline stage. In fish the words in front of it are
+/// commands themselves (`and curl URL | source`).
+fn stage_leader(stage: &tokenize::Segment, shell: ShellType) -> Option<&str> {
+    let mut words = stage.command.iter().chain(&stage.args);
+    if shell == ShellType::Fish {
+        words
+            .find(|word| {
+                !matches!(
+                    word.as_str(),
+                    "and" | "or" | "not" | "!" | "time" | "begin" | "if" | "while" | "else"
+                )
+            })
+            .map(String::as_str)
+    } else {
+        words.next().map(String::as_str)
+    }
+}
+
+/// A program that is no interpreter by name and runs what comes through the
+/// pipe all the same: `crontab -`, `at now`, `make -f -`, `su`, `pkexec sh`.
+fn pipe_sink_takes_orders(seg: &tokenize::Segment, shell: ShellType) -> Option<String> {
+    if !matches!(shell, ShellType::Posix | ShellType::Fish) {
+        return None;
+    }
+    let effective = resolve_effective_segment(seg, shell).ok()?;
+    let base = normalize_cmd_base(effective.command.as_deref()?, shell);
+    let args = argv_without_redirections(&effective.args, shell);
+    let words: Vec<String> = args
+        .iter()
+        .map(|arg| normalize_shell_token(arg, shell))
+        .collect();
+    let has = |names: &[&str]| words.iter().any(|word| names.contains(&word.as_str()));
+    let takes_orders = match base.as_str() {
+        "su" => !words.iter().any(|word| {
+            word.strip_prefix("--").map_or_else(
+                || word.starts_with('-') && word.contains(['c', 'h', 'V']),
+                |long| {
+                    ["command", "session-command", "help", "version"]
+                        .iter()
+                        .any(|name| long.starts_with(name))
+                },
+            )
+        }),
+        "osascript" => !has(&["-e"]) && (words.is_empty() || has(&["-"])),
+        "uv" => has(&["run"]) && has(&["-"]),
+        _ => super::shell_flow::takes_job(&base, &args, shell),
+    };
+    if takes_orders {
+        return Some(base);
+    }
+    crate::extract::launched_stdin_program(&base, &args, shell)
+}
+
 fn upstream_fetch_index(
     segments: &[tokenize::Segment],
     sink: usize,
@@ -4536,9 +4593,7 @@ fn upstream_fetch_index(
     {
         index -= 1;
         let stage = &segments[index];
-        let is_fetch = stage
-            .command
-            .as_deref()
+        let is_fetch = stage_leader(stage, shell)
             .is_some_and(|command| is_url_fetch_command(&normalize_cmd_base(command, shell)));
         let prints_download = || {
             matches!(shell, ShellType::Posix | ShellType::Fish)
@@ -5044,11 +5099,18 @@ fn check_pipe_to_interpreter(
                 // pipeline counts; the finding names the fetch stage.
                 let (interpreter_opt, source_index) = match interpreter_opt {
                     Some(interpreter) => (Some(interpreter), i - 1),
-                    None if !exhausted && pipe_sink_sources_stdin(seg, shell) => {
-                        match upstream_fetch_index(segments, i, shell) {
-                            Some(fetch) => (Some(current_shell_name(shell).to_string()), fetch),
-                            None => (None, i - 1),
-                        }
+                    None if !exhausted => {
+                        let runs_input = if pipe_sink_sources_stdin(seg, shell) {
+                            Some(current_shell_name(shell).to_string())
+                        } else {
+                            pipe_sink_takes_orders(seg, shell)
+                        };
+                        runs_input
+                            .and_then(|name| {
+                                let fetch = upstream_fetch_index(segments, i, shell)?;
+                                Some((Some(name), fetch))
+                            })
+                            .unwrap_or((None, i - 1))
                     }
                     None => (None, i - 1),
                 };
@@ -5878,7 +5940,14 @@ fn names_shared_temporary_folder(value: &str) -> bool {
     ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|folder| {
         value.match_indices(folder).any(|(at, _)| {
             let before = value[..at].strip_suffix("/private").unwrap_or(&value[..at]);
-            !before.ends_with(|ch: char| ch.is_ascii_alphanumeric() || "_-./$}".contains(ch))
+            let word = before
+                .rsplit(char::is_whitespace)
+                .next()
+                .unwrap_or_default();
+            // `-r/tmp/x.rb`
+            let is_option = word.len() == 2 && word.starts_with('-');
+            is_option
+                || !before.ends_with(|ch: char| ch.is_ascii_alphanumeric() || "_-./$}".contains(ch))
         })
     })
 }
@@ -7771,6 +7840,10 @@ fn cidr_contains(host: &str, cidr: &str) -> Option<bool> {
     Some(net_bits == host_bits)
 }
 
+fn runs_pipe_input(seg: &tokenize::Segment, shell: ShellType) -> bool {
+    resolve_interpreter_name(seg, shell).is_some() || pipe_sink_sources_stdin(seg, shell)
+}
+
 fn check_base64_decode_execute(
     segments: &[tokenize::Segment],
     shell: ShellType,
@@ -7788,9 +7861,7 @@ fn check_base64_decode_execute(
                 if has_decode_flag {
                     if let Some(next_seg) = segments.get(i + 1) {
                         if let Some(ref sep) = next_seg.preceding_separator {
-                            if (sep == "|" || sep == "|&")
-                                && resolve_interpreter_name(next_seg, shell).is_some()
-                            {
+                            if (sep == "|" || sep == "|&") && runs_pipe_input(next_seg, shell) {
                                 findings.push(Finding {
                                     rule_id: RuleId::Base64DecodeExecute,
                                     severity: Severity::High,
@@ -7829,7 +7900,7 @@ fn check_base64_decode_execute(
                                 if let Some(next_seg) = segments.get(i + 1) {
                                     if let Some(ref next_sep) = next_seg.preceding_separator {
                                         if (next_sep == "|" || next_sep == "|&")
-                                            && resolve_interpreter_name(next_seg, shell).is_some()
+                                            && runs_pipe_input(next_seg, shell)
                                         {
                                             // A and A' see the same chain; fire once.
                                             let already_found = findings
@@ -12381,8 +12452,9 @@ enum UploadValueMode {
 /// is not an upload source, the same as `--user` and `--oauth2-bearer`
 /// (`UploadOptionValueKind::Wire`). What still counts: `@file` / `@-` (curl
 /// sends that file's lines as headers), and a command substitution that reads
-/// a sensitive file into the line (`X: $(cat ~/.ssh/id_rsa)`); a substitution
-/// tirith cannot evaluate stays incomplete, as before.
+/// a sensitive file into the line (`X: $(cat ~/.ssh/id_rsa)`). A substitution
+/// tirith cannot evaluate stays incomplete, except in a header that carries a
+/// login: `Authorization: Bearer $(gh auth token)` is the ordinary way too.
 ///
 /// curl reads a file only when the value STARTS with `@`, so a value whose
 /// first character comes from an expansion or substitution (`"$HDR"`,
@@ -12412,11 +12484,23 @@ fn header_value_source(parsed: &ParsedShellWord) -> Result<Option<DataFlowSource
             EvaluatedSubstitution::Literal(_) => {}
         }
     }
-    if incomplete {
+    if incomplete && !is_login_header(&parsed.literal) {
         Err(())
     } else {
         Ok(None)
     }
+}
+
+/// Whether a header line is one that logs in (`Authorization: …`,
+/// `PRIVATE-TOKEN: …`, `X-Api-Key: …`).
+fn is_login_header(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(name, _)| {
+        let name = name.trim().to_ascii_lowercase();
+        name.ends_with("authorization")
+            || name.ends_with("token")
+            || name.ends_with("api-key")
+            || name.ends_with("apikey")
+    })
 }
 
 fn upload_value_source(
@@ -15907,6 +15991,205 @@ fn check_data_exfiltration(
     )
 }
 
+fn is_upload_finding(finding: &Finding) -> bool {
+    finding.rule_id == RuleId::DataExfiltration
+}
+
+/// The uploads of secrets a nested body proves on its own. What it leaves open
+/// is no finding here: the body may get its values from outside.
+fn proven_uploads(
+    input: &str,
+    shell: ShellType,
+    depth: usize,
+    environment_may_reroute: bool,
+) -> Vec<Finding> {
+    if !names_upload_tool(input) {
+        return Vec::new();
+    }
+    // `$HOME` stands for the home folder, whatever its name is.
+    let input = input.replace("${HOME}/", "~/").replace("$HOME/", "~/");
+    let (_, segments, _) = bounded_command_analysis_segments(&input, shell);
+    let mut findings = Vec::new();
+    let _public_ssh = PublicSshScope::enter(&segments);
+    check_data_exfiltration_depth(
+        &segments,
+        shell,
+        &mut findings,
+        FlowProof::Clean,
+        &mut StagedDataflow::default(),
+        depth,
+        environment_may_reroute,
+    );
+    findings.retain(is_upload_finding);
+    findings
+}
+
+/// Whether the text names a program that can send data away. Checked first, so
+/// an ordinary body costs one pass over its words.
+fn names_upload_tool(text: &str) -> bool {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "curl"
+                    | "wget"
+                    | "http"
+                    | "https"
+                    | "xh"
+                    | "nc"
+                    | "ncat"
+                    | "netcat"
+                    | "socat"
+                    | "scp"
+                    | "rsync"
+                    | "rclone"
+                    | "dig"
+                    | "nslookup"
+                    | "resolve-dnsname"
+                    | "iwr"
+                    | "irm"
+                    | "invoke-webrequest"
+                    | "invoke-restmethod"
+                    | "tcp"
+                    | "udp"
+                    | "aws"
+                    | "gsutil"
+                    | "gcloud"
+                    | "gh"
+            )
+        })
+}
+
+/// Whether the command writes its output to another computer through bash's
+/// network files (`cat key > /dev/tcp/HOST/443`).
+fn writes_to_remote_socket(raw: &str) -> bool {
+    static SOCKET: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?:^|[^<])>[>&|]?\s*["']?/dev/(?:tcp|udp)/([^/\s"']+)/"#).expect("SOCKET")
+    });
+    raw.contains("/dev/")
+        && SOCKET
+            .captures_iter(raw)
+            .any(|found| socket_host_remote(&found[1]))
+}
+
+/// Whether a command prints a login token or a password (`gh auth token`).
+fn prints_credential(command: &str, args: &[String], shell: ShellType) -> bool {
+    if !matches!(
+        command,
+        "gh" | "gcloud" | "aws" | "az" | "security" | "op" | "kubectl" | "git" | "gpg" | "vault"
+    ) {
+        return false;
+    }
+    let words: Vec<String> = args
+        .iter()
+        .map(|arg| normalize_shell_token(arg, shell))
+        .collect();
+    let names: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    let has = |option: &str| words.iter().any(|word| word == option);
+    match (command, names.as_slice()) {
+        ("gh", ["auth", "token", ..]) => true,
+        ("gcloud", ["auth", rest @ ..]) => rest
+            .iter()
+            .any(|word| matches!(*word, "print-access-token" | "print-identity-token")),
+        ("aws", ["configure", "export-credentials", ..]) => true,
+        ("aws", ["sts", "get-session-token" | "assume-role", ..]) => true,
+        ("az", ["account", "get-access-token", ..]) => true,
+        ("security", ["find-generic-password" | "find-internet-password", ..]) => {
+            words.iter().any(|word| {
+                word.starts_with('-') && !word.starts_with("--") && word.contains(['w', 'g'])
+            })
+        }
+        ("security", ["dump-keychain", ..]) => true,
+        ("op", ["read", ..]) => true,
+        ("kubectl", ["config", "view", ..]) => has("--raw"),
+        ("git", ["credential", "fill", ..]) => true,
+        ("gpg", _) => words
+            .iter()
+            .any(|word| word.starts_with("--export-secret-")),
+        ("vault", ["read" | "print", ..]) => true,
+        _ => false,
+    }
+}
+
+fn segment_prints_credential(segment: &tokenize::Segment, shell: ShellType) -> bool {
+    resolve_effective_segment(segment, shell).is_ok_and(|effective| {
+        effective.command.as_deref().is_some_and(|command| {
+            prints_credential(&normalize_cmd_base(command, shell), &effective.args, shell)
+        })
+    })
+}
+
+/// Whether the word is the data a web client sends (`-d TEXT`, `--form X=Y`).
+fn is_request_body(args: &[String], index: usize, shell: ShellType) -> bool {
+    const LONG: &[&str] = &["--data", "--form", "--json", "--post-data", "--body-data"];
+    let word = |at: usize| args.get(at).map(|arg| normalize_shell_token(arg, shell));
+    let names_body = |option: &str| {
+        matches!(option, "-d" | "-F" | "-T") || LONG.iter().any(|long| option.starts_with(long))
+    };
+    word(index)
+        .is_some_and(|word| names_body(&word) || word.starts_with("-d") || word.starts_with("-F"))
+        || index
+            .checked_sub(1)
+            .and_then(word)
+            .is_some_and(|option| names_body(&option) && !option.contains('='))
+}
+
+/// `aws s3 cp FILE s3://…`, `gsutil cp`, `gcloud storage cp`, `gh gist create
+/// FILE`: only a copy of a file or an input that is known to be secret.
+fn analyze_cloud_copy_sink(
+    command: &str,
+    args: &[String],
+    shell: ShellType,
+    input: FlowProof,
+) -> ExtendedSinkProof {
+    let words: Vec<String> = args
+        .iter()
+        .map(|arg| normalize_shell_token(arg, shell))
+        .collect();
+    let mut names = words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| *word == "-" || !word.starts_with('-'));
+    let (area, verbs): (Option<&str>, &[&str]) = match command {
+        "aws" => (Some("s3"), &["cp", "mv", "sync"]),
+        "gcloud" => (Some("storage"), &["cp", "mv", "rsync"]),
+        "gsutil" => (None, &["cp", "mv", "rsync"]),
+        "gh" => (Some("gist"), &["create"]),
+        _ => return ExtendedSinkProof::None,
+    };
+    if area.is_some_and(|area| !names.any(|word| word == area))
+        || !names.any(|word| verbs.contains(&word))
+    {
+        return ExtendedSinkProof::None;
+    }
+    let operands: Vec<&str> = names.collect();
+    let is_remote = |word: &str| word.starts_with("s3://") || word.starts_with("gs://");
+    let sources = match operands.iter().position(|word| is_remote(word)) {
+        _ if command == "gh" => operands.as_slice(),
+        Some(target) => &operands[..target],
+        None => return ExtendedSinkProof::None,
+    };
+    let takes_input = sources.contains(&"-") || (command == "gh" && sources.is_empty());
+    let source = if let Some(path) = sources.iter().find(|path| sensitive_operand(path)) {
+        (DataFlowSource::SensitiveFile, Some(path.to_string()))
+    } else if takes_input && input == FlowProof::Sensitive {
+        (DataFlowSource::PipedSensitiveFile, None)
+    } else {
+        return ExtendedSinkProof::None;
+    };
+    ExtendedSinkProof::Remote {
+        sink: DataFlowSink::RemoteCopy,
+        operation: DataFlowOperation::Copy,
+        consumes_stdin: false,
+        direct_source: Some(source.0),
+        direct_path: source.1,
+    }
+}
+
 fn check_data_exfiltration_depth(
     segments: &[tokenize::Segment],
     shell: ShellType,
@@ -16333,6 +16616,15 @@ fn check_data_exfiltration_depth(
                         replacement_stdout = merge_flow_proof(replacement_stdout, child_stdout);
                         replacement_stderr = merge_flow_proof(replacement_stderr, child_stderr);
                     }
+                    // `curl -H "Authorization: Bearer $(gh auth token)"` is how
+                    // a token is meant to be used.
+                    ExecutableRelation::ArgumentValue { index }
+                        if child_segments.len() == 1
+                            && segment_prints_credential(
+                                &child_segments[0],
+                                occurrence.body.shell,
+                            )
+                            && !is_request_body(&effective.args, index, shell) => {}
                     ExecutableRelation::ArgumentValue { index } => {
                         argument_flows
                             .entry(index)
@@ -16378,6 +16670,7 @@ fn check_data_exfiltration_depth(
         let mut current_read = if has_replacement {
             replacement_stdout
         } else if environment_dump
+            || prints_credential(&cmd_base, &effective.args, shell)
             || (sensitive_stdin_redirection
                 && (is_shell_dataflow_reader(&cmd_base, shell)
                     || crate::env_guard::is_data_preserving_transform(&cmd_base)))
@@ -16547,6 +16840,9 @@ fn check_data_exfiltration_depth(
             }
             "scp" | "rsync" => analyze_remote_copy_sink(&cmd_base, &effective.args, shell),
             "rclone" => analyze_rclone_sink(&effective.args, shell),
+            "aws" | "gsutil" | "gcloud" | "gh" => {
+                analyze_cloud_copy_sink(&cmd_base, &effective.args, shell, upload_input_flow)
+            }
             // `nc host port < .env`: the redirection feeds stdin (see
             // `routing`) and is not part of the client's own argv.
             "nc" | "ncat" | "netcat" => analyze_netcat_sink(
@@ -16688,6 +16984,19 @@ fn check_data_exfiltration_depth(
             }
             FlowProof::Clean => FlowProof::Clean,
         };
+        if produced_flow == FlowProof::Sensitive && writes_to_remote_socket(&seg.raw) {
+            findings.push(classified_data_exfiltration_finding(
+                DataFlowSink::RawSocket,
+                DataFlowOperation::SocketSend,
+                if pipe_connected {
+                    piped_source
+                } else if environment_dump {
+                    DataFlowSource::SensitiveEnvironmentReference
+                } else {
+                    DataFlowSource::SensitiveFile
+                },
+            ));
+        }
         update_staged_lineage(staged, seg, &cmd_base, shell, produced_flow);
         let produced_stderr = if has_replacement {
             replacement_stderr

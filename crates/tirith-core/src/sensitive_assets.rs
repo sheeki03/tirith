@@ -2171,7 +2171,9 @@ const DOTENV_TEMPLATE_PARTS: &[&str] = &[
 /// Project-relative secret files, matched by basename wherever they live:
 /// `.env` and `.env.<name>` (not a template such as `.env.example`),
 /// `.envrc`, `credentials.json`, `secrets.{json,yaml,yml,toml}` and private
-/// SSH key files (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`).
+/// SSH key files (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), and a few
+/// personal ones: coding agents' `.credentials.json`, the shells' history,
+/// the macOS keychain.
 ///
 /// Used only by the command upload / exfiltration dataflow (uploading one of
 /// these to a remote endpoint is the leak). It is deliberately NOT part of
@@ -2192,6 +2194,12 @@ pub fn is_project_secret_file(path: &str) -> bool {
         ".env"
             | ".envrc"
             | "credentials.json"
+            | ".credentials.json"
+            | ".pgpass"
+            | ".vault-token"
+            | ".bash_history"
+            | ".zsh_history"
+            | "login.keychain-db"
             | "secrets.json"
             | "secrets.yaml"
             | "secrets.yml"
