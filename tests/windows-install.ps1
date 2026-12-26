@@ -107,6 +107,26 @@ try {
             throw 'Installer guidance did not select exactly the extracted image and requested host'
         }
     }
+    # A new installation and an upgrade end with different steps.
+    $newSteps = @(Get-TirithNextSteps $image $false)
+    $upgradeSteps = @(Get-TirithNextSteps $image $true)
+    foreach ($steps in @($newSteps, $upgradeSteps)) {
+        if ($steps -cnotcontains "  $($commands.Doctor)" -or
+            $steps -cnotcontains "  $($commands.Setup) --remove" -or
+            @($steps -match 'Invoke-Expression|eval ').Count) {
+            throw 'Installer steps lost the check or removal command, or evaluate init output'
+        }
+    }
+    if ($newSteps -cnotcontains "  $($commands.Setup)" -or
+        $newSteps -ccontains "  $($commands.Setup) --force" -or
+        @($newSteps -match 'agent hooks').Count) {
+        throw 'A new installation must print the plain setup command'
+    }
+    if ($upgradeSteps -cnotcontains "  $($commands.Setup) --force" -or
+        $upgradeSteps -ccontains "  $($commands.Setup)" -or
+        @($upgradeSteps -match 'agent hooks').Count -ne 1) {
+        throw 'An upgrade must ask for approval of the new program and name the agent hooks'
+    }
     [IO.File]::Delete($image)
     foreach ($missing in @($image, 'tirith.exe')) {
         $rejected = $false

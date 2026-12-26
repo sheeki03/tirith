@@ -49,14 +49,21 @@ install -m 644 %{_sourcedir}/LICENSE-COMMERCIAL %{buildroot}%{_licensedir}/%{nam
 %{_mandir}/man1/tirith.1*
 
 %post
+# RPM passes the number of installed versions: 1 for a new installation.
 echo ""
-echo "Activate tirith by adding to your shell profile:"
+if [ "$1" -gt 1 ]; then
+  echo "Open a new terminal. Terminals that are already open still use the old tirith hook."
+  echo "Then run this as your own user, without sudo:"
+  echo "  tirith doctor"
+  echo "It names the agent hooks that need a refresh."
+else
+  echo "Protect your terminal (zsh, bash or fish). Run this as your own user, without sudo:"
+  echo "  tirith setup recommended"
+  echo "Add --dry-run to see the changes first. You can undo them later."
+  echo "Then open a new terminal and run:"
+  echo "  tirith status"
+fi
 echo ""
-echo "  zsh  (~/.zshrc):                        eval \"\$(tirith init)\""
-echo "  bash (~/.bashrc):                       eval \"\$(tirith init)\""
-echo "  fish (~/.config/fish/config.fish):      tirith init | source"
-echo ""
-echo "Then restart your terminal. Verify: tirith doctor"
 echo "Package approval is disabled in this release: 'tirith pkg approve' issues no approvals and never elevates."
 echo "The installed approval helper and sudo do not enable it; ordinary checks and shell protection remain available."
 echo "Package execution remains disabled pending native qualification."

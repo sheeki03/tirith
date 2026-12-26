@@ -56,6 +56,50 @@ if grep -q 'TIRITH_INSTALL_APPROVAL_HELPER=1' "$work/fresh.log"; then
   echo 'installer still suggests the approval helper opt-in' >&2
   exit 1
 fi
+
+# The last lines differ for a new installation and an upgrade, and a fish user
+# never gets a Bash line. SHELL and PATH are set in a subshell for each case.
+expect_line() {
+  if ! grep -Fxq -- "$2" "$1"; then
+    printf 'missing from %s: %s\n' "$1" "$2" >&2
+    exit 1
+  fi
+}
+refuse_text() {
+  if grep -Fq -- "$2" "$1"; then
+    printf 'unexpected in %s: %s\n' "$1" "$2" >&2
+    exit 1
+  fi
+}
+
+(SHELL=/bin/zsh; export SHELL; run_install_case steps-new 0) > "$work/steps-new.log"
+expect_line "$work/steps-new.log" '  tirith setup recommended'
+expect_line "$work/steps-new.log" '  tirith status'
+expect_line "$work/steps-new.log" "  export PATH=\"$work/steps-new/bin:\$PATH\""
+expect_line "$work/steps-new.log" '  tirith setup shell --remove'
+refuse_text "$work/steps-new.log" 'tirith doctor'
+refuse_text "$work/steps-new.log" 'fish_add_path'
+
+mkdir -p "$work/steps-upgrade/bin"
+printf 'old-main\n' > "$work/steps-upgrade/bin/tirith"
+(SHELL=/bin/zsh; export SHELL; run_install_case steps-upgrade 0) > "$work/steps-upgrade.log"
+cmp "$work/payload/tirith" "$work/steps-upgrade/bin/tirith"
+expect_line "$work/steps-upgrade.log" '  tirith doctor'
+grep -q 'Open a new terminal' "$work/steps-upgrade.log"
+refuse_text "$work/steps-upgrade.log" 'tirith setup recommended'
+
+(SHELL=/usr/bin/fish; export SHELL; run_install_case steps-fish 0) > "$work/steps-fish.log"
+expect_line "$work/steps-fish.log" "  fish_add_path \"$work/steps-fish/bin\""
+expect_line "$work/steps-fish.log" '  tirith setup recommended'
+refuse_text "$work/steps-fish.log" 'export PATH'
+
+# The installer replaces PATH for its own tools, but the advice must follow the
+# PATH of the person who ran it.
+(PATH="$work/steps-path/bin:$PATH"; export PATH; run_install_case steps-path 0) > "$work/steps-path.log"
+refuse_text "$work/steps-path.log" 'not on your PATH'
+for log in steps-new steps-upgrade steps-fish steps-path; do
+  refuse_text "$work/$log.log" 'tirith init'
+done
 # An installation that keeps managing the helper (opted in, or an upgrade over
 # existing helper state) also says package approval is disabled.
 CASE_DIR="$work/managed" FIXTURE_DIR="$work/fixture" INSTALL_SH="$INSTALL_SH" sh -c '
@@ -143,4 +187,4 @@ if [ "$(id -u)" -ne 0 ]; then
   '
 fi
 
-echo 'PASS: fresh installation and rollback avoid elevation; existing helper state remains paired'
+echo 'PASS: fresh installation and rollback avoid elevation; existing helper state remains paired; next steps match the installation'

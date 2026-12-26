@@ -40,15 +40,15 @@ class Tirith < Formula
 
   def caveats
     <<~EOS
-      Activate tirith by adding to your shell profile:
+      First installation: protect your terminal (zsh, bash or fish) with
+        tirith setup recommended
+      Add --dry-run to see the changes first. You can undo them later.
+      Then open a new terminal and run:
+        tirith status
 
-        zsh  (~/.zshrc):                        eval "$(tirith init)"
-        bash (~/.bashrc):                       eval "$(tirith init)"
-        fish (~/.config/fish/config.fish):      tirith init | source
-
-      Then restart your terminal or run: source ~/.zshrc
-
-      Verify: tirith doctor
+      After an upgrade: open a new terminal, then run
+        tirith doctor
+      It names the agent hooks that need a refresh.
     EOS
   end
 
