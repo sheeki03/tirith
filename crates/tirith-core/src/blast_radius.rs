@@ -438,7 +438,11 @@ pub fn cheap_check(
                     continue;
                 }
             };
-            if is_system_path(&resolved_target, env_map.get("HOME").map(String::as_str)) {
+            let home = env_map.get("HOME").map(String::as_str);
+            let personal = parsed.op == FsOp::Rm
+                && (parsed.recursive || resolved_target.ends_with('*'))
+                && is_whole_personal_folder(&resolved_target, home);
+            if personal || is_system_path(&resolved_target, home) {
                 findings.push(finding(
                     RuleId::BlastWritesSystemPath,
                     Severity::High,
@@ -1103,14 +1107,42 @@ fn is_system_path(path: &str, home: Option<&str>) -> bool {
     if is_protected_root(&candidate) {
         return true;
     }
+    // Below the home folder a wildcard picks some files of one folder
+    // (`~/project/build/*`), so only the home folder itself counts.
+    home.is_some_and(|home| candidate == posix_lexical(home))
+}
+
+/// Whether `rm` takes all of a personal folder: `~/Documents`, `~/Documents/*`.
+/// Losing it is as bad as losing the home folder.
+fn is_whole_personal_folder(path: &str, home: Option<&str>) -> bool {
+    let folder = match path.find(['*', '?', '[']) {
+        Some(index) if path[index..].trim_end_matches('/') != "*" => return false,
+        Some(index) => path[..index].strip_suffix('.').unwrap_or(&path[..index]),
+        None => path,
+    };
+    if !path.starts_with('/') || (folder.len() < path.len() && !folder.ends_with('/')) {
+        return false;
+    }
+    let folder = posix_lexical(folder);
     home.is_some_and(|home| {
-        let home = posix_lexical(home);
-        candidate == home
-            || (first_glob.is_some()
-                && (candidate == home
-                    || candidate.starts_with(&format!("{}/", home.trim_end_matches('/')))))
+        folder
+            .strip_prefix(posix_lexical(home).trim_end_matches('/'))
+            .is_some_and(|folder| PERSONAL_FOLDERS.contains(&folder))
     })
 }
+
+/// Folders of the home folder that hold what cannot be made again.
+const PERSONAL_FOLDERS: &[&str] = &[
+    "/Documents",
+    "/Desktop",
+    "/Pictures",
+    "/Music",
+    "/Movies",
+    "/Videos",
+    "/Library",
+    "/.ssh",
+    "/.gnupg",
+];
 
 /// Preview has an explicit cwd, so it can safely classify relative operands and
 /// wildcard patterns after resolving them against that cwd. The hot-path helper
@@ -2022,6 +2054,45 @@ mod tests {
                     .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath),
                 "protected absolute target escaped classification: {input} -> {findings:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_below_home_is_no_system_path_unless_it_takes_a_personal_folder() {
+        let mut env = HashMap::new();
+        env.insert("HOME".to_string(), "/Users/alice".to_string());
+        let blocked = |input: &str| {
+            cheap_check(input, ShellType::Posix, &env)
+                .iter()
+                .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath)
+        };
+        for input in [
+            "rm -rf ~/projects/app/build/*",
+            "rm ~/projects/app/*.log",
+            "rm -f ~/Downloads/*.zip",
+            "rm -f ~/Documents/*.tmp",
+            "rm -rf ~/Library/Caches/*",
+            "rm -rf ~/projects/*/node_modules",
+            "rm -rf \"$HOME/.gradle/caches/\"*",
+            "rm -rf ~/Documents/old",
+            "rm -rf ~/Documents.bak",
+            "mv notes.txt ~/Documents",
+            "rm ~/Documents",
+        ] {
+            assert!(!blocked(input), "{input}");
+        }
+        for input in [
+            "rm -rf ~/*",
+            "rm -rf ~/.*",
+            "rm -rf ~/D*",
+            "rm -rf ~/*/node_modules",
+            "rm -rf ~/Documents",
+            "rm -rf ~/Documents/",
+            "rm -rf ~/Documents/*",
+            "rm -rf ~/projects/../Library/*",
+            "rm -rf \"$HOME/.ssh\"",
+        ] {
+            assert!(blocked(input), "{input}");
         }
     }
 
