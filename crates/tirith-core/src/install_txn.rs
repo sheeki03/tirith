@@ -2446,12 +2446,31 @@ fn gather_package_signals(
                         gap,
                     )
                 }
-                _ => {
+                existence => {
                     notes.push(format!(
                         "registry-API provenance for '{}' was not used: {reason}",
                         pkg.name
                     ));
-                    (ApiSignals::unavailable(reason), gap)
+                    let confusion =
+                        crate::dep_confusion::evaluate(eco, &registry_name, request.policy);
+                    let signals = if existence == PackageExistence::Exists && confusion.risk {
+                        // A public package with an internal name is the wrong
+                        // one in every version.
+                        ApiSignals::Available {
+                            provenance: ApiProvenance {
+                                source: expected_registry_source(eco)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                package_name: Some(registry_name),
+                                package_existence: existence,
+                                dep_confusion: Some(confusion),
+                                ..Default::default()
+                            },
+                        }
+                    } else {
+                        ApiSignals::unavailable(reason)
+                    };
+                    (signals, gap)
                 }
             }
         }
@@ -3790,6 +3809,56 @@ mod tests {
             .gaps
             .iter()
             .any(|gap| gap.kind == InstallCoverageGapKind::UnresolvedVersion));
+    }
+
+    #[test]
+    fn an_internal_name_on_the_public_registry_is_found_without_a_version() {
+        let resolver = |_eco: Ecosystem, _name: &str, _version: &str| ApiSignals::offline();
+        let policy = Policy {
+            package_policy: crate::policy::PackagePolicy {
+                block_dependency_confusion: true,
+                internal_package_names: vec![crate::policy::InternalPackageSpec {
+                    ecosystem: None,
+                    name: "@acme/*".to_string(),
+                }],
+                ..Default::default()
+            },
+            ..Policy::default()
+        };
+        for (name, existence, blocked) in [
+            ("@acme/tool", PackageExistence::Exists, true),
+            ("@acme/tool", PackageExistence::NotFound, false),
+            ("@acme/tool", PackageExistence::Unknown, false),
+            ("real-package", PackageExistence::Exists, false),
+        ] {
+            let plan = plan_install(&PlanRequest {
+                manager: PackageManager::Npm,
+                user_args: &[name.to_string()],
+                db: None,
+                policy: &policy,
+                cwd: None,
+                interactive: false,
+                online: OnlineMode::Resolver {
+                    exact: &resolver,
+                    name_only: &|_, _| existence,
+                },
+            });
+            assert_eq!(
+                plan.verdict
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == RuleId::PackageDependencyConfusion),
+                blocked,
+                "{name} {existence:?}"
+            );
+            assert_eq!(plan.verdict.action == Action::Block, blocked, "{name}");
+            // Existence is not resolution: the unresolved-version gap stays.
+            assert!(plan
+                .coverage
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == InstallCoverageGapKind::UnresolvedVersion));
+        }
     }
 
     #[test]

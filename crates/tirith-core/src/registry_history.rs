@@ -234,11 +234,11 @@ fn change_in_rows(
         latest_version: None,
         repository_url: None,
     };
-    // Whole days since another set took the place of `rows[index]`.
-    let days_since = |index: usize| {
+    // Whole days since the first set after `rows[index]` that `is_new` accepts.
+    let days_since = |index: usize, is_new: &dyn Fn(&SnapshotRow) -> bool| {
         let seen = rows[index + 1..]
             .iter()
-            .find(|row| !row.maintainers.is_empty())
+            .find(|row| !row.maintainers.is_empty() && is_new(row))
             .map_or(now, |row| row.captured_at);
         u32::try_from(now.saturating_sub(seen) / SECONDS_PER_DAY).unwrap_or(u32::MAX)
     };
@@ -250,21 +250,23 @@ fn change_in_rows(
     };
     let (index, before) = known().find(|(_, row)| !same_maintainers(&row.maintainers, current))?;
     let history = MaintainerChangeHistory {
-        transfer_within_days: Some(days_since(index)),
+        transfer_within_days: Some(days_since(index, &|_| true)),
         ..diff_two_snapshots(before, &present)
     };
     let transfer = known()
         .find(|(_, row)| is_full_takeover_snapshots(row, &present))
-        .filter(|(index, _)| {
+        .and_then(|(index, before)| {
             // An earlier owner who is back took nothing over.
-            let is_back = rows[..*index]
+            let is_back = rows[..index]
                 .iter()
                 .any(|row| shares_maintainer(&row.maintainers, current));
-            !is_back && days_since(*index) <= MAINTAINER_CHANGE_RECENT_DAYS
-        })
-        .map(|(index, row)| OwnershipTransfer {
-            within_days: Some(days_since(index)),
-            ..synthesize_transfer_from_snapshots(row, &present)
+            // Both can own a package for a while. It has changed hands when
+            // nobody of the earlier set is left.
+            let days = days_since(index, &|row| is_full_takeover_snapshots(before, row));
+            (!is_back && days <= MAINTAINER_CHANGE_RECENT_DAYS).then(|| OwnershipTransfer {
+                within_days: Some(days),
+                ..synthesize_transfer_from_snapshots(before, &present)
+            })
         });
     Some((history, transfer))
 }
@@ -378,8 +380,15 @@ mod tests {
             row(9 * DAY, &["eve"]),
         ];
         assert_eq!(transfer(&stored, &["eve"], 10), taken);
-        let stored = [row(0, &["alice"]), row(5 * DAY, &["alice", "eve"])];
-        assert_eq!(transfer(&stored, &["eve"], 10), taken);
+        let stored = [
+            row(0, &["alice"]),
+            row(5 * DAY, &["alice", "eve"]),
+            row(100 * DAY, &["eve"]),
+        ];
+        assert_eq!(transfer(&stored[..2], &["eve"], 10), taken);
+        assert_eq!(transfer(&stored[..2], &["eve"], 100), taken);
+        assert_eq!(transfer(&stored, &["eve"], 130), taken);
+        assert_eq!(transfer(&stored, &["eve"], 131), None);
         // The owner is back.
         let stored = [row(0, &["alice"]), row(5 * DAY, &["eve"])];
         assert_eq!(transfer(&stored, &["alice"], 6), None);
