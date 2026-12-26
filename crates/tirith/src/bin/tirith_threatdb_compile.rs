@@ -1897,6 +1897,48 @@ impl SharedServices {
     }
 }
 
+/// Packages people really use that a source reports as malicious in every
+/// version. Each line was reviewed and names the releases that stay blocked.
+const WITHHELD_PACKAGE_CLAIMS: &str = include_str!("../../assets/data/withheld_package_claims.txt");
+
+fn reviewed_package_versions() -> BTreeMap<(u8, String), Vec<&'static str>> {
+    WITHHELD_PACKAGE_CLAIMS
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let ecosystem = Ecosystem::from_name(words.next()?)?;
+            let name = canonical_package_name(ecosystem, words.next()?);
+            Some(((ecosystem as u8, name), words.collect()))
+        })
+        .collect()
+}
+
+/// Replace a reviewed "every version" claim, from any source, with the releases
+/// known to be malicious. Return the affected package names.
+fn withhold_package_claims(packages: &mut Vec<PackageEntry>) -> BTreeSet<String> {
+    let reviewed = reviewed_package_versions();
+    let mut withheld = BTreeSet::new();
+    packages.retain_mut(|package| {
+        let key = (package.ecosystem as u8, package.name.clone());
+        let Some(versions) = reviewed
+            .get(&key)
+            .filter(|_| package.all_versions_malicious)
+        else {
+            return true;
+        };
+        withheld.insert(key.1);
+        package.all_versions_malicious = false;
+        package
+            .affected_versions
+            .extend(versions.iter().map(ToString::to_string));
+        package.affected_versions.sort();
+        package.affected_versions.dedup();
+        !package.affected_versions.is_empty()
+    });
+    withheld
+}
+
 /// Go records reviewed one at a time so that a few ranges cannot hold back the
 /// whole OpenSSF source. Each entry stores the published versions inside the
 /// range and names what is missed. A record that is not listed, or whose bytes
@@ -5022,6 +5064,16 @@ fn main() {
     // 3. Project the parsed claims separately for the legacy and v2 formats.
     // V1 has one physical record per registry key; v2 preserves independent
     // source/scope/evidence claims for that key.
+    let withheld_claims = withhold_package_claims(&mut all_packages);
+    eprintln!(
+        "  {} reviewed packages keep only their exact malicious versions: {}",
+        withheld_claims.len(),
+        withheld_claims
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
     let parsed_package_claims = all_packages.len();
     let v1_packages = project_v1_packages(all_packages.clone());
     let v2_packages = preserve_v2_package_claims(all_packages);
@@ -8954,6 +9006,84 @@ mod tests {
             lines.len() + known.len(),
             "an entry is listed twice"
         );
+    }
+
+    #[test]
+    fn reviewed_packages_keep_only_exact_malicious_versions() {
+        let entry = |ecosystem, name: &str, versions: &[&str], whole, source| PackageEntry {
+            ecosystem,
+            name: name.to_string(),
+            affected_versions: versions.iter().map(ToString::to_string).collect(),
+            all_versions_malicious: whole,
+            source,
+            confidence: Confidence::Confirmed,
+            reference: None,
+        };
+        let (npm, ossf, datadog) = (
+            Ecosystem::Npm,
+            ThreatSource::OssfMalicious,
+            ThreatSource::DatadogMalicious,
+        );
+        let mut packages = vec![
+            entry(npm, "@salesforce/cli", &[], true, datadog),
+            entry(npm, "@lottiefiles/lottie-player", &["2.0.5"], false, ossf),
+            entry(npm, "@lottiefiles/lottie-player", &["9.9.9"], true, datadog),
+            entry(npm, "salesforce-cli", &[], true, datadog),
+            entry(Ecosystem::PyPI, "http", &[], true, ossf),
+        ];
+        let withheld = withhold_package_claims(&mut packages);
+        assert_eq!(
+            withheld.into_iter().collect::<Vec<_>>(),
+            ["@lottiefiles/lottie-player", "@salesforce/cli"]
+        );
+        let kept: Vec<_> = packages
+            .iter()
+            .map(|package| {
+                (
+                    package.name.as_str(),
+                    package.affected_versions.join(" "),
+                    package.all_versions_malicious,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("@lottiefiles/lottie-player", "2.0.5".to_string(), false),
+                (
+                    "@lottiefiles/lottie-player",
+                    "2.0.5 2.0.6 2.0.7 9.9.9".to_string(),
+                    false
+                ),
+                ("salesforce-cli", String::new(), true),
+                ("http", String::new(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_withheld_package_list_is_well_formed() {
+        let reviewed = reviewed_package_versions();
+        let lines: Vec<&str> = WITHHELD_PACKAGE_CLAIMS
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        // A misspelled ecosystem or a repeated name would silently do nothing.
+        assert_eq!(reviewed.len(), lines.len());
+        for line in lines {
+            let words: Vec<&str> = line.split(' ').collect();
+            let ecosystem = Ecosystem::from_name(words[0]).expect(line);
+            assert_eq!(
+                canonical_package_name(ecosystem, words[1]),
+                words[1],
+                "{line}"
+            );
+            for version in &words[2..] {
+                assert!(version.starts_with(|c: char| c.is_ascii_digit()), "{line}");
+            }
+        }
+        let bad = &reviewed[&(Ecosystem::Npm as u8, "@toptal/picasso".to_string())];
+        assert_eq!(bad, &["54.1.3"]);
     }
 
     /// A malformed (non-64-hex) `sha256` indicator is rejected, not pushed: it would

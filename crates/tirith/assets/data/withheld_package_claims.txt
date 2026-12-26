@@ -1,0 +1,65 @@
+# Packages that many people use and that a source reports as malicious in every
+# version, although only the releases listed here, or none, are known to be bad.
+# tirith_threatdb_compile replaces the claim "every version" with these releases.
+# Releases that any source names exactly stay blocked in every case.
+#
+# Add a package only after checking the registry, the public advisories and all
+# sources. A request from its owner or a user is not enough. Checked 2026-12-26.
+
+# npm's own empty placeholder packages, version 0.0.1-security.
+npm fs
+npm http
+
+# Real projects that only Datadog lists, without versions. No advisory names any
+# release.
+npm @qwen-code/qwen-code
+npm @salesforce/cli
+npm agentgg
+npm bare-build-win32-x64
+npm edgeone
+npm gina
+npm houdini-core-win32-x64
+npm mq-bridge-win32-x64-msvc
+npm sentencex-win32-x64
+npm wickra-win32-arm64-msvc
+
+# A name that malware used in August 2025 and a real project took over in
+# December 2025.
+npm markdown-agent 99.0.9
+
+# Hijacked in October 2024 (MAL-2024-10301).
+npm @lottiefiles/lottie-player 2.0.5 2.0.6 2.0.7
+
+# Hijacked in November 2025. The reports name these releases and, in a second
+# entry, every version.
+npm @browserbasehq/mcp 2.1.1
+npm @ensdomains/ens-contracts 1.6.1
+npm n8n-nodes-vercel-ai-sdk 0.1.7
+npm next-circular-dependency 1.0.2 1.0.3
+npm unemail 0.3.1 0.5.0
+
+# Hijacked in July 2025. OpenSSF names one release of each.
+npm @toptal/davinci-cloudflare-requests-handler 0.2.2
+npm @toptal/davinci-graphql-codegen-extensions 1.1.5
+npm @toptal/davinci-monorepo 12.1.1
+npm @toptal/picasso 54.1.3
+npm @toptal/picasso-accordion 3.1.22
+npm @toptal/picasso-alert 3.1.34
+npm @toptal/picasso-button 4.1.23
+npm @toptal/picasso-calendar 4.2.5
+npm @toptal/picasso-container 3.2.2
+npm @toptal/picasso-dropdown 4.3.3
+npm @toptal/picasso-dropzone 5.1.23
+npm @toptal/picasso-form 6.4.2
+npm @toptal/picasso-grid 5.1.10
+npm @toptal/picasso-icons 1.13.1
+npm @toptal/picasso-image 3.1.3
+npm @toptal/picasso-lab 27.1.1
+npm @toptal/picasso-link 3.1.6
+npm @toptal/picasso-logo 2.1.9
+npm @toptal/picasso-paper 4.1.3
+npm @toptal/picasso-popper 2.1.0
+npm @toptal/picasso-radio 5.1.13
+npm @toptal/picasso-rich-text-editor 17.3.2
+npm @toptal/picasso-slider 4.1.5
+npm @toptal/picasso-switch 4.1.11

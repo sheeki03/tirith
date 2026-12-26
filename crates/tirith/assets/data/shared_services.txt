@@ -4,6 +4,7 @@
 # their parent domains and every host in tirith-core's known_domains.csv.
 #
 # shared:  many unrelated people use it. Exact malicious URLs on it stay listed.
+#          Also a real site that malware only used as a cover name.
 # utility: it answers harmless requests, so its URLs are withheld too.
 #
 # Never list the address of one customer, such as name.workers.dev.
@@ -32,6 +33,7 @@ shared cloudfront.net
 shared cloudfunctions.net
 shared codeberg.org
 shared codeload.github.com
+shared contaboserver.net
 shared deno.dev
 shared digitaloceanspaces.com
 shared discord.gg
@@ -53,6 +55,7 @@ shared hf.space
 shared hooks.slack.com
 shared lambda-url.us-east-1.on.aws
 shared media.discordapp.net
+shared myhuaweicloud.com
 shared myqcloud.com
 shared netlify.app
 shared ngrok-free.app
@@ -63,6 +66,7 @@ shared notion.site
 shared onrender.com
 shared open.feishu.cn
 shared pastebin.com
+shared pcloud.com
 shared pinggy.link
 shared plus.googleapis.com
 shared ptb.discord.com
@@ -95,8 +99,10 @@ shared transfer.sh
 shared trycloudflare.com
 shared unpkg.com
 shared vercel.app
+shared volces.com
 shared whatsapp.com
 shared www.image2url.com
+shared xeroshoes.com
 utility 1.0.0.1
 utility 1.1.1.1
 utility 8.8.4.4
