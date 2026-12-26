@@ -9168,6 +9168,32 @@ fn doctor_calls_an_agent_set_up_only_while_its_settings_start_the_hook() {
     all_set_up("after `tirith doctor --fix`");
 }
 
+/// The preview is what a person agrees to, and its last lines are what they run.
+#[cfg(unix)]
+#[test]
+fn the_preview_of_the_recommended_setup_names_the_chosen_profile() {
+    let place = AgentHome::new();
+    for (chosen, saved, command) in [
+        (
+            &["--profile", "strict"][..],
+            "saves the strict profile",
+            "tirith setup recommended --shell zsh --profile strict\n",
+        ),
+        (
+            &[],
+            "saves the balanced profile",
+            "tirith setup recommended --shell zsh\n",
+        ),
+    ] {
+        let start = ["setup", "recommended", "--shell", "zsh", "--dry-run"];
+        let out = place.run(&place.project, &[&start[..], chosen].concat());
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(text.contains(saved), "{text}");
+        assert!(text.contains(command), "{text}");
+    }
+}
+
 /// Settings that setup cannot read get no hook, whatever else setup wrote.
 #[cfg(unix)]
 #[test]

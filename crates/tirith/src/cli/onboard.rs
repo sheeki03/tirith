@@ -1024,6 +1024,7 @@ mod tests {
             needs_project: false,
             elsewhere: false,
             not_started: false,
+            needs_settings: false,
         };
         let tools_only = AgentStatus {
             reach: AgentReach::OnRequest,
@@ -1049,12 +1050,14 @@ mod tests {
             command: None,
             note: Some("its settings turn every hook off"),
             not_started: true,
+            needs_settings: true,
             ..agent.clone()
         };
         let unregistered = AgentStatus {
             state: AgentState::Outdated,
             command: Some("tirith setup claude-code --scope user --force".into()),
             not_started: true,
+            needs_settings: true,
             ..agent.clone()
         };
         for (agent, reason) in [

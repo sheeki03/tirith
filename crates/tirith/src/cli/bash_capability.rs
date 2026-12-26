@@ -878,6 +878,9 @@ pub enum NextTerminal {
     WarnsOnly(WarnsBecause),
     /// It only warns until a self-test has given an answer.
     NotTested,
+    /// `TIRITH_BASH_MODE=enter` picks the mode that blocks, without waiting for
+    /// a test. Nothing has shown yet that it works here.
+    BlocksUntested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -924,6 +927,8 @@ impl NextTerminal {
             Some(EnterCapability::Inconclusive) | None => Self::NotTested,
         };
         match mode {
+            // A test that failed used this very mode: it does not block here.
+            Some("enter") if tested == Self::NotTested => Self::BlocksUntested,
             Some("enter") => tested,
             Some(_) => Self::WarnsOnly(WarnsBecause::Mode),
             None if safe_mode => Self::WarnsOnly(WarnsBecause::SafeMode),
@@ -938,6 +943,11 @@ impl NextTerminal {
         match self {
             Self::Blocks => {
                 "Tirith can block commands in this Bash. Open a new terminal to use it."
+            }
+            Self::BlocksUntested => {
+                "TIRITH_BASH_MODE=enter is set, so new Bash terminals use the mode that can \
+                 block. No test has shown yet that it works here. Run `tirith doctor` in Bash \
+                 to test it."
             }
             Self::NotTested => {
                 "The test whether Tirith can block here did not finish, so new terminals only \
@@ -989,7 +999,7 @@ mod tests {
     #[test]
     fn a_new_terminal_blocks_only_when_the_hook_picks_that_mode() {
         use EnterCapability::{Broken, Inconclusive, Works};
-        use NextTerminal::{Blocks, NotTested, WarnsOnly};
+        use NextTerminal::{Blocks, BlocksUntested, NotTested, WarnsOnly};
         use WarnsBecause::{Mode, SafeMode, SelfTest, Ssh};
         for (mode, safe_mode, over_ssh, tested, expected) in [
             (None, false, false, Some(Works), Blocks),
@@ -1002,6 +1012,14 @@ mod tests {
             (Some("preexec"), false, false, Some(Works), WarnsOnly(Mode)),
             // The hook knows two exact words and falls back for any other.
             (Some("ENTER"), false, false, Some(Works), WarnsOnly(Mode)),
+            (Some("enter"), false, false, None, BlocksUntested),
+            (
+                Some("enter"),
+                true,
+                true,
+                Some(Inconclusive),
+                BlocksUntested,
+            ),
             // Asked for by name, it wins over the recorded problem and SSH.
             (Some("enter"), true, true, Some(Works), Blocks),
             (

@@ -145,9 +145,9 @@ fn run_fix(yes: bool) -> i32 {
             .into_iter()
             .filter(|adapter| adapter.remedy.is_some())
             .partition(|adapter| adapter.setup_dir.is_none());
-        let not_started: Vec<_> = stale
+        let needs_settings: Vec<_> = stale
             .iter()
-            .filter(|adapter| adapter.state == AdapterState::NotStarted)
+            .filter(|adapter| adapter.needs_settings)
             .map(|adapter| (adapter.tool, Some(adapter.scope)))
             .collect();
         // Setup writes these project adapters where it runs, so repairing one
@@ -203,7 +203,7 @@ fn run_fix(yes: bool) -> i32 {
                     // The short repair leaves the agent's settings alone. Here
                     // they are what is missing.
                     let only_the_hook =
-                        repair && !not_started.contains(&(tool.name, tool.configured_scope));
+                        repair && !needs_settings.contains(&(tool.name, tool.configured_scope));
                     let rc = crate::cli::setup::run(
                         tool.name,
                         tool.configured_scope,
@@ -693,6 +693,10 @@ struct AgentAdapterReport {
     /// an adapter to the printed remedy rather than installing a new one here.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_dir: Option<String>,
+    /// The person's own settings lack an entry, or have one for another place.
+    /// `--update-configs` leaves them alone, so only the whole setup helps.
+    #[serde(skip)]
+    needs_settings: bool,
 }
 
 /// The asset setup renders into an adapter, and the placeholders it substitutes.
@@ -1135,6 +1139,7 @@ fn gather_agent_adapters_with(
             setup_dir: setup_dir.map(|dir| dir.display().to_string()),
             path,
             state,
+            needs_settings: shared && start != HookStart::Yes,
         };
         match reports
             .iter_mut()

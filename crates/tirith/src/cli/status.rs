@@ -304,10 +304,15 @@ fn health_reason(h: ProtectionHealth, shell: &str) -> String {
             let next = startup.first_command(shell).map(|command| {
                 format!("(run `{command}`, then open a new terminal)")
             });
-            match (startup.note, next) {
-                (Some(note), Some(next)) => format!("{note} {next}"),
-                (Some(note), None) => note,
-                (None, next) => format!(
+            // The reason takes some sentences. This is one line.
+            match (startup.note.is_some(), next) {
+                (true, Some(next)) => {
+                    format!("new terminals do not start Tirith {next}; `tirith doctor` says why")
+                }
+                (true, None) => {
+                    "new terminals do not start Tirith; `tirith doctor` says what to do".into()
+                }
+                (false, next) => format!(
                     "the shell hook is not configured {}",
                     next.unwrap_or_default()
                 ),

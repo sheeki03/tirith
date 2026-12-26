@@ -1432,6 +1432,9 @@ mod tests {
         until("apply", &|| {
             service.status(&id).unwrap().state == JobState::Completed
         });
+        // Finished, but the service must not end and the page has to say so.
+        let status = service.status(&id).unwrap();
+        assert!(status.testing_bash, "{status:?}");
         // The worker lets go of the operation just after it says "completed".
         until("undo is admitted", &|| {
             service
@@ -1441,15 +1444,22 @@ mod tests {
         until("undo", &|| {
             service.status(&id).unwrap().state == JobState::Undone
         });
+        assert!(!service.status(&id).unwrap().testing_bash);
         let bashrc = std::fs::read_to_string(home.join(".bashrc")).unwrap_or_default();
         assert_eq!(bashrc, "");
         let answer = crate::cli::bash_capability::cache_path().unwrap();
         // Only a stand-in can be held back, not a Bash that runs this test.
         if crate::cli::init::bash_a_person_types_in().is_none() {
             assert!(!answer.exists(), "the self-test ended before the undo");
+            until("only the self-test is left", &|| {
+                super::super::change_plan::active_job_count() == 1
+            });
         }
         std::fs::write(&go, "").unwrap();
         until("self-test", &|| answer.exists());
+        until("the end of the work", &|| {
+            super::super::change_plan::active_job_count() == 0
+        });
     }
 
     #[cfg(unix)]

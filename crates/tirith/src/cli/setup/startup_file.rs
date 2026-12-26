@@ -65,7 +65,7 @@ pub(crate) fn judge(shell: &str, text: &str, home: Option<&Path>, thorough: bool
         let starts = if powershell {
             powershell_line_names_tirith(line)
         } else {
-            line_names_tirith(line)
+            line_names_tirith(without_comment(line))
         };
         // Blocks that pass the program on were judged above.
         let judged = powershell && managed && line.contains(HANDOFF);
@@ -91,6 +91,29 @@ pub(crate) fn judge(shell: &str, text: &str, home: Option<&Path>, thorough: bool
 /// What a PowerShell start-up file passes to the hook, which refuses to start
 /// without it.
 const HANDOFF: &str = "-TirithExecutable";
+
+/// The line without a comment at its end. Zsh, Bash, Fish and Nushell agree on
+/// this much: a `#` outside quotes at the start of a word.
+fn without_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut word_starts = true;
+    let mut characters = line.char_indices();
+    while let Some((at, c)) = characters.next() {
+        match quote {
+            Some('\'') if c == '\\' => {}
+            _ if c == '\\' => {
+                characters.next();
+            }
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '#' && word_starts => return line[..at].trim_end(),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None => {}
+        }
+        word_starts = c.is_whitespace() || c == ';';
+    }
+    line
+}
 
 fn line_names_tirith(line: &str) -> bool {
     has_executable_tirith_init(line)
@@ -244,8 +267,21 @@ mod tests {
             ),
             Startup::Absent
         );
+        for line in [
+            "export EDITOR=vim # tirith init",
+            "alias ll='ls -l' # see tirith-hook",
+            "echo it\\'s; # eval \"$(tirith init)\"",
+        ] {
+            assert_eq!(quick("zsh", line), Startup::Absent, "{line}");
+        }
         for (shell, line) in [
             ("zsh", "eval \"$(tirith init --shell zsh)\""),
+            ("zsh", "eval \"$(tirith init --shell zsh)\" # Tirith"),
+            ("zsh", "PS1='# '; eval \"$(tirith init --shell zsh)\""),
+            (
+                "bash",
+                "[ ${#PATH} -gt 0 ] && eval \"$(tirith init --shell bash)\"",
+            ),
             (
                 "bash",
                 "command -v tirith >/dev/null && eval \"$(tirith init --shell bash)\"",

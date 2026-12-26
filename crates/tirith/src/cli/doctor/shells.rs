@@ -212,6 +212,7 @@ fn shell_reach(shell: &str) -> (ShellReach, Option<String>) {
                 NextTerminal::Blocks => (ShellReach::Blocks, None),
                 NextTerminal::NotTested => (ShellReach::NotTested, None),
                 NextTerminal::WarnsOnly(WarnsBecause::SelfTest) => (ShellReach::WarnsOnly, None),
+                NextTerminal::BlocksUntested => (ShellReach::Blocks, Some(next.text().into())),
                 NextTerminal::WarnsOnly(_) => (ShellReach::WarnsOnly, Some(next.text().into())),
             }
         }
@@ -279,11 +280,8 @@ mod tests {
             let own = pwsh();
             assert_eq!((own.state, own.command), (ShellState::Broken, None));
             let note = own.note.unwrap();
-            assert!(
-                note.contains(&format!("Delete this line there: `{old}`")),
-                "{note}"
-            );
-            assert!(note.contains("`tirith setup shell --shell pwsh`"), "{note}");
+            assert!(note.contains(&format!("Delete this line there: `{old}`")));
+            assert!(note.contains("`tirith setup shell --shell pwsh`"));
 
             let zshrc = home.join(".zshrc");
             let gone = "eval \"$(/nowhere/bin/tirith init --shell zsh)\"";
@@ -308,7 +306,7 @@ mod tests {
         assert_eq!(unknown.command, None);
         assert_eq!(unknown.first_command("unknown"), None);
         let note = unknown.note.unwrap();
-        assert!(note.contains("cannot tell which shell"), "{note}");
-        assert!(note.contains("pwsh|powershell|nushell>`"), "{note}");
+        assert!(note.contains("cannot tell which shell"));
+        assert!(note.contains("pwsh|powershell|nushell>`"));
     }
 }

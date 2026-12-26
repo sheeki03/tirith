@@ -130,7 +130,7 @@ fn preview_text(value: &serde_json::Value) -> String {
         });
     }
     let profile = clean(
-        value["profile"]["profile"]["name"]
+        value["profile"]["selection"]["name"]
             .as_str()
             .unwrap_or("balanced"),
     );
@@ -153,7 +153,7 @@ fn apply_command(value: &serde_json::Value) -> String {
     if let Some(shell) = planned_shell(value) {
         command.push_str(&format!(" --shell {shell}"));
     }
-    if let Some(profile) = value["profile"]["profile"]["name"]
+    if let Some(profile) = value["profile"]["selection"]["name"]
         .as_str()
         .filter(|name| *name != "balanced")
     {

@@ -309,6 +309,7 @@ mod presentation_tests {
             created_at: 1,
             updated_at: 1,
             detail: None,
+            testing_bash: false,
             steps: (0..64)
                 .map(|_| StepStatus {
                     target: std::path::PathBuf::from("/fixture/".to_owned() + &"a".repeat(4000)),

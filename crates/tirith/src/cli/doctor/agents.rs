@@ -54,10 +54,13 @@ pub(crate) struct AgentStatus {
     /// The integration lives in a parent folder, and `command` goes there first.
     #[serde(skip)]
     pub elsewhere: bool,
-    /// The agent's own settings do not start the hook. A refresh leaves those
-    /// settings alone, so only the whole setup repairs this.
+    /// The agent's own settings do not start the hook.
     #[serde(skip)]
     pub not_started: bool,
+    /// They do not start it for every shell tool. A refresh leaves those
+    /// settings alone, so only the whole setup repairs this.
+    #[serde(skip)]
+    pub needs_settings: bool,
 }
 
 impl AgentStatus {
@@ -79,6 +82,7 @@ impl AgentStatus {
             needs_project: false,
             elsewhere: false,
             not_started: false,
+            needs_settings: false,
         }
     }
 
@@ -117,7 +121,7 @@ impl AgentStatus {
             false,
             false,
             repair,
-            repair && !self.not_started,
+            repair && !self.needs_settings,
         )
     }
 
@@ -167,6 +171,7 @@ pub(super) fn agent_statuses_with(home: &Path, cwd: Option<&Path>) -> Vec<AgentS
                 note: adapter.note,
                 elsewhere: adapter.setup_dir.is_some(),
                 not_started: adapter.state == AdapterState::NotStarted,
+                needs_settings: adapter.needs_settings,
                 ..AgentStatus::new(adapter.tool, adapter.scope, EveryCommand, state, command)
             }
         })
@@ -973,6 +978,38 @@ mod tests {
             assert_eq!(status().state, AgentState::SetUp);
             let hooks = std::fs::read_to_string(home.join(".cursor/hooks.json")).unwrap();
             assert!(hooks.contains("mine"), "{hooks}");
+        });
+    }
+
+    /// Claude Code has one entry for each shell tool. One that names a script in
+    /// another place looks registered to a refresh.
+    #[test]
+    fn repairing_a_half_registered_claude_hook_corrects_the_old_entry() {
+        with_fake_env(true, |home, cwd| {
+            let _env = no_overrides();
+            let _path = EnvGuard::set("PATH", Path::new("/usr/bin:/bin"));
+            let status = || find(&agent_statuses_with(home, cwd), "claude-code").clone();
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            assert_eq!(status().set_up(), 0);
+            assert_eq!(status().state, AgentState::SetUp);
+
+            let file = home.join(".claude/settings.json");
+            let read = || -> Value {
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+            };
+            let mut settings = read();
+            let entries = settings["hooks"]["PreToolUse"].as_array_mut().unwrap();
+            assert!(entries.len() > 1, "{entries:?}");
+            let last = entries.last_mut().unwrap();
+            last["hooks"][0]["command"] = "python3 /old/location/tirith-check.py".into();
+            write(file.clone(), &settings.to_string());
+
+            let half = status();
+            assert_eq!(half.state, AgentState::Outdated);
+            assert!(half.needs_settings && !half.not_started);
+            assert_eq!(half.set_up(), 0);
+            assert_eq!(status().state, AgentState::SetUp, "{}", read());
+            assert!(!read().to_string().contains("/old/location"));
         });
     }
 

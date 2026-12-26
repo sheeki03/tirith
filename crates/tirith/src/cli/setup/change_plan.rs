@@ -45,6 +45,39 @@ pub(crate) fn active_job_count() -> usize {
     ACTIVE_JOBS.load(Ordering::Acquire)
 }
 
+/// The self-test of Bash after a setup. It counts as live work, so that the
+/// service does not end before the answer is saved. The operation itself is
+/// finished meanwhile, and can be undone.
+#[cfg(unix)]
+struct BashTest {
+    operation_id: String,
+}
+
+#[cfg(unix)]
+impl BashTest {
+    fn running() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+        static RUNNING: Mutex<std::collections::BTreeSet<String>> =
+            Mutex::new(std::collections::BTreeSet::new());
+        RUNNING.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn start(operation_id: &str) -> Self {
+        ACTIVE_JOBS.fetch_add(1, Ordering::AcqRel);
+        Self::running().insert(operation_id.to_string());
+        Self {
+            operation_id: operation_id.to_string(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BashTest {
+    fn drop(&mut self) {
+        Self::running().remove(&self.operation_id);
+        ACTIVE_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum OperationKind {
@@ -396,6 +429,10 @@ pub(crate) struct OperationStatus {
     pub updated_at: u64,
     pub detail: Option<String>,
     pub steps: Vec<StepStatus>,
+    /// The change is saved, and this process now tests whether Tirith can block
+    /// in Bash. A terminal that is opened before the end only warns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub testing_bash: bool,
 }
 
 #[derive(Serialize)]
@@ -592,6 +629,11 @@ impl Journal {
                     recovery: step.recovery,
                 })
                 .collect(),
+            #[cfg(unix)]
+            testing_bash: self.state == JobState::Completed
+                && BashTest::running().contains(&self.operation_id),
+            #[cfg(not(unix))]
+            testing_bash: false,
         }
     }
 }
@@ -2092,13 +2134,19 @@ impl MutationService {
                 let _ = ready.send(Ok(admitted));
                 #[cfg(test)]
                 after_worker_admission_for_test(&operation_id);
+                // Announced before the change is saved: whoever sees "completed"
+                // also sees that the test is still to come.
+                #[cfg(unix)]
+                let bash_test = (action == JobAction::Apply
+                    && record.sets_up_bash()
+                    && crate::cli::bash_capability::saved_answer().is_none())
+                .then(|| BashTest::start(&operation_id));
                 let outcome = match action {
                     JobAction::Apply => service.apply_locked(&operation_id, &policy),
                     JobAction::Undo => service.undo_locked(&operation_id, &policy),
                 };
                 #[cfg(unix)]
-                let test_bash =
-                    outcome.is_ok() && action == JobAction::Apply && record.sets_up_bash();
+                let bash_test = bash_test.filter(|_| outcome.is_ok());
                 if let Err(error) = outcome {
                     // This worker still owns the execution lock. A failed
                     // duplicate or opposing admission never writes this state.
@@ -2122,7 +2170,7 @@ impl MutationService {
                 drop(execution_lock);
                 drop(permit);
                 #[cfg(unix)]
-                if test_bash {
+                if let Some(_running) = bash_test {
                     super::shell_service::test_bash_blocking();
                 }
             })
