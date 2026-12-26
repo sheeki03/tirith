@@ -2076,6 +2076,26 @@ fn push_segment(
     push_segment_impl(segments, raw, preceding_sep, input, search_cursor, false);
 }
 
+/// The command without the blanks and line continuations around it: in
+/// `make && \\` the next line starts with its own first word.
+fn trim_posix_command(raw: &str) -> &str {
+    let mut text = raw;
+    loop {
+        let start = text.trim_start_matches(is_posix_syntax_whitespace);
+        if let Some(next) = start.strip_prefix("\\\n") {
+            text = next;
+            continue;
+        }
+        let end = start.trim_end_matches(is_posix_syntax_whitespace);
+        let backslashes = end.len() - end.trim_end_matches('\\').len();
+        if backslashes % 2 == 1 && start[end.len()..].starts_with('\n') {
+            text = &end[..end.len() - 1];
+            continue;
+        }
+        return end;
+    }
+}
+
 /// Whether the command goes on behind a line break: a line that ends in `|`,
 /// `||` or `&&` is not complete, so `curl URL |` and `sh` on the next line are
 /// one pipeline.
@@ -2096,7 +2116,7 @@ fn push_segment_impl(
     // whose command word begins or ends in NBSP. PowerShell argv is reparsed
     // with its broader Unicode whitespace grammar after byte ranges are fixed.
     let trimmed = if preserve_posix_word_data {
-        raw.trim_matches(is_posix_syntax_whitespace)
+        trim_posix_command(raw)
     } else {
         raw.trim()
     };
@@ -2133,6 +2153,7 @@ fn push_segment_impl(
             segments.limits.max_words_per_segment,
             segments.limits.max_word_bytes,
             segments.single_quote_style,
+            preserve_posix_word_data,
         );
         let budget = WordBudget {
             words_truncated,
@@ -2349,7 +2370,13 @@ pub(crate) fn split_words_bounded(
     max_words: usize,
     max_word_bytes: usize,
 ) -> (Vec<String>, bool, bool) {
-    split_words_bounded_with_style(input, max_words, max_word_bytes, SingleQuoteStyle::Posix)
+    split_words_bounded_with_style(
+        input,
+        max_words,
+        max_word_bytes,
+        SingleQuoteStyle::Posix,
+        true,
+    )
 }
 
 fn split_words_bounded_with_style(
@@ -2357,6 +2384,7 @@ fn split_words_bounded_with_style(
     max_words: usize,
     max_word_bytes: usize,
     single_quote_style: SingleQuoteStyle,
+    joins_lines: bool,
 ) -> (Vec<String>, bool, bool) {
     let mut words = Vec::with_capacity(max_words.min(64));
     let mut current = String::new();
@@ -2498,6 +2526,9 @@ fn split_words_bounded_with_style(
                     i += 1;
                 }
             }
+            // The shell removes a backslash with the line break behind it
+            // before it splits words, so the two are never a word.
+            '\\' if joins_lines && chars.get(i + 1) == Some(&'\n') => i += 2,
             '\\' if i + 1 < len => {
                 push_bounded_word_char(
                     &mut current,
@@ -2544,7 +2575,7 @@ pub(crate) fn split_words(input: &str) -> Vec<String> {
 }
 
 fn split_words_with_style(input: &str, single_quote_style: SingleQuoteStyle) -> Vec<String> {
-    split_words_bounded_with_style(input, usize::MAX, usize::MAX, single_quote_style).0
+    split_words_bounded_with_style(input, usize::MAX, usize::MAX, single_quote_style, true).0
 }
 
 #[cfg(test)]
@@ -2584,6 +2615,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_backslash_at_the_end_of_a_line_is_no_word() {
+        for shell in [ShellType::Posix, ShellType::Fish] {
+            for (input, commands) in [
+                ("a && \\\n  b c", vec![vec!["a"], vec!["b", "c"]]),
+                ("a \\\n  && b", vec![vec!["a"], vec!["b"]]),
+                ("a \\\n \\\n | \\\n\tb", vec![vec!["a"], vec!["b"]]),
+                ("a \\\n  -v \\\n  c", vec![vec!["a", "-v", "c"]]),
+                ("cu\\\nrl x", vec![vec!["curl", "x"]]),
+                ("a b\\\\\nc", vec![vec!["a", "b\\\\"], vec!["c"]]),
+                ("a 'b\\\n c'", vec![vec!["a", "'b\\\n c'"]]),
+            ] {
+                let segments = tokenize(input, shell);
+                let found: Vec<Vec<&str>> = segments
+                    .iter()
+                    .map(|segment| {
+                        let words = segment.command.iter().chain(&segment.args);
+                        words.map(String::as_str).collect()
+                    })
+                    .collect();
+                assert_eq!(found, commands, "{shell:?} {input:?}");
+                assert_byte_ranges_match_raw(input, &segments);
+            }
+        }
+        // In PowerShell a backslash is an ordinary character.
+        let segments = tokenize("dir C:\\\nwhoami", ShellType::PowerShell);
+        assert_eq!(segments.len(), 2, "{segments:?}");
+        assert_eq!(segments[0].args, vec!["C:\\"]);
     }
 
     #[test]
