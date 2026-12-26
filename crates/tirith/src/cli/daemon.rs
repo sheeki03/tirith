@@ -646,18 +646,29 @@ fn handle_request_with_analysis(
     // An honored bypass skipped analysis, so it skips every late lookup too
     // (#284).
     if !verdict.bypass_honored {
+        let network = RuntimeThreatNetwork::from_offline(req.offline);
         let mut late_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             &ctx.input,
             ctx.interactive_comments_reading().as_deref(),
             shell_type,
             &policy,
             RuntimeThreatMode::Daemon,
-            if req.offline {
-                RuntimeThreatNetwork::CacheOnly
-            } else {
-                RuntimeThreatNetwork::Online
-            },
+            network,
         );
+
+        if let Some(late) = tirith_core::threatdb_api::LateLookups::after(
+            &late_findings,
+            &ctx.input,
+            ctx.interactive_comments_reading().as_deref(),
+            shell_type,
+            &policy.threat_intel,
+            network,
+        ) {
+            if let Some(mut child) = crate::cli::late_lookups::start(&late) {
+                // The daemon lives on, so it has to collect the ended process.
+                std::thread::spawn(move || child.wait());
+            }
+        }
 
         // Daemon-only: network-aware enrichment is too slow for the sync path.
         // Skipped entirely when the CALLER asked for offline analysis (repo-0373):

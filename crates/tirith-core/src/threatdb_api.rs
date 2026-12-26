@@ -246,6 +246,9 @@ fn service_deadline(deadline: Instant, later: u32) -> Instant {
 struct DepsSummary {
     default_version: Option<String>,
     first_published_at_secs: Option<i64>,
+    /// The oldest date that could be read. The package is at least that old,
+    /// even if other releases have no date.
+    published_before_secs: Option<i64>,
 }
 
 /// Request identity is narrower than version intent. Keep only the fields
@@ -563,10 +566,14 @@ fn package_incomplete_finding(
 }
 
 fn resolved_version<'a>(
+    ecosystem: Ecosystem,
     intent: &crate::version_intent::VersionIntent,
     deps: &'a LookupOutcome<DepsSummary>,
 ) -> Result<&'a str, String> {
     use crate::version_intent::{ReleaseVersion, VersionIntent};
+    // npm installs the release with this tag when no version is given, so the
+    // registry default is the same release.
+    let latest = ecosystem == Ecosystem::Npm && intent.constraint_raw() == Some("latest");
     let resolved = match deps {
         LookupOutcome::Complete(summary) => summary
             .default_version
@@ -580,7 +587,7 @@ fn resolved_version<'a>(
             return Err(format!("default-version resolution {}", failure.label()));
         }
     };
-    if let VersionIntent::Constraint { parsed, raw } = intent {
+    if let (VersionIntent::Constraint { parsed, raw }, false) = (intent, latest) {
         let constraint = parsed
             .as_ref()
             .ok_or_else(|| format!("constraint '{raw}' is outside the supported proof grammar"))?;
@@ -720,7 +727,7 @@ fn enrich_packages_with_backend(
             if let Some(version) = exact_version {
                 Some(version)
             } else if let Some(deps) = observed.deps.as_ref() {
-                match resolved_version(&package.version, deps) {
+                match resolved_version(ecosystem, &package.version, deps) {
                     Ok(version) => Some(version),
                     Err(reason) => {
                         incomplete.push(reason);
@@ -925,6 +932,75 @@ pub fn enrich_command_for_policy(
         );
         findings
     })
+}
+
+/// Time for all lookups that a check did not finish. Nobody waits for them, and
+/// each ends with its answer; this only bounds a service that never answers.
+const LATE_BUDGET: Duration = Duration::from_secs(30);
+
+/// Package lookups that a check had no time for. Another process finishes them
+/// and saves the answers, so the next check of the same packages has them.
+///
+/// The inline limit is shorter than a normal answer of OSV or ecosyste.ms on
+/// many connections. Without this, a check there never gets one (#289).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LateLookups {
+    input: String,
+    interactive_comments_reading: Option<String>,
+    shell: ShellType,
+    osv_enabled: bool,
+    deps_dev_enabled: bool,
+}
+
+impl LateLookups {
+    /// `None` unless an online lookup in `findings` ran out of time. Another
+    /// failure, such as an error status, would only repeat itself. An offline
+    /// check also runs out of time, while it reads its cache. The process that
+    /// finishes lookups does not know about `--offline`, so it must not start.
+    pub fn after(
+        findings: &[Finding],
+        input: &str,
+        interactive_comments_reading: Option<&str>,
+        shell: ShellType,
+        config: &ThreatIntelConfig,
+        network: RuntimeThreatNetwork,
+    ) -> Option<Self> {
+        let late = |finding: &Finding| {
+            finding.rule_id == RuleId::PackageLookupIncomplete
+                && finding
+                    .description
+                    .contains(LookupFailure::Deadline.label())
+        };
+        (network.allows_network() && findings.iter().any(late)).then(|| Self {
+            input: input.to_owned(),
+            interactive_comments_reading: interactive_comments_reading.map(str::to_owned),
+            shell,
+            osv_enabled: config.osv_enabled,
+            deps_dev_enabled: config.deps_dev_enabled,
+        })
+    }
+
+    /// Repeat the lookups without the inline limit. Only the saved answers
+    /// matter: the check that needed them has already decided.
+    pub fn finish(&self) {
+        let config = ThreatIntelConfig {
+            osv_enabled: self.osv_enabled,
+            deps_dev_enabled: self.deps_dev_enabled,
+            ..ThreatIntelConfig::default()
+        };
+        let offline =
+            policy::scoped_check_offline().unwrap_or_else(crate::network::offline_env_active);
+        policy::with_check_offline(offline, || {
+            enrich_command_with_cache(
+                &readings(&self.input, self.interactive_comments_reading.as_deref()),
+                self.shell,
+                &config,
+                RuntimeThreatNetwork::from_offline(policy::check_offline()),
+                CacheReadContext::new(unix_now(), LATE_BUDGET),
+            )
+        });
+    }
 }
 
 /// The input as typed, then the interactive-comments reading when there is
@@ -1624,6 +1700,11 @@ impl DepsPackageResponse {
         } else {
             self.first_publication()
         };
+        let published_before_secs = self
+            .versions
+            .iter()
+            .filter_map(|version| parse_rfc3339_secs(version.published_at.as_deref()?))
+            .min();
         let default_version = self
             .versions
             .into_iter()
@@ -1633,6 +1714,7 @@ impl DepsPackageResponse {
         DepsSummary {
             default_version,
             first_published_at_secs,
+            published_before_secs,
         }
     }
 
@@ -1747,6 +1829,9 @@ fn ecosystems_package(
     LookupOutcome::Complete(response)
 }
 
+/// A package whose first release is at most this old counts as new.
+const NEW_PACKAGE_DAYS: i64 = 30;
+
 #[derive(Debug, Clone)]
 struct SuspiciousPackageSignal {
     first_release_days: Option<i64>,
@@ -1755,7 +1840,8 @@ struct SuspiciousPackageSignal {
 
 impl SuspiciousPackageSignal {
     fn is_suspicious(&self) -> bool {
-        self.first_release_days.is_some_and(|days| days <= 30)
+        self.first_release_days
+            .is_some_and(|days| days <= NEW_PACKAGE_DAYS)
             || self.maintainers.is_some_and(|count| count <= 1)
     }
 }
@@ -1769,18 +1855,20 @@ fn collect_package_metadata(
 ) -> MetadataLookup {
     let mut incomplete = Vec::new();
     let first_release_days = match deps {
-        LookupOutcome::Complete(response) => match response.first_published_at_secs {
-            Some(first_seen) => {
-                let now = backend.cache.now as i64;
-                Some(now.saturating_sub(first_seen).max(0) / 86_400)
-            }
-            None => {
-                // A usable default version proves nothing about the age of
-                // a release when even one publication date was unreadable.
+        LookupOutcome::Complete(response) => {
+            let now = backend.cache.now as i64;
+            let days_since = |then: i64| now.saturating_sub(then).max(0) / 86_400;
+            let first = response.first_published_at_secs.map(days_since);
+            // Without every date the first release is unknown. That matters
+            // only while all known ones are recent.
+            let old = response
+                .published_before_secs
+                .is_some_and(|then| days_since(then) > NEW_PACKAGE_DAYS);
+            if first.is_none() && !old {
                 incomplete.push(("deps.dev", LookupFailure::PublicationHistory));
-                None
             }
-        },
+            first
+        }
         LookupOutcome::Unsupported => None,
         LookupOutcome::Incomplete(error) => {
             incomplete.push(("deps.dev", *error));
@@ -2617,6 +2705,35 @@ mod tests {
                 }
                 other => panic!("bounded cache must remain usable for {name}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn an_old_release_proves_the_age_despite_undated_ones() {
+        let _guard = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let now = parse_rfc3339_secs("2026-01-15T00:00:00Z").unwrap() as u64;
+        for (known, gap) in [
+            ("2025-12-15T00:00:00Z", false),
+            ("2025-12-16T00:00:00Z", true),
+        ] {
+            let versions = serde_json::json!([
+                {"versionKey": {"version": "1.0.0"}},
+                {"versionKey": {"version": "1.1.0"}, "publishedAt": known, "isDefault": true},
+            ]);
+            let entry = serde_json::json!({"fetched_at": now, "value": {"versions": versions}});
+            write_cache_fixture("deps-package", "npm:probe", &entry.to_string());
+            let backend = LivePackageThreatBackend::new(
+                RuntimeThreatNetwork::CacheOnly,
+                CacheReadContext::new(now, Duration::from_secs(5)),
+            );
+            let deadline = backend.cache.budget.deadline;
+            let deps = backend.deps_package(Ecosystem::Npm, "probe", deadline);
+            let metadata =
+                backend.collect_package_metadata(Ecosystem::Npm, "probe", &deps, deadline);
+            let missing = ("deps.dev", LookupFailure::PublicationHistory);
+            assert_eq!(metadata.incomplete.contains(&missing), gap, "{known}");
+            // The exact age stays unknown. Nothing may claim one.
+            assert!(metadata.signal.is_none(), "{known}");
         }
     }
 
@@ -3495,6 +3612,7 @@ mod tests {
             LookupOutcome::Complete(DepsSummary {
                 default_version,
                 first_published_at_secs: None,
+                published_before_secs: None,
             })
         }
 

@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Threat database: 43 npm packages are no longer blocked in every version.** Among them are `@salesforce/cli`, `@qwen-code/qwen-code`, `edgeone` and Toptal's Picasso. Releases that a source names as malicious stay blocked. `pillow-simd` is no longer called a typosquat of `pillow`. The correction arrives with the next database build; installed versions of Tirith get it without an upgrade.
+- **Online package lookups work on slower connections (#289).** `tirith check` waits 500 ms at most, but OSV and ecosyste.ms often need longer. 0.5.3 then dropped the answer, so it never reported a release with known vulnerabilities, such as `lodash@4.17.11`, and warned about an incomplete lookup every time. Now a background process finishes the lookup and [the next check uses its answer](docs/troubleshooting.md#offline-checks-and-incomplete-package-lookups). The first check still only warns, and no command waits longer.
+- **`cargo install NAME@VERSION` blocks a known malicious release.** Cargo installs exactly that version, but Tirith took it for a range and only warned. `--version` now also counts in front of the name and as `--version=1.2.3`. `cargo binstall` is checked too.
+- `cargo add serde@1.0.200` and `cargo install ripgrep@14.1.0` no longer warn about an IP address. Tirith read them as a user name and the address `1.0.0.200`.
+- The value of an option such as `cargo add serde -F derive` is no longer looked up as a crate.
+- Package lookups stay incomplete less often: `npm install NAME@latest` and `cargo add NAME@1.2` are resolved to the registry's current release when that is the one they allow, and a missing publication date no longer matters when another release is more than 30 days old, as for `requests`.
 
 ## [0.5.3] - 2026-12-26
 

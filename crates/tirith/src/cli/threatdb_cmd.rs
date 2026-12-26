@@ -1316,6 +1316,7 @@ pub fn maybe_background_update(offline_flag: bool) {
         Err(_) => return,
     };
 
+    tirith_core::util::keep_open_pipes_from_children();
     match std::process::Command::new(&exe)
         .args(["threat-db", "update", "--background"])
         .stdin(std::process::Stdio::null())

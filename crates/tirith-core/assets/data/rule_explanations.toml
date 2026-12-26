@@ -1530,7 +1530,7 @@ description = "Tirith looks up packages a command installs (pip, npm, cargo and 
 examples_bad = ["tirith check --offline -- 'pip install requests' on a machine whose package lookup cache has no answer for requests"]
 examples_good = ["pip install requests after an online lookup has cached its result", "npm install with no package names (installs the lockfile)"]
 false_positive_guidance = "Expected when working offline or behind a proxy that blocks OSV.dev or deps.dev. Run the command online once so the result is cached, or, if you accept installing without the live lookup, lower this rule in policy (severity_overrides or action_overrides for package_lookup_incomplete). Do not silence analysis_incomplete for this: that id covers commands tirith could not analyze."
-remediation = "Re-run online so the lookup can complete, or verify the package by other means (pinned version, lockfile, provenance) before installing."
+remediation = "Run the same check again in a few seconds: Tirith finishes a late lookup in the background and keeps the answer for an hour. Or verify the package by other means (pinned version, lockfile, provenance) before installing."
 
 # ── Agent skills ───────────────────────────────────────────────────────
 

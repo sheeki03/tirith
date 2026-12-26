@@ -1726,6 +1726,7 @@ pub mod intent;
 pub mod lab;
 pub mod lab_artifacts;
 pub mod last_trigger;
+pub mod late_lookups;
 pub mod license_cmd;
 pub mod logs;
 pub mod lsp;

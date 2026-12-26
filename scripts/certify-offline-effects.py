@@ -53,6 +53,9 @@ STALL_SPEC = ('cli', 'miss', 'dns-stall')
 # Whole traced CLI, not an extension to the provider's 500 ms budget. Allow
 # startup on debug/ARM builds but fail well before a libc resolver timeout.
 STALL_LIMIT_MS = 2500
+# The lookup that the check gave up goes on in a process of its own, for this
+# long at most (LATE_BUDGET). The tracer waits for it, the check does not.
+LATE_LOOKUP_SECONDS = 30
 GAP_TEXT = {'offline': 'OSV lookup was skipped by offline mode',
             'transport_failed': 'OSV lookup transport failed',
             'deadline_exhausted': 'OSV lookup deadline exhausted'}
@@ -621,7 +624,8 @@ def qualify(row, state):
     for name, stage in stages.items():
         io = stage['io']
         refresh = profile == 'refresh' and mode == 'online'
-        if io['exec'] != 1 + int(refresh) or io['child_exec'] != int(refresh):
+        workers = int(refresh or stall)
+        if io['exec'] != 1 + workers or io['child_exec'] != workers:
             failed.append(name + '_unexpected_worker_count')
         client = route == 'daemon' and name == 'check'
         if mode in ('flag', 'env') or name == 'register' or profile in ('hit', 'advisory') or client:
@@ -756,7 +760,7 @@ def trace(args, binary, harness, report, *, stall):
             (root / 'resolv.conf').write_text('nameserver 127.0.0.1\n')
         driver = [sys.executable, '-I', '-B', harness, '--drive-stall' if stall else '--drive', binary, root]
         with _traced(root, driver, prefix=prefix) as proc:
-            out, errors = proc.communicate(timeout=15 if stall else 180)
+            out, errors = proc.communicate(timeout=25 + LATE_LOOKUP_SECONDS if stall else 180)
         if proc.returncode == 77:
             raise Unsupported(json.loads(out)['unsupported'])
         if proc.returncode and not list(root.glob('trace.*')):

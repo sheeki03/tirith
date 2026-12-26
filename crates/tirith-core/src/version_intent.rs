@@ -295,7 +295,7 @@ impl VersionIntent {
     }
 
     /// Build an intent from a Cargo version requirement (`cargo add serde@1.0`,
-    /// `cargo install --version 1.0`). Unlike pip's `==` or an npm FULL pin, Cargo treats a
+    /// `serde = "1.0"`). Unlike pip's `==` or an npm FULL pin, Cargo treats a
     /// PLAIN version as a caret REQUIREMENT (`1.0` == `^1.0`); resolution then selects the
     /// highest SemVer-compatible release, so the literal token is NOT what gets installed.
     /// A plain token is therefore a [`Constraint`] (matching resolves the real installed
@@ -316,8 +316,18 @@ impl VersionIntent {
         }
         // A plain version (Cargo's caret default) or any other sigil/range is a Constraint.
         VersionIntent::Constraint {
-            parsed: None,
+            parsed: cargo_caret(t),
             raw: t.to_string(),
+        }
+    }
+
+    /// Build an intent from the version of `cargo install` (`ripgrep@14.1.0`,
+    /// `--version 14.1.0`). Only there, a plain version is not a caret
+    /// requirement: Cargo installs exactly that one.
+    pub fn from_cargo_install_version(token: &str) -> VersionIntent {
+        match canonical_semver_concrete(token.trim(), SemverPrefix::Forbidden, false) {
+            Some(canonical) => VersionIntent::Exact(canonical),
+            None => VersionIntent::from_cargo_version(token),
         }
     }
 
@@ -340,6 +350,31 @@ impl VersionIntent {
             }
         }
     }
+}
+
+/// The range of a plain or `^` Cargo requirement: up to the next change of its
+/// first part that is not zero (`1.2` is `>=1.2,<2`, `0.2.3` is `>=0.2.3,<0.3`).
+/// Prereleases and all other operators stay unparsed.
+fn cargo_caret(requirement: &str) -> Option<VersionConstraint> {
+    let lower = requirement.strip_prefix('^').unwrap_or(requirement).trim();
+    let parts = lower
+        .split('.')
+        .map(|part| {
+            let digits = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+            digits.then(|| part.parse::<u64>().ok()).flatten()
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    if parts.len() > 3 {
+        return None;
+    }
+    let change = parts
+        .iter()
+        .position(|&part| part != 0)
+        .unwrap_or(parts.len() - 1);
+    let mut upper = parts[..=change].to_vec();
+    upper[change] = upper[change].checked_add(1)?;
+    let upper: Vec<String> = upper.iter().map(u64::to_string).collect();
+    VersionConstraint::parse(&format!(">={lower},<{}", upper.join(".")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1249,6 +1284,47 @@ impl Ord for ReleaseVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_cargo_requirement_allows_only_compatible_releases() {
+        for (requirement, inside, outside) in [
+            ("1.0.200", ["1.0.200", "1.9.0"], ["1.0.199", "2.0.0"]),
+            ("^1.2", ["1.2.0", "1.3"], ["1.1.9", "2.0.0"]),
+            ("1", ["1.0.0", "1.99.0"], ["0.9.0", "2.0.0"]),
+            ("0.1.40", ["0.1.40", "0.1.45"], ["0.1.39", "0.2.0"]),
+            ("0.0.3", ["0.0.3", "0.0.3.0"], ["0.0.2", "0.0.4"]),
+            ("0.0", ["0.0.0", "0.0.9"], ["0.1.0", "1.0.0"]),
+            ("0", ["0.0.1", "0.9.0"], ["1.0.0", "2.0.0"]),
+        ] {
+            let VersionIntent::Constraint { parsed, raw } =
+                VersionIntent::from_cargo_version(requirement)
+            else {
+                panic!("{requirement} is a requirement, not a pin");
+            };
+            assert_eq!(raw, requirement);
+            let range = parsed.expect(requirement);
+            let holds = |version| range.matches(&ReleaseVersion::parse(version).unwrap());
+            assert!(inside.into_iter().all(holds), "{requirement}");
+            assert!(!outside.into_iter().any(holds), "{requirement}");
+        }
+        for other in [
+            "~1.2",
+            ">=1, <2",
+            "1.*",
+            "1.0.0-rc.1",
+            "1.2.3.4",
+            "=1.2",
+            "x",
+        ] {
+            assert!(
+                matches!(
+                    VersionIntent::from_cargo_version(other),
+                    VersionIntent::Constraint { parsed: None, .. }
+                ),
+                "{other}"
+            );
+        }
+    }
 
     #[test]
     fn empty_specifier_is_unspecified() {

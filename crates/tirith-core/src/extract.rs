@@ -20121,6 +20121,51 @@ fn npm_words(command: &str, args: &[String], shell: ShellType) -> Vec<NpmWord> {
     npm_word_roles(launcher, &args)
 }
 
+/// `serde@1.0.200` where Cargo expects a crate. Read as `user@host`, the version
+/// would be the address 1.0.0.200. Words for the program that `cargo run` or
+/// `cargo test` starts keep that reading.
+fn is_crate_with_version(args: &[String], index: usize, raw: &str, shell: ShellType) -> bool {
+    let Some((name, version)) = raw.split_once('@') else {
+        return false;
+    };
+    let word = |index: usize| crate::rules::command::normalize_shell_token(&args[index], shell);
+    let crate_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    let requirement = |byte: u8| crate_name(byte) || b".+=^~<>*, ".contains(&byte);
+    if name.is_empty()
+        || name.starts_with('-')
+        || !name.bytes().all(crate_name)
+        || !version.trim_start_matches(['=', '^', '~', '<', '>', ' ']).starts_with(|c: char| c.is_ascii_digit())
+        || !version.bytes().all(requirement)
+        // An address has four parts, a version at most three.
+        || version.split(['-', '+']).next().is_some_and(|core| core.split('.').count() > 3)
+        || (0..index).any(|before| word(before) == "--")
+    {
+        return false;
+    }
+    let subcommand = (0..index)
+        .map(word)
+        .find(|word| !word.starts_with(['-', '+']))
+        .unwrap_or_default();
+    let takes_crates = matches!(
+        subcommand.as_str(),
+        "add"
+            | "install"
+            | "binstall"
+            | "uninstall"
+            | "remove"
+            | "rm"
+            | "update"
+            | "info"
+            | "pkgid"
+    );
+    takes_crates && !matches!(word(index - 1).as_str(), "--git" | "--index")
+        || index > 0
+            && matches!(
+                word(index - 1).as_str(),
+                "-p" | "--package" | "--exclude" | "--invert" | "-i"
+            )
+}
+
 /// Package-manager registry specs such as `eslint.config@^1` contain dots but
 /// are not schemeless network destinations. This classifier is deliberately
 /// positional and grammar-bounded: URL/tarball operands that contain a host
@@ -20138,6 +20183,9 @@ fn is_registry_package_operand(
     else {
         return false;
     };
+    if command == "cargo" {
+        return is_crate_with_version(args, index, &raw, shell);
+    }
     if raw.starts_with('-') || package_option_value(args, index, shell) {
         return false;
     }
@@ -22132,6 +22180,12 @@ mod tests {
             "pnpm add eslint.config",
             "yarn add eslint.config",
             "npx eslint.config",
+            "cargo add serde@1.0.200 rand@0.8",
+            "cargo +nightly install --locked cargo-nextest@0.9.72",
+            "cargo install 'ripgrep@^14.1.0'",
+            "cargo update -p serde@1.0.200 --precise 1.0.201",
+            "cargo build --package serde@1.0.200",
+            "cargo tree -i syn@1.0.109",
         ] {
             let urls = extract_urls(input, ShellType::Posix);
             assert!(
@@ -22151,6 +22205,14 @@ mod tests {
             ),
             (
                 "npm install foo@artifacts.example/package.tgz",
+                "artifacts.example",
+            ),
+            ("cargo install --git git@203.0.113.9", "203.0.113.9"),
+            ("cargo run -- connect root@203.0.113.9", "203.0.113.9"),
+            ("cargo run root@203.0.113.9", "203.0.113.9"),
+            ("cargo install root@203.0.113.9", "203.0.113.9"),
+            (
+                "cargo install --git https://artifacts.example/x",
                 "artifacts.example",
             ),
         ] {
