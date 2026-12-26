@@ -5799,6 +5799,101 @@ const SHELL_INJECTION_VARS: &[&str] = &["BASH_ENV", "ENV", "PROMPT_COMMAND"];
 /// Environment variables that hijack interpreter module/library search paths.
 const INTERPRETER_HIJACK_VARS: &[&str] = &["PYTHONPATH", "NODE_OPTIONS", "RUBYLIB", "PERL5LIB"];
 
+/// Node options that only change how it runs. All others may load a file.
+const HARMLESS_NODE_OPTIONS: &[&str] = &[
+    "--max-old-space-size",
+    "--max_old_space_size",
+    "--max-semi-space-size",
+    "--max-http-header-size",
+    "--openssl-legacy-provider",
+    "--no-deprecation",
+    "--no-warnings",
+    "--no-experimental-fetch",
+    "--no-experimental-strip-types",
+    "--no-network-family-autoselection",
+    "--trace-warnings",
+    "--trace-deprecation",
+    "--trace-uncaught",
+    "--throw-deprecation",
+    "--pending-deprecation",
+    "--unhandled-rejections",
+    "--enable-source-maps",
+    "--stack-trace-limit",
+    "--dns-result-order",
+    "--experimental-vm-modules",
+    "--experimental-strip-types",
+    "--experimental-specifier-resolution",
+    "--preserve-symlinks",
+    "--use-system-ca",
+    "--use-openssl-ca",
+    "--inspect",
+    "--inspect-brk",
+];
+
+/// Whether an interpreter variable adds no code from elsewhere: Node options
+/// that load nothing, or folders of the project the shell is in (`.`, `src`,
+/// `$PWD/lib`) in front of or behind the old value.
+fn loads_nothing_foreign(name: &str, value: &str) -> bool {
+    let mut value = value.replace(['"', '\''], "");
+    for old in [
+        format!("${{{name}:+:${{{name}}}}}"),
+        format!("${{{name}:+:${name}}}"),
+        format!("${{{name}:+${{{name}}}:}}"),
+        format!("${{{name}:+${name}:}}"),
+        format!("${{{name}:-}}"),
+        format!("${{{name}}}"),
+    ] {
+        value = value.replace(&old, "");
+    }
+    if name == "NODE_OPTIONS" {
+        return value
+            .split_whitespace()
+            .filter(|word| *word != "$NODE_OPTIONS")
+            .all(|word| {
+                let (option, setting) = word.split_once('=').unwrap_or((word, "0"));
+                HARMLESS_NODE_OPTIONS.contains(&option)
+                    // The debugger on a public address runs anyone's code.
+                    && (!option.starts_with("--inspect")
+                        || setting.bytes().all(|byte| byte.is_ascii_digit()))
+                    || word.bytes().all(|byte| byte.is_ascii_digit())
+            });
+    }
+    value.split(':').all(|folder| {
+        if folder == format!("${name}") {
+            return true;
+        }
+        let below = ["$PWD", "${PWD}", "$(pwd)", "`pwd`"]
+            .iter()
+            .find_map(|here| folder.strip_prefix(here))
+            .map_or(folder, |rest| rest.strip_prefix('/').unwrap_or(rest));
+        !below.starts_with(['/', '~', '-'])
+            && !below.contains(['$', '`', '\\', '('])
+            && below.split('/').all(|part| part != "..")
+    })
+}
+
+/// A folder in which any user and program can put a file.
+fn names_shared_temporary_folder(value: &str) -> bool {
+    let value = value.replace(['"', '\''], "");
+    ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|folder| {
+        value.match_indices(folder).any(|(at, _)| {
+            let before = value[..at].strip_suffix("/private").unwrap_or(&value[..at]);
+            !before.ends_with(|ch: char| ch.is_ascii_alphanumeric() || "_-./$}".contains(ch))
+        })
+    })
+}
+
+/// Variables whose value makes the program behind them load a file first.
+const LOADING_VARS: &[&str] = &[
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "RUBYLIB",
+    "RUBYOPT",
+    "PERL5LIB",
+    "PERL5OPT",
+];
+
 fn classify_env_var(
     name: &str,
     value: &str,
@@ -5819,7 +5914,7 @@ fn classify_env_var(
             "Shell injection environment variable",
             "can cause arbitrary script execution at shell startup",
         ))
-    } else if INTERPRETER_HIJACK_VARS.contains(&name) {
+    } else if INTERPRETER_HIJACK_VARS.contains(&name) && !loads_nothing_foreign(name, value) {
         Some((
             RuleId::InterpreterHijackEnv,
             Severity::High,
@@ -6051,7 +6146,10 @@ fn check_env_var_in_command(
         // The tokenizer removes assignments before the command from argv.
         // Inspect each loader assignment, not the final environment map: a
         // later clear must not erase an earlier dangerous assignment.
-        if shell == ShellType::Posix && segment.raw.contains("LD_") {
+        let may_load = ["LD_", "BASH_ENV", "PYTHON", "NODE_OPTIONS", "RUBY", "PERL5"]
+            .iter()
+            .any(|name| segment.raw.contains(name));
+        if shell == ShellType::Posix && may_load {
             let (prefix, _, _) = tokenize::leading_env_assignments_bounded(
                 &segment.raw,
                 MAX_COMMAND_ANALYSIS_TOKENS_PER_SEGMENT,
@@ -6062,6 +6160,14 @@ fn check_env_var_in_command(
                     && !(name == "LD_LIBRARY_PATH" && literal_posix_word_equals(&value, ""))
                 {
                     emit_env_finding(&name, &value, findings);
+                } else if segment.command.is_some() && names_shared_temporary_folder(&value) {
+                    // `NODE_OPTIONS='--require /tmp/x.js' node app.js`. Other
+                    // folders are common here (`PYTHONPATH=/opt/app python3`).
+                    if name == "BASH_ENV" {
+                        emit_env_finding(&name, &value, findings);
+                    } else if LOADING_VARS.contains(&name.as_str()) {
+                        findings.push(foreign_code_env_finding(&name, &value));
+                    }
                 }
             }
         }
@@ -6102,6 +6208,25 @@ fn check_env_var_in_command(
             }
             _ => {}
         }
+    }
+}
+
+fn foreign_code_env_finding(name: &str, value: &str) -> Finding {
+    Finding {
+        rule_id: RuleId::InterpreterHijackEnv,
+        severity: Severity::High,
+        title: format!("Interpreter hijack environment variable: {name}"),
+        description: format!(
+            "{name} makes this program load code from a temporary folder that every program on this computer can write to"
+        ),
+        evidence: vec![Evidence::EnvVar {
+            name: name.to_string(),
+            value_preview: redact_env_value(value),
+        }],
+        human_view: None,
+        agent_view: None,
+        mitre_id: None,
+        custom_rule_id: None,
     }
 }
 
@@ -23841,6 +23966,57 @@ mod tests {
             ShellType::Posix,
             RuleId::DataExfiltration,
         ));
+    }
+
+    #[test]
+    fn interpreter_variables_are_judged_by_what_they_load() {
+        let hijack = |command: &str| {
+            check_default(command, ShellType::Posix)
+                .iter()
+                .any(|finding| {
+                    matches!(
+                        finding.rule_id,
+                        RuleId::InterpreterHijackEnv | RuleId::ShellInjectionEnv
+                    )
+                })
+        };
+        for command in [
+            "export NODE_OPTIONS=--max-old-space-size=4096",
+            "export NODE_OPTIONS=\"--max-old-space-size=4096 --openssl-legacy-provider\"",
+            "export NODE_OPTIONS=\"$NODE_OPTIONS --max-old-space-size 8192\"",
+            "export NODE_OPTIONS=\"\"",
+            "export NODE_OPTIONS=--inspect=9230",
+            "export PYTHONPATH=",
+            "export PYTHONPATH=.",
+            "export PYTHONPATH=src:tests",
+            "export PYTHONPATH=\"$PWD/src:$PYTHONPATH\"",
+            "export PYTHONPATH=\"$(pwd)${PYTHONPATH:+:$PYTHONPATH}\"",
+            "NODE_OPTIONS='--require dotenv/config' node app.js",
+            "PYTHONPATH=/opt/app python3 main.py",
+            "PYTHONPATH=tests/tmp/x python3 main.py",
+        ] {
+            assert!(!hijack(command), "{command}");
+        }
+        for command in [
+            "export NODE_OPTIONS='--require /evil/hook.js'",
+            "export NODE_OPTIONS=\"--max-old-space-size=4096 -r ./x.js\"",
+            "export NODE_OPTIONS=--import=./x.mjs",
+            "export NODE_OPTIONS=--inspect=0.0.0.0:9229",
+            "export NODE_OPTIONS=$X",
+            "export PYTHONPATH=/evil/modules",
+            "export PYTHONPATH=../evil",
+            "export PYTHONPATH=$PWD/../evil",
+            "export PYTHONPATH=.:$X",
+            "export PYTHONPATH=~/.x",
+            "NODE_OPTIONS='--require /tmp/x.js' node app.js",
+            "NODE_OPTIONS=--import=/tmp/x.mjs node app.js",
+            "PYTHONPATH=/tmp/x python3 app.py",
+            "PYTHONSTARTUP=/private/tmp/x.py python3",
+            "PERL5OPT='-I/dev/shm/x -Mx' perl app.pl",
+            "BASH_ENV=/tmp/x bash -c ls",
+        ] {
+            assert!(hijack(command), "{command}");
+        }
     }
 
     #[test]
