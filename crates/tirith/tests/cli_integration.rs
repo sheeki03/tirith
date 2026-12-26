@@ -9370,6 +9370,7 @@ fn threatdb_alias_threatdb_still_works() {
 /// nobody while offline, and refuses anything else.
 #[test]
 fn finish_lookups_reads_one_request_and_stays_offline() {
+    use std::io::Write as _;
     let finish = |input: &str| {
         let state = tempfile::tempdir().unwrap();
         let mut child = tirith()
