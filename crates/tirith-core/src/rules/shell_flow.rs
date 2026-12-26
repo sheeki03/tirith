@@ -486,6 +486,7 @@ fn powershell_operands(args: &[String]) -> Vec<String> {
     const VALUED: &[&str] = &[
         "encoding",
         "value",
+        "itemtype",
         "width",
         "delimiter",
         "inputobject",
@@ -579,6 +580,13 @@ fn changed_words(step: &Step, shell: ShellType) -> Vec<(String, StartUpWrite)> {
             if powershell =>
         {
             let target = parameter_value(&args, &["path", "literalpath", "filepath"], 1)
+                .or_else(|| powershell_operands(&args).into_iter().next());
+            (target.into_iter().collect(), StartUpWrite::Output)
+        }
+        // `New-Item x.ps1 -Value TEXT` writes the text.
+        "new-item" | "ni" if powershell && parameter_value(&args, &["value"], 1).is_some() => {
+            let target = parameter_value(&args, &["name"], 1)
+                .or_else(|| parameter_value(&args, &["path"], 1))
                 .or_else(|| powershell_operands(&args).into_iter().next());
             (target.into_iter().collect(), StartUpWrite::Output)
         }
