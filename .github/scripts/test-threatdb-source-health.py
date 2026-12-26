@@ -31,6 +31,7 @@ RECENT = "2026-09-09T22:00:00Z"
 LATER = "2026-09-09T23:00:00Z"
 FIRST_BREACH = "2026-09-02T18:32:58Z"
 BASE = MANIFEST.read_bytes()
+WATCH_LIST = ".github/workflows/threatdb-watch-list.yml"
 
 
 def workflow_run(number, *, watcher=False, **changes):
@@ -83,6 +84,7 @@ class LocalActions:
         self.bodies = {}
         self.calls = []
         self.unavailable = set()
+        self.watch_list = [workflow_run(900, path=WATCH_LIST)]
 
     def add(self, run, observation=None, *, job=None, review=None, base=BASE):
         number = run["id"]
@@ -133,6 +135,7 @@ class LocalActions:
             rows = [r for r in self.runs.values() if is_watcher(r) == ("pins" in workflow)
                     and (status == "completed" or r["conclusion"] == "success")]
             page(f"workflows/{workflow}/runs?branch=main&status={status}", "workflow_runs", rows)
+        page("workflows/threatdb-watch-list.yml/runs?branch=main&status=completed", "workflow_runs", self.watch_list)
         for number, jobs in self.jobs.items():
             page(f"runs/{number}/jobs?filter=all", "jobs", jobs)
             page(f"runs/{number}/artifacts", "artifacts", self.artifacts.get(number, []))
@@ -381,6 +384,23 @@ class SourceHealthTests(unittest.TestCase):
                 self.assertIsNone(result["consecutive_watcher_failures"])
                 self.assertEqual(result["alerts"], [{"kind": "lag_budget_exceeded", "source": OSSF}])
 
+    def test_a_watch_list_that_fails_twice_or_never_runs_is_reported(self):
+        def failed(number):
+            return workflow_run(number, path=WATCH_LIST, conclusion="failure")
+
+        for runs, alerts, errors in (([failed(901)], [], []), ([failed(901), failed(902)], ["watch_list_failures"], []),
+                                     ([], [], ["watch_list"])):
+            with self.subTest(runs=len(runs)):
+                api = LocalActions()
+                api.watch_list = runs
+                api.add(workflow_run(22), self.measurement(NOW))
+                api.add(workflow_run(1, watcher=True))
+                result = api.report()
+                self.assertEqual([a["kind"] for a in result["alerts"] if a["kind"].startswith("watch_list")], alerts)
+                self.assertEqual([name for name in result["collection_errors"] if name == "watch_list"], errors)
+                if alerts or errors:
+                    self.assertEqual(result["status"], "alert")
+
     def test_no_successful_publication_still_evaluates_lag_and_watcher_streak(self):
         api = LocalActions()
         for i in (2, 3):
@@ -577,7 +597,7 @@ class SourceHealthTests(unittest.TestCase):
                     for number in range(30, 80):
                         api.add(workflow_run(number, watcher=True))
                 result = api.report()
-                self.assertLessEqual(len(api.calls), HEALTH.MAX_QUERIES + 5)
+                self.assertLessEqual(len(api.calls), HEALTH.MAX_QUERIES + 6)
                 self.assertIn("watcher", result["collection_errors"])
                 self.assertEqual(result["status"], "alert")
                 self.assertEqual(result["publisher_observation"]["run_id"], 20)

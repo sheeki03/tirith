@@ -326,13 +326,13 @@ class _RequestFailure(pins.PinError):
 class _History:
     """Select evidence from bounded Actions responses. Only the workflow supplies a remote reader."""
 
-    def __init__(self, repository, read, now, bases, *, watcher):
+    def __init__(self, repository, read, now, bases, *, watcher=False, workflow="threatdb.yml"):
         self.repository = repository
         self.read = read
         self.now = now
         self.bases = bases
         self.watcher = watcher
-        self.workflow = "threatdb-source-pins.yml" if watcher else "threatdb.yml"
+        self.workflow = "threatdb-source-pins.yml" if watcher else workflow
         self.retained_since = now - timedelta(days=7 if watcher else 30)
         self.remaining = MAX_QUERIES
         self.errors: list[str] = []
@@ -532,6 +532,15 @@ def workflow_report(path, repository, revision, read, now):
         errors["watcher"] = "; ".join(watcher.errors) or "no conclusive watcher history"
     result = _summary(manifest, now, failures, selected and selected["checked_at"], published, manual,
                       DEFAULT_MAX_HOURS)
+    # The job for the warn-only list keeps no evidence. Its own result is the signal.
+    watch_list = _History(repository, read, now, bases, workflow="threatdb-watch-list.yml")
+    try:
+        by_creation = sorted(watch_list.runs("completed"), key=lambda r: (r["created_at"], r["id"]), reverse=True)
+        if (failure_streak({"workflow_runs": by_creation}, now) or 0) >= 2:
+            result["alerts"].append({"kind": "watch_list_failures"})
+            result["status"] = "alert"
+    except pins.PinError as error:
+        errors["watch_list"] = str(error)
     result.update(publication_workflow=publication, publisher_observation=selected, collection_errors=errors)
     if errors:
         result["status"] = "alert"
