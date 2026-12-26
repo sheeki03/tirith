@@ -526,7 +526,7 @@ and independent review for the exact qualified `main` SHA:
   commit. Require no fallback write on missing checks or a moved head,
   safe handling of partial failure and unrelated changes, and cold reads
   of both discovery surfaces after publication and rollback. Exercise the
-  artifact-only watcher separately. The existing direct push is not this
+  source watcher and its pin commit separately. The existing direct push is not this
   route. Hold incompatible changes; do not remove protections or grant a
   bot bypass. Follow [Stage 0](web3-task-rollout.md#stage-0-before-merge-release-owner)
   for any separately authorized production window.

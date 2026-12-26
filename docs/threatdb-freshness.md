@@ -62,6 +62,46 @@ attempt waits for response headers for an equal share of the remaining budget;
 the last attempt gets all of it. A valid `Retry-After` is honored when it fits
 the budget.
 
+## How new source data gets in
+
+Three sources are fixed to exact revisions: OpenSSF, Datadog and the ecosyste.ms
+typosquat list. Every night at 01:37 UTC the
+[source watcher](../.github/workflows/threatdb-source-pins.yml) looks for newer
+revisions. It builds a test database from each one alone and from all of them
+together, with a test key. If every check passes and nothing unusual would be
+blocked, a separate job commits the new revisions and their attribution to
+`main`. The build at 04:15 UTC then signs and publishes the database. Neither
+watcher job has the signing key. Nothing is adopted between 03:45 and 05:00 UTC,
+so that the build never finds a `main` that has moved.
+
+In every other case the last good revisions stay in use and the watcher run
+fails. The daily health report shows the first failed night and raises an alert
+after the second one in a row. The run's summary names the reason:
+
+| Reason | What was found | What to do |
+|---|---|---|
+| `popular_site`, `part_of_a_known_site`, `whole_hosting_service` | A new host that many people use, or whose subdomains they use | If the report only names a service that malware used, add it to [`shared_services.txt`](../crates/tirith/assets/data/shared_services.txt). |
+| `used_package_blocked_in_every_version` | A package with real use would be blocked completely | Check the registry and the advisories. If only some releases are bad, add it to [`withheld_package_claims.txt`](../crates/tirith/assets/data/withheld_package_claims.txt). |
+| `used_package_blocked_in_many_versions` | A package with real use got ten or more blocked releases at once | The same. An upstream record with an open range can cover every release. |
+| `used_package_called_a_typosquat` | A package with real use is on the typosquat list | Check the registry and report a wrong entry upstream. |
+| `shared_or_special_address` | An address that many sites share, or that is not public | Add it to `shared_services.txt`. |
+| `many_new_…`, `many_lost_…` | A larger change than one day normally brings | Read the upstream change before adopting it. |
+| `unusual_host_name` | A name that is not a normal host name | Fix the reader or report it upstream. |
+| `no_comparison`, `not_compared` | The comparison lists could not be downloaded or read | Run the watcher again. |
+
+If a held host, address or package is right as it is, add it with the evidence to
+[`threatdb-confirmed-blocks.txt`](../.github/threatdb-confirmed-blocks.txt), and
+the next run adopts it. A maintainer can also adopt the revisions by hand: the
+run's `threatdb-pin-validation` artifact has the matching pin file and `NOTICE`.
+
+"Real use" means 50,000 npm downloads a month, a place among the 15,000 most
+downloaded PyPI packages, or a name in Tirith's own package lists. The other
+comparison lists are the Tranco site ranking and the Public Suffix List. They
+never enter a database. A wrong entry for a less used package can still get in.
+
+The trials cover the v1 database. While the v2 threat feed is enabled, revisions
+are only adopted by hand.
+
 ## Limits
 
 - Freshness reads work offline and never infer fresh source content from a
