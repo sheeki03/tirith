@@ -668,7 +668,16 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     PatternEntry {
         id: "package_install",
         tier1_exec_fragments: &[
-            r"(?i:\b(?:pip3?|uv)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+install\b)",
+            // `crate::python_command`, also as `python -mpip`. Options, each with
+            // at most one more word, can stand before the subcommand.
+            r"(?i:(?:\b|-[a-z]*m)pip[0-9.]*(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:install|download|wheel)\b)",
+            r"(?i:(?:\b|-[a-z]*m)uv(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:add|install|tool)\b)",
+            r"(?i:\buv(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}run\b[^;|&]*\s-(?:-with|w))",
+            r"(?i:\buvx(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s)",
+            r"(?i:(?:\b|-[a-z]*m)pipx(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:install|inject|run|runpip)\b)",
+            r"(?i:(?:\b|-[a-z]*m)(?:poetry|pdm|rye|bundler?|deno)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:add|install)\b)",
+            r"(?i:(?:\b|-[a-z]*m)pipenv(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:install|upgrade)\b)",
+            r"(?i:\bdeno\b[^;|&]*\snpm:)",
             // `(?:[^\s;|&]+\s+){0,3}` mirrors `npm_command::MAX_SUBCOMMAND_PREFIX_WORDS`:
             // the subcommand is not always the first word after the launcher
             // (`yarn global add`, `yarn workspace <name> add`, `yarn
@@ -711,10 +720,11 @@ const PATTERN_TABLE: &[PatternEntry] = &[
             r"(?i:\bbun(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,3}x\b)",
             r"(?i:\bbunx(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s)",
             r"(?i:\bpnpx(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s)",
-            r"(?i:\bgem(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+install\b)",
-            r"(?i:\bgo(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:get|install)\b)",
-            r"(?i:\bcomposer(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+require\b)",
-            r"(?i:\bdotnet(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+add\b)",
+            r"(?i:\bgem(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:install|i|in|ins|inst|insta|instal)\b)",
+            r"(?i:\bgo(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:get|install)\b)",
+            r"(?i:\bgo(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}run\b[^;|&]*@)",
+            r"(?i:\bcomposer(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}require\b)",
+            r"(?i:\bdotnet(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+(?:[^\s;|&]+\s+){0,6}(?:add|install)\b)",
             r"(?i:\b(?:mvnw?|gradlew?)(?:\.exe|\.cmd|\.bat|\.com|\.ps1)?['\x22]?\s+)",
         ],
         tier1_paste_only_fragments: &[],
