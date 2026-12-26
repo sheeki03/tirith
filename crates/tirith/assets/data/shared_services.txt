@@ -18,6 +18,7 @@ shared api.openai.com
 shared api.slack.com
 shared api.telegram.org
 shared appspot.com
+shared awscli.amazonaws.com
 shared azurecontainerapps.io
 shared azureedge.net
 shared backblazeb2.com
@@ -76,6 +77,7 @@ shared railway.app
 shared raw.github.com
 shared registry.npmmirror.com
 shared registry.yarnpkg.com
+shared release-assets.githubusercontent.com
 shared rentry.co
 shared repl.co
 shared replit.app
