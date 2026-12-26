@@ -13075,9 +13075,16 @@ fn alias_command_global_range(segment: &tokenize::Segment) -> Option<std::ops::R
 
     let mut cursor = 0usize;
     for (index, word) in words.iter().enumerate().take(command_index + 1) {
-        let relative = segment.raw.get(cursor..)?.find(word)?;
+        let rest = segment.raw.get(cursor..)?;
+        let (relative, length) = rest.char_indices().find_map(|(start, _)| {
+            let found = &rest[start..];
+            (!found.starts_with("\\\n"))
+                .then(|| joined_word_length(found, word))
+                .flatten()
+                .map(|length| (start, length))
+        })?;
         let start = cursor.checked_add(relative)?;
-        let end = start.checked_add(word.len())?;
+        let end = start.checked_add(length)?;
         if index == command_index {
             return Some(
                 segment.byte_range.start.checked_add(start)?
@@ -13087,6 +13094,19 @@ fn alias_command_global_range(segment: &tokenize::Segment) -> Option<std::ops::R
         cursor = end;
     }
     None
+}
+
+/// How many bytes of `text` spell `word`: a backslash with the line break
+/// behind it may stand anywhere in it (`si\\⏎nk` is `sink`).
+fn joined_word_length(text: &str, word: &str) -> Option<usize> {
+    let mut rest = text;
+    for expected in word.chars() {
+        while let Some(joined) = rest.strip_prefix("\\\n") {
+            rest = joined;
+        }
+        rest = rest.strip_prefix(expected)?;
+    }
+    Some(text.len() - rest.len())
 }
 
 fn expand_literal_alias_body(
@@ -13127,14 +13147,14 @@ fn expand_literal_alias_body(
             return Some(body);
         };
         let command_start = segment.byte_range.start;
-        if body.get(command_start..command_start + command_raw.len()) != Some(command_raw) {
+        let Some(length) = body
+            .get(command_start..)
+            .and_then(|rest| joined_word_length(rest, command_raw))
+        else {
             record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
             return None;
-        }
-        body.replace_range(
-            command_start..command_start + command_raw.len(),
-            replacement,
-        );
+        };
+        body.replace_range(command_start..command_start + length, replacement);
     }
     record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
     None
@@ -13753,7 +13773,10 @@ fn scan_literal_posix_aliases(raw: &str, shell: ShellType, scan: &mut Executable
             && range.end <= upper_bound
             && raw.is_char_boundary(range.start)
             && raw.is_char_boundary(range.end)
-            && raw.get(range.clone()) == Some(expected.as_str());
+            && raw
+                .get(range.clone())
+                .and_then(|text| joined_word_length(text, expected))
+                == Some(range.len());
         let Some(next_projected) = projected
             .checked_sub(range.len())
             .and_then(|size| size.checked_add(replacement.len()))
@@ -17649,7 +17672,6 @@ fn powershell_command_parameters(command: &str) -> Option<&'static [&'static str
         "start-threadjob" => Some(POWERSHELL_START_THREADJOB_PARAMETERS),
         "foreach-object" | "%" | "foreach" => Some(POWERSHELL_FOREACH_OBJECT_PARAMETERS),
         "where-object" | "?" | "where" => Some(POWERSHELL_WHERE_OBJECT_PARAMETERS),
-        _ if is_powershell_item_command(command) => Some(POWERSHELL_ITEM_PARAMETERS),
         _ => None,
     }
 }
@@ -17735,6 +17757,14 @@ fn powershell_resolve_parameter(
     let Some(parameters) = powershell_command_parameters(command) else {
         return (PowerShellParameterMatch::NoMatch, None);
     };
+    powershell_match_parameter(command, parameters, raw)
+}
+
+fn powershell_match_parameter(
+    command: &str,
+    parameters: &[&'static str],
+    raw: &str,
+) -> (PowerShellParameterMatch, Option<String>) {
     let Some((prefix, value)) = powershell_parameter_token(raw) else {
         return (PowerShellParameterMatch::NoMatch, None);
     };
@@ -19133,16 +19163,17 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
         // that PowerShell does not know, or cannot tell apart, stop its own
         // command with an error, so neither changes a function or an alias.
         let program = matches!(command, "rm" | "rmdir" | "cp" | "mv");
-        let name = match powershell_resolve_parameter(command, raw_option).0 {
-            PowerShellParameterMatch::Unique(name) => format!("-{name}"),
-            PowerShellParameterMatch::NoMatch if program => return Ok(Vec::new()),
-            PowerShellParameterMatch::Ambiguous
-                if program && matches!(option.as_str(), "-f" | "-i" | "-p") =>
-            {
-                return Ok(Vec::new())
-            }
-            _ => return Err(()),
-        };
+        let name =
+            match powershell_match_parameter(command, POWERSHELL_ITEM_PARAMETERS, raw_option).0 {
+                PowerShellParameterMatch::Unique(name) => format!("-{name}"),
+                PowerShellParameterMatch::NoMatch if program => return Ok(Vec::new()),
+                PowerShellParameterMatch::Ambiguous
+                    if program && matches!(option.as_str(), "-f" | "-i" | "-p") =>
+                {
+                    return Ok(Vec::new())
+                }
+                _ => return Err(()),
+            };
         if matches!(name.as_str(), "-path" | "-literalpath" | "-destination") {
             let (paths, next) = if let Some(attached) = attached.filter(|value| !value.is_empty()) {
                 (powershell_static_path_values(attached)?, index + 1)
