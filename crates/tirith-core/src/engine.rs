@@ -548,7 +548,8 @@ fn host_reputation<'db>(
     threat_db: impl Fn() -> Option<&'db crate::threatdb::ThreatDb>,
 ) -> crate::custom_rule_dsl::Reputation {
     use crate::custom_rule_dsl::Reputation;
-    if threat_db().and_then(|db| db.check_hostname(host)).is_some() {
+    let listed = threat_db().and_then(|db| db.check_hostname(host));
+    if listed.is_some_and(|m| !m.source.only_warns()) {
         Reputation::Malicious
     } else if crate::data::is_known_domain(host) {
         Reputation::Known
@@ -4871,6 +4872,20 @@ fn enrich_team(findings: &mut [Finding]) {
 mod tests {
     use super::*;
     use crate::verdict::{Action, RuleId};
+
+    #[test]
+    fn a_warn_only_hostname_is_not_malicious_for_a_custom_rule() {
+        use crate::custom_rule_dsl::Reputation;
+        use crate::threatdb::{ThreatDb, ThreatDbWriter, ThreatSource};
+        let mut writer = ThreatDbWriter::new(1_700_000_000, 1);
+        writer.add_hostname("watched.example", ThreatSource::EmergingThreats);
+        writer.add_hostname("listed.example", ThreatSource::Urlhaus);
+        let built = writer.build(&crate::threatdb::test_signing_key()).unwrap();
+        let db = ThreatDb::from_bytes(built, 0).unwrap();
+        let reputation = |host| host_reputation(host, || Some(&db));
+        assert_eq!(reputation("watched.example"), Reputation::Unknown);
+        assert_eq!(reputation("listed.example"), Reputation::Malicious);
+    }
 
     #[test]
     fn pdf_reassembly_scans_both_spaced_and_concatenated_views() {

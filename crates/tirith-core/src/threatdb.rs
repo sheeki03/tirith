@@ -271,7 +271,7 @@ impl SourceTier {
 }
 
 /// Origin of the threat intelligence signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ThreatSource {
     OssfMalicious = 0,
@@ -297,6 +297,14 @@ pub enum ThreatSource {
     /// until the gate passes and it ships via the signed CI DB. Appended as
     /// discriminant 12 so older `.dat` files (sources 0-11) still load.
     DigitalSide = 12,
+    /// GitHub Advisory Database, reviewed advisories about malicious code.
+    /// Clients up to 0.5.3 ignore records with this label or a later one.
+    GithubAdvisory = 13,
+    /// RustSec Advisory Database, crates removed as malicious.
+    RustSec = 14,
+    /// Host names from the Emerging Threats Open rules. Not reviewed one by one,
+    /// so a match only warns.
+    EmergingThreats = 15,
 }
 
 impl ThreatSource {
@@ -315,12 +323,20 @@ impl ThreatSource {
             10 => Some(Self::TorExit),
             11 => Some(Self::ExfilEndpoint),
             12 => Some(Self::DigitalSide),
+            13 => Some(Self::GithubAdvisory),
+            14 => Some(Self::RustSec),
+            15 => Some(Self::EmergingThreats),
             _ => None,
         }
     }
 
+    /// A hostname from this source leads to a warning, never to a block.
+    pub fn only_warns(self) -> bool {
+        matches!(self, Self::EmergingThreats)
+    }
+
     /// Every threat source variant, in stable declaration order.
-    pub const ALL: [ThreatSource; 13] = [
+    pub const ALL: [ThreatSource; 16] = [
         Self::OssfMalicious,
         Self::DatadogMalicious,
         Self::FeodoTracker,
@@ -334,6 +350,9 @@ impl ThreatSource {
         Self::TorExit,
         Self::ExfilEndpoint,
         Self::DigitalSide,
+        Self::GithubAdvisory,
+        Self::RustSec,
+        Self::EmergingThreats,
     ];
 
     /// Stable machine-readable identifier (snake_case). Used as the key in
@@ -353,6 +372,9 @@ impl ThreatSource {
             Self::TorExit => "tor_exit",
             Self::ExfilEndpoint => "exfil_endpoint",
             Self::DigitalSide => "digitalside",
+            Self::GithubAdvisory => "github_advisory",
+            Self::RustSec => "rustsec",
+            Self::EmergingThreats => "emerging_threats",
         }
     }
 
@@ -365,7 +387,10 @@ impl ThreatSource {
             | Self::FeodoTracker
             | Self::EcosystemsTyposquat
             | Self::CisaKev
-            | Self::ExfilEndpoint => SourceTier::Primary,
+            | Self::ExfilEndpoint
+            | Self::GithubAdvisory
+            | Self::RustSec
+            | Self::EmergingThreats => SourceTier::Primary,
             Self::Urlhaus
             | Self::PhishingArmy
             | Self::PhishTank
@@ -397,6 +422,9 @@ impl ThreatSource {
             // Curated in-tree feed, not a third-party project; point at the repo.
             Self::ExfilEndpoint => "https://github.com/sheeki03/tirith",
             Self::DigitalSide => "https://github.com/davidonzo/Threat-Intel",
+            Self::GithubAdvisory => "https://github.com/advisories?query=type%3Areviewed+cwe%3A506",
+            Self::RustSec => "https://rustsec.org/",
+            Self::EmergingThreats => "https://rules.emergingthreats.net/open/",
         }
     }
 
@@ -414,15 +442,18 @@ impl ThreatSource {
             Self::ThreatFoxIoc => "ThreatFox IOC",
             Self::FireholIp => "FireHOL IP",
             Self::TorExit => "Tor Exit Node",
-            Self::ExfilEndpoint => "Exfiltration Endpoint",
+            Self::ExfilEndpoint => "Tirith Reviewed List",
             Self::DigitalSide => "DigitalSide Threat-Intel",
+            Self::GithubAdvisory => "GitHub Advisory Database",
+            Self::RustSec => "RustSec Advisory Database",
+            Self::EmergingThreats => "Emerging Threats Open",
         }
     }
 
     /// Default confidence level for network-indicator sources (hostnames, IPs).
     pub fn default_confidence(self) -> Confidence {
         match self {
-            Self::TorExit => Confidence::Medium,
+            Self::TorExit | Self::EmergingThreats => Confidence::Medium,
             // Curated exfil destinations are confirmed-bad, like the other
             // network-indicator hostname feeds.
             Self::OssfMalicious
@@ -438,7 +469,9 @@ impl ThreatSource {
             | Self::ExfilEndpoint
             // DigitalSide indicators are confirmed-bad IoCs, like the other
             // network-indicator hostname/IP feeds.
-            | Self::DigitalSide => Confidence::Confirmed,
+            | Self::DigitalSide
+            | Self::GithubAdvisory
+            | Self::RustSec => Confidence::Confirmed,
         }
     }
 }
@@ -2259,12 +2292,14 @@ impl ThreatDb {
     /// Check a hostname against the threat DB.
     pub fn check_hostname(&self, host: &str) -> Option<ThreatMatch> {
         let normalized = canonical_threat_hostname(host)?;
-        if let Some(m) = self.lookup_hostname_with_domain_scope(&normalized) {
-            return Some(m);
+        let found = self.lookup_hostname_with_domain_scope(&normalized);
+        if found.as_ref().is_some_and(|m| !m.source.only_warns()) {
+            return found;
         }
         self.supplemental
             .as_deref()
             .and_then(|db| db.check_hostname(&normalized))
+            .or(found)
     }
 
     /// Exact lookup, plus label-boundary suffix matching: an indicator for
@@ -2275,18 +2310,19 @@ impl ThreatDb {
     /// queried (full) hostname so callers report what was actually seen.
     fn lookup_hostname_with_domain_scope(&self, normalized: &str) -> Option<ThreatMatch> {
         let mut candidate = normalized;
+        // A subdomain that only warns must not hide a parent that blocks.
+        let mut warning = None;
         loop {
-            if let Some(m) = self.lookup_hostname_exact(normalized, candidate) {
-                return Some(m);
+            match self.lookup_hostname_exact(normalized, candidate) {
+                Some(m) if !m.source.only_warns() => return Some(m),
+                found => warning = warning.or(found),
             }
-            let dot = candidate.find('.')?;
-            let parent = &candidate[dot + 1..];
-            if !parent.contains('.') {
+            match candidate.split_once('.') {
+                Some((_, parent)) if parent.contains('.') => candidate = parent,
                 // The remaining suffix is (at or below) the public-suffix
                 // boundary; never match a single-label indicator.
-                return None;
+                _ => return warning,
             }
-            candidate = parent;
         }
     }
 
@@ -5717,9 +5753,6 @@ pub(crate) mod tests {
             false,
             None,
         );
-        let primary = ThreatDb::from_bytes(primary_writer.build(&key).expect("primary build"), 0)
-            .expect("primary load");
-
         let mut supplemental_writer = ThreatDbWriter::new(1700000001, 1);
         supplemental_writer.add_package(
             Ecosystem::PyPI,
@@ -5731,10 +5764,14 @@ pub(crate) mod tests {
             None,
         );
         supplemental_writer.add_hostname("overlay.example", ThreatSource::Urlhaus);
+        // The signed database only warns about this one.
+        primary_writer.add_hostname("cdn.overlay.example", ThreatSource::EmergingThreats);
         supplemental_writer.add_ip(Ipv4Addr::new(203, 0, 113, 77), ThreatSource::ThreatFoxIoc);
         supplemental_writer.add_typosquat(Ecosystem::Npm, "reacct", "react");
         supplemental_writer.add_popular(Ecosystem::Npm, "react");
 
+        let primary = ThreatDb::from_bytes(primary_writer.build(&key).expect("primary build"), 0)
+            .expect("primary load");
         let supplemental = ThreatDb::from_bytes(
             supplemental_writer.build(&key).expect("supplemental build"),
             0,
@@ -5749,7 +5786,12 @@ pub(crate) mod tests {
         assert!(db
             .check_package(Ecosystem::PyPI, "overlay-pkg", Some("2.0.0"))
             .is_some());
-        assert!(db.check_hostname("overlay.example").is_some());
+        for host in ["overlay.example", "cdn.overlay.example"] {
+            assert_eq!(
+                db.check_hostname(host).unwrap().source,
+                ThreatSource::Urlhaus
+            );
+        }
         assert!(db.check_ip(Ipv4Addr::new(203, 0, 113, 77)).is_some());
         assert!(db.check_typosquat(Ecosystem::Npm, "reacct").is_some());
         assert_eq!(
@@ -5759,7 +5801,7 @@ pub(crate) mod tests {
 
         let stats = db.stats();
         assert_eq!(stats.package_count, 2);
-        assert_eq!(stats.hostname_count, 1);
+        assert_eq!(stats.hostname_count, 2);
         assert_eq!(stats.ip_count, 1);
         assert_eq!(stats.typosquat_count, 1);
         assert_eq!(stats.popular_count, 1);
@@ -6376,15 +6418,14 @@ pub(crate) mod tests {
         for src in ThreatSource::ALL {
             assert!(seen.insert(src as u8), "ALL has a duplicate: {src:?}");
         }
-        assert_eq!(ThreatSource::ALL.len(), 13);
-        // Discriminant 12 is now DigitalSide; 13 is the first out-of-range value.
+        assert_eq!(ThreatSource::ALL.len(), 16);
         assert_eq!(
-            ThreatSource::from_u8(12),
-            Some(ThreatSource::DigitalSide),
-            "discriminant 12 must decode to DigitalSide"
+            ThreatSource::from_u8(15),
+            Some(ThreatSource::EmergingThreats),
+            "discriminant 15 must decode to EmergingThreats"
         );
         assert!(
-            ThreatSource::from_u8(13).is_none(),
+            ThreatSource::from_u8(16).is_none(),
             "from_u8 must reject an out-of-range discriminant"
         );
     }
