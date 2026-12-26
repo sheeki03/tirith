@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Threat database: 43 npm packages are no longer blocked in every version.** Among them are `@salesforce/cli`, `@qwen-code/qwen-code`, `edgeone` and Toptal's Picasso. Releases that a source names as malicious stay blocked. The correction arrives with the next database build; installed versions of Tirith get it without an upgrade.
+
 ## [0.5.3] - 2026-12-26
 
 Checks agent skills before they are installed, closes more gaps in command detection, does less work before each command and fixes Ctrl-V in fish. There is no 0.5.2. **This patch number contains breaking changes for Rust callers of `tirith-core`, and building from source needs Rust 1.89**; pin `tirith-core = "=0.5.1"` to stay on the old library. After the upgrade, `tirith update --rollback` cannot go back to 0.5.1 or older. See the [release notes](docs/release-notes-0.5.3.md).
