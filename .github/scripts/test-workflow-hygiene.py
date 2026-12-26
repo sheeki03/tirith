@@ -729,7 +729,7 @@ class NativeWorkflow(unittest.TestCase):
         stalled = dict(case="cli-miss-dns-stall", failures=[], decision="warn", rules=["package_lookup_incomplete"],
                        gap_reason="deadline_exhausted", limit_ms=2500,
                        stages=dict(check=dict(exit=2, elapsed_ms=1140, dns_unanswered=2,
-                                              io=dict(exec=1, network_socket=1, datagram=1))))
+                                              io=dict(exec=2, child_exec=1, network_socket=1, datagram=1))))
         return dict(schema_version=1, scope="linux-offline-check-attempts", platform="linux", isolation="preexisting",
                     workflow_event_revision=self.env["GITHUB_SHA"], binary_sha256=self.env["CLI_SHA"],
                     harness_sha256=self.env["HARNESS_SHA"], loopback_control="http_and_udp_observed",
@@ -823,7 +823,9 @@ class NativeWorkflow(unittest.TestCase):
             report["dns_stall_control"].update(change)
             reject(report, label)
         for label, change in (("timeout", dict(elapsed_ms=2500)), ("no-query", dict(dns_unanswered=0)),
-                              ("answered", dict(dns_nxdomain=2)), ("no-socket", dict(io=dict(exec=1))),
+                              ("answered", dict(dns_nxdomain=2)), ("no-socket", dict(io=dict(exec=2, child_exec=1))),
+                              ("not-finished", dict(io=dict(exec=1, network_socket=1, datagram=1))),
+                              ("two-workers", dict(io=dict(exec=3, child_exec=2, network_socket=1, datagram=1))),
                               ("wrong-exit", dict(exit=0))):
             report = self.report()
             report["dns_stall_control"]["stages"]["check"].update(change)

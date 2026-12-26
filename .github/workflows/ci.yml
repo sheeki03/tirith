@@ -537,8 +537,8 @@ jobs:
                   (.stages.check |
                     keys == ["dns_unanswered","elapsed_ms","exit","io"] and .exit == 2 and
                     all(.dns_unanswered,.elapsed_ms,.io.network_socket,.io.datagram,.io[]; observed) and
-                    .elapsed_ms < 2500 and .io.exec == 1 and
-                    (.io | del(.exec,.network_socket,.datagram,.network_connect,.dns_connect,.loopback_success)) == {});
+                    .elapsed_ms < 2500 and .io.exec == 2 and .io.child_exec == 1 and
+                    (.io | del(.exec,.child_exec,.network_socket,.datagram,.network_connect,.dns_connect,.loopback_success)) == {});
                 if length != 1 then "inconclusive" else .[0] |
                   if .schema_version != 1 or .scope != "linux-offline-check-attempts" or
                      .workflow_event_revision != env.GITHUB_SHA or .platform != "linux" or
