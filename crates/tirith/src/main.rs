@@ -8220,6 +8220,9 @@ Examples:
         #[arg(long, hide = true)]
         background: bool,
     },
+    /// Finish package lookups that a check had no time for (used internally)
+    #[command(hide = true)]
+    FinishLookups,
     /// Show threat DB status, age, and entry counts
     #[command(after_help = "\
 Examples:
@@ -9741,6 +9744,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) {
             ThreatDbAction::Update { force, background } => {
                 cli::threatdb_cmd::update(force, background)
             }
+            ThreatDbAction::FinishLookups => cli::late_lookups::finish(),
             ThreatDbAction::Status { format, json } => {
                 let (_, json) = HumanJsonFormat::resolve(format, json);
                 cli::threatdb_cmd::status(json)

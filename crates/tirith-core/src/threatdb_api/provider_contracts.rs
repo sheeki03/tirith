@@ -1242,6 +1242,76 @@ fn timeouts_preserve_first_evidence_and_a_fresh_later_slice() {
     }
 }
 
+const PINNED: &str = "npm install probe@1.2.3";
+
+fn late(sample: &Sample, config: &ThreatIntelConfig) -> Option<LateLookups> {
+    LateLookups::after(&sample.findings, PINNED, None, ShellType::Posix, config)
+}
+
+#[test]
+fn a_late_lookup_is_finished_for_the_next_check() {
+    let _guard = GlobalStateGuard::new().unwrap();
+    let config = package_config(true, true);
+    let stalled: Script = |_, _| Reply::Stall;
+
+    let first = measure(PINNED, &config, Inline, Online, stalled);
+    assert_eq!(first.rules(), [PackageLookupIncomplete]);
+    let request = serde_json::to_string(&late(&first, &config).unwrap()).unwrap();
+    let request: LateLookups = serde_json::from_str(&request).unwrap();
+
+    let finish = |offline| {
+        measure_invocation(Daemon, Online, positive, || {
+            policy::with_check_offline(offline, || request.finish());
+            Vec::new()
+        })
+    };
+    finish(true).assert_no_http();
+    finish(false).assert_requests(&["osv", "kev", "deps", "ecosystems"]);
+
+    // Every answer is there now, even if the services never answer again.
+    let next = measure(PINNED, &config, Inline, Online, stalled);
+    next.assert_no_http();
+    assert_eq!(next.rules(), [ThreatOsvVulnerable, ThreatCisaKev]);
+    assert_eq!(late(&next, &config), None);
+}
+
+#[test]
+fn a_latest_tag_and_a_cargo_requirement_use_a_matching_registry_default() {
+    for (input, resolved) in [
+        ("npm install probe@latest", true),
+        ("npm install probe@next", false),
+        ("cargo add probe@1.2.0", true),
+        ("cargo add probe@1.3.0", false),
+    ] {
+        let _guard = GlobalStateGuard::new().unwrap();
+        let sample = measure(input, &package_config(true, true), Inline, Online, positive);
+        let asked: Vec<_> = sample
+            .requests
+            .iter()
+            .filter(|(event, _)| event.name == "osv")
+            .map(|(_, request)| body(request)["version"].clone())
+            .collect();
+        assert_eq!(
+            asked,
+            vec![json!("1.2.3"); usize::from(resolved)],
+            "{input}"
+        );
+        let gap = sample.rules().contains(&PackageLookupIncomplete);
+        assert_eq!(gap, !resolved, "{input}");
+    }
+}
+
+#[test]
+fn only_a_lack_of_time_leaves_lookups_to_finish() {
+    let config = package_config(true, true);
+    for network in [CacheOnly, Online] {
+        let _guard = GlobalStateGuard::new().unwrap();
+        let sample = measure(PINNED, &config, Inline, network, |_, _| Reply::Unavailable);
+        assert_eq!(sample.rules(), [PackageLookupIncomplete]);
+        assert_eq!(late(&sample, &config), None);
+    }
+}
+
 fn browsing_config() -> ThreatIntelConfig {
     let mut config = package_config(false, false);
     config.google_safe_browsing_key = Some("fixture-only".into());
@@ -2347,12 +2417,12 @@ mod coverage {
             (DepsDev, Partial) => (
                 "pip install probe",
                 |provider, _| match provider {
-                    "deps" => Reply::Body(
-                        r#"{"versions":[
-                        {"versionKey":{"version":"1"},"isDefault":true,"publishedAt":"2000-01-01T00:00:00Z"},
-                        {"versionKey":{"version":"2"},"publishedAt":"not-a-date"}
-                    ]}"#,
-                    ),
+                    // The known release is new, so the unreadable date matters.
+                    "deps" => Reply::Json(json!({"versions":[
+                        {"versionKey":{"version":"1"}, "isDefault":true,
+                         "publishedAt":crate::utc::rfc3339(Timestamp::now())},
+                        {"versionKey":{"version":"2"}, "publishedAt":"not-a-date"}
+                    ]})),
                     "ecosystems" => Reply::Body(SINGLE),
                     _ => panic!("unexpected metadata provider"),
                 },

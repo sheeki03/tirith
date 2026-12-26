@@ -9366,6 +9366,39 @@ fn threatdb_alias_threatdb_still_works() {
     );
 }
 
+/// The process that finishes late package lookups: it reads one request, asks
+/// nobody while offline, and refuses anything else.
+#[test]
+fn finish_lookups_reads_one_request_and_stays_offline() {
+    let finish = |input: &str| {
+        let state = tempfile::tempdir().unwrap();
+        let mut child = tirith()
+            .args(["threat-db", "finish-lookups"])
+            .env("XDG_STATE_HOME", state.path())
+            .env("TIRITH_OFFLINE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.stdout.is_empty());
+        assert!(!state.path().join("tirith/threatdb-api-cache").exists());
+        out.status.code()
+    };
+    let request = r#"{"input":"npm install probe@1.2.3","interactive_comments_reading":null,
+        "shell":"posix","osv_enabled":true,"deps_dev_enabled":true}"#;
+    assert_eq!(finish(request), Some(0));
+    assert_eq!(finish("npm install probe@1.2.3"), Some(1));
+    assert_eq!(finish(""), Some(1));
+}
+
 // verify-self / update / version --provenance (M2 item 24) These tests run the CLI end-to-end.
 
 /// `tirith version` (no flags) prints the plain version line.

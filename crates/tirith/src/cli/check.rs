@@ -561,14 +561,24 @@ fn run_inner(request: Request, network: RuntimeThreatNetwork, hook: Option<Agent
     // An honored bypass reaches here only on the receipt path. It skipped
     // analysis, so it also skips the runtime lookups (#284).
     if let Some(ctx) = local.filter(|_| !raw_verdict.bypass_honored) {
+        let interactive_comments_reading = ctx.interactive_comments_reading();
         let runtime_findings = tirith_core::threatdb_api::enrich_command_for_policy(
             cmd,
-            ctx.interactive_comments_reading().as_deref(),
+            interactive_comments_reading.as_deref(),
             shell_type,
             &policy,
             RuntimeThreatMode::Inline,
             network,
         );
+        if let Some(late) = tirith_core::threatdb_api::LateLookups::after(
+            &runtime_findings,
+            cmd,
+            interactive_comments_reading.as_deref(),
+            shell_type,
+            &policy.threat_intel,
+        ) {
+            crate::cli::late_lookups::start(&late);
+        }
         tirith_core::escalation::merge_late_findings(&mut raw_verdict, runtime_findings, &policy);
     }
 
