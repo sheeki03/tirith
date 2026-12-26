@@ -777,7 +777,9 @@ const PATTERN_TABLE: &[PatternEntry] = &[
     },
     PatternEntry {
         id: "env_var_hijack",
-        tier1_exec_fragments: &[r"(?:PYTHONPATH|NODE_OPTIONS|RUBYLIB|PERL5LIB)\s*="],
+        tier1_exec_fragments: &[
+            r"(?:PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|RUBYLIB|RUBYOPT|PERL5LIB|PERL5OPT)\s*=",
+        ],
         tier1_paste_only_fragments: &[],
         notes: "Interpreter hijacking environment variable names",
     },
@@ -931,7 +933,10 @@ const PATTERN_TABLE: &[PatternEntry] = &[
         // under `tirith preview`, never the hot path (see `engine::analyze`). `\b`
         // keeps `charm`/`firmware` out; the cheap check re-verifies the leader, so
         // a coarse hit on `mv` in prose is harmless.
-        tier1_exec_fragments: &[r"\b(?:rm|mv|chmod|find|rsync)\b"],
+        tier1_exec_fragments: &[
+            r"\b(?:rm|mv|chmod|find|rsync)\b",
+            r"(?i-u:\b(?:remove-item|ri|rd|rmdir|del|erase)\s)",
+        ],
         tier1_paste_only_fragments: &[],
         notes: "Destructive filesystem ops for blast-radius cheap check (M10 ch1)",
     },

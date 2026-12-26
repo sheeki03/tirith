@@ -275,6 +275,19 @@ pub fn cheap_check(
         if *best_effort {
             best_effort_start = Some(findings.len());
         }
+        if let Some(target) = windows_folder_deletion(seg, *segment_shell) {
+            findings.push(finding(
+                RuleId::BlastWritesSystemPath,
+                Severity::High,
+                "destructive command targets a system path",
+                "The command deletes a whole drive, a Windows system folder or a user's own \
+                 folder with everything in it. Name the folder inside it that should go.",
+                Evidence::Text {
+                    detail: format!("deletes '{target}' and everything below it"),
+                },
+            ));
+            continue;
+        }
         let parsed = match parse_fs_op(seg, *segment_shell) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => continue,
@@ -697,6 +710,109 @@ fn parse_fs_op(
     };
     let args = crate::rules::command::shell_word_values(&args, shell);
     Ok(parse_op_for_leader(&leader, &args))
+}
+
+/// The drive, system folder or home folder that a PowerShell or `cmd` command
+/// deletes with everything in it (`Remove-Item C:\\Windows -Recurse`, `rd /s
+/// C:\\`).
+fn windows_folder_deletion(seg: &tokenize::Segment, shell: ShellType) -> Option<String> {
+    if !matches!(shell, ShellType::PowerShell | ShellType::Cmd) {
+        return None;
+    }
+    let effective = crate::rules::command::resolve_effective_segment(seg, shell).ok()?;
+    let leader = crate::rules::command::normalize_cmd_base(effective.command.as_deref()?, shell);
+    let deletes = matches!(
+        leader.to_ascii_lowercase().as_str(),
+        "rd" | "rmdir" | "del" | "erase"
+    ) || (shell == ShellType::PowerShell
+        && matches!(
+            leader.to_ascii_lowercase().as_str(),
+            "remove-item" | "ri" | "rm"
+        ));
+    if !deletes {
+        return None;
+    }
+    let words: Vec<String> = effective
+        .args
+        .iter()
+        .flat_map(|arg| arg.split(','))
+        .map(|arg| crate::rules::command::normalize_shell_token(arg.trim(), shell))
+        .collect();
+    let recursive = words.iter().any(|word| {
+        let word = word.to_ascii_lowercase();
+        if shell == ShellType::Cmd {
+            return word.split('/').skip(1).any(|option| option == "s");
+        }
+        let name = word.split(':').next().unwrap_or_default();
+        name.strip_prefix('-')
+            .is_some_and(|name| !name.is_empty() && "recurse".starts_with(name))
+            || matches!(name, "-rf" | "-fr")
+    });
+    if !recursive {
+        return None;
+    }
+    words
+        .into_iter()
+        .filter(|word| !word.starts_with('-'))
+        .find(|word| is_whole_windows_folder(word))
+}
+
+/// Whether a path is a drive, a folder of Windows, a user's home folder or one
+/// of the personal folders in it, itself or with a wildcard for all of it.
+fn is_whole_windows_folder(path: &str) -> bool {
+    const HOMES: &[&str] = &["~", "$home", "$env:userprofile", "%userprofile%"];
+    const SYSTEM: &[&str] = &[
+        "$env:systemroot",
+        "$env:windir",
+        "$env:systemdrive",
+        "$env:programfiles",
+        "$env:programdata",
+        "%systemroot%",
+        "%windir%",
+        "%systemdrive%",
+        "%programfiles%",
+        "%programdata%",
+    ];
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    let whole = lower
+        .strip_suffix("\\*.*")
+        .or_else(|| lower.strip_suffix("\\*"))
+        .unwrap_or(&lower)
+        .trim_end_matches('\\');
+    if whole.is_empty() {
+        // `\` or `/`: the root of the drive.
+        return lower.starts_with('\\');
+    }
+    if HOMES.contains(&whole) || SYSTEM.contains(&whole) {
+        return true;
+    }
+    let personal = |rest: &str| {
+        PERSONAL_FOLDERS
+            .iter()
+            .any(|folder| rest.eq_ignore_ascii_case(&folder[1..]))
+    };
+    if let Some(rest) = HOMES
+        .iter()
+        .find_map(|home| whole.strip_prefix(home)?.strip_prefix('\\'))
+    {
+        return personal(rest);
+    }
+    let mut parts = whole.split('\\');
+    let drive = parts.next().unwrap_or_default().as_bytes();
+    if !(drive.len() == 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':') {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    match rest.as_slice() {
+        [] => true,
+        [folder] => matches!(
+            *folder,
+            "windows" | "users" | "program files" | "program files (x86)" | "programdata"
+        ),
+        ["windows", "system32" | "syswow64"] | ["users", _] => true,
+        ["users", _, folder] => personal(folder),
+        _ => false,
+    }
 }
 
 fn segment_has_destructive_marker(seg: &tokenize::Segment, shell: ShellType) -> bool {
