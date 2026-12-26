@@ -1229,6 +1229,10 @@ Plain Rust enumeration can cover every member of a declared finite domain. It do
 
 ## 4. ThreatDB recovery
 
+**2026-12-26 UTC · the new publisher refused its first live run.** The [daily build](https://github.com/sheeki03/tirith/actions/runs/51895653200) with the adopted pins fetched every source, then stopped at the snapshot, before any write. Both discovery pointers stayed at the generation of 25 December. The publisher required `push: true` among the repository roles, but GitHub reports every role as false for a job token, whether or not the job can write. The fixtures had assumed another answer.
+
+The publisher now identifies the job token by its installation, which must cover this repository only, and confirms write access with a dry-run push of the commit `main` already has. Tried on GitHub with real tokens, it accepted `contents: write` and refused `contents: read`; `main` did not move. The other policy checks are unchanged and passed against live answers. Upload, exchange and cleanup have not run live yet.
+
 **2026-12-21 UTC.** [Publication](https://github.com/sheeki03/tirith/actions/runs/50727238368) advanced to `1797827330391`. Both discovery pointers and a cold signed 0.5.0 client matched the new generation. The [pin watcher](https://github.com/sheeki03/tirith/actions/runs/50715672519) still rejected unsupported Go ranges. OpenSSF was 2,953 commits ahead, ecosyste.ms two, and Datadog's comparison returned HTTP 422. Observed revision lags were 100.8, 317.2 and 95.4 days respectively. No source adoption follows from successful publication.
 
 The [watcher failure](https://github.com/sheeki03/tirith/actions/runs/50432787783) and [successful publication](https://github.com/sheeki03/tirith/actions/runs/50442392406) are compatible: signing an older selection does not update it. At the earlier snapshot, 15 watcher runs had failed since the last success. Observed revision lag was about 99/95/317 days against 2/7/30 day budgets for OpenSSF/Datadog/ecosyste.ms respectively. These are historical commit-time differences, not missed-package counts. Re-observe before adopting anything.

@@ -278,23 +278,35 @@ class Git:
                  "commit", "-m", message)
         return self.head()
 
+    def push(self, target, expected_main, *options):
+        result = self.run("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                          "push", *options, "--porcelain", "--no-follow-tags",
+                          f"--force-with-lease={REF}:{expected_main}", self.remote,
+                          f"{target}:{REF}", check=False)
+        return result.returncode, [line.split(b"\t")[:2] for line in result.stdout.splitlines() if b"\t" in line]
+
     def submit(self, change):
         if change.candidate == change.expected_main:
             return 0  # Already retired; still needs both readbacks.
-        result = self.run("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-                          "push", "--porcelain", "--no-follow-tags",
-                          f"--force-with-lease={REF}:{change.expected_main}", self.remote,
-                          f"{change.candidate}:{REF}", check=False)
+        status, updates = self.push(change.candidate, change.expected_main)
         # Git may report "up-to-date" even on a lost lease. A real direct
         # fast-forward of just this ref is the only accepted write receipt.
-        updates = [line.split(b"\t")[:2] for line in result.stdout.splitlines() if b"\t" in line]
-        return result.returncode or int(updates != [[b" ", f"{change.candidate}:{REF}".encode()]])
+        return status or int(updates != [[b" ", f"{change.candidate}:{REF}".encode()]])
+
+    def confirm_push_access(self, expected):
+        # The API reports the same roles for a read-only and a writing job
+        # token. GitHub's receive service refuses the first one, so ask it
+        # about the commit main already has. A dry run sends no update.
+        status, updates = self.push(expected, expected, "--dry-run")
+        require(status == 0 and updates == [[b"=", f"{expected}:{REF}".encode()]],
+                "job token cannot push to main, or main moved")
 
 
 class GitHub:
     """Use the main job's token. No release/tag creation, clobber or delete by name."""
 
     root = f"repos/{REPOSITORY}/releases"
+    installation = "installation/repositories?per_page=2"
 
     def _authorization_get(self, path, deadline):
         # One bounded page per endpoint, sharing a deadline. Never ask for
@@ -302,7 +314,7 @@ class GitHub:
         # follow a pagination URL supplied by the response.
         command = ["gh", "api", "--hostname", "github.com", "--method", "GET", "--include",
                    "-H", "Cache-Control: no-cache", "-H", "X-GitHub-Api-Version: 2022-11-28",
-                   f"repos/{REPOSITORY}{path}"]
+                   path if path == self.installation else f"repos/{REPOSITORY}{path}"]
         data = bytearray()
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as process:
@@ -325,7 +337,10 @@ class GitHub:
         return data
 
     def authorize_main(self, expected):
-        """The existing direct publisher supports only a positively unprotected main."""
+        """The existing direct publisher supports only a positively unprotected main.
+
+        This does not show that the token can write: see Git.confirm_push_access.
+        """
         require(os.environ.get("THREATDB_REF_PROTECTED") == "false" and os.environ.get("GH_TOKEN") and
                 os.environ.get("GH_HOST", "github.com") == "github.com",
                 "protected or unknown workflow ref or publisher identity")
@@ -353,8 +368,19 @@ class GitHub:
                 repository.get("default_branch") == "main" and repository.get("archived") is False and
                 repository.get("disabled") is False and type(permissions) is dict and
                 permissions.keys() <= {"admin", "maintain", "push", "triage", "pull"} and
-                permissions.get("push") is True and permissions.get("admin") is False,
-                "expected non-admin publisher with push permission on the workflow repository")
+                all(type(role) is bool for role in permissions.values()) and
+                permissions.get("admin") is False,
+                "expected a non-admin publisher on the workflow repository")
+
+        # Those roles are a person's. GitHub reports every one as false for a
+        # job token, whatever the job may write. Only an installation token can
+        # read this inventory, and a job token covers the workflow repository.
+        scope = VERIFY.object_document(read(self.installation))
+        covered = scope.get("repositories")
+        require(type(scope.get("total_count")) is int and scope["total_count"] == 1 and
+                type(covered) is list and len(covered) == 1 and type(covered[0]) is dict and
+                covered[0].get("id") == repository["id"] and covered[0].get("full_name") == REPOSITORY,
+                "expected the job token of the workflow repository")
 
         # Effective branch rules include inherited rules but do not attest
         # actor exemptions. Never rely on a bypass. Check push rules separately.
@@ -439,6 +465,12 @@ class GitHub:
                        check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def authorize(git, api, main):
+    """Policy, publisher identity and write access, each read again for every step."""
+    api.authorize_main(main)
+    git.confirm_push_access(main)
+
+
 class Rolling:
     """Track every permitted inventory delta, including temporary pointer names."""
 
@@ -483,7 +515,7 @@ class Rolling:
             digest = hashlib.sha256(CHECK.read_file(path, cap)).hexdigest()
         self.guard()
         if name.startswith(PENDING):
-            self.api.authorize_main(self.main)
+            authorize(self.git, self.api, self.main)
         self.api.add(self.listing.release_id, path)
         now = self.api.view()
         row = now.assets.get(name)
@@ -499,7 +531,7 @@ class Rolling:
         # Includes displacement, promotion, exact-ID restoration and retirement.
         # Cleanup of unrelated immutables or old backups never moves discovery.
         if name in CHECK.PROTECTED or target in CHECK.PROTECTED:
-            self.api.authorize_main(self.main)
+            authorize(self.git, self.api, self.main)
         if target is None:
             self.api.remove(row["id"])
         else:
@@ -572,7 +604,7 @@ class Publication:
         require(all(primary.get(name) == prior.pointers.get(name) for name in (MANIFEST, INDEX)),
                 "split discovery pointers; reconcile both surfaces first")
         previous_generation(primary, prior)
-        self.api.authorize_main(self.source)
+        authorize(self.git, self.api, self.source)
         main = self.state / "main"
         main.mkdir()
         for name, pointer in primary.items():
@@ -592,7 +624,7 @@ class Publication:
         rolling.guard()
         require(self.git.head() == main, "checkout changed after publication check")
         # A snapshot or prior phase never grants the next phase authority.
-        self.api.authorize_main(main)
+        authorize(self.git, self.api, main)
         candidate = self.git.candidate(phase, sequence, self.key)
         proposal = dict(phase=phase, source=self.source, main=main, candidate=candidate,
                         generation=self.generation, sequence=sequence, v2=self.v2)
@@ -647,7 +679,7 @@ class Publication:
         inspect("-pre")
         # No read can reserve policy atomically with a push. A late refusal
         # leaves the transaction marker in place for independent reconciliation.
-        self.api.authorize_main(main)
+        authorize(self.git, self.api, main)
         status = self.git.submit(change)
         change.confirm(status, self.git.main())
         rolling.main = candidate
