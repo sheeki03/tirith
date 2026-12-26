@@ -659,6 +659,19 @@ fn handle_request_with_analysis(
             },
         );
 
+        if let Some(late) = tirith_core::threatdb_api::LateLookups::after(
+            &late_findings,
+            &ctx.input,
+            ctx.interactive_comments_reading().as_deref(),
+            shell_type,
+            &policy.threat_intel,
+        ) {
+            if let Some(mut child) = crate::cli::late_lookups::start(&late) {
+                // The daemon lives on, so it has to collect the ended process.
+                std::thread::spawn(move || child.wait());
+            }
+        }
+
         // Daemon-only: network-aware enrichment is too slow for the sync path.
         // Skipped entirely when the CALLER asked for offline analysis (repo-0373):
         // short-URL resolution is HTTP and the blocklist lookups are DNS, and the
