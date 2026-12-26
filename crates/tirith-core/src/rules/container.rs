@@ -433,14 +433,40 @@ fn sensitive_volume(spec: &str) -> Option<String> {
         .split_once(':')
         .map(|(_, options)| options.split(',').collect())
         .unwrap_or_default();
-    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
+    exposes_host(&source, &options).then_some(source)
+}
+
+/// Files a container is often given to agree with the host on the time and on
+/// trusted certificates. Reading them tells nothing secret.
+const PUBLIC_READ_ONLY_SOURCES: &[&str] = &[
+    "/etc/localtime",
+    "/etc/timezone",
+    "/etc/ssl/certs",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ca-certificates",
+    "/etc/pki/ca-trust",
+    "/etc/pki/tls/certs",
+];
+
+fn exposes_host(source: &str, options: &[&str]) -> bool {
+    let read_only = options.iter().any(|option| {
+        matches!(
+            option.trim(),
+            "ro" | "readonly" | "readonly=true" | "ro=true"
+        )
+    });
+    let public = read_only
+        && normalize_bind_source(source)
+            .is_ok_and(|path| PUBLIC_READ_ONLY_SOURCES.contains(&path.as_str()));
+    (matches_sensitive(source) && !public) || mounts_writable_root(source, options)
 }
 
 /// The source of a `type=bind,source=…,target=…` mount if it is sensitive.
 fn sensitive_mount(spec: &str) -> Option<String> {
     let source = extract_mount_source(spec)?;
     let options: Vec<&str> = spec.split(',').collect();
-    (matches_sensitive(&source) || mounts_writable_root(&source, &options)).then_some(source)
+    exposes_host(&source, &options).then_some(source)
 }
 
 /// First `-v` / `--volume` / `--mount source=…` argument naming a sensitive
@@ -677,6 +703,30 @@ mod tests {
                 .any(|f| matches!(f.rule_id, RuleId::DockerRunPrivileged)),
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn the_time_and_the_certificates_may_be_shown_to_a_container() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let policy = Policy::default();
+        for (mount, sensitive) in [
+            ("-v /etc/localtime:/etc/localtime:ro", false),
+            ("-v /etc/timezone:/etc/timezone:ro", false),
+            ("--volume=/etc/ssl/certs:/etc/ssl/certs:ro,z", false),
+            (
+                "--mount type=bind,source=/etc/localtime,target=/etc/localtime,readonly",
+                false,
+            ),
+            ("-v /etc/localtime:/etc/localtime", true),
+            ("-v /etc/ssl/private:/keys:ro", true),
+            ("-v /etc/ssl/certs/../private:/keys:ro", true),
+            ("-v /etc/shadow:/shadow:ro", true),
+            ("-v /etc:/etc:ro", true),
+        ] {
+            let command = format!("docker run {mount} alpine");
+            let findings = check(&command, ShellType::Posix, &policy);
+            assert_eq!(!findings.is_empty(), sensitive, "{command}: {findings:?}");
+        }
     }
 
     #[test]
