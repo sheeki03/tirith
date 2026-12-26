@@ -709,6 +709,7 @@ const START_UP_DIRECTORIES: &[&str] = &[
     ".config/environment.d/",
     ".config/powershell/",
     ".config/systemd/user/",
+    "Library/LaunchAgents/",
 ];
 
 /// The part of an absolute path below a home directory (`/home/name/…`).
@@ -745,7 +746,7 @@ pub(super) fn may_name_start_up_file(text: &str) -> bool {
             .iter()
             .chain(START_UP_DIRECTORIES)
             .filter_map(|path| last(path))
-            .any(|name| plain.contains(name))
+            .any(|name| plain.contains(&name.to_ascii_lowercase()))
 }
 
 /// Whether a file of this name in a start-up directory is loaded. A copy with
@@ -762,6 +763,8 @@ fn loads_from(directory: &str, name: &str) -> bool {
     }
     let kinds: &[&str] = if directory.contains("autostart") {
         &[".desktop"]
+    } else if directory.contains("LaunchAgents") {
+        &[".plist"]
     } else if directory.contains("fish") {
         &[".fish"]
     } else if directory.contains("environment.d") {
