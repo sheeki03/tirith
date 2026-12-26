@@ -301,12 +301,8 @@ fn gather_api_signals_result(
 
     let mut provenance = provenance_from_metadata(&meta);
     provenance.package_existence = existence;
-    // Only an unbound provenance lookup records registry history. Install
-    // requests authorize no snapshot, even for a successfully bound release.
-    if exact_version.is_none() {
-        let maintainers = meta
-            .maintainers
-            .unwrap_or_default()
+    provenance.maintainers = meta.maintainers.map(|maintainers| {
+        maintainers
             .into_iter()
             .map(|mut id| {
                 #[cfg(test)]
@@ -318,7 +314,12 @@ fn gather_api_signals_result(
                 }
                 crate::package_risk::MaintainerRef { id }
             })
-            .collect();
+            .collect()
+    });
+    // Only an unbound provenance lookup records registry history. Install
+    // requests authorize no snapshot, even for a successfully bound release.
+    if exact_version.is_none() {
+        let maintainers = provenance.maintainers.clone().unwrap_or_default();
         let _ = crate::registry_history::record_snapshot_with_maintainers(
             ecosystem,
             name,
@@ -405,6 +406,9 @@ pub(crate) fn package_age_policy_gap(
     }
     match api {
         ApiSignals::Available { provenance } if provenance.package_age_days.is_some() => None,
+        ApiSignals::Available { provenance } if provenance.registry_gap.is_some() => {
+            Some("registry provenance was unavailable")
+        }
         ApiSignals::Available { .. } => {
             Some("registry metadata did not establish the first publication date")
         }
@@ -580,6 +584,8 @@ impl HttpRegistryClient {
             reqwest::blocking::Client::builder().no_proxy()
         };
         let client = builder
+            // One dead address of several must not use up the whole time.
+            .connect_timeout(self.timeout.min(Duration::from_secs(4)))
             .timeout(self.timeout)
             .redirect(registry_redirect_policy(
                 &parsed,
@@ -2769,6 +2775,8 @@ mod tests {
             RegistryWork {
                 cache_probes: 1,
                 provenance_builds: 1,
+                // Compared with the owners of an earlier check.
+                maintainer_folds: 2,
                 repository_checks: 1,
                 ..Default::default()
             },

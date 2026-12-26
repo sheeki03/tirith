@@ -653,76 +653,18 @@ fn gather_api(
                 .to_string(),
         };
     }
-    // M6 ch6 — fold the `(ApiSignals, PackageExistence)` pair back into a single
-    // `ApiSignals`. On a failed call with a positive `NotFound`, upgrade to an
-    // Available provenance carrying the existence so the policy gate reads it.
-    let (mut signals, existence) = registry_api::gather_api_signals(client, eco, name);
-    use tirith_core::package_risk::{ApiProvenance, PackageExistence};
-
-    let nf = matches!(existence, PackageExistence::NotFound);
+    let (signals, existence) = registry_api::gather_api_signals(client, eco, name);
+    let policy = tirith_core::policy::Policy::discover(None);
+    let mut signals = tirith_core::package_online::OnlineSignals::new(&policy)
+        .complete(eco, name, version, signals, existence);
+    // Repo-mismatch — online-only, only for known git hosts.
     if let ApiSignals::Available { provenance } = &mut signals {
-        provenance.package_existence = existence;
-        // repo-0319: the snapshot is written inside `gather_api_signals` via
-        // `record_snapshot_with_maintainers` with the REAL maintainer list. A
-        // second write here carried no maintainers, which made every takeover
-        // diff compare against an empty set and never fire. Do not add a
-        // second, maintainer-less snapshot.
-        // Diff vs the previous snapshot. `diff_and_transfer_recent` returns the
-        // transfer ONLY when no original maintainer survives (a full takeover),
-        // which is the honest signal `ownership_transfer` carries.
-        if let Some((history, transfer)) =
-            tirith_core::registry_history::diff_and_transfer_recent(eco, name)
-        {
-            provenance.maintainer_change_history = Some(history);
-            if let Some(t) = transfer {
-                provenance.ownership_transfer = Some(t);
+        if existence != tirith_core::package_risk::PackageExistence::NotFound {
+            if let Some(repo_url) = provenance.repository_url_for_check() {
+                let checked = tirith_core::repo_mismatch::verify(&repo_url, eco, name);
+                provenance.repo_mismatch = Some(checked);
             }
         }
-        // OSV correlation (needs a version). Capture `OsvLookupState` so the
-        // explainer distinguishes "no advisories" from "check unavailable".
-        if let Some(v) = version {
-            // repo-0306: OSV answers EXACT-version queries only. A range
-            // (`^18.0.0`, `>=1.2,<2.0`) or sigil-prefixed value must not be
-            // sent as if exact — an empty response would be misclassified as
-            // verified-clean. Mark the lookup unavailable instead.
-            if is_exact_osv_version(v) {
-                let result = tirith_core::osv_correlation::for_package_with_state(eco, name, v);
-                provenance.osv_state = result.state;
-                if !result.advisories.is_empty() {
-                    provenance.osv_advisories = Some(result.advisories);
-                }
-            } else {
-                provenance.osv_state = tirith_core::osv_correlation::OsvLookupState::Unavailable(
-                    "non-exact version range; exact-version OSV query not applicable".to_string(),
-                );
-            }
-        }
-        // Dep-confusion (offline-safe heuristic).
-        let policy = tirith_core::policy::Policy::discover(None);
-        let dc = tirith_core::dep_confusion::evaluate(eco, name, &policy);
-        if dc.risk {
-            provenance.dep_confusion = Some(dc);
-        }
-        // Repo-mismatch — online-only, only for known git hosts.
-        if let Some(repo_url) = provenance.repository_url_for_check() {
-            let rm = tirith_core::repo_mismatch::verify(&repo_url, eco, name);
-            provenance.repo_mismatch = Some(rm);
-        }
-    } else if nf {
-        let mut prov = ApiProvenance {
-            source: eco.to_string(),
-            package_name: Some(name.to_string()),
-            package_existence: PackageExistence::NotFound,
-            ..Default::default()
-        };
-        let policy = tirith_core::policy::Policy::discover(None);
-        let dc = tirith_core::dep_confusion::evaluate(eco, name, &policy);
-        if dc.risk {
-            prov.dep_confusion = Some(dc);
-        }
-        // No OSV correlation / snapshot for a nonexistent package (incoherent).
-        let _ = version;
-        signals = ApiSignals::Available { provenance: prov };
     }
     signals
 }
@@ -1111,11 +1053,18 @@ fn write_api_provenance_human(
     p: &ApiProvenance,
     w: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    writeln!(
-        w,
-        "  api signals: from the {} registry API",
-        super::sanitize_for_human_output(&p.source, false)
-    )?;
+    match &p.registry_gap {
+        None => writeln!(
+            w,
+            "  api signals: from the {} registry API",
+            super::sanitize_for_human_output(&p.source, false)
+        )?,
+        Some(reason) => writeln!(
+            w,
+            "  api signals: from OSV only; the registry gave no answer — {}",
+            super::sanitize_for_human_output(reason, false)
+        )?,
+    }
     use tirith_core::osv_correlation::OsvLookupState;
     let observed = p.osv_advisories.as_ref().map_or(0, Vec::len);
     match &p.osv_state {
@@ -1126,6 +1075,11 @@ fn write_api_provenance_human(
         OsvLookupState::Verified => {
             writeln!(w, "               - OSV: {observed} advisory record(s)")?
         }
+        OsvLookupState::NotApplicable(reason) => writeln!(
+            w,
+            "               - OSV: not asked — {}",
+            super::sanitize_for_human_output(reason, false)
+        )?,
         OsvLookupState::Unavailable(reason) => writeln!(
             w,
             "               - OSV: incomplete ({observed} observed) — {}",
@@ -1186,6 +1140,19 @@ fn write_api_provenance_human(
             w,
             "               - source repo: unknown (field not in API)"
         )?,
+    }
+    if let Some(repo) = p.repo_mismatch.as_ref() {
+        use tirith_core::package_risk::RepoMismatchState;
+        let state = match repo.state {
+            RepoMismatchState::Match => "ok",
+            RepoMismatchState::Mismatch => "does not match",
+            RepoMismatchState::Unverifiable => "could not be checked",
+        };
+        writeln!(
+            w,
+            "               - source repo check: {state} — {}",
+            super::sanitize_for_human_output(&repo.reason, false)
+        )?;
     }
     if p.yanked_or_deprecated {
         writeln!(
@@ -1314,22 +1281,6 @@ fn write_breakdown_human(
         super::sanitize_for_human_output(breakdown.risk_level, false)
     )?;
     Ok(())
-}
-/// repo-0306: `true` only for a canonical exact version (digits/dots, optional
-/// `v` prefix, pre-release/build suffix). Range sigils (`^~><*=`), comparators,
-/// and wildcards make the value unusable as an OSV exact-version query.
-fn is_exact_osv_version(v: &str) -> bool {
-    let v = v.trim();
-    if v.is_empty() {
-        return false;
-    }
-    if v.chars()
-        .any(|c| matches!(c, '^' | '~' | '>' | '<' | '=' | '*' | ',' | ' ' | '|'))
-    {
-        return false;
-    }
-    let first = v.as_bytes()[0];
-    first.is_ascii_digit() || (first == b'v' && v.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
 }
 
 #[cfg(test)]
@@ -1879,7 +1830,7 @@ mod tests {
                 aliases: Vec::new(),
                 summary: None,
                 cvss: Some(9.8),
-                reference: None,
+                ..Default::default()
             }]),
             dep_confusion: Some(DepConfusionVerdict {
                 risk: true,

@@ -2215,6 +2215,7 @@ impl<'a> AuthorizedRegistrySession<'a> {
 
 struct AuthorizedRegistryResolver<'a> {
     client: &'a dyn tirith_core::registry_api::RegistryClient,
+    online: tirith_core::package_online::OnlineSignals<'a>,
     policy: &'a Policy,
     argv: InstallArgv,
     #[cfg(test)]
@@ -2228,8 +2229,16 @@ impl<'a> AuthorizedRegistryResolver<'a> {
         policy: &'a Policy,
         argv: &InstallArgv,
     ) -> Self {
+        #[cfg(not(test))]
+        let online = tirith_core::package_online::OnlineSignals::new(policy);
+        // The tests bring their own registry and must not ask the real OSV.
+        #[cfg(test)]
+        let online = tirith_core::package_online::OnlineSignals::with_osv(policy, |_, _, _| {
+            tirith_core::osv_correlation::OsvLookupResult::verified(Vec::new())
+        });
         Self {
             client,
+            online,
             policy,
             argv: argv.clone(),
             #[cfg(test)]
@@ -2315,43 +2324,17 @@ impl<'a> AuthorizedRegistryResolver<'a> {
                 );
             }
         };
-        let (mut signals, existence) =
-            match transaction.gather_api_signals_exact(eco, name, version) {
-                Ok(result) => result,
-                Err(error) => {
-                    *self.refusal.borrow_mut() = Some(error);
-                    return tirith_core::package_risk::ApiSignals::unavailable(
-                        "registry request skipped because its exact authorization binding changed",
-                    );
-                }
-            };
-        use tirith_core::package_risk::{ApiProvenance, PackageExistence};
-        match &mut signals {
-            tirith_core::package_risk::ApiSignals::Available { provenance } => {
-                provenance.package_existence = existence;
-                let dc = tirith_core::dep_confusion::evaluate(eco, name, self.policy);
-                if dc.risk {
-                    provenance.dep_confusion = Some(dc);
-                }
+        let (signals, existence) = match transaction.gather_api_signals_exact(eco, name, version) {
+            Ok(result) => result,
+            Err(error) => {
+                *self.refusal.borrow_mut() = Some(error);
+                return tirith_core::package_risk::ApiSignals::unavailable(
+                    "registry request skipped because its exact authorization binding changed",
+                );
             }
-            tirith_core::package_risk::ApiSignals::Unavailable { .. }
-                if matches!(existence, PackageExistence::NotFound) =>
-            {
-                let mut provenance = ApiProvenance {
-                    source: eco.to_string(),
-                    package_name: Some(name.to_string()),
-                    package_existence: PackageExistence::NotFound,
-                    ..Default::default()
-                };
-                let dc = tirith_core::dep_confusion::evaluate(eco, name, self.policy);
-                if dc.risk {
-                    provenance.dep_confusion = Some(dc);
-                }
-                signals = tirith_core::package_risk::ApiSignals::Available { provenance };
-            }
-            _ => {}
-        }
-        signals
+        };
+        self.online
+            .complete(eco, name, Some(version), signals, existence)
     }
 
     fn resolve_name(

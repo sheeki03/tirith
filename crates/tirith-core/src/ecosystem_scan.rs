@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::osv_correlation::OsvLookupState;
 use crate::package_risk::{
     self, ApiSignals, ContentSignals, NameVsPopular, PackageSignals, RiskBreakdown,
 };
@@ -2369,57 +2370,14 @@ fn policy_findings_for_assessment(
         }
     }
 
-    // PackageOsvAdvisoryActive — severity driven by `block_osv_min_cvss`: a
-    // CVSS at/above the threshold elevates to High, else Medium.
-    if let Some(advs) = prov.osv_advisories.as_ref() {
-        if !advs.is_empty() {
-            let min_block_cvss = pp.block_osv_min_cvss_effective();
-            let max_cvss = advs.iter().filter_map(|a| a.cvss).fold(0.0_f32, f32::max);
-            let severity = if max_cvss >= min_block_cvss {
-                Severity::High
-            } else {
-                Severity::Medium
-            };
-            let ids: Vec<&str> = advs.iter().take(3).map(|a| a.id.as_str()).collect();
-            out.push(Finding {
-                rule_id: RuleId::PackageOsvAdvisoryActive,
-                severity,
-                title: format!(
-                    "Active OSV advisory for {} dependency: {} ({} advisory)",
-                    dep.ecosystem,
-                    dep.name,
-                    advs.len(),
-                ),
-                description: format!(
-                    "Dependency '{}' declared in {manifest} matches {} OSV advisory record(s): \
-                     {}. Highest CVSS in the set: {max_cvss}. Policy `block_osv_min_cvss = \
-                     {min_block_cvss}` — severity is {} when the highest CVSS meets/exceeds the \
-                     threshold.",
-                    dep.name,
-                    advs.len(),
-                    ids.join(", "),
-                    if matches!(severity, Severity::High) {
-                        "High"
-                    } else {
-                        "Medium"
-                    },
-                ),
-                evidence: vec![Evidence::Text {
-                    detail: format!(
-                        "manifest={manifest} package={} ecosystem={} max_cvss={max_cvss} \
-                         threshold={min_block_cvss} advisories={}",
-                        dep.name,
-                        dep.ecosystem,
-                        ids.join(","),
-                    ),
-                }],
-                human_view: None,
-                agent_view: None,
-                mitre_id: None,
-                custom_rule_id: None,
-            });
-        }
-    }
+    // OSV advisories, dependency confusion and new owners.
+    out.extend(crate::package_online::findings(
+        dep.ecosystem,
+        &dep.name,
+        Some(manifest),
+        prov,
+        pp,
+    ));
 
     // PackagePolicyTyposquatDistance is emitted at the top of this function
     // BEFORE the `Some(prov)` gate — see the comment there for rationale.
@@ -2472,8 +2430,9 @@ pub enum OnlineMode<'a> {
     /// Offline scan — API signals are [`ApiSignals::NotComputed`].
     Off,
     /// `--online` scan — the (offline-safe) closure resolves each
-    /// `(ecosystem, name)` to its [`ApiSignals`], called at most once per package.
-    Resolver(&'a dyn Fn(Ecosystem, &str) -> ApiSignals),
+    /// `(ecosystem, name, exact version)` to its [`ApiSignals`], called at most
+    /// once for each. No version when the project declares only a range.
+    Resolver(&'a dyn Fn(Ecosystem, &str, Option<&str>) -> ApiSignals),
 }
 
 /// What an `ecosystem_scan` operates on. The engine has one entry point
@@ -2605,8 +2564,7 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
 
     // Score each dependency; the registry-API resolver is memoized per package.
     let online = matches!(request.online, OnlineMode::Resolver(_));
-    let mut api_cache: std::collections::HashMap<(Ecosystem, String), ApiSignals> =
-        std::collections::HashMap::new();
+    let mut api_cache: ApiCache = std::collections::HashMap::new();
     let mut assessments = Vec::with_capacity(declared.len());
 
     for (dep, manifest) in declared {
@@ -2634,7 +2592,12 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
     let mut findings = ecosystem_coverage_gap_findings(&scan_gaps, request.policy);
     for assessment in &assessments {
         let api = &assessment.risk.api_signals;
-        if let ApiSignals::Unavailable { reason } = api {
+        let registry_gap = match api {
+            ApiSignals::Unavailable { reason } => Some(reason),
+            ApiSignals::Available { provenance } => provenance.registry_gap.as_ref(),
+            ApiSignals::NotComputed { .. } => None,
+        };
+        if let Some(reason) = registry_gap {
             unavailable += 1;
             sample_reason.get_or_insert(reason);
         }
@@ -2687,7 +2650,19 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
             ),
         });
     }
-    let mut required_age_gap = None;
+    // A gap must stop a run whose policy asks for a complete one.
+    let requires_complete = effective_policy.scan.require_complete
+        || matches!(effective_policy.fail_mode, crate::policy::FailMode::Closed);
+    let mut required_gaps = Vec::new();
+    let (osv_note, osv_gap) = advisory_coverage(&assessments);
+    notes.extend(osv_note);
+    if let Some(gap) = osv_gap {
+        if requires_complete {
+            required_gaps.push(gap);
+        } else {
+            findings.push(gap);
+        }
+    }
     if let Some((name, reason)) = age_example {
         // A large offline tree needs one explanation, not one warning per
         // package. Keep each affected dependency in the structured evidence.
@@ -2713,10 +2688,8 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
             mitre_id: None,
             custom_rule_id: None,
         };
-        if effective_policy.scan.require_complete
-            || matches!(effective_policy.fail_mode, crate::policy::FailMode::Closed)
-        {
-            required_age_gap = Some(gap);
+        if requires_complete {
+            required_gaps.push(gap);
         } else {
             findings.push(gap);
         }
@@ -2755,7 +2728,7 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
     );
     // As in install planning, a blanket severity downgrade must not waive
     // an explicit fail-closed coverage requirement.
-    if let Some(mut gap) = required_age_gap {
+    for mut gap in required_gaps {
         gap.severity = effective_policy
             .severity_override(&gap.rule_id)
             .unwrap_or(Severity::High)
@@ -2775,6 +2748,83 @@ pub fn scan(request: &ScanRequest) -> EcosystemScanReport {
         verdict,
         mode: request.mode.as_str(),
     }
+}
+
+/// Whether OSV was asked about every dependency. "No risks found" must not also
+/// stand for "not asked": what the project leaves open becomes a note, what OSV
+/// did not answer a finding.
+fn advisory_coverage(assessments: &[DependencyAssessment]) -> (Option<ScanNote>, Option<Finding>) {
+    // `package.json` names a range, the lockfile next to it the version.
+    let exact: std::collections::HashSet<(Ecosystem, &str)> = assessments
+        .iter()
+        .map(|assessment| &assessment.dependency)
+        .filter(|dep| dep.version.exact_version().is_some())
+        .map(|dep| (dep.ecosystem, dep.name.as_str()))
+        .collect();
+    let mut left_out = 0usize;
+    let mut left_out_reason = None;
+    let mut unanswered = Vec::new();
+    let mut unanswered_reason = None;
+    for assessment in assessments {
+        let ApiSignals::Available { provenance } = &assessment.risk.api_signals else {
+            continue;
+        };
+        if assessment.allowlisted
+            || provenance.package_existence == package_risk::PackageExistence::NotFound
+        {
+            continue;
+        }
+        let dep = &assessment.dependency;
+        match &provenance.osv_state {
+            OsvLookupState::Verified => {}
+            OsvLookupState::NotChecked | OsvLookupState::NotApplicable(_)
+                if dep.version.exact_version().is_none()
+                    && exact.contains(&(dep.ecosystem, dep.name.as_str())) => {}
+            OsvLookupState::NotChecked => {
+                left_out += 1;
+                left_out_reason.get_or_insert("the project names no exact version");
+            }
+            OsvLookupState::NotApplicable(reason) => {
+                left_out += 1;
+                left_out_reason.get_or_insert(reason);
+            }
+            OsvLookupState::Unavailable(reason) => {
+                unanswered_reason.get_or_insert(reason);
+                unanswered.push(Evidence::Text {
+                    detail: format!(
+                        "manifest={} package={} ecosystem={} advisories=unknown: {reason}",
+                        assessment.manifest, dep.name, dep.ecosystem,
+                    ),
+                });
+            }
+        }
+    }
+    let note = left_out_reason.map(|reason| ScanNote {
+        manifest: None,
+        note: format!(
+            "known vulnerabilities were not looked up for {left_out} of {} dependencies \
+             (e.g. {reason}).",
+            assessments.len(),
+        ),
+    });
+    let gap = unanswered_reason.map(|reason| Finding {
+        rule_id: RuleId::AnalysisIncomplete,
+        severity: Severity::Medium,
+        title: "Known vulnerabilities could not be looked up".into(),
+        description: format!(
+            "OSV gave no complete answer for {} of {} dependencies (e.g. {reason}). They may have \
+             known vulnerabilities, or be known malware, that this scan does not show. Run it \
+             again.",
+            unanswered.len(),
+            assessments.len(),
+        ),
+        evidence: unanswered,
+        human_view: None,
+        agent_view: None,
+        mitre_id: None,
+        custom_rule_id: None,
+    });
+    (note, gap)
 }
 
 /// Match the global package allowlist for [`ScanRequest::is_allowlisted`].
@@ -4456,12 +4506,16 @@ fn parse_cargo_lock(text: &str) -> Vec<DeclaredDependency> {
     out
 }
 
+/// Registry answers by package and exact version.
+pub(crate) type ApiCache =
+    std::collections::HashMap<(Ecosystem, String, Option<String>), ApiSignals>;
+
 /// Score one declared dependency into a [`DependencyAssessment`].
 pub(crate) fn assess_dependency(
     dep: &DeclaredDependency,
     manifest: &str,
     request: &ScanRequest,
-    api_cache: &mut std::collections::HashMap<(Ecosystem, String), ApiSignals>,
+    api_cache: &mut ApiCache,
 ) -> DependencyAssessment {
     let name_vs_popular = package_risk::classify_name(request.db, dep.ecosystem, &dep.name);
     let malicious_typosquat_of = request
@@ -4473,10 +4527,11 @@ pub(crate) fn assess_dependency(
     let api = match &request.online {
         OnlineMode::Off => ApiSignals::offline(),
         OnlineMode::Resolver(resolve) => {
-            let key = (dep.ecosystem, dep.name.clone());
+            let version = dep.version.exact_version();
+            let key = (dep.ecosystem, dep.name.clone(), version.map(str::to_string));
             api_cache
                 .entry(key)
-                .or_insert_with(|| resolve(dep.ecosystem, &dep.name))
+                .or_insert_with(|| resolve(dep.ecosystem, &dep.name, version))
                 .clone()
         }
     };
@@ -5861,7 +5916,7 @@ gem 'toplevelgem'
         let manifest = dir.path().join("package.json");
         std::fs::write(&manifest, r#"{"dependencies":{"legacy-tool":"1.0.0"}}"#).unwrap();
         let calls = std::cell::Cell::new(0);
-        let resolver = |_: Ecosystem, _: &str| {
+        let resolver = |_: Ecosystem, _: &str, _: Option<&str>| {
             calls.set(calls.get() + 1);
             ApiSignals::offline()
         };
@@ -5941,7 +5996,7 @@ gem 'toplevelgem'
             "require example.test/M v1.0.0\nrequire example.test/m v1.0.0\n",
         )
         .unwrap();
-        let young = |_: Ecosystem, _: &str| ApiSignals::Available {
+        let young = |_: Ecosystem, _: &str, _: Option<&str>| ApiSignals::Available {
             provenance: package_risk::ApiProvenance {
                 package_age_days: Some(1),
                 ..Default::default()
@@ -5992,6 +6047,57 @@ gem 'toplevelgem'
     }
 
     #[test]
+    fn a_vulnerability_lookup_without_an_answer_is_reported() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("requirements.txt"),
+            "probe==1.2.3\nranged>=2\n",
+        )
+        .unwrap();
+        let scan_with = |state: &dyn Fn() -> OsvLookupState, policy: &crate::policy::Policy| {
+            let resolver = |_: Ecosystem, _: &str, version: Option<&str>| ApiSignals::Available {
+                provenance: package_risk::ApiProvenance {
+                    package_existence: package_risk::PackageExistence::Exists,
+                    osv_state: match version {
+                        Some(_) => state(),
+                        None => OsvLookupState::NotChecked,
+                    },
+                    ..Default::default()
+                },
+            };
+            scan(&ScanRequest {
+                root: dir.path(),
+                db: None,
+                online: OnlineMode::Resolver(&resolver),
+                is_allowlisted: &never_allow,
+                mode: ScanMode::Manifests,
+                installed_max_entries: DEFAULT_MAX_INSTALLED_ENTRIES,
+                policy: Some(policy),
+            })
+        };
+        let down = || OsvLookupState::Unavailable("timeout".into());
+        let open = crate::policy::Policy::default();
+        let closed = crate::policy::Policy::try_parse_yaml("fail_mode: closed\n").unwrap();
+
+        let answered = scan_with(&|| OsvLookupState::Verified, &open);
+        assert_eq!(answered.action(), Action::Allow);
+        // The range has no version to ask about, which the notes say.
+        assert!(answered
+            .notes
+            .iter()
+            .any(|note| note.note.contains("not looked up for 1 of 2")));
+
+        let unanswered = scan_with(&down, &open);
+        assert_eq!(unanswered.action(), Action::Warn);
+        assert_eq!(
+            unanswered.verdict.findings[0].rule_id,
+            RuleId::AnalysisIncomplete
+        );
+        assert_eq!(scan_with(&down, &closed).action(), Action::Block);
+    }
+
+    #[test]
     fn scan_online_resolver_is_memoized_per_package() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use std::cell::RefCell;
@@ -6012,7 +6118,7 @@ gem 'toplevelgem'
         .unwrap();
 
         let calls = RefCell::new(0usize);
-        let resolver = |_eco: Ecosystem, _name: &str| {
+        let resolver = |_eco: Ecosystem, _name: &str, _version: Option<&str>| {
             *calls.borrow_mut() += 1;
             ApiSignals::offline()
         };

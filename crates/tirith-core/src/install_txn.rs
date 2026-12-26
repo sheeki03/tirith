@@ -15,6 +15,7 @@
 
 use crate::engine::{self, AnalysisContext};
 use crate::extract::ScanContext;
+use crate::osv_correlation::OsvLookupState;
 use crate::package_risk::{
     self, ApiProvenance, ApiSignals, ContentSignals, NameVsPopular, PackageExistence,
     PackageSignals, RiskBreakdown,
@@ -2462,6 +2463,22 @@ fn gather_package_signals(
             let registry_name = canonical_registry_name(eco, &pkg.name);
             let signals = resolve(eco, &registry_name, exact_version);
             match signals {
+                // The registry gave no answer, OSV did.
+                ApiSignals::Available { provenance } if provenance.registry_gap.is_some() => {
+                    let reason = provenance.registry_gap.clone().unwrap_or_default();
+                    notes.push(format!(
+                        "registry-API provenance for '{}' was unavailable: {reason}",
+                        pkg.name
+                    ));
+                    (
+                        ApiSignals::Available { provenance },
+                        Some(InstallCoverageGap {
+                            kind: InstallCoverageGapKind::ProvenanceUnavailable,
+                            argument: format!("{}@{exact_version}", pkg.name),
+                            reason,
+                        }),
+                    )
+                }
                 ApiSignals::Available { provenance }
                     if provenance_matches_request(
                         &provenance,
@@ -2500,7 +2517,19 @@ fn gather_package_signals(
                         exact_version,
                     ) =>
                 {
-                    (ApiSignals::Available { provenance }, None)
+                    let mut gap = None;
+                    if let OsvLookupState::Unavailable(reason) = &provenance.osv_state {
+                        notes.push(format!(
+                            "known vulnerabilities of '{}' could not be looked up: {reason}",
+                            pkg.name
+                        ));
+                        gap = Some(InstallCoverageGap {
+                            kind: InstallCoverageGapKind::ProvenanceUnavailable,
+                            argument: format!("{}@{exact_version}", pkg.name),
+                            reason: format!("OSV gave no answer: {reason}"),
+                        });
+                    }
+                    (ApiSignals::Available { provenance }, gap)
                 }
                 ApiSignals::Available { provenance } => {
                     let reason = format!(
@@ -2901,6 +2930,13 @@ fn policy_findings_for(
                 }
             }
         }
+    }
+
+    // OSV advisories, dependency confusion and new owners.
+    if let Some(prov) = provenance {
+        out.extend(crate::package_online::findings(
+            eco, &pkg.name, None, prov, pp,
+        ));
     }
 
     // PackagePolicyTyposquatDistance — name-vs-popular edit distance
@@ -3754,6 +3790,48 @@ mod tests {
             .gaps
             .iter()
             .any(|gap| gap.kind == InstallCoverageGapKind::UnresolvedVersion));
+    }
+
+    #[test]
+    fn a_vulnerability_lookup_without_an_answer_leaves_a_gap() {
+        for (state, registry_gap, expected) in [
+            (OsvLookupState::Verified, None, false),
+            (OsvLookupState::Unavailable("timeout".into()), None, true),
+            (OsvLookupState::Verified, Some("timeout".to_string()), true),
+        ] {
+            let resolver = |_eco: Ecosystem, name: &str, version: &str| ApiSignals::Available {
+                provenance: ApiProvenance {
+                    source: "npm".to_string(),
+                    package_name: Some(name.to_string()),
+                    latest_version: Some(version.to_string()),
+                    package_existence: PackageExistence::Exists,
+                    osv_state: state.clone(),
+                    registry_gap: registry_gap.clone(),
+                    ..Default::default()
+                },
+            };
+            let plan = plan_install(&PlanRequest {
+                manager: PackageManager::Npm,
+                user_args: &["demo@1.0.0".to_string()],
+                db: None,
+                policy: &empty_policy(),
+                cwd: None,
+                interactive: false,
+                online: OnlineMode::Resolver {
+                    exact: &resolver,
+                    name_only: &existence_unknown,
+                },
+            });
+            assert_eq!(
+                plan.coverage
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.kind == InstallCoverageGapKind::ProvenanceUnavailable),
+                expected,
+                "{state:?} {registry_gap:?}"
+            );
+            assert_eq!(plan.verdict.action != Action::Allow, expected);
+        }
     }
 
     #[test]
