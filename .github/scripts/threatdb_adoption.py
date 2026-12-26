@@ -398,18 +398,14 @@ def sibling(filename: str):
     return module
 
 
-def apply(review: Path) -> str:
-    # The validator imports this file too.
-    trials = sibling("validate-threatdb-candidates.py")
+def commit_to_main(files: dict[Path, bytes], *message: str) -> str:
+    """Push one commit with exactly these files to the main that was tested."""
     publisher = sibling("threatdb-publication-transaction.py")
     source = os.environ["GITHUB_SHA"]
     expect(os.environ.get("GITHUB_REF") == publisher.REF and git("rev-parse", "HEAD").decode().strip() == source,
            "wrong_checkout")
     start, end = BUILD_WINDOW
     expect(not start <= datetime.now(timezone.utc).time() < end, "daily_build_is_near")
-    files, changed = checked_files(review, trials, source)
-    proposed = json.loads(files[trials.MANIFEST])["sources"]
-    expect(all(published_upstream(proposed[key]) for key in changed), "not_on_the_default_branch")
     remote = publisher.Git(ROOT)
     publisher.authorize(remote, publisher.GitHub(), source)
     for path, data in files.items():
@@ -418,7 +414,7 @@ def apply(review: Path) -> str:
     git("add", "--", *names)
     git("-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-q",
-        "-m", "chore(threatdb): update tested source pins", "-m", "Sources: " + ", ".join(changed))
+        *(part for text in message for part in ("-m", text)))
     candidate = git("rev-parse", "HEAD").decode().strip()
     expect(git("rev-parse", "HEAD^").decode().strip() == source and
            git("diff", "--name-only", source, candidate).decode().split() == names, "unexpected_commit")
@@ -432,6 +428,15 @@ def apply(review: Path) -> str:
     if not confirmed:
         raise Unconfirmed("push_not_confirmed")
     return candidate
+
+
+def apply(review: Path) -> str:
+    # The validator imports this file too.
+    trials = sibling("validate-threatdb-candidates.py")
+    files, changed = checked_files(review, trials, os.environ["GITHUB_SHA"])
+    proposed = json.loads(files[trials.MANIFEST])["sources"]
+    expect(all(published_upstream(proposed[key]) for key in changed), "not_on_the_default_branch")
+    return commit_to_main(files, "chore(threatdb): update tested source pins", "Sources: " + ", ".join(changed))
 
 
 def main(argv=None):
