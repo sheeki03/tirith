@@ -2064,7 +2064,20 @@ impl Policy {
         // credential. Even the client's pre-request SSRF check can resolve DNS.
         let fetch = (!check_offline()).then(|| {
             snapshot::observe_remote(|remote| remote.availability = "fetching".into());
-            crate::policy_client::fetch_remote_policy_with_metadata(&server_url, &api_key)
+            if let Some(error) = recent_policy_timeout(&server_url, &api_key) {
+                return Err(error);
+            }
+            let started = std::time::Instant::now();
+            let fetched =
+                crate::policy_client::fetch_remote_policy_with_metadata(&server_url, &api_key);
+            if matches!(
+                fetched,
+                Err(crate::policy_client::PolicyFetchError::NetworkError(_))
+            ) && started.elapsed() >= POLICY_TIMEOUT_WORTH_REMEMBERING
+            {
+                remember_policy_timeout(&server_url, &api_key);
+            }
+            fetched
         });
         let resolved = match fetch {
             None => {
@@ -4776,6 +4789,52 @@ fn remote_policy_cache_fingerprint(server_url: &str, api_key: &str) -> String {
     digest.update((api_key.len() as u64).to_be_bytes());
     digest.update(api_key.as_bytes());
     format!("{:x}", digest.finalize())
+}
+
+/// How long a policy server that did not answer in time is not asked again.
+/// Without this, every single check waits for the timeout while it is down.
+const POLICY_TIMEOUT_PAUSE_SECS: u64 = 60;
+/// A refused connection fails at once and needs no pause.
+const POLICY_TIMEOUT_WORTH_REMEMBERING: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn policy_timeout_path() -> Option<PathBuf> {
+    Some(remote_policy_cache_path()?.with_file_name("remote-policy-timeout"))
+}
+
+/// Best effort: without the file, the next check asks the server again.
+fn remember_policy_timeout(server_url: &str, api_key: &str) {
+    let (Some(path), Some(now)) = (policy_timeout_path(), crate::util::now_ms()) else {
+        return;
+    };
+    if path
+        .parent()
+        .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+    {
+        let line = format!(
+            "{} {}",
+            now / 1000,
+            remote_policy_cache_fingerprint(server_url, api_key)
+        );
+        let _ = crate::util::write_file_atomic_0600(&path, line.as_bytes());
+    }
+}
+
+/// The failure of a moment ago, for the same server and credential. The
+/// caller treats it like a new one, so `policy_fetch_fail_mode` still decides.
+fn recent_policy_timeout(
+    server_url: &str,
+    api_key: &str,
+) -> Option<crate::policy_client::PolicyFetchError> {
+    let bytes = crate::util::read_text_no_follow_capped(&policy_timeout_path()?, 256).ok()?;
+    let (at, fingerprint) = std::str::from_utf8(&bytes).ok()?.split_once(' ')?;
+    let age = (crate::util::now_ms()? / 1000).checked_sub(at.parse().ok()?)?;
+    (age < POLICY_TIMEOUT_PAUSE_SECS
+        && fingerprint == remote_policy_cache_fingerprint(server_url, api_key))
+    .then(|| {
+        crate::policy_client::PolicyFetchError::NetworkError(format!(
+            "no answer {age} s ago; asking again after {POLICY_TIMEOUT_PAUSE_SECS} s"
+        ))
+    })
 }
 
 /// Cache fetch metadata separately so older binaries with deny_unknown_fields

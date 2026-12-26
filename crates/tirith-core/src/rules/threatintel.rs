@@ -74,9 +74,9 @@ pub fn extract_packages_detail(segments: &[Segment]) -> ExtractedPackages {
 }
 
 /// Extract package references from tokenized shell segments. Recognizes
-/// install/add commands for pip, npm, yarn, pnpm, bun, npx, cargo, gem, go,
-/// composer, dotnet, Maven, and Gradle; skips flags and known non-package
-/// arguments.
+/// install/add commands for the Python and npm families, cargo, gem, bundler,
+/// go, composer, dotnet, deno, Maven, and Gradle; skips flags and known
+/// non-package arguments.
 ///
 /// Command identity is resolved through the same wrapper resolver used by the
 /// URL and command rules, then normalized using the selected shell. This keeps
@@ -147,15 +147,22 @@ pub fn extract_packages_detail_for_shell(
             continue;
         }
 
+        if crate::python_command::extract(&cmd_name, &args, &mut packages) {
+            continue;
+        }
+
         match cmd_name.as_str() {
-            "pip" | "pip3" | "uv" => {
-                extract_pip_packages(&args, &mut packages);
-            }
             "cargo" => {
                 extract_cargo_packages(&args, &mut packages);
             }
             "gem" => {
-                extract_gem_packages(&args, &mut packages);
+                extract_gem_packages(&args, GEM_INSTALL, &mut packages);
+            }
+            "bundle" | "bundler" => {
+                extract_gem_packages(&args, &["add"], &mut packages);
+            }
+            "deno" => {
+                extract_deno_packages(&args, &mut packages);
             }
             "go" => {
                 extract_go_packages(&args, &mut packages);
@@ -267,165 +274,6 @@ fn truncated_package_list_finding() -> Finding {
 /// wrappers, directories and platform executable suffixes identically.
 fn package_command_name(command: &str, shell: ShellType) -> String {
     crate::npm_command::launcher_basename(command, shell)
-}
-
-/// Flags for pip that consume the next argument (so it should be skipped).
-const PIP_ARG_FLAGS: &[&str] = &[
-    "--index-url",
-    "-i",
-    "--extra-index-url",
-    "--find-links",
-    "-f",
-    "--constraint",
-    "-c",
-    "--requirement",
-    "-r",
-    "--target",
-    "-t",
-    "--root",
-    "--prefix",
-    "--src",
-    "--build",
-    "-b",
-    "--config-settings",
-    "--global-option",
-    "--install-option",
-    "--proxy",
-    "--retries",
-    "--timeout",
-    "--exists-action",
-    "--trusted-host",
-    "--cert",
-    "--client-cert",
-    "--cache-dir",
-    "--report",
-    "--log",
-];
-
-fn extract_pip_packages(args: &[String], packages: &mut Vec<PackageRef>) {
-    let mut iter = args.iter();
-    let mut found_install = false;
-    while let Some(arg) = iter.next() {
-        let lower = arg.to_lowercase();
-        if !found_install {
-            if lower == "install" {
-                found_install = true;
-            }
-            continue;
-        }
-
-        if arg.starts_with('-') {
-            if PIP_ARG_FLAGS.contains(&lower.as_str()) {
-                let _ = iter.next();
-            }
-            continue;
-        }
-
-        // PEP 508 evaluates the requirement before the optional environment
-        // marker. Registry identity and version scoring must therefore ignore
-        // the `; marker` suffix just as pip does. Do this before URL/local-path
-        // classification too: marker expressions can themselves contain `/`
-        // and must not make an ordinary registry requirement disappear.
-        // The shell tokenizer used by `tirith check` can retain a matching
-        // outer quote pair around a complex requirement, whereas the install
-        // CLI's exact argv has already had shell quoting removed. Normalize
-        // that tokenizer representation before splitting the PEP 508 marker.
-        let requirement_arg = arg.trim();
-        let requirement_arg = requirement_arg
-            .strip_prefix('\'')
-            .and_then(|inner| inner.strip_suffix('\''))
-            .or_else(|| {
-                requirement_arg
-                    .strip_prefix('"')
-                    .and_then(|inner| inner.strip_suffix('"'))
-            })
-            .unwrap_or(requirement_arg);
-        let pkg_str = requirement_arg
-            .split_once(';')
-            .map_or(requirement_arg, |(requirement, _)| requirement)
-            .trim();
-        if pkg_str.is_empty() {
-            continue;
-        }
-        let lower_pkg = pkg_str.to_ascii_lowercase();
-
-        // VCS / URL / PEP 508 direct-reference / local-path installs aren't
-        // registry packages. PyPI distribution names cannot contain `@`, so
-        // retaining one here would falsely score a direct source as a registry
-        // identity (including schemeless VCS refs such as `git+ssh:host/repo`).
-        if pkg_str.contains("://") || lower_pkg.starts_with("git+") || pkg_str.contains('@') {
-            continue;
-        }
-        if pkg_str.contains('/') || pkg_str.contains('\\') || pkg_str.starts_with('.') {
-            continue;
-        }
-
-        // Strip extras: `foo[bar,baz]==1.0` -> name=`foo`, rest=`==1.0`.
-        let (name_part, rest) = if let Some(bracket_pos) = pkg_str.find('[') {
-            if let Some(close_pos) = pkg_str[bracket_pos..].find(']') {
-                let name = &pkg_str[..bracket_pos];
-                let after = &pkg_str[bracket_pos + close_pos + 1..];
-                (name, after)
-            } else {
-                (pkg_str, "")
-            }
-        } else {
-            let split_pos = pkg_str
-                .find("==")
-                .or_else(|| pkg_str.find(">="))
-                .or_else(|| pkg_str.find("<="))
-                .or_else(|| pkg_str.find("~="))
-                .or_else(|| pkg_str.find("!="))
-                .or_else(|| pkg_str.find('>'))
-                .or_else(|| pkg_str.find('<'));
-            if let Some(pos) = split_pos {
-                (&pkg_str[..pos], &pkg_str[pos..])
-            } else {
-                (pkg_str, "")
-            }
-        };
-
-        // PEP 508 permits whitespace around a specifier, and accepts the
-        // legacy parenthesized form (`name (==1.2.3)`). Normalize only this
-        // grammar punctuation; the original argv remains untouched for
-        // execution, coverage labels, JSON, and audit records.
-        let mut name_part = name_part.trim();
-        let mut rest = rest.trim();
-        if let Some(inner) = rest
-            .strip_prefix('(')
-            .and_then(|inner| inner.strip_suffix(')'))
-        {
-            rest = inner.trim();
-        } else if let (Some(name), Some(specifier)) =
-            (name_part.strip_suffix('('), rest.strip_suffix(')'))
-        {
-            name_part = name.trim_end();
-            rest = specifier.trim_end();
-        }
-
-        if name_part.is_empty() {
-            continue;
-        }
-
-        // `rest` is the full PEP 440 specifier tail (e.g. `==1.2.3`, `>=1.4.4`,
-        // `>=1.2,<2.0`, or empty). Parse it so an exact pin stays exact and a
-        // range is resolved/excluded properly instead of being dropped.
-        let version = VersionIntent::from_pep440_specifier(rest);
-        let normalized = normalize_pypi_name(name_part);
-
-        packages.push(PackageRef {
-            ecosystem: Ecosystem::PyPI,
-            name: normalized,
-            alias: None,
-            version,
-        });
-    }
-}
-
-/// Normalize a PyPI package name with the same registry identity used by all
-/// ThreatDb indices (PEP 503 separator-run folding included).
-fn normalize_pypi_name(name: &str) -> String {
-    threatdb::canonical_package_name(Ecosystem::PyPI, name)
 }
 
 /// The long options of `cargo binstall` that take no value. The values of the
@@ -557,39 +405,79 @@ fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
     }
 }
 
-fn extract_gem_packages(args: &[String], packages: &mut Vec<PackageRef>) {
-    let mut iter = args.iter();
-    let mut found_install = false;
+/// RubyGems accepts a short form of a command.
+const GEM_INSTALL: &[&str] = &["install", "i", "in", "ins", "inst", "insta", "instal"];
 
+fn extract_gem_packages(args: &[String], subcommands: &[&str], packages: &mut Vec<PackageRef>) {
+    let Some(start) = args.iter().position(|arg| {
+        subcommands
+            .iter()
+            .any(|subcommand| arg.eq_ignore_ascii_case(subcommand))
+    }) else {
+        return;
+    };
+    let first = packages.len();
+    let mut version = None;
+    let mut iter = args[start + 1..].iter();
     while let Some(arg) = iter.next() {
-        let lower = arg.to_lowercase();
-        if !found_install {
-            if lower == "install" {
-                found_install = true;
-            }
-            continue;
+        if arg == "--" {
+            // The rest goes to the build of the extension.
+            break;
         }
-
         if arg.starts_with('-') {
-            if matches!(
-                lower.as_str(),
-                "--version" | "-v" | "--source" | "--platform" | "--install-dir" | "-i"
-            ) {
-                // `--version` / `-v` carries the version of the previously seen gem.
-                if lower == "--version" || lower == "-v" {
-                    if let Some(ver) = iter.next() {
-                        if let Some(last) = packages.last_mut() {
-                            if last.ecosystem == Ecosystem::RubyGems
-                                && matches!(last.version, VersionIntent::Unspecified)
-                            {
-                                last.version = VersionIntent::from_gem_version(ver);
-                            }
-                        }
-                    }
-                } else {
-                    let _ = iter.next();
+            let (option, attached) = match arg.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            let takes_value = matches!(
+                option,
+                "--version"
+                    | "-v"
+                    | "--source"
+                    | "-s"
+                    | "--platform"
+                    | "--install-dir"
+                    | "-i"
+                    | "--bindir"
+                    | "-n"
+                    | "--trust-policy"
+                    | "-P"
+                    | "--http-proxy"
+                    | "-p"
+                    | "--build-root"
+                    | "--build-jobs"
+                    | "-j"
+                    | "--bulk-threshold"
+                    | "-B"
+                    | "--without"
+                    | "--key"
+                    | "--config-file"
+                    | "--target-rbconfig"
+                    | "--document"
+                    | "--group"
+                    | "-g"
+                    | "--require"
+                    | "-r"
+                    | "--git"
+                    | "--github"
+                    | "--branch"
+                    | "--ref"
+                    | "--glob"
+                    | "--path"
+            ) && !(option == "-r" && subcommands == GEM_INSTALL);
+            let value = attached.or_else(|| {
+                takes_value
+                    .then(|| iter.next().map(String::as_str))
+                    .flatten()
+            });
+            match option {
+                "--version" | "-v" => version = value,
+                // `bundle add NAME --git URL` takes nothing from the registry.
+                "--git" | "--github" | "--path" => {
+                    packages.truncate(first);
+                    return;
                 }
-                continue;
+                _ => {}
             }
             continue;
         }
@@ -597,7 +485,7 @@ fn extract_gem_packages(args: &[String], packages: &mut Vec<PackageRef>) {
         // `gem install rails:7.0` form (also accepts bare name).
         let (name, version) = split_name_version(arg, ':', VersionIntent::from_gem_version);
 
-        if !name.is_empty() {
+        if !name.is_empty() && !name.contains(['/', '\\']) && !name.ends_with(".gem") {
             packages.push(PackageRef {
                 ecosystem: Ecosystem::RubyGems,
                 name: name.to_string(),
@@ -606,21 +494,62 @@ fn extract_gem_packages(args: &[String], packages: &mut Vec<PackageRef>) {
             });
         }
     }
+    // `--version` can stand before or after the gem it belongs to.
+    if let Some(version) = version {
+        for package in &mut packages[first..] {
+            if matches!(package.version, VersionIntent::Unspecified) {
+                package.version = VersionIntent::from_gem_version(version);
+            }
+        }
+    }
 }
 
-fn extract_go_packages(args: &[String], packages: &mut Vec<PackageRef>) {
-    let mut found_subcmd = false;
+/// The options of `go get`, `go install` and `go run` that take the next word.
+const GO_VALUE_OPTIONS: &[&str] = &[
+    "C",
+    "asmflags",
+    "buildmode",
+    "compiler",
+    "covermode",
+    "coverpkg",
+    "exec",
+    "gccgoflags",
+    "gcflags",
+    "installsuffix",
+    "ldflags",
+    "mod",
+    "modfile",
+    "o",
+    "overlay",
+    "p",
+    "pgo",
+    "pkgdir",
+    "tags",
+    "toolexec",
+];
 
-    for arg in args {
-        let lower = arg.to_lowercase();
-        if !found_subcmd {
-            if matches!(lower.as_str(), "get" | "install") {
-                found_subcmd = true;
+fn extract_go_packages(args: &[String], packages: &mut Vec<PackageRef>) {
+    let mut subcommand = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg.starts_with('-') {
+            if GO_VALUE_OPTIONS.contains(&arg.trim_start_matches('-')) {
+                iter.next();
             }
             continue;
         }
-
-        if arg.starts_with('-') {
+        let Some(subcommand) = &subcommand else {
+            subcommand = ["get", "install", "run"]
+                .into_iter()
+                .find(|name| arg.eq_ignore_ascii_case(name));
+            continue;
+        };
+        let runs = *subcommand == "run";
+        // `go run` fetches a program only when it names a version.
+        if arg.starts_with(['.', '/']) || (runs && !arg.contains('@')) {
+            if runs {
+                return;
+            }
             continue;
         }
 
@@ -635,85 +564,137 @@ fn extract_go_packages(args: &[String], packages: &mut Vec<PackageRef>) {
                 version,
             });
         }
+        if runs {
+            // The rest are the arguments of the program.
+            return;
+        }
     }
 }
 
 fn extract_composer_packages(args: &[String], packages: &mut Vec<PackageRef>) {
+    let first = packages.len();
     let mut found_require = false;
-
-    for arg in args {
-        if !found_require {
-            if arg.to_lowercase() == "require" {
-                found_require = true;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg.starts_with('-') {
+            if matches!(
+                arg.as_str(),
+                "-d" | "--working-dir"
+                    | "--repository"
+                    | "--prefer-install"
+                    | "--ignore-platform-req"
+                    | "--audit-format"
+                    | "--apcu-autoloader-prefix"
+            ) {
+                iter.next();
             }
             continue;
         }
-
-        if arg.starts_with('-') {
+        if !found_require {
+            found_require = arg.eq_ignore_ascii_case("require");
             continue;
         }
 
         // `composer require vendor/package:^1.0` form.
         let (name, version) = split_name_version(arg, ':', VersionIntent::from_composer_version);
 
-        if !name.is_empty() {
+        if name.contains('/') {
             packages.push(PackageRef {
                 ecosystem: Ecosystem::Packagist,
                 name: name.to_string(),
                 alias: None,
                 version,
             });
+        } else if let Some(last) = packages[first..].last_mut() {
+            // `vendor/package ^1.0`. A package without a vendor is PHP itself
+            // or one of its extensions.
+            if matches!(last.version, VersionIntent::Unspecified)
+                && !arg.starts_with(|first: char| first.is_ascii_alphabetic())
+            {
+                last.version = VersionIntent::from_composer_version(arg);
+            }
         }
     }
 }
 
+/// `dotnet add package NAME`, `dotnet package add NAME`, `dotnet tool install
+/// NAME`.
 fn extract_dotnet_packages(args: &[String], packages: &mut Vec<PackageRef>) {
+    let first = packages.len();
     let mut iter = args.iter();
-    let mut found_add = false;
-    let mut found_package = false;
-
+    let mut seen: Vec<String> = Vec::new();
+    // `dotnet add [PROJECT] package <name>`
+    let is_install = |seen: &[String]| {
+        let last = seen.last().map(String::as_str);
+        let has = |name: &str| seen.iter().any(|word| word == name);
+        match last {
+            Some("package") => has("add"),
+            Some("add") => has("package"),
+            Some("install") => has("tool"),
+            _ => false,
+        }
+    };
     while let Some(arg) = iter.next() {
-        let lower = arg.to_lowercase();
-        if !found_add {
-            if lower == "add" {
-                found_add = true;
-            }
+        if !is_install(&seen) {
+            seen.push(arg.to_ascii_lowercase());
             continue;
         }
-
-        // `dotnet add package <name>` — skip the project-file arg.
-        if !found_package {
-            if lower == "package" {
-                found_package = true;
-            }
-            continue;
-        }
-
         if arg.starts_with('-') {
+            let lower = arg.to_ascii_lowercase();
             if lower == "--version" || lower == "-v" {
-                if let Some(ver) = iter.next() {
-                    if let Some(last) = packages.last_mut() {
-                        if last.ecosystem == Ecosystem::NuGet
-                            && matches!(last.version, VersionIntent::Unspecified)
-                        {
-                            last.version = VersionIntent::from_nuget_version(ver);
-                        }
+                if let (Some(version), Some(last)) = (iter.next(), packages[first..].last_mut()) {
+                    if matches!(last.version, VersionIntent::Unspecified) {
+                        last.version = VersionIntent::from_nuget_version(version);
                     }
                 }
-                continue;
-            }
-            if matches!(lower.as_str(), "--source" | "-s" | "--framework" | "-f") {
-                let _ = iter.next();
+            } else if matches!(
+                lower.as_str(),
+                "--source"
+                    | "-s"
+                    | "--add-source"
+                    | "--framework"
+                    | "-f"
+                    | "--project"
+                    | "--file"
+                    | "--package-directory"
+                    | "--tool-path"
+                    | "--tool-manifest"
+                    | "--configfile"
+                    | "--arch"
+                    | "-a"
+            ) {
+                iter.next();
             }
             continue;
         }
 
+        let (name, version) = split_name_version(arg, '@', VersionIntent::from_nuget_version);
         packages.push(PackageRef {
             ecosystem: Ecosystem::NuGet,
-            name: arg.to_string(),
+            name: name.to_string(),
             alias: None,
-            version: VersionIntent::Unspecified,
+            version,
         });
+    }
+}
+
+/// `deno add npm:chalk@5`: only an `npm:` name is one of the npm registry.
+fn extract_deno_packages(args: &[String], packages: &mut Vec<PackageRef>) {
+    let fetches = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .is_some_and(|subcommand| {
+            matches!(
+                subcommand.as_str(),
+                "add" | "cache" | "compile" | "i" | "install" | "run" | "serve" | "x"
+            ) || subcommand.starts_with("npm:")
+        });
+    if fetches {
+        packages.extend(
+            args.iter()
+                .filter_map(|arg| arg.strip_prefix("npm:"))
+                .filter_map(crate::npm_command::parse_npm_package_spec),
+        );
     }
 }
 
@@ -1859,6 +1840,28 @@ mod tests {
             "npm ic",
             "npm cit",
             "npm sit",
+            "pip3.12 -q install evil-pkg",
+            "pip download evil-pkg",
+            "python3 -m pip install evil-pkg",
+            "python3 -Impip install evil-pkg",
+            "uv --project web add evil-pkg",
+            "uv tool install evil-pkg",
+            "uv run --with evil-pkg app.py",
+            "uvx evil-pkg",
+            "pipx run evil-pkg",
+            "poetry add evil-pkg",
+            "pdm add -G dev evil-pkg",
+            "pipenv install evil-pkg",
+            "rye add evil-pkg",
+            "gem i evil-pkg",
+            "bundle add evil-pkg",
+            "go run example.com/evil@latest",
+            "go -C web get example.com/evil",
+            "composer -d web require evil/pkg",
+            "dotnet package add Evil.Pkg",
+            "dotnet tool install -g Evil.Pkg",
+            "deno add npm:evil-pkg",
+            "deno run npm:evil-pkg",
         ] {
             for context in [
                 crate::extract::ScanContext::Exec,
@@ -2460,6 +2463,54 @@ mod tests {
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].ecosystem, Ecosystem::Maven);
         assert_eq!(pkgs[0].name, "com.evil:malicious-plugin");
+    }
+
+    #[test]
+    fn other_managers_take_no_option_value_for_a_package() {
+        for (command, expected) in [
+            ("gem i rails", "rails"),
+            ("gem install -N rails -n bin -P HighSecurity", "rails"),
+            ("gem install -v 7.0.0 rails", "rails"),
+            ("gem install rails -- --with-x y", "rails"),
+            ("gem install ./rails-7.gem", ""),
+            ("bundle add rails --group dev -r false", "rails"),
+            ("bundle add rails --git https://example.com/rails.git", ""),
+            ("bundle install", ""),
+            (
+                "go install -ldflags -s example.com/a@latest",
+                "example.com/a",
+            ),
+            ("go get ./...", ""),
+            ("go run example.com/a@v1.0.0 b", "example.com/a"),
+            ("go run main.go b@c", ""),
+            ("composer require a/b ^1.0 -d web ext-json", "a/b"),
+            ("dotnet add web.csproj package A.B -f net9.0", "A.B"),
+            ("dotnet package add A.B@1.0.0 --project web", "A.B"),
+            ("dotnet tool install -g a.b --add-source feed", "a.b"),
+            ("dotnet add reference web.csproj", ""),
+            ("deno add npm:a@1 jsr:@b/c", "a"),
+            ("deno run npm:a b", "a"),
+            ("npm install --omit dev a", "a"),
+            ("npm install --cpu x64 --loglevel silly a", "a"),
+            ("npm install --save-dev a", "a"),
+            ("pnpm add --filter web -D a", "a"),
+            ("yarn add --cwd web a", "a"),
+            ("bun add --cwd web --backend hardlink a", "a"),
+            ("pnpm add --cache-dir x a", "a"),
+            // Switches here, though npm has an option with a value like them.
+            ("yarn add -C a", "a"),
+            ("bun add --config a", "a"),
+            ("pnpm add -m a", "a"),
+        ] {
+            let names: Vec<_> = tokenize_and_extract(command)
+                .into_iter()
+                .map(|package| package.name)
+                .collect();
+            assert_eq!(names.join(" "), expected, "{command}");
+        }
+        // Nobody knows whether this npm version gives the option a value.
+        let either = tokenize_and_extract("npm install --some-newer-option a b");
+        assert_eq!(either.len(), 2);
     }
 
     #[test]

@@ -480,7 +480,12 @@ fn detect_gcloud() -> Result<ProviderContext, ContextDetectFailure> {
 // ───────────────────────────────────────────────────────────────────── azure
 
 fn detect_azure() -> Result<ProviderContext, ContextDetectFailure> {
-    let out = run_with_timeout("az", &["account", "show", "-o", "json"])?;
+    // Without a login `az account show` ends with status 1: no subscription is
+    // active then.
+    let out = match run_with_timeout("az", &["account", "show", "-o", "json"]) {
+        Err(ContextDetectFailure::Exited(1)) => Err(ContextDetectFailure::NotConfigured),
+        other => other,
+    }?;
     let value: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| ContextDetectFailure::Io(format!("json parse: {e}")))?;
 

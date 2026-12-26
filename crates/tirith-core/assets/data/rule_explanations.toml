@@ -1610,7 +1610,7 @@ severity_rationale = "Medium baseline — the registry positively reports no suc
 description = "The package name was resolved against its registry's public API and the API responded HTTP 404 — the registry has no such package. This is distinct from `ApiSignals::Unavailable` (the registry could not be reached, or there is no adapter), which is honest no-signal rather than a positive `not found` claim. A package that does not exist in the registry cannot be the package the operator intended; the install will fail at the package-manager step OR will resolve to a same-named package on a different (possibly attacker-controlled) registry."
 examples_bad = ["tirith install npm nonexistent-package-xyz123 --online"]
 examples_good = ["tirith install npm react --online"]
-false_positive_guidance = "Requires an `--online` run that actually reached the registry. A connectivity failure or unsupported ecosystem reports `Unavailable` instead — this rule only fires on a confirmed HTTP 404."
+false_positive_guidance = "tirith reports this as part of the risk score of `tirith package risk --online`. A finding of its own comes from `package_policy_not_found`, once the policy sets `block_not_found: true`. A registry that could not be reached is never treated as `not found`."
 remediation = "Verify the package name's spelling and the intended registry. The name may be a typo or may belong to a private registry the public registry does not know about."
 
 [[rule]]
@@ -1621,7 +1621,7 @@ severity_rationale = "Medium — a real maintainer-set diff between two tirith-r
 description = "A diff between the two most recent registry snapshots tirith has on disk for this package shows that the maintainer set changed within the recency window. This is recorded snapshot-vs-snapshot data — it captures real history that a single registry-API response cannot, since a single response carries the *current* maintainer set with no record of who held it last week. tirith writes one snapshot per successful `--online` fetch (reusing the existing API response — no extra request)."
 examples_bad = ["a package whose npm maintainers field shipped `{alice}` last week and `{eve}` today"]
 examples_good = ["a package whose maintainer set has not changed across recorded snapshots"]
-false_positive_guidance = "The first `--online` run after this rule lands captures a snapshot only and surfaces a `(snapshot-only)` indicator; the rule cannot fire until a second snapshot exists. Legitimate co-maintainer additions also trip this — review the diff in the snapshot store under `state_dir()/registry_snapshots/`."
+false_positive_guidance = "tirith adds this to the risk score of an `--online` check; it is no finding of its own, because projects gain and lose maintainers all the time. It needs two looks at the package: the first one only stores the maintainers under `state_dir()/registry_snapshots/`. A complete change of owners is reported by `package_ownership_transferred`."
 remediation = "Review the maintainer change against the project's public records (commit history, public maintainer pages). A maintainer rotation is normal; an unannounced rotation paired with a fresh release is the pattern to investigate before installing."
 
 [[rule]]
@@ -1639,8 +1639,8 @@ remediation = "Pause the install and verify the transfer is announced on the pro
 id = "package_osv_advisory_active"
 title = "Active OSV advisory for package version"
 category = "ecosystem"
-severity_rationale = "High when CVSS ≥ 7 (configurable via ch7 `block_osv_min_cvss`); else Medium. The OSV correlation reuses the shipping `threatdb_api.rs` OSV cache — no new threat-DB feed, no `ThreatSource` variant."
-description = "The package@version pair matched one or more advisories in the OSV.dev database via the shipping runtime threat-intel cache (`threatdb_api.rs`). The version-aware `<name>[@<version>]` CLI parsing routes the version through to the cache lookup — bare `<name>` cannot correlate to a version-pinned advisory."
+severity_rationale = "High when the highest CVSS of the advisories reaches `block_osv_min_cvss` (7.0 unless the policy says otherwise), else Medium."
+description = "OSV.dev lists one or more advisories for exactly this version of the package. `tirith install --online`, `tirith ecosystem scan --online` and `tirith package risk --online` ask it. OSV answers for exact versions only: a scan of a lockfile covers more than one of a manifest with version ranges, and tirith notes what it could not ask about."
 examples_bad = ["tirith install pip vulnerable-package@1.0.0 --online"]
 examples_good = ["tirith install pip requests@2.31.0 --online"]
 false_positive_guidance = "Requires `--online`. The OSV advisory ranges are precise; a false positive is rare. The 1-hour cache TTL means a fix-published-since-cached advisory may still fire — clear the OSV cache (`rm -rf $XDG_STATE_HOME/tirith/threatdb-api-cache`) to force a refresh."
@@ -1650,8 +1650,8 @@ remediation = "Update to a version outside the advisory's affected range. The ad
 id = "package_dependency_confusion"
 title = "Package matches an internal-name pattern"
 category = "ecosystem"
-severity_rationale = "High — a public-registry resolution of a name the operator declared internal is the textbook dependency-confusion attack shape (the `@ns/util` shape the 2021 attack used)."
-description = "tirith fetched a package from the public registry whose name matches a pattern the policy declares is for internal use only. Sources: (a) the operator-supplied `package_policy.internal_package_names` policy list (M6 ch7 schema location); (b) registry-namespace shape — an `@<reserved-org>/<name>` npm package resolved on the public registry. Without an operator-supplied internal-names list, only the obvious public-namespace shape trips this."
+severity_rationale = "High — a package on the public registry with a name the operator declared internal is the shape of a dependency-confusion attack. Medium when the policy sets `block_dependency_confusion: false`."
+description = "The public registry has a package whose name is meant for internal use. Either it matches an entry of `package_policy.internal_package_names`, or it is an npm package in a scope that looks internal (`@internal/…`, `@private/…`). An internal name that the public registry does not have is normal and no finding."
 examples_bad = ["tirith install npm @your-company/internal-helper --online (with `package_policy.internal_package_names: [{ ecosystem: npm, name: '@your-company/*' }]` in policy)"]
 examples_good = ["tirith install npm @your-company/internal-helper --online from a configured private registry that the public registry does not shadow"]
 false_positive_guidance = "Without policy-supplied internal names, only the obvious public-namespace patterns trip. Add `package_policy.internal_package_names` entries to your policy so this rule has the data it needs to fire on your real internal packages. Each entry is `{ ecosystem: <eco>?, name: <pattern> }` — a trailing `*` is a wildcard."
@@ -1672,11 +1672,11 @@ remediation = "Remove the network call from the install script. If the install g
 id = "package_repo_mismatch"
 title = "Registry-claimed repo URL does not match the package"
 category = "ecosystem"
-severity_rationale = "High — a registry-claimed repository URL that is dead or names a different project breaks the source-traceability the registry's repository field is supposed to provide. A common malware tactic is to point the repo field at a popular-but-unrelated project to look legitimate."
-description = "Under `--online` only: tirith fetched the package's registry-claimed repository URL and verified (a) the URL is reachable (HTTP 200), (b) it parses as a known git-hosting URL, and (c) the hosted repository's manifest mentions this package name. A mismatch — dead URL, unparseable URL, or hosted manifest naming a different package — emits this rule. Offline default state is `Unverifiable` and no finding is emitted."
+severity_rationale = "A repository URL that names a different project breaks the traceability the field is meant to give. Many projects keep several packages in one repository, though, so a mismatch alone proves nothing."
+description = "`tirith package risk --online` compares the package with the manifest in the repository that the registry names, and adds a mismatch to the risk score. `tirith install` and `tirith ecosystem scan` do not make this comparison, so `block_repo_mismatch` has no effect on them."
 examples_bad = ["a npm package whose package.json `repository: github.com/popular/project` URL is reachable but the hosted package.json names a different package"]
 examples_good = ["a npm package whose `repository` URL resolves to a repo whose package.json names the same package"]
-false_positive_guidance = "Requires `--online`. The check is capped at the top N packages by score (default 50; configurable via `package_policy.repo_mismatch_check_max_packages`), so a clean low-score package will not be verified — that is honest no-data, not a finding. Verification is best-effort; an unreachable URL flagged by this rule could be a transient outage."
+false_positive_guidance = "A repository with several packages often names another package in its top folder. A repository that could not be read counts as unknown and not as a mismatch."
 remediation = "Investigate the package on its registry page and find the correct, current source repository. If the repository field is intentionally wrong (e.g. an old fork URL), update the package's metadata upstream."
 
 [[rule]]

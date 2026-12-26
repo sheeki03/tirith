@@ -1,11 +1,11 @@
 //! Local JSONL snapshot store for registry-API responses.
 //!
-//! Every successful `--online` fetch writes one snapshot row per package to
-//! `state_dir()/registry_snapshots/<eco>/<name>.jsonl` (append-only, oldest
-//! pruned at [`MAX_SNAPSHOTS_PER_PACKAGE`]). Diffing the two most recent rows
-//! feeds [`crate::package_risk::MaintainerChangeHistory`] / [`OwnershipTransfer`]
-//! — a real maintainer-set diff over time, which a single response cannot show,
-//! superseding the legacy one-response `ApiProvenance::ownership_transferred`.
+//! An `--online` fetch that finds other maintainers than the last one writes a
+//! snapshot row to `state_dir()/registry_snapshots/<eco>/<name>.jsonl`
+//! (append-only, oldest pruned at [`MAX_SNAPSHOTS_PER_PACKAGE`]). Comparing the
+//! rows with the current maintainers feeds [`MaintainerChangeHistory`] and
+//! [`OwnershipTransfer`]: a real difference over time, which a single response
+//! cannot show and the legacy `ApiProvenance::ownership_transferred` guesses.
 //!
 //! Invariants: best-effort I/O (read-only on failure, never panics); reuses the
 //! already-fetched response (no extra request); rolling cap; stores only
@@ -16,11 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::package_risk::{MaintainerChangeHistory, MaintainerRef, OwnershipTransfer};
+use crate::package_risk::{
+    MaintainerChangeHistory, MaintainerRef, OwnershipTransfer, MAINTAINER_CHANGE_RECENT_DAYS,
+};
 use crate::policy;
 use crate::threatdb::Ecosystem;
 
-/// Rolling cap of snapshot rows per package on disk (~a year of monthly snaps).
+/// Rolling cap of snapshot rows, one per change of maintainers, per package.
 pub const MAX_SNAPSHOTS_PER_PACKAGE: usize = 12;
 
 /// One snapshot row, one line of JSONL on disk.
@@ -92,6 +94,15 @@ fn write_row(eco: Ecosystem, name: &str, row: &SnapshotRow) -> bool {
         }
     }
     let mut rows = read_rows(&path);
+    // Only a change is stored: a row for each look would push the earlier
+    // maintainers out.
+    if rows
+        .last()
+        .is_some_and(|last| same_maintainers(&last.maintainers, &row.maintainers))
+    {
+        let _ = fs2::FileExt::unlock(&lock_file);
+        return true;
+    }
     rows.push(row.clone());
     if rows.len() > MAX_SNAPSHOTS_PER_PACKAGE {
         let drop = rows.len() - MAX_SNAPSHOTS_PER_PACKAGE;
@@ -192,46 +203,95 @@ pub fn synthesize_transfer_from_snapshots(
     }
 }
 
-/// Diff and synthesize-transfer in one shot. `None` when fewer than two
-/// snapshots exist (mirrors `diff_recent`).
+/// Compare the maintainers the registry names now with the stored ones: what
+/// changed since the last different set, and the transfer if none of an earlier
+/// set is left. `None` when no other set was ever seen.
 ///
-/// The transfer is `Some` ONLY on a real takeover (no maintainer survives older
-/// → newer AND at least one new one joined). This is the canonical predicate;
-/// the diff-only [`MaintainerChangeHistory::is_full_ownership_transfer`] can't
-/// see a stable maintainer absent from both `added`/`removed`, so it false-
-/// positives on partial churn.
-pub fn diff_and_transfer_recent(
+/// A transfer is reported for [`MAINTAINER_CHANGE_RECENT_DAYS`] after it was
+/// first seen. Once would be too little: that look may be another command's.
+///
+/// Sets without maintainers say nothing and are skipped, so a registry that
+/// names none for a moment does not hide what happened before.
+pub fn change_since(
     eco: Ecosystem,
     name: &str,
+    current: &[MaintainerRef],
 ) -> Option<(MaintainerChangeHistory, Option<OwnershipTransfer>)> {
-    let rows = read_snapshots(eco, name);
-    if rows.len() < 2 {
+    change_in_rows(&read_snapshots(eco, name), current, unix_now())
+}
+
+fn change_in_rows(
+    rows: &[SnapshotRow],
+    current: &[MaintainerRef],
+    now: u64,
+) -> Option<(MaintainerChangeHistory, Option<OwnershipTransfer>)> {
+    if current.is_empty() {
         return None;
     }
-    let older = &rows[rows.len() - 2];
-    let newer = &rows[rows.len() - 1];
-    let hist = diff_two_snapshots(older, newer);
-    let transfer = if is_full_takeover_snapshots(older, newer) {
-        Some(synthesize_transfer_from_snapshots(older, newer))
-    } else {
-        None
+    let present = SnapshotRow {
+        captured_at: now,
+        maintainers: current.to_vec(),
+        latest_version: None,
+        repository_url: None,
     };
-    Some((hist, transfer))
+    // Whole days since another set took the place of `rows[index]`.
+    let days_since = |index: usize| {
+        let seen = rows[index + 1..]
+            .iter()
+            .find(|row| !row.maintainers.is_empty())
+            .map_or(now, |row| row.captured_at);
+        u32::try_from(now.saturating_sub(seen) / SECONDS_PER_DAY).unwrap_or(u32::MAX)
+    };
+    let known = || {
+        rows.iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, row)| !row.maintainers.is_empty())
+    };
+    let (index, before) = known().find(|(_, row)| !same_maintainers(&row.maintainers, current))?;
+    let history = MaintainerChangeHistory {
+        transfer_within_days: Some(days_since(index)),
+        ..diff_two_snapshots(before, &present)
+    };
+    let transfer = known()
+        .find(|(_, row)| is_full_takeover_snapshots(row, &present))
+        .filter(|(index, _)| {
+            // An earlier owner who is back took nothing over.
+            let is_back = rows[..*index]
+                .iter()
+                .any(|row| shares_maintainer(&row.maintainers, current));
+            !is_back && days_since(*index) <= MAINTAINER_CHANGE_RECENT_DAYS
+        })
+        .map(|(index, row)| OwnershipTransfer {
+            within_days: Some(days_since(index)),
+            ..synthesize_transfer_from_snapshots(row, &present)
+        });
+    Some((history, transfer))
+}
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+fn same_maintainers(one: &[MaintainerRef], other: &[MaintainerRef]) -> bool {
+    let ids = |set: &[MaintainerRef]| {
+        set.iter()
+            .map(|maintainer| maintainer.id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ids(one) == ids(other)
+}
+
+fn shares_maintainer(one: &[MaintainerRef], other: &[MaintainerRef]) -> bool {
+    one.iter()
+        .any(|maintainer| other.iter().any(|known| known.id == maintainer.id))
 }
 
 /// `true` when newer shares NO ids with older and newer is non-empty — a real
-/// ownership transfer between snapshots.
+/// ownership transfer between snapshots. Without data on both sides there is
+/// no claim.
 fn is_full_takeover_snapshots(older: &SnapshotRow, newer: &SnapshotRow) -> bool {
-    if older.maintainers.is_empty() || newer.maintainers.is_empty() {
-        // No data, no claim — only flag when both snapshots carry maintainers.
-        return false;
-    }
-    let old_ids: std::collections::HashSet<&str> =
-        older.maintainers.iter().map(|m| m.id.as_str()).collect();
-    !newer
-        .maintainers
-        .iter()
-        .any(|m| old_ids.contains(m.id.as_str()))
+    !older.maintainers.is_empty()
+        && !newer.maintainers.is_empty()
+        && !shares_maintainer(&older.maintainers, &newer.maintainers)
 }
 
 /// Snapshot writer for when the caller already has the maintainer list (e.g.
@@ -275,6 +335,54 @@ mod tests {
             latest_version: Some("1.0.0".to_string()),
             repository_url: None,
         }
+    }
+
+    #[test]
+    fn a_transfer_is_reported_for_a_month_whatever_lies_between() {
+        const DAY: u64 = 86_400;
+        let ids = |names: &[&str]| row(0, names).maintainers;
+        let transfer = |rows: &[SnapshotRow], current: &[&str], day: u64| {
+            change_in_rows(rows, &ids(current), day * DAY)
+                .and_then(|(_, transfer)| transfer)
+                .map(|transfer| {
+                    let names = |set: &[MaintainerRef]| {
+                        set.iter()
+                            .map(|m| m.id.clone())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    format!(
+                        "{} -> {}",
+                        names(&transfer.previous),
+                        names(&transfer.current)
+                    )
+                })
+        };
+        let taken = Some("alice -> eve".to_string());
+        // An install stores nothing: the new set is only in the answer.
+        let stored = [row(0, &["alice"])];
+        assert_eq!(transfer(&stored, &["eve"], 400), taken);
+        assert_eq!(transfer(&stored, &["alice"], 400), None);
+        assert_eq!(transfer(&stored, &["alice", "eve"], 400), None);
+        assert_eq!(transfer(&stored, &[], 400), None);
+        assert_eq!(transfer(&[], &["eve"], 400), None);
+        // A scan has stored it, and says so again and again.
+        let stored = [row(0, &["alice"]), row(400 * DAY, &["eve"])];
+        assert_eq!(transfer(&stored, &["eve"], 400), taken);
+        assert_eq!(transfer(&stored, &["eve"], 430), taken);
+        assert_eq!(transfer(&stored, &["eve"], 431), None);
+        // Nobody in between, or both for a while.
+        let stored = [
+            row(0, &["alice"]),
+            row(5 * DAY, &[]),
+            row(9 * DAY, &["eve"]),
+        ];
+        assert_eq!(transfer(&stored, &["eve"], 10), taken);
+        let stored = [row(0, &["alice"]), row(5 * DAY, &["alice", "eve"])];
+        assert_eq!(transfer(&stored, &["eve"], 10), taken);
+        // The owner is back.
+        let stored = [row(0, &["alice"]), row(5 * DAY, &["eve"])];
+        assert_eq!(transfer(&stored, &["alice"], 6), None);
     }
 
     #[test]
@@ -364,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_maintainer_churn_via_diff_and_transfer_recent_returns_no_transfer() {
+    fn partial_maintainer_churn_is_no_full_transfer() {
         // {alice,bob,carol} → {alice,dave}: alice carries over, so NOT a full
         // transfer. The decisive predicate the consumer must use is set overlap
         // on the synthesized transfer, not the diff-only

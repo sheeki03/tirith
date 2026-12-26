@@ -114,40 +114,24 @@ pub fn scan(
     let http_client = std::cell::LazyCell::new(HttpRegistryClient::new);
     // Fold `gather_api_signals`'s existence result into provenance (as `tirith
     // install` does) so the `PackageNotFoundInRegistry` gate can read it.
-    let resolver = |eco: Ecosystem, name: &str| -> ApiSignals {
-        let (mut signals, existence) = registry_api::gather_api_signals(&*http_client, eco, name);
-        use tirith_core::package_risk::{ApiProvenance, PackageExistence};
-        match &mut signals {
-            ApiSignals::Available { provenance } => {
-                provenance.package_existence = existence;
-                let dc = tirith_core::dep_confusion::evaluate(eco, name, &policy);
-                if dc.risk {
-                    provenance.dep_confusion = Some(dc);
-                }
-            }
-            ApiSignals::Unavailable { .. } if matches!(existence, PackageExistence::NotFound) => {
-                let mut prov = ApiProvenance {
-                    source: eco.to_string(),
-                    package_name: Some(name.to_string()),
-                    package_existence: PackageExistence::NotFound,
-                    ..Default::default()
-                };
-                let dc = tirith_core::dep_confusion::evaluate(eco, name, &policy);
-                if dc.risk {
-                    prov.dep_confusion = Some(dc);
-                }
-                signals = ApiSignals::Available { provenance: prov };
-            }
-            _ => {}
-        }
-        signals
+    let online_signals = tirith_core::package_online::OnlineSignals::new(&policy);
+    // Several versions of one package need one registry answer.
+    let registry_answers = std::cell::RefCell::new(std::collections::HashMap::new());
+    let resolver = |eco: Ecosystem, name: &str, version: Option<&str>| -> ApiSignals {
+        let (signals, existence) = registry_answers
+            .borrow_mut()
+            .entry((eco, name.to_string()))
+            .or_insert_with(|| registry_api::gather_api_signals(&*http_client, eco, name))
+            .clone();
+        online_signals.complete(eco, name, version, signals, existence)
     };
 
     // `--installed --online` on a large tree can fire thousands of API calls —
     // estimate and prompt above the threshold (skipped under `--non-interactive`
     // / non-TTY stderr).
     if use_online && matches!(mode, ScanMode::Installed) && !non_interactive {
-        let estimate = estimate_installed_entries(&scan_root, max_installed_entries);
+        // The registry and OSV are asked about each package.
+        let estimate = estimate_installed_entries(&scan_root, max_installed_entries) * 2;
         if estimate > ONLINE_PROMPT_THRESHOLD
             && !super::confirm(
                 &format!(
@@ -307,8 +291,13 @@ fn print_human(report: &EcosystemScanReport, policy_unavailable: bool) {
         if report.dependency_count == 0 {
             eprintln!("  no dependencies to assess.");
         } else {
+            let limit = if report.online && !report.notes.is_empty() {
+                " Not every check was possible: see the notes."
+            } else {
+                ""
+            };
             eprintln!(
-                "  no supply-chain risks found across {} dependencies.",
+                "  no supply-chain risks found across {} dependencies.{limit}",
                 report.dependency_count
             );
         }

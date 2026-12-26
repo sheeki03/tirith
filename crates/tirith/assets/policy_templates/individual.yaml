@@ -75,7 +75,7 @@ scan:
 #   block_aggregate_score: 76                 # baseline; lower to tighten
 #   warn_aggregate_score: 51                  # baseline; lower to surface earlier
 #   block_osv_min_cvss: 7.0                   # any OSV >= this CVSS escalates to Block
-#   block_repo_mismatch: false                # elevate `package_repo_mismatch` to Block
+#   block_repo_mismatch: false   # only `tirith package risk` compares the repository so far
 #   warn_install_script_network_call: true    # disable to silence install-script signal
 #   block_dependency_confusion: true          # disable to demote dep-confusion to Warn
 #   internal_package_names: []                # [{ ecosystem: npm, name: "@my-co/*" }]

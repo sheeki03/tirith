@@ -346,9 +346,9 @@ Tirith ships a signed local threat database for package, hostname, and IP reputa
 - Known-malicious packages from [OpenSSF Malicious Packages](https://github.com/ossf/malicious-packages) and [Datadog Security Labs](https://github.com/DataDog/malicious-software-packages-dataset)
 - Malicious IP infrastructure from [Feodo Tracker](https://feodotracker.abuse.ch/) (abuse.ch)
 - Confirmed typosquats and popular-package baselines from [ecosyste.ms](https://ecosyste.ms/)
-- Malicious packages from reviewed advisories of the [GitHub Advisory Database](https://github.com/advisories) and from [RustSec](https://rustsec.org/), left out when they would also block a release that people can still install
+- Malicious packages from reviewed advisories of the [GitHub Advisory Database](https://github.com/advisories) and from [RustSec](https://rustsec.org/), left out when they would also block a release that people can still install (from the version after 0.5.3)
 - Hosts from [Cisco Talos](https://github.com/Cisco-Talos/IOCs), [Huntress](https://github.com/huntresslabs/threat-intel) and [Datadog](https://github.com/DataDog/indicators-of-compromise) incident reports, picked one by one
-- Recent malware, fake-update and phishing host names from [Emerging Threats Open](https://rules.emergingthreats.net/open/), which only warn
+- Recent malware, fake-update and phishing host names from [Emerging Threats Open](https://rules.emergingthreats.net/open/), which only warn (from the version after 0.5.3)
 - [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog for runtime advisory correlation
 
 ThreatDB v2 adds exact artifact SHA-256 values, installed-file hashes,
@@ -398,7 +398,7 @@ tirith package risk --online npm react  # also consult the registry API
 
 **Offline by default.** With no flags, every signal is local, with no network call: (1) **name vs. popular packages**: known-popular, unknown, or a one-edit near-miss of a popular name (the classic typosquat/slopsquat shape), from the local threat database's `popular` set; (2) **known malicious typosquat**: an exact match in the threat DB's `typosquat` index; (3) **install / lifecycle scripts** and (4) **bundled binary blobs**, detected only when the package content is locally available (under `node_modules` / `site-packages`, or via `--path`). tirith **never downloads** the package.
 
-**`--online` adds registry provenance.** It consults the package's registry (npm, PyPI, or crates.io) for six more factors in the *same* factor-sum model: package/version age, an established package with no owners, an abnormal version spike, very low downloads, a missing source repo, and yanked/deprecated status. It is the only path on which `package risk` itself reaches the network; `tirith check` and daemon mode have a separate, policy-controlled runtime enrichment path. `--offline` / `TIRITH_OFFLINE` force this scorer offline regardless. Failures fall back to the offline score with an honest `api signals: unavailable`, and responses are cached with a TTL so repeated runs do not hammer the registries.
+**`--online` adds registry provenance.** It consults the package's registry (npm, PyPI, or crates.io) for six more factors in the *same* factor-sum model: package/version age, an established package with no owners, an abnormal version spike, very low downloads, a missing source repo, and yanked/deprecated status. It also asks [OSV](https://osv.dev/) for known vulnerabilities of an exact version, and checks the policy's internal package names and recent changes of ownership. It is the only path on which `package risk` itself reaches the network; `tirith check` and daemon mode have a separate, policy-controlled runtime enrichment path. `--offline` / `TIRITH_OFFLINE` force this scorer offline regardless. Failures fall back to the offline score with an honest `api signals: unavailable`, and responses are cached with a TTL so repeated runs do not hammer the registries.
 
 The score is advisory and standalone: `package risk` is not a detection rule and changes no verdict, exit code, or audit log.
 
@@ -415,7 +415,7 @@ tirith ecosystem scan --format json ./      # full machine-readable report
 
 **It folds in slopsquat detection.** *Slopsquatting* is the registration of a plausible-but-fake name that LLMs tend to hallucinate as a dependency. `ecosystem scan` flags one only when **all three** hold: the name is not known-real or popular, it is **shaped like an AI hallucination** (a language prefix like `python-` / `node-` plus descriptive tokens, a stack of generic filler like `helper` / `utils` / `client`, or an unusually long name), **and** it sits near a real popular name (a one-edit near-miss, or it embeds a popular name as a word). Requiring all three keeps false positives low: an honest `data-utils` with no popular anchor does not fire.
 
-**Offline by default, opt-in `--online`.** Name and typosquat signals come from the local threat database; `--online` adds registry provenance, gated and degraded exactly as `package risk --online`. This flag controls the ecosystem scan and does not alter `tirith check`'s independent runtime-enrichment policy. Findings flow through tirith's normal `Verdict` / `Finding` model: explainable (`tirith explain --rule threat_suspicious_package`), audit-logged, and respecting the policy allowlist (an allowlisted package, by bare name or `ecosystem:name`, is suppressed). Exit codes match `tirith scan`: `1` for a blocking finding, `2` for advisory, `0` when clean.
+**Offline by default, opt-in `--online`.** Name and typosquat signals come from the local threat database; `--online` adds registry provenance and known vulnerabilities, gated and degraded exactly as `package risk --online`. A dependency declared as a range is not looked up; the notes say so. This flag controls the ecosystem scan and does not alter `tirith check`'s independent runtime-enrichment policy. Findings flow through tirith's normal `Verdict` / `Finding` model: explainable (`tirith explain --rule threat_suspicious_package`), audit-logged, and respecting the policy allowlist (an allowlisted package, by bare name or `ecosystem:name`, is suppressed). Exit codes match `tirith scan`: `1` for a blocking finding, `2` for advisory, `0` when clean.
 
 This helps catch known-malicious packages, confirmed typosquats, slopsquatted package names, malicious download infrastructure, and packages with live OSV / CISA KEV advisory data.
 
@@ -460,7 +460,7 @@ and [command reference](docs/commands.md).
 | [colors.js / faker.js sabotage](https://snyk.io/blog/open-source-npm-packages-colors-faker/) | 2022 | Author self-sabotage of widely-used packages |
 | [event-stream compromise](https://github.com/dominictarr/event-stream/issues/116) | 2018 | Transferred ownership to attacker; payload targeted Bitcoin wallets |
 
-Package-name extraction currently covers language ecosystems (pip, npm/yarn/pnpm/bun, cargo, gem, go, composer, dotnet, mvn/gradle), not distro-level package managers (`apt` / `dnf` / `yum` / `pacman`). That's why xz-utils, which entered through Linux distro tarballs, is not in the table despite being a headline incident.
+Package-name extraction currently covers language ecosystems (pip, uv, pipx, Poetry, PDM, Pipenv and Rye; npm, yarn, pnpm, bun and Deno's `npm:` names; cargo, gem, Bundler, go, composer, dotnet, mvn/gradle), not distro-level package managers (`apt` / `dnf` / `yum` / `pacman`). That's why xz-utils, which entered through Linux distro tarballs, is not in the table despite being a headline incident.
 
 ---
 
