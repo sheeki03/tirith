@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking for `tirith-core` callers:** `ThreatSource` has the new variants `GithubAdvisory`, `RustSec` and `EmergingThreats`. Exhaustive matches need new arms. The source with the ID `exfil_endpoint` is now shown as "Tirith Reviewed List"; the ID is unchanged.
+- **Breaking for `tirith-core` callers:** `ThreatSource` has the new variants `GithubAdvisory`, `RustSec` and `EmergingThreats`. Exhaustive matches need new arms. The source with the ID `exfil_endpoint` is now shown as "Tirith Reviewed List"; the ID is unchanged. `OsvLookupState` has the new variant `NotApplicable`, `ApiProvenance` and `OsvAdvisorySummary` have new fields, and the closure in `ecosystem_scan::OnlineMode::Resolver` also gets the exact version.
 
 ### Fixed
 
@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Package lookups stay incomplete less often: `npm install NAME@latest` and `cargo add NAME@1.2` are resolved to the registry's current release when that is the one they allow, and a missing publication date no longer matters when another release is more than 30 days old, as for `requests`.
 - **Everyday commands that Tirith refused now run.** A command continued with `\` on the next line, PowerShell's `New-Item -ItemType Directory`, `rm -r node_modules` and `Remove-Item .\dist\*`, `rm -rf ~/project/build/*`, `NODE_OPTIONS=--max-old-space-size=4096`, a read-only Docker mount of the clock or the certificates, a downloaded `.tgz` file, the setup lines of more version managers, and a token in a login header such as `Authorization: Bearer $(gh auth token)`.
 - **More dangerous commands are caught.** A download piped into `crontab -`, `at`, `make -f -`, `su` or `uv run -`; the command that `trap`, `busybox sh -c`, `su -c`, `watch` or `uv run` starts; secrets that leave through a function, a heredoc, `/dev/tcp` or a cloud copy; the deletion of a whole folder such as `~/Documents`, `~/projects` or `~/.ssh`, also with `find -delete` and in Git Bash on Windows, or of a Windows drive; `mshta` and `regsvr32` with a web address; and macOS LaunchAgents as start-up files.
+- **`tirith install --online` and `tirith ecosystem scan --online` look for known vulnerabilities.** They never asked OSV, so `tirith install --online npm lodash@4.17.11` reported no risk at all. Each exact version is now looked up. A question that got no answer is an `analysis_incomplete` warning, or a block with `fail_mode: closed`; a version range is named in the notes. Known malware always blocks, whatever `block_osv_min_cvss` says. **These commands can therefore end with a warning or a block where 0.5.3 reported success.**
+- Both commands, and `tirith package risk --online`, also report a public package that uses one of your internal names, and a package whose maintainers changed completely within the last 30 days. These rules existed but never fired. The second one compares with what Tirith saw on this machine earlier.
+- **More ways to install a package are checked.** Tirith read `pip install`, but not `python -m pip install`, `pip3.12 install`, `pip download`, `uv add`, `uv tool install`, `uvx`, `pipx`, `poetry add`, `pdm add`, `pipenv install`, `rye add`, `gem i`, `bundle add`, `go run NAME@VERSION`, `dotnet tool install`, `dotnet package add` or `deno add npm:NAME`. A known malicious package now blocks there too.
+- The value of an option, such as `pip install --platform linux a` or `npm install --omit dev a`, is no longer taken for a package. It could cause a false warning and was sent to the lookup services.
+- A policy server that does not answer in time delays one check, not every command: Tirith asks it again after 60 seconds. Until then `policy_fetch_fail_mode` decides, as before.
+- `terraform destroy`, `terraform apply -destroy` and `pulumi destroy` ask for care when the policy labels production accounts and Tirith cannot read which account is active. So does an apply without a question.
+- A block list for DNS lookups that shut down in 2024 is no longer asked.
+- The advice after a refused command says "what you can do" when Tirith knows no safe variant of it.
 
 ## [0.5.3] - 2026-12-26
 
