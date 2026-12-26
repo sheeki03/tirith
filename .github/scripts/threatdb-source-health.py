@@ -460,8 +460,6 @@ class _History:
         for run in runs:
             if _time(run, "updated_at") < self.retained_since or run["updated_at"] <= cutoff:
                 break
-            if self.watcher and run["event"] != "workflow_dispatch":
-                continue
             try:
                 path = f"runs/{run['id']}"
                 jobs = self._page(f"{path}/jobs?filter=all", "jobs")

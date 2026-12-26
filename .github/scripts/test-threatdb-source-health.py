@@ -510,12 +510,12 @@ class SourceHealthTests(unittest.TestCase):
         self.assertEqual(result["sources"][DATADOG]["lag_observation"]["producer"], "publisher")
         self.assertIsNone(result["last_adoption_at"])
 
-    def test_late_trial_completion_and_untrusted_or_scheduled_runs_do_not_replace_newer_measurements(self):
+    def test_late_trial_completion_and_untrusted_runs_do_not_replace_newer_measurements(self):
         api = LocalActions()
         api.add(workflow_run(20, updated_at=RECENT), self.measurement(RECENT, FIRST_BREACH))
         trial = workflow_run(30, watcher=True)
         api.add(trial, self.measurement(YESTERDAY), job=evidence_job(trial, checked=YESTERDAY, completed=LATER))
-        api.add(workflow_run(31, watcher=True, event="schedule"), self.measurement(LATER))
+        api.add(workflow_run(31, watcher=True, event="pull_request"), self.measurement(LATER))
         api.add(workflow_run(32, watcher=True, head_repository={"full_name": "other/project"}), self.measurement(NOW))
         result = api.report()
         self.assertEqual(result["collection_errors"], {})

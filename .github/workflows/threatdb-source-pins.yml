@@ -1,7 +1,12 @@
 name: ThreatDB source pin watcher
 
-# Manual, artifact-only review. Scheduling and publication are separate decisions.
+# Every night the newest source revisions go through the trials with a test key.
+# If all pass and nothing unusual would be blocked, a separate job commits only the
+# new pins and their attribution. Otherwise the pins stay and this run turns red.
+# Neither job has the signing key. The daily build at 04:15 UTC signs and publishes.
 on:
+  schedule:
+    - cron: '37 1 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -17,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     # One reviewed control, up to three independent trials and one combined trial.
     timeout-minutes: 110
+    outputs:
+      automatic: ${{ steps.review.outputs.automatic }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +38,7 @@ jobs:
           python3 .github/scripts/test_threatdb_source_pins.py
           bash .github/scripts/test-fetch-threatdb-sources.sh
           python3 .github/scripts/test-validate-threatdb-candidates.py
+          python3 .github/scripts/test-threatdb-adoption.py
 
       - name: Discover independently proven revisions
         id: pins
@@ -53,12 +61,20 @@ jobs:
         if: steps.pins.outputs.changed == 'true'
         run: cargo build --locked --release -p tirith --bin tirith-threatdb-compile
 
+      # Public lists of what people really use, only to compare with. Without
+      # them the trials still run, and a person has to decide.
+      - name: Fetch comparison lists
+        if: steps.pins.outputs.changed == 'true'
+        continue-on-error: true
+        run: python3 .github/scripts/threatdb_adoption.py references --output "$RUNNER_TEMP/threatdb-references"
+
       - name: Validate independent candidates and recompile the exact successful subset
         id: trials
         run: |
           python3 .github/scripts/validate-threatdb-candidates.py \
             --compiler "$GITHUB_WORKSPACE/target/release/tirith-threatdb-compile" \
             --candidates "$RUNNER_TEMP/threatdb-candidates" \
+            --references "$RUNNER_TEMP/threatdb-references" \
             --output "$RUNNER_TEMP/threatdb-review"
 
       # A held source or failed trial must keep the job red, even when a
@@ -94,12 +110,14 @@ jobs:
             end) +
             "Unproved: \(.skipped_sources | join(", "))\n\n" +
             "Failed: \(.failed_sources | join(", "))\n\n" +
-            "Over lag budget: \(.stale_sources | join(", "))"' \
+            "Over lag budget: \(.stale_sources | join(", "))\n\n" +
+            "Needs a person: \([(.hold // [])[] | "\(.reason) `\(.examples | join(" "))`"] | join("; "))"' \
             "$review/result.json" >> "$GITHUB_STEP_SUMMARY"
           if [[ -n "$withheld" ]]; then
             echo "::error::$withheld; withholding proposal"
             exit 1
           fi
+          jq -r '"automatic=\(.automatic == true)"' "$review/result.json" >> "$GITHUB_OUTPUT"
 
       - name: Upload sanitized trial reports and any matched review pair
         if: ${{ !cancelled() && steps.review.outcome == 'success' }}
@@ -109,3 +127,44 @@ jobs:
           path: ${{ runner.temp }}/threatdb-review
           if-no-files-found: error
           retention-days: 7
+
+      # Red on purpose: the health report counts it until someone has looked.
+      - name: Hold unusual changes for a person
+        if: ${{ !cancelled() && steps.review.outcome == 'success' && steps.review.outputs.automatic != 'true' }}
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/threatdb-review/result.json"
+          if [[ $(jq -r .status "$result") != current ]]; then
+            echo '::error::The tested revisions need a person. See the job summary; docs/threatdb-freshness.md explains the reasons.'
+            exit 1
+          fi
+
+  adopt:
+    name: Commit the tested pins
+    needs: validate
+    # The trials build only the v1 database, so v2 data would go in unseen.
+    if: needs.validate.outputs.automatic == 'true' && vars.ENABLE_THREATDB_V2 != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Never move main while the publisher is working on it.
+    concurrency:
+      group: threatdb-build
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      THREATDB_REF_PROTECTED: ${{ github.ref_protected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: threatdb-pin-validation
+          path: ${{ runner.temp }}/threatdb-review
+
+      - name: Rebuild, check and push the exact change
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/threatdb_adoption.py apply --review "$RUNNER_TEMP/threatdb-review"
