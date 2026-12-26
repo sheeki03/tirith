@@ -35,32 +35,42 @@ Browsers solved this years ago. Terminals still render Unicode, ANSI escapes, an
 
 ```bash
 brew install tirith
+tirith setup recommended
 ```
 
-For zsh, bash or fish, first make sure `tirith` resolves to the installation
-you trust, then activate in your shell profile. For PowerShell, use
-[explicit PowerShell setup](#activate-powershell) instead.
+Then open a new terminal and check it:
 
 ```bash
-# zsh
+tirith status
+```
+
+`tirith setup recommended` is for zsh, bash and fish. It adds Tirith to your
+shell startup file and saves the
+[Balanced profile](docs/profiles-and-settings.md) for your account. Add
+`--dry-run` to see the changes first. You can
+[undo them](docs/user-journeys.md#protect-a-terminal) later. For PowerShell, use
+[explicit PowerShell setup](#activate-powershell) instead.
+
+**Do you use an AI coding agent?** `tirith onboard` shows how to protect it, and
+`tirith dashboard` shows everything in your browser: protection, agents, settings
+and recent activity.
+
+To edit the startup file yourself, first make sure `tirith` resolves to the
+installation you trust, then add one line instead:
+
+```bash
+# zsh: ~/.zshrc
 eval "$(tirith init --shell zsh)"
 
-# bash
+# bash: ~/.bashrc
 eval "$(tirith init --shell bash)"
 
-# fish
+# fish: ~/.config/fish/config.fish
 tirith init --shell fish | source
 ```
 
 > [!TIP]
-> `eval "$(tirith init)"` auto-detects your current shell (it inspects the parent process and falls back to `$SHELL` if needed). The explicit `--shell` flag is only required when you want to override the detection.
-
-Or let Tirith write the startup file for you, as one reviewed plan you can undo:
-
-```bash
-tirith setup recommended --scope user --shell zsh --dry-run   # preview
-tirith setup recommended --scope user --shell zsh             # apply
-```
+> `tirith init` only prints shell code. On its own it changes nothing, so the line has to be in the startup file. Without `--shell` it detects the current shell (it inspects the parent process and falls back to `$SHELL` if needed). In Bash, also run `tirith doctor` once: it tests whether this Bash can block. Until then the hook only warns.
 
 In these three shells, commands are checked while the hook is loaded and
 healthy; exact blocking behavior depends on the shell and mode.
@@ -779,9 +789,25 @@ docker run --rm ghcr.io/sheeki03/tirith check -- "curl https://example.com | bas
 
 ### Activate
 
-For [PowerShell](#activate-powershell), use managed setup. For the shells
-below, check that `tirith` resolves to your trusted binary before adding
-the corresponding line to `.zshrc`, `.bashrc`, or `config.fish`:
+For zsh, bash and fish, let Tirith edit the startup file. The first command only
+shows the changes, the second one makes them:
+
+```bash
+tirith setup recommended --dry-run
+tirith setup recommended
+```
+
+Then open a new terminal and run `tirith status`. Setup uses the shell you are
+in; add `--shell zsh`, `bash` or `fish` for another one. It also saves the
+Balanced profile; `--profile comfortable` or `--profile strict` picks another
+one. A Tirith line that you added by hand is kept. To undo the setup, run
+`tirith policy operation OPERATION_ID --action undo` with the ID that it printed.
+
+For [PowerShell](#activate-powershell), use managed setup. For Nushell, which can
+only warn, run `tirith setup shell --shell nushell`.
+
+The manual alternative is one line in `.zshrc`, `.bashrc` or `config.fish`. Check
+first that `tirith` resolves to your trusted binary:
 
 ```bash
 eval "$(tirith init --shell zsh)"   # in ~/.zshrc
@@ -881,7 +907,7 @@ tirith version --provenance # version, build info, install method, verification
 upgrade, downgrade or move, [review the image and refresh the managed
 profile](docs/user-journeys.md#upgrade) before starting a new hooked session.
 
-**After an upgrade, refresh agent integrations.** Installed agent adapters are files that `tirith setup` wrote, and upgrading the binary does not rewrite them. Run `tirith doctor`: it marks outdated adapters STALE and prints the refresh command. Then run `tirith setup <host> --scope <scope> --force` for each one (from inside the project for a project-scope setup) and restart the host. Adapters installed by 0.4.x do not enforce the 0.5.0 approval requirement until they are refreshed; see the [0.5.0 release notes](docs/release-notes-0.5.0.md).
+**After an upgrade, refresh agent integrations.** Installed agent adapters are files that `tirith setup` wrote, and upgrading the binary does not rewrite them. Run `tirith doctor`: it marks outdated adapters STALE, marks those that the agent's own settings do not start NOT STARTED, and prints the command for each. Then run `tirith setup <host> --scope <scope> --force` for each one (from inside the project for a project-scope setup) and restart the host. Adapters installed by 0.4.x do not enforce the 0.5.0 approval requirement until they are refreshed; see the [0.5.0 release notes](docs/release-notes-0.5.0.md).
 
 > [!NOTE]
 > The install scripts (`scripts/install.sh` and the Windows `install.ps1`) also verify the release's cosign signature by **default** and abort if [`cosign`](https://github.com/sigstore/cosign) is missing or the signature cannot be verified. Install `cosign` first, or set `TIRITH_ALLOW_UNSIGNED=1` to install with checksum-only verification (not recommended). A checksum or signature mismatch always aborts regardless of this opt-out.
@@ -931,7 +957,7 @@ A hook row is automatic only after the host has loaded the generated artifact
 and still honors its refusal contract. Run `tirith doctor`, restart the host,
 and perform the host-shaped allow/block check after setup and every upgrade.
 After an upgrade, first re-run `tirith setup <host> --scope <scope> --force` for
-every adapter that `tirith doctor` marks STALE.
+every adapter that `tirith doctor` marks STALE or NOT STARTED.
 Full config paths, precedence rules, fail-open behavior, and verification steps
 are in the
 [agent integration and trust matrix](mcp/clients/mcp-only-agents.md).
@@ -1031,7 +1057,7 @@ they own in your policy file and keep its comments and layout.
   [profiles and settings](docs/profiles-and-settings.md).
 - **Is this terminal protected?** `tirith status` and `tirith doctor` report
   whether the loaded Bash, Zsh or Fish hook is current, stale (for example from
-  before an upgrade) or unregistered. `tirith doctor --verify-shell` observes
+  before an upgrade) or not loaded. `tirith doctor --verify-shell` observes
   blocking in the calling shell; see
   [caller-shell verification](docs/caller-shell-verification.md).
 - **Local dashboard:** `tirith dashboard` opens a loopback-only page with a
@@ -1110,8 +1136,9 @@ That is the daily-driver set. tirith groups its commands into 8 categories: scan
 - **Periodic background threat-DB refresh**: `tirith check` and the shell hooks
   trigger a cheap, detached background check at most once every 24 hours by
   default (`threat_intel.auto_update_hours`), to keep the signed database fresh.
-  It never blocks the command. Set `auto_update_hours: 0` to disable it, or
-  `--offline` / `TIRITH_OFFLINE=1` to suppress it per invocation. `tirith paste`
+  It never blocks the command. Run `tirith policy setting auto_update_hours 0`
+  to disable it, or use `--offline` / `TIRITH_OFFLINE=1` to suppress it per
+  invocation. `tirith paste`
   does **not** trigger it; it goes straight through the local engine.
 - **No command rewriting**: tirith never modifies what you typed. `--suggest` and `explain --fix` print a separate command for you to run; they never substitute one.
 - **No telemetry**: no analytics, no crash reporting, no phone-home behavior.
@@ -1162,7 +1189,7 @@ tirith policy test "curl https://example.com | bash"  # dry-run against policy
 
 ```bash
 tirith policy init --template individual      # solo developer defaults (alias: personal)
-tirith policy init --template ci-strict       # fail-closed, no bypass, scan fail-on
+tirith policy init --template ci-strict       # fail-closed, no bypass, strict warnings
 tirith policy init --template ai-agent-heavy  # tuned for heavy AI-agent use
 tirith policy init --template oss-maintainer  # reviewing contributor-controllable risk
 tirith policy init --template startup         # small-team balance
@@ -1171,7 +1198,12 @@ tirith policy init --template mcp-strict      # locked-down MCP server and tool 
 ```
 
 Each template is a well-commented, schema-valid policy you can edit further.
-With no `--template`, `tirith policy init` writes the full default policy.
+With no `--template`, `tirith policy init` writes the most used keys with their
+default values, and the optional switches as comments.
+
+The file belongs to the project and can only make checks stricter. For your own
+choices use `tirith dashboard` or `tirith policy setting NAME VALUE`; see
+[all settings](docs/profiles-and-settings.md#all-settings).
 
 ### Policy file
 
@@ -1322,10 +1354,12 @@ tirith rule explain --rule no_internal_pastebin
 
 ### More policy controls
 
-Other policy keys, all with safe defaults (`tirith policy init` writes the fully-commented set):
+Other policy keys, all with safe defaults (`tirith policy init` writes the optional switches as comments):
 
-- `package_policy:` thresholds turn supply-chain signals into block or warn verdicts (`block_typosquat_distance`, `warn_low_downloads_below`, `block_newer_than_days`, `block_not_found`).
-- `agent_rules:` `allow:` / `deny:` match a command's caller origin (`{ kind, name }`); a `deny` match forces a block. `scan.trusted_mcp_servers` and `scan.mcp_allowed_tools` accept specific MCP servers and per-server tools.
+- `package_policy:` thresholds turn supply-chain signals into block or warn verdicts (`block_typosquat_distance`, `warn_low_downloads_below`, `block_newer_than_days`, `block_not_found`, `block_osv_min_cvss`) in `tirith install` and `tirith ecosystem scan`. They do not change how a plain `npm install` or `pip install` is checked: a known vulnerability in the exact version is blocked there, [whatever its score](docs/troubleshooting.md#offline-checks-and-incomplete-package-lookups). `internal_package_names` [protects the names of your own packages](docs/cookbook.md#10-protect-your-internal-package-names).
+- `agent_rules:` `allow:` / `deny:` match a command's caller origin (`{ kind, name }`); a `deny` match forces a block. `scan.trusted_mcp_servers` and `scan.mcp_allowed_tools` accept specific MCP servers and per-server tools, by the exact identity that `tirith mcp policy init` writes; a plain server name matches nothing.
+- `threat_intel:` `osv_enabled` and `deps_dev_enabled` control the package lookups at OSV, deps.dev and ecosyste.ms, and `auto_update_hours` the refresh of the threat database. All three are also [personal settings](docs/profiles-and-settings.md#all-settings); a project policy cannot change them.
+- `context_guard_enabled` is on by default, but works only after you label an account: `tirith context label aws:prod production --scope user`. See [label your production accounts](docs/troubleshooting.md#label-your-production-accounts).
 - Opt-in guards, default off: `env_guard_enabled`, `exec_guard_enabled`, `hooks_guard_enabled`, `baseline_enabled`, `block_skill_installs` (refuses every agent-skill install; skills are [checked before install](docs/troubleshooting.md#agent-skills) either way), `audit_flush_to_disk` (macOS: [waits until each log entry is on the drive](SECURITY.md), other systems always do), plus `iac_require_plan_before_apply`, `sudo_require_reason`, and `allowed_install_domains`.
 
 Repo-scoped `.tirith/policy.yaml` files can only tighten, never weaken: a repo policy that tries to widen an allowlist, lower a severity, or disable a guard is neutralized, and `tirith policy effective` shows which fields were dropped. Only user-level and org-level (`TIRITH_POLICY_ROOT`) policies can relax a default.

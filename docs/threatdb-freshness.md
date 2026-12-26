@@ -47,7 +47,16 @@ tirith threat-db update
 Or use **Refresh threat DB now** on the [dashboard](dashboard.md)'s Settings
 page; it runs the same signed update. Unless `auto_update_hours` is 0, Tirith
 also refreshes the database in the background about every
-`auto_update_hours` hours.
+`auto_update_hours` hours, 24 by default. To change this for yourself:
+
+```sh
+tirith policy setting auto_update_hours 72   # every 3 days
+tirith policy setting auto_update_hours 0    # off
+```
+
+The value is a whole number of hours from 0 to 720, and counts from the next
+refresh on. Off means that Tirith learns about new malicious packages and sites
+only when you run `tirith threat-db update`.
 
 An update downloads the database, its signed source-integrity sidecar and its
 merged provenance. The pinned Ed25519 key must verify the sidecar, and its

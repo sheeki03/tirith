@@ -52,15 +52,45 @@ tirith policy setting paranoia 4 --dry-run --json
 tirith policy setting strict_warn reset
 ```
 
-Available settings:
+### All settings
 
-- on/off: warning acknowledgement, interactive and noninteractive bypass,
-  complete scan coverage, environment, context, executable, repository-hook and
-  baseline checks, blocking every agent-skill install, and MCP injection
-  redaction;
-- open/closed handling of internal failures;
-- sensitivity levels 1 to 4 (`paranoia`);
-- the severity of one canonical rule (`rule_severity --rule RULE`).
+Every setting also accepts `reset`, which removes your value.
+
+| Setting | Values | What it does |
+| --- | --- | --- |
+| `strict_warn` | true, false | Ask before a command with a warning runs. Off by default: the warning is only shown. |
+| `allow_bypass_env` | true, false | Let `TIRITH=0 COMMAND` skip the check in your terminal. On by default. |
+| `allow_bypass_env_noninteractive` | true, false | Let `TIRITH=0` skip the check in scripts and agents too. Off by default. |
+| `fail_mode` | open, closed | What happens when Tirith itself fails: `open` (default) runs the command, `closed` blocks it. |
+| `paranoia` | 1, 2, 3, 4 | How much is reported. 1 (default) and 2 report Medium and above, 3 adds Low, 4 adds Info. |
+| `rule_severity` | INFO, LOW, MEDIUM, HIGH, CRITICAL | The severity of one rule, named with `--rule RULE`. High and Critical block, Medium warns. |
+| `block_skill_installs` | true, false | Refuse every agent-skill install and update. Off by default: a skill is [checked before its install](troubleshooting.md#agent-skills). |
+| `osv_enabled` | true, false | Ask OSV about known vulnerabilities before a package is installed. It gets the package name and version. On by default. |
+| `deps_dev_enabled` | true, false | Ask deps.dev and ecosyste.ms for facts such as the age of a package. They get the package name and version. On by default. If you turn off only this one, an install without an exact version always shows a warning. |
+| `auto_update_hours` | 0 to 720 | Hours between automatic refreshes of the threat database. 24 by default. 0 turns them off: Tirith then learns about new malicious packages and sites only when you run `tirith threat-db update`. |
+| `iac_require_plan_before_apply` | true, false | Block `terraform apply`, `tofu apply` and `pulumi up` without a saved plan that `tirith iac check-plan` has recorded. Off by default. |
+| `context_guard_enabled` | true, false | Stop commands that could delete something in a cloud account or cluster that you labeled as production. On by default, but it needs [your labels](troubleshooting.md#label-your-production-accounts), which also says what Tirith cannot see for Terraform and Pulumi. |
+| `env_guard_enabled` | true, false | Block a download that is piped into a shell while secrets such as API keys are set, and warn when the environment is sent over the network. Off by default. |
+| `exec_guard_enabled` | true, false | Warn about a program in `/tmp` or inside the project, and block one when its folder is writable and stands before the system folders in `PATH`. Off by default. |
+| `hooks_guard_enabled` | true, false | Check the hooks and scripts of a repository before a command that starts them. Off by default. |
+| `scan_require_complete` | true, false | Let `tirith scan --ci` fail when it could not read a file that matters. Off by default. |
+| `audit_flush_to_disk` | true, false | macOS: wait until the drive has stored each log entry before a command runs. Other systems always wait. Off by default. See [SECURITY.md](../SECURITY.md). |
+| `baseline_enabled` | true, false | Add a note when a finding is new for you. It keeps a history on this computer, without host or folder names, and never changes a decision. Off by default. |
+| `mcp_redact_injection` | true, false | When an MCP tool's answer is blocked only because of a prompt injection, remove that text and pass on the rest with a warning. Off by default. |
+
+If you turn off both `osv_enabled` and `deps_dev_enabled`, `tirith check` sends
+no package name to these services. The signed threat database on your computer
+still works. Commands that you start with `--online` still ask the package
+registry.
+
+`tirith iac require-plan-before-apply on` edits the first policy file that it
+finds, which can be the project's. `iac_require_plan_before_apply` always changes
+your personal policy.
+
+Names of your company's own packages are a list, not a setting. The cookbook
+shows [how to protect them](cookbook.md#10-protect-your-internal-package-names).
+
+### What the command prints
 
 Without `--json`, the command prints a short summary: the preview, or the
 operation ID, its state and how to inspect it.

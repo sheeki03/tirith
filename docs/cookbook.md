@@ -4,7 +4,11 @@
 
 `tirith policy init --template <name>` writes a curated, well-commented,
 schema-valid starter policy. It is the fastest way to a sensible baseline you
-can then edit:
+can then edit. The file is `.tirith/policy.yaml` in the current project, and a
+project policy can only make checks stricter. Its `allowlist`,
+`severity_overrides`, `scan.trusted_mcp_servers` and `threat_intel` are ignored.
+Put those in your personal policy, `~/.config/tirith/policy.yaml`, or in an
+organization policy:
 
 ```bash
 tirith policy init --template individual      # solo developer defaults
@@ -15,15 +19,16 @@ tirith policy init --template ai-agent-heavy  # heavy AI-agent environments
 - **`individual`** — `fail_mode: open`, `paranoia: 1`, the noisy
   `shortened_url` rule escalated, an empty `allowlist` ready to fill in.
 - **`ci-strict`** — `fail_mode: closed`, the `TIRITH=0` bypass disabled
-  (interactive and non-interactive), `strict_warn: true`, remote-execution
-  rules escalated to CRITICAL, and `scan.fail_on: high` so `tirith scan` fails
-  the build.
+  (interactive and non-interactive), `strict_warn: true`, and remote-execution
+  rules escalated to CRITICAL. `scan.fail_on` in this file has no effect yet: to
+  fail the build, run `tirith scan --ci --fail-on high ./`.
 - **`ai-agent-heavy`** — `fail_mode: open` (so an internal error cannot wedge
   an agent), `paranoia: 3`, the non-interactive bypass disabled, `approval_rules`
   for the highest-risk pipe-to-shell rules, and `escalation` rules that block
   on repeated warnings.
 
-`tirith policy init` with no `--template` writes the full default policy.
+`tirith policy init` with no `--template` writes the most used keys with their
+default values, and the optional switches as comments. It does not list every key.
 The recipes below show hand-tuned variations on these baselines.
 
 ## 0b. Tune From Your Audit Log
@@ -410,3 +415,26 @@ tirith task check --file envelope.json --adapter github-issue --format json
 
 See [task-envelope.md](task-envelope.md) for the envelope format and the nine
 transitions the gate actually enforces at.
+
+## 10. Protect Your Internal Package Names
+
+An attacker can publish a public package under the name of a package that only
+your company uses. List your names, and Tirith reports such a copy. A project
+policy may add names, so the list can live in the repository:
+
+```yaml
+# .tirith/policy.yaml
+package_policy:
+  internal_package_names:
+    - { ecosystem: npm, name: "@your-company/*" }
+```
+
+Then install with Tirith, or check a whole project:
+
+```bash
+tirith install --online npm <name>
+tirith ecosystem scan --online
+```
+
+A plain `npm install` does not use this list. After a change, run
+`tirith policy validate`.

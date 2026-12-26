@@ -6,9 +6,13 @@ installation. In PowerShell, [use its verified absolute path](#protect-a-powersh
 instead. Run `tirith version --provenance` to identify a known installation,
 not to establish trust in an unexpected replacement.
 
-Run `tirith` (or `tirith onboard` on first use) to see the common tasks.
-`tirith -h` shows the same short task list, and `tirith --help` adds every
-command by category. The list only prints commands; it never runs them. In
+On first use, run `tirith onboard`. It reports your environment, the coding
+agents it found and what is still missing, and it changes nothing.
+`tirith onboard --apply` asks before each step.
+
+Run `tirith` to see the common tasks. `tirith -h` shows the same short task list,
+and `tirith --help` adds every command by category. The list only prints
+commands; it never runs them. In
 scripts, call the commands directly, for example `tirith status --json` or
 `tirith audit recent --limit 25 --json`.
 
@@ -68,7 +72,8 @@ For Bash, Zsh or Fish, use the steps below. For PowerShell, use
    tirith setup recommended --scope user --shell zsh
    ```
 
-   Choose `bash`, `zsh` or `fish`. The default profile is Balanced; add
+   Choose `bash`, `zsh` or `fish`; without `--shell`, setup uses the shell you
+   are in. The default profile is Balanced; add
    `--profile comfortable` or `--profile strict` to pick another one. Explicit
    manual settings are kept.
 3. To review before applying, add `--plan-only --json`. Keep the operation UUID
@@ -294,6 +299,19 @@ replacement and check the loaded hook with `tirith status`. Re-sourcing does
 not update a running hook. If you set `TIRITH_SHELL_DIR`, check that it selects
 the matching scripts or unset it before starting the new shell. A protocol
 number alone does not guarantee the same recovery behavior.
+
+### After an upgrade
+
+1. Open a **new terminal**. Terminals that are already open still use the old
+   hook. `tirith status` says whether this terminal's hook is current.
+2. Run `tirith doctor`. It names the agent hooks that need a refresh; see
+   [Refresh agent integrations](#refresh-agent-integrations).
+3. If you use the daemon, run `tirith daemon stop`, then
+   `tirith daemon start --detach`. A daemon from an older version keeps running,
+   but Tirith ignores its answers and checks without it.
+4. In PowerShell,
+   [review and approve the new executable](#refresh-a-managed-powershell-profile).
+   Until then the managed profile does not load the hook.
 
 ### Before changing a PowerShell profile
 

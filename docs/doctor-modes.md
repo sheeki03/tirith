@@ -49,6 +49,7 @@ It is mutually exclusive with the mutating and full-report flags: `--fix`,
 | Anomaly-baseline status| Reads the baseline observation store                   |
 | Shadow-binary check    | Walks `PATH` looking for other `tirith` binaries       |
 | Bash enter-capability  | Reads the cached bash enter-mode self-test verdict     |
+| PowerShell approval    | Hashes the program that the start-up block was reviewed for |
 
 Because none of these run, `--quick` returns quickly and performs no large file
 reads, no deserialization, and no `PATH` walk.
@@ -62,7 +63,7 @@ The JSON object is intentionally minimal and stable — exactly these fields:
 | `schema_version`  | integer          | Version of this payload's shape. Currently `1`. Bumped only on a breaking change to the field set or meaning.                                                                                                  |
 | `protection_mode` | string | Legacy reported mode: reads `TIRITH_BASH_EFFECTIVE_PROTECTION` first, then `TIRITH_STATUS`. Values are `guarded`, `warn-only`, `degraded`, `off`, or an unrecognized value passed through verbatim. An absent/nonexported marker also maps to `off`; it does not establish missing activation or verified blocking. |
 | `policy_path_used`| string or `null` | The single policy file the engine would load for the current directory, or `null` when none is discovered. Existence-based discovery only — never a network fetch.                                            |
-| `hook_configured` | boolean          | Whether the tirith shell hook is configured in the detected shell's profile.                                                                                                                                   |
+| `hook_configured` | boolean          | Whether the tirith shell hook is configured in the detected shell's profile. After an upgrade, PowerShell can refuse a block that still counts here; the full report and `tirith status` notice that.                                                                                                                                   |
 | `protection_evidence` | object | Canonical evidence with source, state, freshness, observation/expiry times, and `verified_blocking`. Ordinary doctor capture always leaves `verified_blocking` and `fresh` false. |
 
 Example:

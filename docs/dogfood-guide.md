@@ -9,13 +9,10 @@
 
 2. Activate in your shell:
    ```sh
-   # Add to your shell config (~/.zshrc, ~/.bashrc, etc.)
-   eval "$(tirith init --shell zsh)"   # zsh
-   eval "$(tirith init --shell bash)"  # bash
-   tirith init --shell fish | source   # fish
+   tirith setup recommended   # zsh, bash and fish
    ```
 
-3. Restart your shell or source the config.
+3. Open a new terminal.
 
 ## Verify installation
 
