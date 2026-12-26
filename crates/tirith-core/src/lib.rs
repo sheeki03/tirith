@@ -84,6 +84,7 @@ pub mod policy_team_connection;
 pub mod policy_team_enrollment;
 pub mod policy_validate;
 pub mod project_review;
+mod protected_folders;
 pub mod protection_profiles;
 pub mod provenance;
 pub mod receipt;

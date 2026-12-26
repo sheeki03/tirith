@@ -2,6 +2,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 use crate::parse::UrlLike;
+use crate::tokenize::ShellType;
 use crate::util::levenshtein;
 use crate::verdict::{
     web3_address_evidence, web3_endpoint_evidence, Evidence, Finding, RuleId, Severity,
@@ -10,6 +11,77 @@ use crate::verdict::{
 /// Run ecosystem-specific rules.
 pub fn check(url: &UrlLike) -> Vec<Finding> {
     check_with_extraction_index(url, None)
+}
+
+/// Programs that save, unpack or show the file behind an address.
+const DOWNLOADERS: &[&str] = &[
+    "aria2c",
+    "axel",
+    "bitsadmin",
+    "certutil",
+    "curl",
+    "gh",
+    "helm",
+    "http",
+    "https",
+    "invoke-restmethod",
+    "invoke-webrequest",
+    "irm",
+    "iwr",
+    "open",
+    "start-bitstransfer",
+    "tar",
+    "wget",
+    "wget2",
+    "xdg-open",
+    "xh",
+];
+
+/// Whether only programs like `curl` get this address. A `.tgz` file is then an
+/// ordinary archive and no npm package (`curl -LO
+/// https://example.com/tool.tgz`).
+pub(crate) fn is_only_downloaded(input: &str, shell: ShellType, address: &str) -> bool {
+    let is_nested = |raw: &str| {
+        raw.match_indices(address)
+            .any(|(at, _)| is_in_substitution(&raw[..at]))
+    };
+    let mut users = crate::tokenize::tokenize(input, shell)
+        .into_iter()
+        .filter(|segment| segment.raw.contains(address))
+        .peekable();
+    users.peek().is_some()
+        && users.all(|segment| {
+            // `curl -d "$(npm install ADDRESS)"`: another program gets it.
+            !is_nested(&segment.raw)
+                && super::command::resolve_effective_segment(&segment, shell).is_ok_and(
+                    |effective| {
+                        effective.command.is_some_and(|command| {
+                            let name = super::command::normalize_cmd_base(&command, shell);
+                            DOWNLOADERS.contains(&name.to_ascii_lowercase().as_str())
+                        })
+                    },
+                )
+        })
+}
+
+/// Whether what follows `before` is part of a command or process substitution
+/// that starts there.
+fn is_in_substitution(before: &str) -> bool {
+    let mut open = Vec::new();
+    let mut backtick = false;
+    let mut last = ' ';
+    for ch in before.chars() {
+        match ch {
+            '(' => open.push(matches!(last, '$' | '<' | '>')),
+            ')' => {
+                open.pop();
+            }
+            '`' => backtick = !backtick,
+            _ => {}
+        }
+        last = ch;
+    }
+    backtick || open.contains(&true)
 }
 
 pub(crate) fn check_with_extraction_index(

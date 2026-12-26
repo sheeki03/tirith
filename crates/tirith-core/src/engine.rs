@@ -3896,10 +3896,19 @@ fn analyze_reading<'p, const EAGER_GATE: bool>(
             );
             findings.extend(transport_findings);
 
-            let ecosystem_findings = crate::rules::ecosystem::check_with_extraction_index(
+            let mut ecosystem_findings = crate::rules::ecosystem::check_with_extraction_index(
                 &url_info.parsed,
                 Some(extraction_index),
             );
+            ecosystem_findings.retain(|finding| {
+                finding.rule_id != crate::verdict::RuleId::NpmUrlInstall
+                    || ctx.scan_context != ScanContext::Exec
+                    || !crate::rules::ecosystem::is_only_downloaded(
+                        analyzed_input,
+                        ctx.shell,
+                        &url_info.raw,
+                    )
+            });
             findings.extend(ecosystem_findings);
         }
 

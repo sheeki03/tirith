@@ -274,6 +274,36 @@ fn check_inline_download_execute(
     findings: &mut Vec<Finding>,
 ) {
     for seg in segments {
+        let Some((cmd_base, args)) = effective_command(seg, shell) else {
+            continue;
+        };
+        // Windows' own programs that load a script from the address they get.
+        let loads_address = matches!(cmd_base.as_str(), "mshta" | "regsvr32")
+            && args.iter().any(|arg| {
+                let arg = normalize_shell_token(arg.trim(), shell).to_ascii_lowercase();
+                arg.contains("http://") || arg.contains("https://")
+            });
+        if loads_address {
+            findings.push(Finding {
+                rule_id: RuleId::PsInlineDownloadExecute,
+                severity: Severity::High,
+                title: format!("{cmd_base} runs a script from the web"),
+                description: format!(
+                    "{cmd_base} loads the script behind the address and runs it without showing \
+                     it. Attackers use it because it is part of Windows. Download the file and \
+                     read it first."
+                ),
+                evidence: vec![Evidence::CommandPattern {
+                    pattern: format!("{cmd_base} <url>"),
+                    matched: redact::redact_shell_assignments(&seg.raw),
+                }],
+                human_view: None,
+                agent_view: None,
+                mitre_id: None,
+                custom_rule_id: None,
+            });
+            continue;
+        }
         // Pipe RHS is already covered by pipe_to_interpreter — skip. Non-pipe
         // separators start fresh commands it does NOT match, so keep checking.
         if let Some(sep) = seg.preceding_separator.as_deref() {
@@ -281,10 +311,6 @@ fn check_inline_download_execute(
                 continue;
             }
         }
-
-        let Some((cmd_base, args)) = effective_command(seg, shell) else {
-            continue;
-        };
         // Match `iex (iwr ...)` (space before `(` → clean `iex` + arg) and
         // `iex(iwr ...)` (no space → the tokenizer pulls `(` into the command
         // token, e.g. `iex(iwr`). Both are identical to PowerShell.

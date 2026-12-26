@@ -15,8 +15,10 @@
 //! detector, so tests avoid the libc `setenv` race (PR #125). Production callers
 //! pass a `std::env::vars_os()` snapshot via [`env_snapshot`].
 
+use crate::protected_folders::{self, Location};
 use crate::tokenize::{self, ShellType};
 use crate::verdict::{Evidence, Finding, RuleId, Severity};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -128,6 +130,8 @@ enum FsOp {
 
 /// A parsed destructive invocation: op plus quote-stripped non-flag targets in order.
 struct ParsedFsOp {
+    /// `find` with a test like `-name`: only some of the files go.
+    picks: bool,
     op: FsOp,
     /// Carries a recursive flag (`-r`/`-R`/`--recursive`) — only for `rm`/`chmod`.
     recursive: bool,
@@ -144,6 +148,25 @@ pub fn env_snapshot() -> HashMap<String, String> {
     std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect()
+}
+
+/// Windows hands `HOME` over as `C:\Users\me`, also to a program that Git Bash
+/// starts. The commands name the same folder `/c/Users/me`.
+fn with_posix_home(env_map: &HashMap<String, String>) -> Cow<'_, HashMap<String, String>> {
+    let Some((drive, folder)) = env_map.get("HOME").and_then(|home| home.split_once(':')) else {
+        return Cow::Borrowed(env_map);
+    };
+    if drive.len() != 1 || !folder.starts_with(['/', '\\']) {
+        return Cow::Borrowed(env_map);
+    }
+    let home = format!(
+        "/{}{}",
+        drive.to_ascii_lowercase(),
+        folder.replace('\\', "/")
+    );
+    let mut env_map = env_map.clone();
+    env_map.insert("HOME".to_string(), home);
+    Cow::Owned(env_map)
 }
 
 const MAX_NESTED_COMMAND_DEPTH: usize = 8;
@@ -229,6 +252,8 @@ pub fn cheap_check(
     env_map: &HashMap<String, String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let env_map = with_posix_home(env_map);
+    let env_map = env_map.as_ref();
     let (segments, nested_gap) = executable_segments(input, shell);
 
     if let Some(gap) = nested_gap {
@@ -268,12 +293,46 @@ pub fn cheap_check(
     // Findings of a best-effort segment from this index on keep only those
     // that prove a risk (see `ExecutableSegment`).
     let mut best_effort_start: Option<usize> = None;
+    let mut location = Location::default();
+    let mut piped = Vec::new();
     for (seg, segment_shell, best_effort) in &segments {
         if let Some(start) = best_effort_start.take() {
             retain_proven_from(&mut findings, start);
         }
         if *best_effort {
             best_effort_start = Some(findings.len());
+        }
+        if !matches!(seg.preceding_separator.as_deref(), Some("|" | "|&")) {
+            piped.clear();
+        }
+        let windows_deletion = windows_folder_deletion(seg, *segment_shell, &location, &piped);
+        // Only a later command can use what this one lists or enters.
+        let effective = (segments.len() > 1)
+            .then(|| crate::rules::command::resolve_effective_segment(seg, *segment_shell).ok())
+            .flatten();
+        if let Some(effective) = effective {
+            let command = effective.command.as_deref().unwrap_or_default();
+            let command = crate::rules::command::normalize_cmd_base(command, *segment_shell);
+            piped = match segment_shell {
+                ShellType::PowerShell => powershell_listed_paths(&command, &effective.args),
+                _ => Vec::new(),
+            };
+            location.follow(seg, &command, &effective.args, *segment_shell, |path| {
+                expand_known_path(path, env_map).ok()
+            });
+        }
+        if let Some(target) = windows_deletion {
+            findings.push(finding(
+                RuleId::BlastWritesSystemPath,
+                Severity::High,
+                "destructive command targets a system path",
+                "The command deletes a whole drive, a Windows system folder or a user's own \
+                 folder with everything in it. Name the folder inside it that should go.",
+                Evidence::Text {
+                    detail: format!("deletes '{target}' and everything below it"),
+                },
+            ));
+            continue;
         }
         let parsed = match parse_fs_op(seg, *segment_shell) {
             Ok(Some(parsed)) => parsed,
@@ -438,7 +497,52 @@ pub fn cheap_check(
                     continue;
                 }
             };
-            if is_system_path(&resolved_target, env_map.get("HOME").map(String::as_str)) {
+            let home = env_map.get("HOME").map(String::as_str);
+            // `cd / && rm -rf *`: only what takes the whole folder. A pattern
+            // for some of its files is common there.
+            let last_part = target.rsplit('/').find(|part| !part.is_empty());
+            let takes_folder = parsed.op == FsOp::Rm
+                && parsed.recursive
+                && last_part.is_some_and(|part| {
+                    !protected_folders::has_wildcard(part)
+                        || protected_folders::takes_any_name(part)
+                });
+            let resolved_target = takes_folder
+                .then(|| location.posix_path(&resolved_target))
+                .flatten()
+                .unwrap_or(resolved_target);
+            let is_pattern = protected_folders::has_wildcard(&resolved_target);
+            let personal = match parsed.op {
+                FsOp::Rm => {
+                    (parsed.recursive || is_pattern)
+                        && protected_folders::takes_personal_folder(&resolved_target, home)
+                }
+                // `mv ~/Documents/* /Volumes/Backup` keeps the files.
+                FsOp::Mv if parsed.targets.last().is_some_and(|to| to == "/dev/null") => {
+                    protected_folders::takes_personal_folder(&resolved_target, home)
+                }
+                FsOp::Mv | FsOp::Chmod => protected_folders::takes_keys(&resolved_target, home),
+                FsOp::FindDelete => {
+                    !parsed.picks
+                        && protected_folders::takes_personal_folder(&resolved_target, home)
+                }
+                FsOp::RsyncDelete => false,
+            };
+            if personal {
+                findings.push(finding(
+                    RuleId::BlastWritesSystemPath,
+                    Severity::High,
+                    "destructive command targets a system path",
+                    "This destructive command takes a whole folder of personal files, keys or \
+                     settings, which cannot be made again. Name the files inside it that \
+                     should go, or run `tirith preview` to see the exact impact first.",
+                    Evidence::Text {
+                        detail: format!(
+                            "target '{target}' resolves to personal folder '{resolved_target}'"
+                        ),
+                    },
+                ));
+            } else if is_system_path(&resolved_target, home) {
                 findings.push(finding(
                     RuleId::BlastWritesSystemPath,
                     Severity::High,
@@ -695,6 +799,115 @@ fn parse_fs_op(
     Ok(parse_op_for_leader(&leader, &args))
 }
 
+/// The drive, system folder or home folder that a PowerShell or `cmd` command
+/// deletes with everything in it (`Remove-Item C:\\Windows -Recurse`, `rd /s
+/// C:\\`). `piped` holds what `Get-ChildItem` in front of it lists.
+fn windows_folder_deletion(
+    seg: &tokenize::Segment,
+    shell: ShellType,
+    location: &Location,
+    piped: &[String],
+) -> Option<String> {
+    let words = match shell {
+        ShellType::Cmd => protected_folders::cmd_words(&seg.raw),
+        ShellType::PowerShell => {
+            let effective = crate::rules::command::resolve_effective_segment(seg, shell).ok()?;
+            effective
+                .command
+                .iter()
+                .chain(&effective.args)
+                .flat_map(|arg| arg.split(','))
+                .map(|arg| crate::rules::command::normalize_shell_token(arg.trim(), shell))
+                .collect()
+        }
+        _ => return None,
+    };
+    let (leader, words) = words.split_first()?;
+    let leader = crate::rules::command::normalize_cmd_base(leader, shell).to_ascii_lowercase();
+    let deletes = matches!(leader.as_str(), "rd" | "rmdir" | "del" | "erase")
+        || (shell == ShellType::PowerShell
+            && matches!(leader.as_str(), "remove-item" | "ri" | "rm"));
+    let recursive = words.iter().any(|word| {
+        let word = word.to_ascii_lowercase();
+        if shell == ShellType::Cmd {
+            return word == "/s";
+        }
+        let name = word.split(':').next().unwrap_or_default();
+        name.strip_prefix('-')
+            .is_some_and(|name| !name.is_empty() && "recurse".starts_with(name))
+            || matches!(name, "-rf" | "-fr")
+    });
+    if !deletes || !recursive {
+        return None;
+    }
+    let mut paths = powershell_paths(words).peekable();
+    // PowerShell also runs on Linux and macOS.
+    let takes_folder = |path: &&str| {
+        protected_folders::takes_windows_folder(path, location)
+            || shell == ShellType::PowerShell && is_system_path(path, None)
+    };
+    let found = if paths.peek().is_some() {
+        paths.find(takes_folder)
+    } else {
+        piped.iter().map(String::as_str).find(takes_folder)
+    };
+    found.map(str::to_string)
+}
+
+/// The words that are no options, and the value of `-Path:C:\\x`.
+fn powershell_paths(words: &[String]) -> impl Iterator<Item = &str> {
+    words
+        .iter()
+        .filter_map(|word| match word.strip_prefix('-') {
+            None => (!word.is_empty()).then_some(word.as_str()),
+            Some(option) => {
+                let (name, value) = option.split_once(':')?;
+                let name = name.to_ascii_lowercase();
+                (!name.is_empty()
+                    && ["path", "literalpath"]
+                        .iter()
+                        .any(|full| full.starts_with(&name)))
+                .then_some(value)
+            }
+        })
+}
+
+/// What `Get-ChildItem C:\\Windows` hands to the command behind the pipe: all of
+/// the folder, unless it picks some of it.
+fn powershell_listed_paths(command: &str, args: &[String]) -> Vec<String> {
+    let lists_content = match command.to_ascii_lowercase().as_str() {
+        "get-childitem" | "gci" | "ls" | "dir" => true,
+        "get-item" | "gi" => false,
+        _ => return Vec::new(),
+    };
+    let words: Vec<String> = args
+        .iter()
+        .flat_map(|arg| arg.split(','))
+        .map(|arg| crate::rules::command::normalize_shell_token(arg.trim(), ShellType::PowerShell))
+        .collect();
+    let picks = words.iter().any(|word| {
+        word.strip_prefix('-').is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            ["fi", "i", "e"].iter().any(|start| name.starts_with(start)) || name == "file"
+        })
+    });
+    if picks {
+        return Vec::new();
+    }
+    let mut paths: Vec<String> = powershell_paths(&words).map(str::to_string).collect();
+    if paths.is_empty() {
+        paths.push(".".to_string());
+    }
+    if lists_content {
+        for path in &mut paths {
+            if !protected_folders::has_wildcard(path) {
+                path.push_str("\\*");
+            }
+        }
+    }
+    paths
+}
+
 fn segment_has_destructive_marker(seg: &tokenize::Segment, shell: ShellType) -> bool {
     let words = tokenize::split_words(&crate::rules::command::normalize_shell_token(
         &seg.raw, shell,
@@ -799,6 +1012,7 @@ fn parse_simple(op: FsOp, args: &[String]) -> ParsedFsOp {
     }
 
     ParsedFsOp {
+        picks: false,
         op,
         recursive,
         targets,
@@ -835,7 +1049,17 @@ fn parse_find(args: &[String]) -> Option<ParsedFsOp> {
         targets.push(".".to_string());
     }
 
+    // Neither of these leaves a file out.
+    let picks = args[idx..].iter().any(|arg| {
+        arg.starts_with('-')
+            && !matches!(
+                arg.as_str(),
+                "-delete" | "-depth" | "-d" | "-mindepth" | "-mount" | "-print" | "-x" | "-xdev"
+            )
+    });
+
     Some(ParsedFsOp {
+        picks,
         op: FsOp::FindDelete,
         recursive: true,
         targets,
@@ -861,6 +1085,7 @@ fn parse_rsync(args: &[String]) -> Option<ParsedFsOp> {
         .collect();
 
     Some(ParsedFsOp {
+        picks: false,
         op: FsOp::RsyncDelete,
         recursive: true,
         targets,
@@ -1058,6 +1283,12 @@ fn is_protected_root(path: &str) -> bool {
             | "/sys"
             | "/proc"
             | "/dev"
+            | "/Users"
+            | "/System"
+            | "/Library"
+            | "/private"
+            | "/private/etc"
+            | "/private/var"
     )
 }
 
@@ -1083,6 +1314,9 @@ fn is_system_path(path: &str, home: Option<&str>) -> bool {
 
     // POSIX-string classification only — never `std::path::Path`, whose
     // host-defined semantics rewrite these `/`-rooted operands on Windows.
+    // `~/projects/*/../*` leaves the folder of its first wildcard again.
+    let without_parents = path.contains("/..").then(|| posix_lexical(path));
+    let path = without_parents.as_deref().unwrap_or(path);
     let first_glob = path.find(['*', '?', '[']);
     let candidate = if let Some(index) = first_glob {
         let prefix = &path[..index];
@@ -1103,12 +1337,13 @@ fn is_system_path(path: &str, home: Option<&str>) -> bool {
     if is_protected_root(&candidate) {
         return true;
     }
+    // Below the home folder a wildcard picks some files of one folder
+    // (`~/project/build/*`), so only the home folder itself counts.
     home.is_some_and(|home| {
-        let home = posix_lexical(home);
-        candidate == home
-            || (first_glob.is_some()
-                && (candidate == home
-                    || candidate.starts_with(&format!("{}/", home.trim_end_matches('/')))))
+        candidate == posix_lexical(home)
+            // Only on Windows is `/c` a drive.
+            || protected_folders::drive_path(home).is_some()
+                && protected_folders::takes_windows_system_folder(path)
     })
 }
 
@@ -1281,7 +1516,7 @@ fn glob_in_cwd(
 
 /// Component glob matcher supporting `*`, `?`, bracket sets/ranges, and bracket
 /// negation (`[!x]`/`[^x]`). Memoization bounds adversarial backtracking.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
@@ -2022,6 +2257,103 @@ mod tests {
                     .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath),
                 "protected absolute target escaped classification: {input} -> {findings:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_below_home_is_no_system_path_unless_it_takes_a_personal_folder() {
+        let blocked = |input: &str| {
+            // The second is what Windows says, also below Git Bash.
+            let [on_unix, on_windows] = ["/Users/alice", "C:\\Users\\alice"].map(|home| {
+                let env = HashMap::from([("HOME".to_string(), home.to_string())]);
+                cheap_check(input, ShellType::Posix, &env)
+                    .iter()
+                    .any(|finding| finding.rule_id == RuleId::BlastWritesSystemPath)
+            });
+            assert_eq!(on_unix, on_windows, "{input}");
+            on_unix
+        };
+        for input in [
+            "rm -rf ~/projects/app/build/*",
+            "rm ~/projects/app/*.log",
+            "rm -f ~/Downloads/*.zip",
+            "rm -f ~/Documents/*.tmp",
+            "rm -rf ~/projects/site/dist/*",
+            "find ~/Documents -name .DS_Store -delete",
+            "rm -rf ~/Library/Caches/*",
+            "rm -rf ~/projects/*/node_modules",
+            "rm -rf \"$HOME/.gradle/caches/\"*",
+            "rm -rf ~/Documents/old",
+            "rm -rf ~/Documents.bak",
+            "mv notes.txt ~/Documents",
+            "mv ~/Documents/* /Volumes/Backup/",
+            "chmod 600 ~/.ssh/*",
+            "rm ~/.ssh/cm-*",
+            "rm -rf *",
+            "cd ~/projects/app && rm -rf *",
+            "cd ~ && rm -rf .cache/pip/*",
+            "cd ~ && rm -rf old*",
+            "cd / && cd - && rm -rf *",
+            "cd / && cd \"$FOLDER\" && rm -rf *",
+            "cd /; ls | (cd /tmp/x; rm -rf *)",
+            "(cd / && ls); rm -rf *",
+            "bash -c 'cd /'; rm -rf *",
+            "rm ~/Documents",
+        ] {
+            assert!(!blocked(input), "{input}");
+        }
+        for input in [
+            "rm -rf ~/*",
+            "rm -rf ~/.*",
+            "rm -rf ~/D*",
+            "rm -rf ~/*/node_modules",
+            "rm -rf ~/Documents",
+            "rm -rf ~/Documents/",
+            "rm -rf ~/Documents/*",
+            "rm -rf ~/projects/../Library/*",
+            "rm -rf \"$HOME/.ssh\"",
+            "rm -rf ~/projects/*/../../*",
+            "rm -rf ~/projects/*/../../../*",
+            "rm -rf /Users",
+            "rm -rf ~/projects/*/../..",
+            "rm -rf ~/projects/*/../../.ssh",
+            "rm ~/.ssh/id_*",
+            "chmod -R 000 ~/.ssh/*",
+            "mv ~/.ssh/* /tmp/x",
+            "mv ~/Documents/* /dev/null",
+            "cd / && rm -rf *",
+            "cd ~ && rm -rf *",
+            "cd ~ || exit; rm -rf ./*",
+            "cd; rm -rf .",
+            "cd ~ && cd Documents && rm -rf *",
+            "rm -rf ~/projects/*",
+            "rm -rf ~/Library/Application\\ Support",
+            "find ~/Documents -delete",
+            "find ~/Documents/* -mindepth 1 -delete",
+            "cd ~/projects && rm -rf ../*",
+            "sudo sh -c 'cd / && rm -rf *'",
+        ] {
+            assert!(blocked(input), "{input}");
+        }
+    }
+
+    #[test]
+    fn git_bash_names_the_folders_of_windows_with_their_drive() {
+        let blocked = |home: &str, input: &str| {
+            let env = HashMap::from([("HOME".to_string(), home.to_string())]);
+            !cheap_check(input, ShellType::Posix, &env).is_empty()
+        };
+        for input in [
+            "rm -rf /c",
+            "rm -rf /c/*",
+            "rm -rf /c/Windows/System32",
+            "rm -rf /c/Users/alice/Documents",
+        ] {
+            assert!(blocked("C:\\Users\\alice", input), "{input}");
+            assert!(!blocked("/home/alice", input), "{input}");
+        }
+        for input in ["rm -rf /c/build", "rm -rf /d/work/*", "rm -rf /tmp/x"] {
+            assert!(!blocked("C:\\Users\\alice", input), "{input}");
         }
     }
 

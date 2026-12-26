@@ -9867,9 +9867,13 @@ fn push_control_prefix_body(
         return;
     }
     let body = args.join(" ");
-    let first_is_static = args
-        .first()
-        .is_some_and(|arg| crate::rules::command::command_name_is_statically_bound(arg, shell));
+    // `while IFS="$(printf '\\t')" read -r line`: the command stands behind the
+    // assignments, and what they run is read with the body.
+    let name = args
+        .iter()
+        .find(|arg| shell != ShellType::Posix || !tokenize::is_env_assignment(arg));
+    let first_is_static =
+        name.is_none_or(|arg| crate::rules::command::command_name_is_statically_bound(arg, shell));
     if !first_is_static {
         record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
     } else if !body.trim().is_empty() {
@@ -11248,6 +11252,221 @@ fn child_behind_options(
     DelegationChild::Argv(index)
 }
 
+/// Programs that start the command in their arguments: the words in front of it
+/// (`uv run CMD`) and how many operands come before the command (`direnv exec
+/// DIR CMD`).
+const LAUNCHERS: &[(&str, &[&str], usize)] = &[
+    ("arch", &[], 0),
+    ("aws-vault", &["exec"], 1),
+    ("bundle", &["exec"], 0),
+    ("busybox", &[], 0),
+    ("bwrap", &[], 0),
+    ("caffeinate", &[], 0),
+    ("conda", &["run"], 0),
+    ("direnv", &["exec"], 1),
+    ("doppler", &["run"], 0),
+    ("entr", &[], 0),
+    ("fakeroot", &[], 0),
+    ("firejail", &[], 0),
+    ("mamba", &["run"], 0),
+    ("mise", &["exec", "x"], 0),
+    ("nix", &["develop", "shell"], 0),
+    ("op", &["run"], 0),
+    ("pdm", &["run"], 0),
+    ("pipenv", &["run"], 0),
+    ("pkexec", &[], 0),
+    ("poetry", &["run"], 0),
+    ("run0", &[], 0),
+    ("runuser", &[], 0),
+    ("script", &[], 1),
+    ("toybox", &[], 0),
+    ("unbuffer", &[], 0),
+    ("uv", &["run"], 0),
+    ("xcrun", &[], 0),
+    ("yarn", &["exec"], 0),
+];
+
+/// Programs that hand a text to a shell, with the options in front of it.
+const TEXT_LAUNCHERS: &[(&str, &[&str])] = &[
+    ("entr", &["-s"]),
+    ("nix-shell", &["--run", "--command"]),
+    ("rbash", &["-c"]),
+    ("runuser", &["-c", "--command", "--session-command"]),
+    ("script", &["-c", "--command"]),
+    ("sg", &["-c"]),
+    ("su", &["-c", "--command", "--session-command"]),
+];
+
+/// How many readings of one launcher's arguments are analyzed.
+const MAX_LAUNCHED_LINES: usize = 6;
+
+/// How many launchers inside a launcher (`uv run poetry run …`) are read one
+/// by one. Of a longer chain only the last ones are.
+const MAX_LAUNCHERS_INSIDE: usize = 2;
+
+fn starts_other_commands(command: &str) -> bool {
+    matches!(command, "trap" | "watch")
+        || LAUNCHERS.iter().any(|(name, ..)| *name == command)
+        || TEXT_LAUNCHERS.iter().any(|(name, _)| *name == command)
+}
+
+/// The command lines a program like `trap`, `busybox`, `su -c` or `uv run`
+/// starts. Where the options leave open which word is the command, each
+/// reading is returned: these lines only add findings.
+pub(crate) fn launched_command_lines(
+    command: &str,
+    args: &[String],
+    shell: ShellType,
+) -> Vec<(String, ShellType)> {
+    let words: Vec<String> = args
+        .iter()
+        .map(|arg| crate::rules::command::normalize_shell_token(arg, shell))
+        .collect();
+    let mut lines = Vec::new();
+    if command == "trap" {
+        // `trap COMMAND SIGNAL…`; `trap - INT` resets and `trap -l` lists.
+        let start = usize::from(words.first().is_some_and(|word| word == "--"));
+        if words.len() >= start + 2 && !words[start].starts_with('-') {
+            lines.push((shell_text(&args[start], shell), shell));
+        }
+        return lines;
+    }
+    if let Some((_, options)) = TEXT_LAUNCHERS.iter().find(|(name, _)| *name == command) {
+        for (index, word) in words.iter().enumerate() {
+            // `script -qc TEXT`
+            let clustered = word.starts_with('-')
+                && !word.starts_with("--")
+                && options.iter().any(|option| {
+                    option.len() == 2 && word.len() > 2 && word.ends_with(&option[1..])
+                });
+            if clustered || options.contains(&word.as_str()) {
+                if let Some(text) = args.get(index + 1) {
+                    lines.push((shell_text(text, shell), ShellType::Posix));
+                }
+            } else if let Some((option, text)) = word.split_once('=') {
+                if options.contains(&option) {
+                    lines.push((text.to_string(), ShellType::Posix));
+                }
+            }
+        }
+    }
+    let (first, operands) = match LAUNCHERS.iter().find(|(name, ..)| *name == command) {
+        Some((_, [], operands)) => (0, *operands),
+        Some((_, before, operands)) => {
+            let Some(at) = words
+                .iter()
+                .position(|word| before.contains(&word.as_str()))
+            else {
+                return lines;
+            };
+            (at + 1, *operands)
+        }
+        None if command == "watch" => (0, 0),
+        None => return lines,
+    };
+    let is_shell = |word: &str| {
+        matches!(
+            crate::rules::command::normalize_cmd_base(word, shell).as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+        )
+    };
+    let launchers: Vec<usize> = (first..words.len())
+        .filter(|index| {
+            let name = crate::rules::command::normalize_cmd_base(&words[*index], shell);
+            LAUNCHERS.iter().any(|(launcher, ..)| *launcher == name) || name == "watch"
+        })
+        .collect();
+    if launchers.len() > MAX_LAUNCHERS_INSIDE {
+        // Several readings of each would be more work with every launcher.
+        let at = launchers[launchers.len() - MAX_LAUNCHERS_INSIDE];
+        lines.push((args[at..].join(" "), shell));
+        return lines;
+    }
+    let mut starts = Vec::new();
+    let mut behind_option = false;
+    let mut left = operands + 1;
+    for index in first..words.len() {
+        let word = words[index].as_str();
+        if word == "--" {
+            starts.push(index + 1);
+            break;
+        }
+        // `bwrap --ro-bind / / bash -c …`: no matter what the options take.
+        let runs_text = is_shell(word)
+            && words.get(index + 1).is_some_and(|option| {
+                option.starts_with('-') && !option.starts_with("--") && option.contains('c')
+            });
+        if runs_text {
+            starts.push(index);
+            break;
+        }
+        if left == 0 {
+            continue;
+        }
+        if word.starts_with('-') {
+            behind_option = true;
+            continue;
+        }
+        starts.push(index);
+        if launchers.contains(&index) {
+            // The analysis of this one reads what is behind it.
+            break;
+        }
+        // The word behind an option may be its value.
+        if !std::mem::take(&mut behind_option) {
+            left -= 1;
+        }
+    }
+    starts.truncate(MAX_LAUNCHED_LINES);
+    for start in starts {
+        let rest = args.get(start..).unwrap_or_default();
+        if rest.is_empty() {
+            continue;
+        }
+        lines.push(if command == "watch" {
+            // `watch` joins its words for `sh -c`.
+            let text: Vec<String> = rest.iter().map(|word| shell_text(word, shell)).collect();
+            (text.join(" "), ShellType::Posix)
+        } else {
+            (rest.join(" "), shell)
+        });
+    }
+    lines
+}
+
+/// The shell or interpreter such a program starts to read its orders from the
+/// pipe: `pkexec sh`, `uv run python -`.
+pub(crate) fn launched_stdin_program(
+    command: &str,
+    args: &[String],
+    shell: ShellType,
+) -> Option<String> {
+    let mut remaining_bodies = MAX_POSIX_DISPATCH_JOIN_BODIES;
+    launched_command_lines(command, args, shell)
+        .into_iter()
+        .find_map(|(line, line_shell)| {
+            let first = tokenize::tokenize(&line, line_shell).into_iter().next()?;
+            let (program, args) = resolve_wrapped_command_for_shell(&first, line_shell)?;
+            let program = crate::rules::command::normalize_cmd_base(&program, line_shell);
+            let args = crate::escalation::args_without_redirections(&args);
+            let reads = match posix_non_shell_interpreter_input_mode(&program, &args) {
+                Some(mode) => matches!(mode, PosixInterpreterInputMode::StdinProgram),
+                None => {
+                    matches!(
+                        program.as_str(),
+                        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+                    ) && posix_command_accepts_pipeline_as_code(
+                        &program,
+                        &args,
+                        0,
+                        &mut remaining_bodies,
+                    )
+                }
+            };
+            reads.then_some(program)
+        })
+}
+
 /// Analyze a command line that another program runs in a shell. Like the child
 /// of a wrapper that is only read for its findings, it never makes the
 /// analysis incomplete.
@@ -11286,15 +11505,24 @@ fn push_best_effort_command_line(
 }
 
 /// Whether a shell takes its program from a download or a decoder:
-/// `bash <(curl URL)`, `sh -c "$(… | base64 -d)"`. Nobody sees that text, so it
-/// stops the check behind a wrapper just as it does without one.
+/// `bash <(curl URL)`, `sh -c "$(… | base64 -d)"`, also in the text of another
+/// shell (`bash -c 'source <(curl URL)'`). Nobody sees that text, so it stops
+/// the check behind a wrapper just as it does without one.
 fn runs_brought_code(words: &[String], shell: ShellType) -> bool {
-    let is_shell = words.first().is_some_and(|word| {
-        matches!(
-            crate::rules::command::normalize_cmd_base(word, shell).as_str(),
-            "sh" | "bash" | "dash" | "zsh" | "ksh"
-        )
-    });
+    runs_brought_code_depth(words, shell, 0)
+}
+
+fn runs_brought_code_depth(words: &[String], shell: ShellType, depth: usize) -> bool {
+    let Some(name) = words
+        .first()
+        .map(|word| crate::rules::command::normalize_cmd_base(word, shell))
+    else {
+        return false;
+    };
+    let is_shell = matches!(name.as_str(), "sh" | "bash" | "dash" | "zsh" | "ksh");
+    if !is_shell && !matches!(name.as_str(), "eval" | "source" | ".") {
+        return false;
+    }
     let program = words
         .iter()
         .skip(1)
@@ -11302,10 +11530,33 @@ fn runs_brought_code(words: &[String], shell: ShellType) -> bool {
         .map(|at| words[at + 1..].join(" "));
     // Only the substitution itself: `bash "$(pwd)/run.sh" --url http://…` runs a
     // file of this computer.
+    if program.is_some_and(|text| {
+        leading_substitution(text.trim_start_matches('"')).is_some_and(brings_in_code)
+    }) {
+        return true;
+    }
+    const MAX_DEPTH: usize = 4;
     is_shell
-        && program.is_some_and(|text| {
-            leading_substitution(text.trim_start_matches('"')).is_some_and(brings_in_code)
+        && depth < MAX_DEPTH
+        && command_string(words, shell).is_some_and(|text| {
+            tokenize::tokenize(&text, ShellType::Posix)
+                .iter()
+                .filter_map(|segment| resolve_wrapped_command_for_shell(segment, ShellType::Posix))
+                .any(|(command, args)| {
+                    let words: Vec<String> = std::iter::once(command).chain(args).collect();
+                    runs_brought_code_depth(&words, ShellType::Posix, depth + 1)
+                })
         })
+}
+
+/// The text of `bash -c TEXT` when it can be read.
+fn command_string(words: &[String], shell: ShellType) -> Option<String> {
+    let option = words.get(1..)?.iter().position(|word| {
+        word.strip_prefix('-')
+            .is_some_and(|letters| !letters.starts_with('-') && letters.contains('c'))
+    })?;
+    let text = words.get(option + 2)?;
+    static_wrapper_word(text, shell).or_else(|| double_quoted_text(text))
 }
 
 /// The commands in the substitution a text starts with.
@@ -12844,9 +13095,16 @@ fn alias_command_global_range(segment: &tokenize::Segment) -> Option<std::ops::R
 
     let mut cursor = 0usize;
     for (index, word) in words.iter().enumerate().take(command_index + 1) {
-        let relative = segment.raw.get(cursor..)?.find(word)?;
+        let rest = segment.raw.get(cursor..)?;
+        let (relative, length) = rest.char_indices().find_map(|(start, _)| {
+            let found = &rest[start..];
+            (!found.starts_with("\\\n"))
+                .then(|| joined_word_length(found, word))
+                .flatten()
+                .map(|length| (start, length))
+        })?;
         let start = cursor.checked_add(relative)?;
-        let end = start.checked_add(word.len())?;
+        let end = start.checked_add(length)?;
         if index == command_index {
             return Some(
                 segment.byte_range.start.checked_add(start)?
@@ -12856,6 +13114,19 @@ fn alias_command_global_range(segment: &tokenize::Segment) -> Option<std::ops::R
         cursor = end;
     }
     None
+}
+
+/// How many bytes of `text` spell `word`: a backslash with the line break
+/// behind it may stand anywhere in it (`si\\⏎nk` is `sink`).
+fn joined_word_length(text: &str, word: &str) -> Option<usize> {
+    let mut rest = text;
+    for expected in word.chars() {
+        while let Some(joined) = rest.strip_prefix("\\\n") {
+            rest = joined;
+        }
+        rest = rest.strip_prefix(expected)?;
+    }
+    Some(text.len() - rest.len())
 }
 
 fn expand_literal_alias_body(
@@ -12896,14 +13167,14 @@ fn expand_literal_alias_body(
             return Some(body);
         };
         let command_start = segment.byte_range.start;
-        if body.get(command_start..command_start + command_raw.len()) != Some(command_raw) {
+        let Some(length) = body
+            .get(command_start..)
+            .and_then(|rest| joined_word_length(rest, command_raw))
+        else {
             record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
             return None;
-        }
-        body.replace_range(
-            command_start..command_start + command_raw.len(),
-            replacement,
-        );
+        };
+        body.replace_range(command_start..command_start + length, replacement);
     }
     record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
     None
@@ -13522,7 +13793,10 @@ fn scan_literal_posix_aliases(raw: &str, shell: ShellType, scan: &mut Executable
             && range.end <= upper_bound
             && raw.is_char_boundary(range.start)
             && raw.is_char_boundary(range.end)
-            && raw.get(range.clone()) == Some(expected.as_str());
+            && raw
+                .get(range.clone())
+                .and_then(|text| joined_word_length(text, expected))
+                == Some(range.len());
         let Some(next_projected) = projected
             .checked_sub(range.len())
             .and_then(|size| size.checked_add(replacement.len()))
@@ -13777,7 +14051,28 @@ fn trusted_init_emitter_argv(argv: &[&str]) -> bool {
             true
         }
         ("mise", ["activate", target]) => shell(target),
-        ("kubectl", ["completion", target]) => shell(target),
+        ("nodenv" | "jenv" | "goenv" | "plenv", ["init", "-"]) => true,
+        ("nodenv" | "jenv" | "goenv" | "plenv", ["init", "-", target]) => shell(target),
+        ("conda" | "mamba", [target, "hook"]) => target
+            .strip_prefix("shell.")
+            .is_some_and(|target| shell(target) || target == "posix"),
+        ("oh-my-posh", ["init", target]) => shell(target),
+        ("atuin", ["init", target, options @ ..]) => {
+            let known = |option: &&str| {
+                matches!(
+                    *option,
+                    "--disable-up-arrow" | "--disable-ctrl-r" | "--disable-ai"
+                )
+            };
+            shell(target) && options.iter().all(known)
+        }
+        ("opam", ["env"]) => true,
+        ("minikube", ["docker-env"] | ["podman-env"]) => true,
+        ("kubectl" | "helm" | "minikube" | "docker" | "k3d" | "kind", ["completion", target]) => {
+            shell(target)
+        }
+        ("rustup", ["completions", target]) => shell(target),
+        ("uv" | "uvx", ["generate-shell-completion", target]) => shell(target),
         ("fzf", ["--bash" | "--zsh" | "--fish"]) => true,
         _ => false,
     }
@@ -14396,6 +14691,20 @@ fn scan_literal_shell_wrappers(raw: &str, shell: ShellType, scan: &mut Executabl
             }
             wrapper if shell == ShellType::Fish && FISH_EXTERNAL_WRAPPERS.contains(&wrapper) => {
                 push_fish_wrapper_child(wrapper, &args, &segment, scan);
+            }
+            // The GNU tools as Homebrew names them.
+            "gtimeout" | "gnice" | "gstdbuf"
+                if matches!(shell, ShellType::Posix | ShellType::Fish) =>
+            {
+                push_best_effort_delegation_child(&command[1..], &args, &segment, shell, scan);
+            }
+            launcher
+                if matches!(shell, ShellType::Posix | ShellType::Fish)
+                    && starts_other_commands(launcher) =>
+            {
+                for (line, line_shell) in launched_command_lines(launcher, &args, shell) {
+                    push_best_effort_command_line(Some(line), line_shell, &segment, scan);
+                }
             }
             "iex" | "invoke-expression" if shell == ShellType::PowerShell => {
                 push_literal_powershell_expression(&args, scan);
@@ -17306,6 +17615,69 @@ const POWERSHELL_WHERE_OBJECT_PARAMETERS: &[&str] = &[
     "value",
 ];
 
+/// The parameters of the commands that create, copy, move, change and remove
+/// items. A name that belongs to only some of them makes an abbreviation
+/// ambiguous here at worst.
+const POWERSHELL_ITEM_PARAMETERS: &[&str] = &[
+    "asbytestream",
+    "container",
+    "credential",
+    "destination",
+    "encoding",
+    "exclude",
+    "filter",
+    "force",
+    "fromsession",
+    "include",
+    "itemtype",
+    "literalpath",
+    "name",
+    "newname",
+    "noclobber",
+    "nonewline",
+    "passthru",
+    "path",
+    "recurse",
+    "stream",
+    "target",
+    "tosession",
+    "type",
+    "usetransaction",
+    "value",
+];
+
+fn is_powershell_item_command(command: &str) -> bool {
+    matches!(
+        command,
+        "set-item"
+            | "si"
+            | "new-item"
+            | "ni"
+            | "clear-item"
+            | "cli"
+            | "rename-item"
+            | "rni"
+            | "ren"
+            | "set-content"
+            | "sc"
+            | "move-item"
+            | "mi"
+            | "move"
+            | "mv"
+            | "copy-item"
+            | "cpi"
+            | "copy"
+            | "cp"
+            | "remove-item"
+            | "ri"
+            | "del"
+            | "erase"
+            | "rd"
+            | "rm"
+            | "rmdir"
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PowerShellParameterMatch {
     NoMatch,
@@ -17390,6 +17762,10 @@ fn powershell_parameter_alias(command: &str, alias: &str) -> Option<&'static str
             "args" => Some("argumentlist"),
             _ => None,
         },
+        _ if is_powershell_item_command(command) => match alias {
+            "lp" | "pspath" => Some("literalpath"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -17401,6 +17777,14 @@ fn powershell_resolve_parameter(
     let Some(parameters) = powershell_command_parameters(command) else {
         return (PowerShellParameterMatch::NoMatch, None);
     };
+    powershell_match_parameter(command, parameters, raw)
+}
+
+fn powershell_match_parameter(
+    command: &str,
+    parameters: &[&'static str],
+    raw: &str,
+) -> (PowerShellParameterMatch, Option<String>) {
     let Some((prefix, value)) = powershell_parameter_token(raw) else {
         return (PowerShellParameterMatch::NoMatch, None);
     };
@@ -18630,6 +19014,117 @@ fn powershell_static_path_values(raw: &str) -> Result<Vec<String>, ()> {
     Ok(values)
 }
 
+/// The path with its wildcards replaced: `dist\\*` names files wherever `dist`
+/// does, and a wildcard cannot stand for the drive of a path.
+fn powershell_path_without_wildcards(raw: &str) -> String {
+    // The registry and the certificate store have no files: a pattern there
+    // stays unread, like every path nobody can judge.
+    let on_other_provider = raw.split(',').any(|path| {
+        let path = path.trim().trim_start_matches(['"', '\'']);
+        match path.split_once("::") {
+            Some((provider, _)) => !provider.to_ascii_lowercase().ends_with("filesystem"),
+            None => path
+                .split_once(':')
+                .is_some_and(|(drive, _)| drive.len() > 1 && !drive.starts_with(['$', '\\'])),
+        }
+    });
+    if on_other_provider {
+        raw.to_string()
+    } else {
+        raw.replace(['*', '?'], "_")
+    }
+}
+
+/// Variables of PowerShell that hold a folder.
+const POWERSHELL_FOLDER_VARIABLES: &[&str] = &[
+    "env:temp",
+    "env:tmp",
+    "env:userprofile",
+    "env:localappdata",
+    "env:appdata",
+    "env:programdata",
+    "home",
+    "pwd",
+    "psscriptroot",
+];
+
+/// Whether a script gives one of these variables a value that need not be a
+/// folder and removes something through it (`$env:TEMP='Function:'; ri
+/// $env:TEMP\\ls`).
+fn powershell_replaces_folder_variable(raw: &str) -> bool {
+    static REMOVES: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:remove-item|ri|del|erase|rd|rm|rmdir)\b").expect("REMOVES")
+    });
+    static SETS_BY_NAME: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)set-variable|new-variable|setenvironmentvariable|\b(?:sv|nv)\s")
+            .expect("SETS_BY_NAME")
+    });
+    let lower = raw.to_ascii_lowercase();
+    let mut used = false;
+    let mut replaced = false;
+    for name in POWERSHELL_FOLDER_VARIABLES {
+        for (at, _) in lower.match_indices(name) {
+            let before = &lower[..at];
+            let after = &lower[at + name.len()..];
+            if after.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_') {
+                continue;
+            }
+            if !before.ends_with('$') && !before.ends_with("${") {
+                // `Set-Item env:TEMP …`
+                replaced |= name.starts_with("env:");
+                continue;
+            }
+            let after = after.strip_prefix('}').unwrap_or(after);
+            used |= after.starts_with(['\\', '/']);
+            let after = after.trim_start();
+            let operator = after.find('=').map(|end| &after[..end]);
+            if operator
+                .is_some_and(|operator| matches!(operator, "+" | "-" | "*" | "/" | "%" | "??"))
+            {
+                replaced = true;
+            } else if let Some(value) = after.strip_prefix('=') {
+                let value = value
+                    .split([';', '\n', '|'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let path = value.trim_matches(['"', '\'']);
+                let on_drive = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && path.get(1..2) == Some(":");
+                replaced |= path.contains(['$', '(', '{', '+', '`', '"', '\''])
+                    || path.contains(':') && !on_drive;
+            }
+        }
+    }
+    used && REMOVES.is_match(raw) && (replaced || SETS_BY_NAME.is_match(raw))
+}
+
+/// `$env:TEMP\\build` as a path on a drive: these variables hold a folder.
+fn powershell_known_folder(raw: &str) -> String {
+    let quoted = raw.strip_prefix('"').unwrap_or(raw);
+    let quote = &raw[..raw.len() - quoted.len()];
+    let Some(rest) = quoted.strip_prefix('$') else {
+        return raw.to_string();
+    };
+    let lower = rest.to_ascii_lowercase();
+    POWERSHELL_FOLDER_VARIABLES
+        .iter()
+        .find_map(|name| {
+            let length = match lower.strip_prefix('{') {
+                Some(inner) => inner
+                    .strip_prefix(name)?
+                    .strip_prefix('}')
+                    .map(|_| name.len() + 2)?,
+                None => lower.strip_prefix(name).map(|_| name.len())?,
+            };
+            let below = &rest[length..];
+            below
+                .starts_with(['\\', '/'])
+                .then(|| format!("{quote}C:\\_{below}"))
+        })
+        .unwrap_or_else(|| raw.to_string())
+}
+
 fn powershell_path_value_continues(raw: &str) -> bool {
     let raw = raw.trim_end();
     if !raw.ends_with(',') {
@@ -18678,6 +19173,7 @@ fn powershell_path_values_from_args(
         raw.push_str(continuation);
         next += 1;
     }
+    let raw = powershell_path_without_wildcards(&raw);
     Ok((powershell_static_path_values(&raw)?, next))
 }
 
@@ -18688,6 +19184,20 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
         All,
     }
 
+    let removes = matches!(
+        command,
+        "remove-item" | "ri" | "del" | "erase" | "rd" | "rm" | "rmdir"
+    );
+    let resolved: Vec<String>;
+    let args = if removes && args.iter().any(|arg| arg.contains('$')) {
+        resolved = args
+            .iter()
+            .map(|arg| powershell_known_folder(arg))
+            .collect();
+        resolved.as_slice()
+    } else {
+        args
+    };
     let positional_paths = match command {
         "set-item" | "si" | "new-item" | "ni" | "clear-item" | "cli" | "rename-item" | "rni"
         | "ren" | "set-content" | "sc" => PositionalPaths::First,
@@ -18730,21 +19240,38 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
             }
             continue;
         }
-        let lower = option.to_ascii_lowercase();
         let delimiter = raw_option
             .char_indices()
             .find_map(|(offset, ch)| matches!(ch, ':' | '=').then_some(offset));
-        let (name, attached) = delimiter.map_or((lower, None), |offset| {
-            let raw_name = raw_option.get(..offset).unwrap_or_default();
-            (
-                crate::rules::command::normalize_powershell_parameter_token(
-                    raw_name,
-                    ShellType::PowerShell,
-                )
-                .to_ascii_lowercase(),
-                raw_option.get(offset + 1..),
-            )
-        });
+        let attached = delimiter
+            .and_then(|offset| raw_option.get(offset + 1..))
+            .map(powershell_path_without_wildcards);
+        let attached = attached.as_deref();
+        // `rm`, `cp` and `mv` are programs outside Windows. Their options
+        // that PowerShell does not know, or cannot tell apart, stop its own
+        // command with an error, so neither changes a function or an alias.
+        let program = matches!(command, "rm" | "rmdir" | "cp" | "mv");
+        let name =
+            match powershell_match_parameter(command, POWERSHELL_ITEM_PARAMETERS, raw_option).0 {
+                PowerShellParameterMatch::Unique(name) => format!("-{name}"),
+                PowerShellParameterMatch::NoMatch if program => return Ok(Vec::new()),
+                PowerShellParameterMatch::Ambiguous if program && option == "-f" => {
+                    return Ok(Vec::new())
+                }
+                // PowerShell may read `-p` as `-Path` and `-i` as `-Include`:
+                // each word counts as a path, no matter which.
+                PowerShellParameterMatch::Ambiguous
+                    if program && matches!(option.as_str(), "-i" | "-p") =>
+                {
+                    let mut paths = Vec::new();
+                    for word in args.iter().filter(|word| !word.starts_with('-')) {
+                        let word = powershell_path_without_wildcards(word);
+                        paths.extend(powershell_static_path_values(&word)?);
+                    }
+                    return Ok(paths);
+                }
+                _ => return Err(()),
+            };
         if matches!(name.as_str(), "-path" | "-literalpath" | "-destination") {
             let (paths, next) = if let Some(attached) = attached.filter(|value| !value.is_empty()) {
                 (powershell_static_path_values(attached)?, index + 1)
@@ -18779,6 +19306,11 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
         if matches!(
             name.as_str(),
             "-value"
+                | "-itemtype"
+                | "-type"
+                | "-target"
+                | "-fromsession"
+                | "-tosession"
                 | "-newname"
                 | "-filter"
                 | "-include"
@@ -19503,6 +20035,9 @@ fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionS
     let mut unresolved_aliases = std::collections::HashSet::<String>::new();
     let mut dispatch_location = false;
     let mut location_stack = Vec::new();
+    if powershell_replaces_folder_variable(raw) {
+        record_shell_execution_gap(&mut scan, ShellExecutionGap::AmbiguousExecutableBody);
+    }
     // The tokenizer keeps separators inside PowerShell parens/braces nested, so
     // every fragment here begins at a real statement boundary.  This is what
     // disambiguates postfix background `&` from unary call `&`.
@@ -24149,11 +24684,46 @@ mod tests {
             assert!(scan.gap.is_none(), "{control:?} -> {scan:?}");
         }
 
-        let filesystem_provider = executable_substitution_scan(
+        for input in [
             "Set-Location C:\\Temp; New-Item report.txt -Value safe",
-            ShellType::PowerShell,
-        );
-        assert!(filesystem_provider.gap.is_none(), "{filesystem_provider:?}");
+            "New-Item -ItemType Directory -Path src",
+            "New-Item -ItemType Directory -Force logs | Out-Null",
+            "New-Item -Type File notes.txt",
+            "New-Item -ItemType SymbolicLink -Path link -Target C:\\Temp",
+            "ni -it Directory out",
+            "rm -r node_modules",
+            "rm -rf node_modules",
+            "rm -f old.log",
+            "Remove-Item -r -fo dist",
+            "Remove-Item .\\dist\\* -Recurse -Force",
+            "del *.log",
+            "cp -r src dst",
+            "cp -a src dst",
+            "Copy-Item *.dll -Destination bin",
+        ] {
+            let scan = executable_substitution_scan(input, ShellType::PowerShell);
+            assert!(scan.gap.is_none(), "{input:?} -> {scan:?}");
+        }
+        for input in [
+            "rm -r Function:prompt",
+            "rm -v Function:prompt",
+            "Remove-Item Function:*",
+            "Remove-Item Alias:cu?l",
+            "Remove-Item -li Alias:curl",
+            "Copy-Item -dest Function:ls -pat Function:evil",
+            "New-Item -ItemType Function -Path Function:ls -Value { whoami }",
+            "New-Item -it File Alias:ls -Target whoami",
+            "Remove-Item F*:\\x",
+            "Remove-Item -Options None x",
+            "Set-Location Function:; rm -r *",
+        ] {
+            let scan = executable_substitution_scan(input, ShellType::PowerShell);
+            assert_eq!(
+                scan.gap,
+                Some(ShellExecutionGap::AmbiguousExecutableBody),
+                "{input:?} -> {scan:?}"
+            );
+        }
 
         for input in [
             "function Wrapper { Set-Item Env:NOTE 'Function:global:Evil' }; Wrapper",
