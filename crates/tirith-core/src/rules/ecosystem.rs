@@ -12,6 +12,19 @@ pub fn check(url: &UrlLike) -> Vec<Finding> {
     check_with_extraction_index(url, None)
 }
 
+/// Whether a command names a program that installs npm packages. Without one, a
+/// `.tgz` file is an ordinary archive (`curl -LO https://example.com/tool.tgz`).
+pub(crate) fn names_npm_client(command: &str) -> bool {
+    command
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
+        .any(|word| {
+            matches!(
+                word,
+                "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "bun" | "bunx" | "corepack" | "deno"
+            )
+        })
+}
+
 pub(crate) fn check_with_extraction_index(
     url: &UrlLike,
     extraction_index: Option<usize>,
