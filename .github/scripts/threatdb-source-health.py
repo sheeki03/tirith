@@ -532,12 +532,12 @@ def workflow_report(path, repository, revision, read, now):
         errors["watcher"] = "; ".join(watcher.errors) or "no conclusive watcher history"
     result = _summary(manifest, now, failures, selected and selected["checked_at"], published, manual,
                       DEFAULT_MAX_HOURS)
-    # The job for the warn-only list keeps no evidence. Its own result is the signal.
+    # The job for the warn-only list keeps no evidence. Two missed or failed nights are the signal.
     watch_list = _History(repository, read, now, bases, workflow="threatdb-watch-list.yml")
     try:
-        by_creation = sorted(watch_list.runs("completed"), key=lambda r: (r["created_at"], r["id"]), reverse=True)
-        if (failure_streak({"workflow_runs": by_creation}, now) or 0) >= 2:
-            result["alerts"].append({"kind": "watch_list_failures"})
+        refreshed = watch_list.runs("success")[0]["updated_at"]
+        if age_seconds(refreshed, now, "watch list refresh") > DEFAULT_MAX_HOURS * 3600:
+            result["alerts"].append({"kind": "stale_watch_list"})
             result["status"] = "alert"
     except pins.PinError as error:
         errors["watch_list"] = str(error)

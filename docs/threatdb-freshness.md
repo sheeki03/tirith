@@ -109,7 +109,7 @@ revision. A comment at the top of each file names its sources and licences.
 
 | File | Contents | How it changes |
 |---|---|---|
-| [`malware_domains.txt`](../crates/tirith/assets/data/malware_domains.txt) | Host names from Emerging Threats rules of the last 365 days. Tirith only **warns** about them. | [Every night](../.github/workflows/threatdb-watch-list.yml) at 02:52 UTC. A list that changes by more than a quarter, or has fewer than 700 names, is refused and the run fails. The daily health report raises an alert after the second failed night in a row. |
+| [`malware_domains.txt`](../crates/tirith/assets/data/malware_domains.txt) | Host names from Emerging Threats rules of the last 365 days. Tirith only **warns** about them. | [Every night](../.github/workflows/threatdb-watch-list.yml) at 02:52 UTC. A list that changes by more than a quarter, or has fewer than 700 names, is refused and the run fails. The daily health report raises an alert after the second night without a refresh. |
 | [`advisory_packages.txt`](../crates/tirith/assets/data/advisory_packages.txt) | Malicious packages from reviewed GitHub advisories and RustSec | By a pull request with the output of `update-threat-indicators.py packages`. It leaves out and prints every record that would block a release people can still install. |
 | [`reported_hosts.txt`](../crates/tirith/assets/data/reported_hosts.txt) | Hosts from Talos, Huntress and Datadog reports. Tirith **blocks** them. | By a pull request, one host at a time. No shared services, hacked businesses or addresses. |
 

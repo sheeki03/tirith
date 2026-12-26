@@ -135,7 +135,7 @@ class LocalActions:
             rows = [r for r in self.runs.values() if is_watcher(r) == ("pins" in workflow)
                     and (status == "completed" or r["conclusion"] == "success")]
             page(f"workflows/{workflow}/runs?branch=main&status={status}", "workflow_runs", rows)
-        page("workflows/threatdb-watch-list.yml/runs?branch=main&status=completed", "workflow_runs", self.watch_list)
+        page("workflows/threatdb-watch-list.yml/runs?branch=main&status=success", "workflow_runs", self.watch_list)
         for number, jobs in self.jobs.items():
             page(f"runs/{number}/jobs?filter=all", "jobs", jobs)
             page(f"runs/{number}/artifacts", "artifacts", self.artifacts.get(number, []))
@@ -384,19 +384,20 @@ class SourceHealthTests(unittest.TestCase):
                 self.assertIsNone(result["consecutive_watcher_failures"])
                 self.assertEqual(result["alerts"], [{"kind": "lag_budget_exceeded", "source": OSSF}])
 
-    def test_a_watch_list_that_fails_twice_or_never_runs_is_reported(self):
-        def failed(number):
-            return workflow_run(number, path=WATCH_LIST, conclusion="failure")
+    def test_a_watch_list_without_a_recent_refresh_is_reported(self):
+        def refreshed(when):
+            return [workflow_run(901, path=WATCH_LIST, updated_at=when)]
 
-        for runs, alerts, errors in (([failed(901)], [], []), ([failed(901), failed(902)], ["watch_list_failures"], []),
+        for runs, alerts, errors in ((refreshed("2026-09-09T00:00:00Z"), [], []),
+                                     (refreshed("2026-09-08T00:00:00Z"), ["stale_watch_list"], []),
                                      ([], [], ["watch_list"])):
-            with self.subTest(runs=len(runs)):
+            with self.subTest(runs=runs):
                 api = LocalActions()
                 api.watch_list = runs
                 api.add(workflow_run(22), self.measurement(NOW))
                 api.add(workflow_run(1, watcher=True))
                 result = api.report()
-                self.assertEqual([a["kind"] for a in result["alerts"] if a["kind"].startswith("watch_list")], alerts)
+                self.assertEqual([a["kind"] for a in result["alerts"] if a["kind"].endswith("watch_list")], alerts)
                 self.assertEqual([name for name in result["collection_errors"] if name == "watch_list"], errors)
                 if alerts or errors:
                     self.assertEqual(result["status"], "alert")
