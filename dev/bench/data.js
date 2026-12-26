@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798303850802,
+  "lastUpdate": 1798309918045,
   "repoUrl": "https://github.com/sheeki03/tirith",
   "entries": {
     "tirith benchmarks": [
@@ -7613,6 +7613,168 @@ window.BENCHMARK_DATA = {
             "name": "task_decision_projection",
             "value": 1034,
             "range": "± 2",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "36009418+sheeki03@users.noreply.github.com",
+            "name": "Sheeki",
+            "username": "sheeki03"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "99319fba8483a25df24de71d583f750cb7bdef39",
+          "message": "Merge pull request #329 from sheeki03/owner/everyday-commands\n\nAllow everyday commands that were refused and catch more dangerous ones",
+          "timestamp": "2026-12-26T23:51:53+05:30",
+          "tree_id": "c3f44ce629d411f1ff8662d65cc3c2d21f3d7c5f",
+          "url": "https://github.com/sheeki03/tirith/commit/99319fba8483a25df24de71d583f750cb7bdef39"
+        },
+        "date": 1798309917385,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "tier1_no_match",
+            "value": 580,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tier1_match",
+            "value": 131,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "full_analysis_clean_command",
+            "value": 197777,
+            "range": "± 938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "full_analysis_with_url",
+            "value": 701982,
+            "range": "± 3344",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "full_analysis_complex_pipeline",
+            "value": 1105072,
+            "range": "± 8979",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "paste_analysis",
+            "value": 527510,
+            "range": "± 16378",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "full_analysis_obfuscated_output",
+            "value": 24530,
+            "range": "± 2150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "byte_scan_clean",
+            "value": 93,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "byte_scan_ansi",
+            "value": 95,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "web3_clean_command_full_analysis",
+            "value": 170036,
+            "range": "± 1130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "web3_parse_benign",
+            "value": 20894,
+            "range": "± 94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "web3_parse_state_changing",
+            "value": 37039,
+            "range": "± 1103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "web3_parse_state_changing_with_cwd",
+            "value": 47205,
+            "range": "± 405",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "web3_parse_state_changing_no_cwd_baseline",
+            "value": 20602,
+            "range": "± 147",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "full_analysis_web3_with_cwd",
+            "value": 607690,
+            "range": "± 3720",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "npm_command_extract",
+            "value": 7355,
+            "range": "± 54",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "task_envelope_decide",
+            "value": 1550,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "web3_guard_merge_repo_scoped",
+            "value": 2549,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "workflow_artifact_model",
+            "value": 21357,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "byte_scan_hostile_64k",
+            "value": 918404,
+            "range": "± 7735",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "effect_inference_mixed_shell",
+            "value": 166582,
+            "range": "± 1083",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "verdict_json_serialization",
+            "value": 465235,
+            "range": "± 9631",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "task_decision_projection",
+            "value": 1001,
+            "range": "± 5",
             "unit": "ns/iter"
           }
         ]
