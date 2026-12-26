@@ -132,6 +132,12 @@ struct Cli {
     #[arg(long)]
     skill_sources: Option<PathBuf>,
 
+    /// Indicator lists kept in this repository, one record per line:
+    /// `LABEL host NAME EVIDENCE` or `LABEL ECOSYSTEM PACKAGE ADVISORY RELEASE...`,
+    /// where the release `*` means every release. Repeatable.
+    #[arg(long)]
+    indicators: Vec<PathBuf>,
+
     /// Curated malicious file-hash companion feed. One record per line:
     /// `<sha256-hex>  tags=process_spawn,...  campaign=<id>  source=ossf|registry-yank`.
     /// Compiled into the v2 FileHash + BehaviorTags sections (so `check_file_sha256`
@@ -2863,6 +2869,84 @@ fn parse_skill_sources_file(path: &Path) -> FeedResult<SkillSources> {
     Ok(sources)
 }
 
+/// The records of the `--indicators` lists.
+#[derive(Debug, Default)]
+struct Indicators {
+    hosts: BTreeMap<ThreatSource, Vec<String>>,
+    packages: Vec<PackageEntry>,
+}
+
+/// Read one indicator list. Every line must be understood: a dropped record
+/// would silently weaken a signed database.
+fn parse_indicators(contents: &str, indicators: &mut Indicators) -> FeedResult<()> {
+    let mut records = 0;
+    for (index, line) in contents.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let refuse = || format!("line {} is not a valid indicator", index + 1);
+        let words: Vec<&str> = line.split(' ').collect();
+        if words.contains(&"") {
+            return Err(refuse());
+        }
+        match words[..] {
+            [label @ ("reviewed" | "emerging-threats"), "host", host, _evidence] => {
+                if canonical_threat_hostname(host).as_deref() != Some(host) {
+                    if label == "reviewed" {
+                        return Err(refuse());
+                    }
+                    // This list is refreshed without a person. One odd name must
+                    // not stop the build of everything else.
+                    eprintln!("  skipped {host:?}: not a host name");
+                    continue;
+                }
+                // Installed clients know the label for Tirith's own reviewed entries.
+                let source = match label {
+                    "reviewed" => ThreatSource::ExfilEndpoint,
+                    _ => ThreatSource::EmergingThreats,
+                };
+                let hosts = indicators.hosts.entry(source).or_default();
+                hosts.push(host.to_string());
+            }
+            [label @ ("github" | "rustsec"), ecosystem, name, advisory, ref versions @ ..] => {
+                let ecosystem = Ecosystem::from_name(ecosystem).ok_or_else(refuse)?;
+                let every = versions == ["*"];
+                if canonical_package_name(ecosystem, name) != name
+                    || versions.is_empty()
+                    || !(every
+                        || versions
+                            .iter()
+                            .all(|v| v.starts_with(|c: char| c.is_ascii_digit())))
+                {
+                    return Err(refuse());
+                }
+                indicators.packages.push(PackageEntry {
+                    ecosystem,
+                    name: name.to_string(),
+                    affected_versions: versions
+                        .iter()
+                        .filter(|_| !every)
+                        .map(ToString::to_string)
+                        .collect(),
+                    all_versions_malicious: every,
+                    source: match label {
+                        "github" => ThreatSource::GithubAdvisory,
+                        _ => ThreatSource::RustSec,
+                    },
+                    confidence: Confidence::Confirmed,
+                    reference: Some(advisory.to_string()),
+                });
+            }
+            _ => return Err(refuse()),
+        }
+        records += 1;
+    }
+    if records == 0 {
+        return Err("the list has no records".to_string());
+    }
+    Ok(())
+}
+
 /// Read and parse the curated malicious file-hash companion feed. Fail-closed for
 /// the same reason as [`parse_exfil_endpoints_file`]: `--file-hashes <path>` means
 /// the operator INTENDED that feed, so an unreadable path must abort the build
@@ -3169,9 +3253,12 @@ fn unique_package_count(entries: &[PackageEntry]) -> usize {
 /// Project rich package claims into the one-record-per-registry-key legacy v1
 /// model. V2 must not use this projection: its format can retain independent
 /// source/scope/evidence claims for the same package.
-fn project_v1_packages(entries: Vec<PackageEntry>) -> Vec<PackageEntry> {
+fn project_v1_packages(mut entries: Vec<PackageEntry>) -> Vec<PackageEntry> {
     let mut by_key: BTreeMap<PackageKey, PackageEntry> = BTreeMap::new();
 
+    // Clients up to 0.5.3 skip a record whose label they do not know. The older
+    // sources come first and keep their label, so nobody loses a record.
+    entries.sort_by_key(|entry| entry.source >= ThreatSource::GithubAdvisory);
     for entry in entries {
         let key = PackageKey {
             ecosystem: entry.ecosystem,
@@ -3181,6 +3268,8 @@ fn project_v1_packages(entries: Vec<PackageEntry>) -> Vec<PackageEntry> {
         by_key
             .entry(key)
             .and_modify(|existing| {
+                let newer_label = entry.source >= ThreatSource::GithubAdvisory
+                    && existing.source < ThreatSource::GithubAdvisory;
                 // Scope and evidence are one claim. In particular, a confirmed
                 // version-specific record must never promote an unrelated
                 // medium-confidence all-version record to confirmed merely
@@ -3189,6 +3278,7 @@ fn project_v1_packages(entries: Vec<PackageEntry>) -> Vec<PackageEntry> {
                     existing.all_versions_malicious,
                     entry.all_versions_malicious,
                 ) {
+                    _ if newer_label => false,
                     (false, true) => true,
                     (true, false) => false,
                     _ => {
@@ -3213,7 +3303,7 @@ fn project_v1_packages(entries: Vec<PackageEntry>) -> Vec<PackageEntry> {
                     }
                 }
 
-                existing.all_versions_malicious |= entry.all_versions_malicious;
+                existing.all_versions_malicious |= entry.all_versions_malicious && !newer_label;
             })
             .or_insert(entry);
     }
@@ -5086,6 +5176,27 @@ fn main() {
         std::process::exit(1);
     }
 
+    let mut indicators = Indicators::default();
+    for path in &cli.indicators {
+        eprintln!("  parsing indicators from {}", path.display());
+        let contents = feed_error(
+            "indicator",
+            path,
+            std::fs::read_to_string(path).map_err(|error| error.to_string()),
+        );
+        feed_error(
+            "indicator",
+            path,
+            parse_indicators(&contents, &mut indicators),
+        );
+    }
+    eprintln!(
+        "  {} hosts and {} packages from indicator lists",
+        indicators.hosts.values().map(Vec::len).sum::<usize>(),
+        indicators.packages.len()
+    );
+    all_packages.append(&mut indicators.packages);
+
     // 3. Project the parsed claims separately for the legacy and v2 formats.
     // V1 has one physical record per registry key; v2 preserves independent
     // source/scope/evidence claims for that key.
@@ -5321,7 +5432,17 @@ fn main() {
         (&skill_hosts, ThreatSource::ExfilEndpoint),
         (&digitalside_hosts, ThreatSource::DigitalSide),
     ];
-    for (hosts, source) in hostname_feeds {
+    let services = shared_services();
+    for hosts in indicators.hosts.values_mut() {
+        // The client also matches subdomains, so a shared service would take
+        // everybody on it along.
+        hosts.retain(|host| !services.cover(host));
+    }
+    let listed = indicators
+        .hosts
+        .iter()
+        .map(|(source, hosts)| (hosts.as_slice(), *source));
+    for (hosts, source) in hostname_feeds.into_iter().chain(listed) {
         for host in hosts {
             insert_hostname_indicator(&mut hostname_indicators, host, source).unwrap_or_else(
                 |error| {
@@ -9005,6 +9126,77 @@ mod tests {
         assert_eq!(indicators.ips, ["203.0.113.9"]);
         assert_eq!(indicators.urls, kept_urls);
         assert_eq!(withheld.len(), 11 + harmless.len(), "{withheld:?}");
+    }
+
+    #[test]
+    fn indicator_lists_are_well_formed_and_keep_older_labels() {
+        let mut lists = Indicators::default();
+        for list in [
+            include_str!("../../assets/data/reported_hosts.txt"),
+            include_str!("../../assets/data/malware_domains.txt"),
+            include_str!("../../assets/data/advisory_packages.txt"),
+        ] {
+            parse_indicators(list, &mut lists).unwrap();
+        }
+        assert!(lists.hosts[&ThreatSource::ExfilEndpoint].len() > 150);
+        assert!(lists.hosts[&ThreatSource::EmergingThreats].len() > 700);
+        assert!(lists.packages.len() > 500);
+        let services = shared_services();
+        for host in &lists.hosts[&ThreatSource::ExfilEndpoint] {
+            assert!(!services.cover(host), "{host} would block a shared service");
+        }
+
+        for bad in [
+            "",
+            "# only a comment",
+            "reviewed host",
+            "reviewed host Example.com report",
+            "reviewed host 203.0.113.9 report",
+            "emerging-threats host https://a.example 1",
+            "github npm a GHSA-1",
+            "github npm a GHSA-1 latest",
+            "github npm a GHSA-1 * 1.0.0",
+            "github nowhere a GHSA-1 *",
+            "rustsec crates  RUSTSEC-1 *",
+            "unknown host a.example report",
+        ] {
+            assert!(
+                parse_indicators(bad, &mut Indicators::default()).is_err(),
+                "{bad}"
+            );
+        }
+
+        let mut odd = Indicators::default();
+        parse_indicators(
+            "emerging-threats host 203.0.113.9 1\nemerging-threats host good.example 2",
+            &mut odd,
+        )
+        .unwrap();
+        assert_eq!(odd.hosts[&ThreatSource::EmergingThreats], ["good.example"]);
+
+        let mut new = Indicators::default();
+        parse_indicators(
+            "github npm known GHSA-1 *\ngithub npm known GHSA-2 3.0.0\nrustsec crates fresh RUSTSEC-1 *",
+            &mut new,
+        )
+        .unwrap();
+        new.packages.push(PackageEntry {
+            ecosystem: Ecosystem::Npm,
+            name: "known".to_string(),
+            affected_versions: vec!["2.0.0".to_string()],
+            all_versions_malicious: false,
+            source: ThreatSource::DatadogMalicious,
+            confidence: Confidence::Confirmed,
+            reference: None,
+        });
+        let merged = project_v1_packages(new.packages);
+        let known = merged.iter().find(|entry| entry.name == "known").unwrap();
+        assert_eq!(known.source, ThreatSource::DatadogMalicious);
+        assert_eq!(known.affected_versions, ["2.0.0", "3.0.0"]);
+        assert!(!known.all_versions_malicious);
+        let fresh = merged.iter().find(|entry| entry.name == "fresh").unwrap();
+        assert_eq!(fresh.source, ThreatSource::RustSec);
+        assert!(fresh.all_versions_malicious);
     }
 
     #[test]

@@ -372,6 +372,9 @@ jobs:
           # The reviewed skill sources in this repository. Clients ship the copy
           # that was current at their release; the database carries later entries.
           SKILL_ARGS=(--skill-sources crates/tirith-core/assets/data/malicious_skill_sources.txt)
+          for list in reported_hosts malware_domains advisory_packages; do
+            SKILL_ARGS+=(--indicators "crates/tirith/assets/data/$list.txt")
+          done
           # Compile the v2 asset ONLY when ENABLE_THREATDB_V2 is on. With the kill switch
           # off this remains a v1-only run and every later v2 step is skipped. With
           # it on, both formats and their generation pointer are one validated
