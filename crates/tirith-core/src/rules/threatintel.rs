@@ -38,17 +38,6 @@ fn split_name_version(
     }
 }
 
-/// Like [`split_name_version`] but for Cargo, where a PLAIN version is a caret
-/// REQUIREMENT (`serde@1.0` == `^1.0`), not an exact pin (see
-/// [`VersionIntent::from_cargo_version`]).
-fn split_name_version_cargo(s: &str, sep: char) -> (&str, VersionIntent) {
-    if let Some(pos) = s.find(sep) {
-        (&s[..pos], VersionIntent::from_cargo_version(&s[pos + 1..]))
-    } else {
-        (s, VersionIntent::Unspecified)
-    }
-}
-
 /// Build a [`VersionIntent`] from an optional explicit version token; `None`
 /// (and empty) becomes [`Unspecified`](VersionIntent::Unspecified).
 fn maven_intent_from_opt_token(token: Option<&str>) -> VersionIntent {
@@ -440,21 +429,31 @@ fn normalize_pypi_name(name: &str) -> String {
 }
 
 fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
-    let mut iter = args.iter();
-    let mut found_subcmd = false;
-
+    let Some(start) = args.iter().position(|arg| {
+        ["install", "add", "binstall"]
+            .iter()
+            .any(|name| arg.eq_ignore_ascii_case(name))
+    }) else {
+        return;
+    };
+    // `cargo install` takes a plain version literally. For the others it is a
+    // requirement that newer releases satisfy too.
+    let parse = if args[start].eq_ignore_ascii_case("install") {
+        VersionIntent::from_cargo_install_version
+    } else {
+        VersionIntent::from_cargo_version
+    };
+    let first = packages.len();
+    let mut version = None;
+    let mut iter = args[start + 1..].iter();
     while let Some(arg) = iter.next() {
-        let lower = arg.to_lowercase();
-        if !found_subcmd {
-            if matches!(lower.as_str(), "install" | "add") {
-                found_subcmd = true;
-            }
-            continue;
-        }
-
+        let (option, attached) = match arg.split_once('=') {
+            Some((option, value)) if arg.starts_with("--") => (option, Some(value)),
+            _ => (arg.as_str(), None),
+        };
         if arg.starts_with('-') {
-            if matches!(
-                lower.as_str(),
+            let takes_value = matches!(
+                option,
                 "--version"
                     | "--vers"
                     | "--git"
@@ -466,27 +465,29 @@ fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
                     | "--index"
                     | "--features"
                     | "-F"
+                    | "--target"
                     | "--target-dir"
                     | "--root"
                     | "--jobs"
                     | "-j"
                     | "--rename"
-            ) {
-                // `--version` / `--vers` carries the version of the previously seen package.
-                if lower == "--version" || lower == "--vers" {
-                    if let Some(ver) = iter.next() {
-                        if let Some(last) = packages.last_mut() {
-                            if last.ecosystem == Ecosystem::Crates
-                                && matches!(last.version, VersionIntent::Unspecified)
-                            {
-                                last.version = VersionIntent::from_cargo_version(ver);
-                            }
-                        }
-                    }
-                } else {
-                    let _ = iter.next();
-                }
-                continue;
+                    | "--package"
+                    | "-p"
+                    | "--manifest-path"
+                    | "--profile"
+                    | "--bin"
+                    | "--example"
+                    | "--color"
+                    | "--config"
+                    | "-Z"
+            );
+            let value = attached.or_else(|| {
+                takes_value
+                    .then(|| iter.next().map(String::as_str))
+                    .flatten()
+            });
+            if matches!(option, "--version" | "--vers") {
+                version = value;
             }
             continue;
         }
@@ -496,7 +497,7 @@ fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
             continue;
         }
 
-        let (name, version) = split_name_version_cargo(arg, '@');
+        let (name, version) = split_name_version(arg, '@', parse);
 
         if !name.is_empty() {
             packages.push(PackageRef {
@@ -505,6 +506,14 @@ fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
                 alias: None,
                 version,
             });
+        }
+    }
+    // `--version` can stand before or after the crate it belongs to.
+    if let Some(version) = version {
+        for package in &mut packages[first..] {
+            if matches!(package.version, VersionIntent::Unspecified) {
+                package.version = parse(version);
+            }
         }
     }
 }
@@ -2199,17 +2208,49 @@ mod tests {
         assert_eq!(pkgs[0].version, VersionIntent::Exact("1.0.193".to_string()));
     }
 
+    /// `cargo help install`: a plain version "will install exactly that
+    /// version; it is not treated as a caret requirement".
     #[test]
-    fn cargo_install_with_version_flag() {
-        // `--version 14.0.0` is likewise a SemVer requirement, not an exact pin.
-        let pkgs = tokenize_and_extract("cargo install ripgrep --version 14.0.0");
-        assert_eq!(pkgs.len(), 1);
-        assert_eq!(pkgs[0].name, "ripgrep");
-        assert!(
-            matches!(&pkgs[0].version, VersionIntent::Constraint { raw, .. } if raw == "14.0.0"),
-            "cargo install --version 14.0.0 is a constraint, got {:?}",
-            pkgs[0].version
-        );
+    fn cargo_install_takes_a_plain_version_literally() {
+        for command in [
+            "cargo install ripgrep@14.0.0",
+            "cargo install ripgrep --version 14.0.0",
+            "cargo install --version 14.0.0 ripgrep",
+            "cargo install --locked --version=14.0.0 ripgrep",
+            "cargo +stable install --vers 14.0.0 ripgrep",
+            "cargo add ripgrep@=14.0.0",
+        ] {
+            let pkgs = tokenize_and_extract(command);
+            assert_eq!(pkgs.len(), 1, "{command}");
+            assert_eq!(pkgs[0].name, "ripgrep");
+            let exact = VersionIntent::Exact("14.0.0".to_string());
+            assert_eq!(pkgs[0].version, exact, "{command}");
+        }
+        for command in [
+            "cargo install ripgrep@^14.0.0",
+            "cargo install ripgrep --version ~14.0",
+            "cargo binstall ripgrep@14.0.0",
+        ] {
+            let pkgs = tokenize_and_extract(command);
+            assert!(
+                matches!(&pkgs[..], [one] if matches!(one.version, VersionIntent::Constraint { .. })),
+                "{command}: {pkgs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_option_values_are_not_crates() {
+        for command in [
+            "cargo add serde -F derive",
+            "cargo add serde --features derive --package app",
+            "cargo add serde --rename json --manifest-path Cargo.toml",
+            "cargo install -f serde",
+        ] {
+            let pkgs = tokenize_and_extract(command);
+            let names: Vec<_> = pkgs.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["serde"], "{command}");
+        }
     }
 
     #[test]
