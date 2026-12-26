@@ -91,6 +91,7 @@ def local_revision(parent, key, timestamp, previous=None):
             for index in [*range(count), 0]:
                 writer.writerow([f"fixture-{index}", "other", "npm", "registry", "other", "fixture"])
             writer.writerow(["same", "same", "npm", "registry", "other", "fixture"])
+            writer.writerow(["reviewed-real-package", "other", "pypi", "registry", "other", "fixture"])
     git("add", "--all")
     git("commit", "-qm", "Assign IDs" if key == OSSF else "fixture revision")
     revision, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
@@ -230,6 +231,7 @@ def contract_artifacts(args, sequence):
     with Path(args["--typosquats"]).open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     accepted = {r["malicious_package"] for r in rows if r["malicious_package"] != r["target_package"]}
+    accepted.remove("reviewed-real-package")
     ips = sum(not line.startswith("#") for line in Path(args["--feodo"]).read_text().splitlines())
     kev = len(load(Path(args["--cisa-kev"]))["vulnerabilities"])
 
@@ -245,7 +247,8 @@ def contract_artifacts(args, sequence):
                          unsupported_confirmed_shapes=0, reviewed_partial_records=0, snapshot_failures=0,
                          shared_service_indicators_withheld=0, direct_whole_package_claims=ossf),
             DD: counts(dd, files_read=2, files_rejected=0),
-            TYPO: counts(len(accepted), 1, unsupported_ecosystem=0, pseudo_package=1, deduplicated=1),
+            TYPO: counts(len(accepted), 2, unsupported_ecosystem=0, pseudo_package=1, withheld_by_review=1,
+                         deduplicated=1),
             FEODO: counts(ips), CISA: counts(kev), POPULAR: counts(50),
         },
     }

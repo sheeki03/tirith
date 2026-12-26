@@ -298,11 +298,12 @@ def parser_evidence(sources, report):
     # records and pseudo-packages are deliberate exclusions, not parse errors.
     ossf, dd, typo = (sources[key]["details"] for key in pins.SOURCE_ORDER)
     excluded = ("withdrawn", "non_malicious", "unknown_ecosystem")
+    withheld = ("unsupported_ecosystem", "pseudo_package", "withheld_by_review")
     require(0 < ossf["input_records"] <= report["immutable"][OSSF]["files"] and
             ossf["unsupported_confirmed_shapes"] == ossf["snapshot_failures"] == 0 and
             counts[OSSF]["rejected"] == sum(ossf[key] for key in excluded) and
             dd["files_read"] == 2 and dd["files_rejected"] == counts[DD]["rejected"] == 0 and
-            counts[TYPO]["rejected"] == typo["unsupported_ecosystem"] + typo["pseudo_package"] and
+            counts[TYPO]["rejected"] == sum(typo[key] for key in withheld) and
             counts[TYPO]["accepted"] + counts[TYPO]["rejected"] + typo["deduplicated"] ==
             report["immutable"][TYPO]["rows"] and
             all(counts[key]["rejected"] == 0 for key in (FEODO, CISA, POPULAR)),
@@ -311,7 +312,7 @@ def parser_evidence(sources, report):
         OSSF: {k: ossf[k] for k in ("input_records", "reviewed_partial_records",
                                  "shared_service_indicators_withheld", *excluded)},
         DD: {"files_read": dd["files_read"]},
-        TYPO: {k: typo[k] for k in ("unsupported_ecosystem", "pseudo_package", "deduplicated")},
+        TYPO: {k: typo[k] for k in (*withheld, "deduplicated")},
     }
 
 

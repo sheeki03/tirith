@@ -1929,18 +1929,6 @@ fn reviewed_package_versions() -> BTreeMap<ReviewedClaim, Vec<&'static str>> {
         .collect()
 }
 
-/// Drop the reviewed wrong entries of the typosquat list.
-fn withhold_typosquats(typosquats: &mut Vec<TyposquatEntry>) {
-    let reviewed = reviewed_package_versions();
-    typosquats.retain(|typo| {
-        !reviewed.contains_key(&(
-            ThreatSource::EcosystemsTyposquat as u8,
-            typo.ecosystem as u8,
-            typo.name.clone(),
-        ))
-    });
-}
-
 /// Replace a reviewed "every version" claim with the releases known to be
 /// malicious. Return the affected package names.
 fn withhold_package_claims(packages: &mut Vec<PackageEntry>) -> BTreeSet<String> {
@@ -3043,12 +3031,15 @@ struct TyposquatStats {
     accepted: usize,
     rejected_unsupported_ecosystem: usize,
     rejected_pseudo_package: usize,
+    /// Wrong entries that a person has reviewed.
+    withheld_by_review: usize,
     deduplicated: usize,
 }
 
 fn parse_typosquats_csv(path: &Path) -> FeedResult<(Vec<TyposquatEntry>, TyposquatStats)> {
     let mut by_key: BTreeMap<(Ecosystem, String), TyposquatEntry> = BTreeMap::new();
     let mut stats = TyposquatStats::default();
+    let reviewed = reviewed_package_versions();
 
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
@@ -3119,6 +3110,12 @@ fn parse_typosquats_csv(path: &Path) -> FeedResult<(Vec<TyposquatEntry>, Typosqu
             stats.rejected_pseudo_package += 1;
             continue;
         }
+        let review = (ThreatSource::EcosystemsTyposquat as u8, eco as u8, name);
+        if reviewed.contains_key(&review) {
+            stats.withheld_by_review += 1;
+            continue;
+        }
+        let name = review.2;
         let entry = TyposquatEntry {
             ecosystem: eco,
             name: name.clone(),
@@ -5252,7 +5249,7 @@ fn main() {
 
     // 6. Typosquats
     let mut typosquat_parse_stats = TyposquatStats::default();
-    let mut typosquats = if let Some(ref typo_path) = cli.typosquats {
+    let typosquats = if let Some(ref typo_path) = cli.typosquats {
         eprintln!("  parsing typosquats from {}", typo_path.display());
         let (entries, stats) = feed_error("typosquats", typo_path, parse_typosquats_csv(typo_path));
         feed_error(
@@ -5261,10 +5258,11 @@ fn main() {
             require_minimum("typosquats", entries.len(), MIN_TYPOSQUAT_RECORDS),
         );
         eprintln!(
-            "    {} accepted, {} unsupported ecosystems, {} pseudo-packages, {} duplicates",
+            "    {} accepted, {} unsupported ecosystems, {} pseudo-packages, {} withheld by review, {} duplicates",
             stats.accepted,
             stats.rejected_unsupported_ecosystem,
             stats.rejected_pseudo_package,
+            stats.withheld_by_review,
             stats.deduplicated
         );
         typosquat_parse_stats = stats;
@@ -5272,7 +5270,6 @@ fn main() {
     } else {
         Vec::new()
     };
-    withhold_typosquats(&mut typosquats);
 
     // 7. Popular packages
     eprintln!("  loading popular packages");
@@ -5684,7 +5681,8 @@ fn main() {
         CompilerParserCounts {
             accepted: typosquat_parse_stats.accepted,
             rejected: typosquat_parse_stats.rejected_unsupported_ecosystem
-                + typosquat_parse_stats.rejected_pseudo_package,
+                + typosquat_parse_stats.rejected_pseudo_package
+                + typosquat_parse_stats.withheld_by_review,
             details: BTreeMap::from([
                 (
                     "unsupported_ecosystem".to_string(),
@@ -5693,6 +5691,10 @@ fn main() {
                 (
                     "pseudo_package".to_string(),
                     typosquat_parse_stats.rejected_pseudo_package,
+                ),
+                (
+                    "withheld_by_review".to_string(),
+                    typosquat_parse_stats.withheld_by_review,
                 ),
                 (
                     "deduplicated".to_string(),
@@ -9302,16 +9304,6 @@ mod tests {
                 assert!(version.starts_with(|c: char| c.is_ascii_digit()), "{line}");
             }
         }
-        let mut typosquats: Vec<_> = ["pillow-simd", "pillow-smd"]
-            .map(|name| TyposquatEntry {
-                ecosystem: Ecosystem::PyPI,
-                name: name.to_string(),
-                target_name: "pillow".to_string(),
-            })
-            .into();
-        withhold_typosquats(&mut typosquats);
-        assert_eq!(typosquats.len(), 1);
-        assert_eq!(typosquats[0].name, "pillow-smd");
         let picasso = (
             ThreatSource::DatadogMalicious as u8,
             Ecosystem::Npm as u8,
@@ -9367,6 +9359,8 @@ mod tests {
         )
         .unwrap();
         writeln!(f, "requests,requests,pypi,https://pypi.org,other,fixture").unwrap();
+        // A real package. The review withholds it, and the counts say so.
+        writeln!(f, "Pillow_SIMD,pillow,pypi,https://pypi.org,other,fixture").unwrap();
         drop(f);
 
         let (entries, stats) = parse_typosquats_csv(&path).unwrap();
@@ -9374,6 +9368,7 @@ mod tests {
         assert_eq!(stats.accepted, 2);
         assert_eq!(stats.rejected_unsupported_ecosystem, 1);
         assert_eq!(stats.rejected_pseudo_package, 1);
+        assert_eq!(stats.withheld_by_review, 1);
         assert!(entries.iter().any(|entry| {
             entry.ecosystem == Ecosystem::PyPI
                 && entry.name == "reqeusts"
