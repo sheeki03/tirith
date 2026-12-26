@@ -1754,15 +1754,17 @@ print -r -- 'fail_mode: {{broken' >"$HOME/.tirith/policy.yaml"
         fs::remove_file(root.join("good bin/tirith")).unwrap();
         symlink(pty_support::tirith_bin(), root.join("good bin/tirith")).unwrap();
         let hook = quote(&pty_support::embedded_hook("zsh-hook.zsh"));
-        // The first run is left alone and gives the length of the others. So is
-        // the last one: its receipt is still there, for no later run removes it.
+        // The first run is left alone and gives the length of the others. It is
+        // often the slowest, so every run that ends before its signal shortens
+        // the estimate. The last one is left alone too: its receipt is still
+        // there, for no later run removes it.
         let script = format!(
             r#"export TIRITH_OFFLINE=1 PATH="$HOME/good bin:$PATH"
 source {hook}
 [[ $_TIRITH_RECEIPT_PROTOCOL == 3 ]] || exit 70
-zmodload zsh/datetime zsh/zselect
-float began length=0
-integer i pause ended=0 finished=0
+zmodload zsh/datetime
+float began pause took length=0
+integer i ended=0 finished=0
 for (( i = 0; i <= 41; i++ )); do
   : >"$HOME/err"
   began=$EPOCHREALTIME
@@ -1772,12 +1774,15 @@ for (( i = 0; i <= 41; i++ )); do
     --execution-receipt zsh -- 'printf fine' >"$HOME/answer" 2>"$HOME/err" &
   if (( i > 0 && i <= 40 )); then
     # The commit is the second half of the check.
-    pause=$(( 100 * length * (0.4 + 0.6 * i / 40) ))
-    zselect -t $pause
+    # A check can be over in 15 ms, and zsh sleeps in steps of 10.
+    pause=$(( length * (0.4 + 0.6 * i / 40) ))
+    while (( EPOCHREALTIME - began < pause )); do :; done
     kill -TERM $! 2>/dev/null
   fi
   if wait $!; then
-    (( ++finished, i ? 0 : (length = EPOCHREALTIME - began) ))
+    took=$(( EPOCHREALTIME - began ))
+    (( ++finished ))
+    if (( i == 0 || took < length )); then length=$took; fi
   else
     (( $? == 143 )) || exit 71
     (( ++ended ))

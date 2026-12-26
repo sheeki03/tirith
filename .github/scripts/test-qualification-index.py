@@ -1630,19 +1630,21 @@ class ProducerIndexes(Admission):
             cli = detail['cli']
             self.repin_witness(doc, name, {key: value for key, value in detail.items() if key != 'cli'})
             self.refused()
-            prepare, resolve, check = cli['commands']
+            prepare, *resolve, check = cli['commands']
             wrong_tool = dict(prepare, argv=['cargo', '+1.82.0', *prepare['argv'][2:]])
             historical = dict(check, argv=['cargo', '+1.83.0', *check['argv'][2:]])
             not_bins = dict(check, argv=[arg for arg in check['argv'] if arg != '--bins'])
             for change, commands in (
-                    ('no prepare', [resolve, check]), ('no resolve', [prepare, check]), ('no check', [prepare, resolve]),
-                    ('other toolchain', [wrong_tool, resolve, check]), ('wrong targets', [prepare, resolve, not_bins]),
-                    ('historical compiler', [prepare, resolve, historical]),
-                    ('boolean exit', [prepare, dict(resolve, exit_code=False), check]),
-                    ('failed check', [prepare, resolve, dict(check, exit_code=101)]),
-                    ('success alone', [prepare, resolve, dict(check, output='{"reason":"build-finished","success":true}')]),
-                    ('missing binary', [prepare, resolve, dict(check, output=check['output'].partition('\n')[2])]),
-                    ('failed build', [prepare, resolve, dict(check, output=check['output'] +
+                    ('no prepare', [*resolve, check]), ('no resolve', [prepare, check]), ('no check', [prepare, *resolve]),
+                    ('other toolchain', [wrong_tool, *resolve, check]), ('wrong targets', [prepare, *resolve, not_bins]),
+                    ('historical compiler', [prepare, *resolve, historical]),
+                    ('boolean exit', [prepare, dict(resolve[0], exit_code=False), *resolve[1:], check]),
+                    # The published CLI also pins its library after resolving.
+                    *([('no library pin', [prepare, resolve[0], check])] if name == 'published' else []),
+                    ('failed check', [prepare, *resolve, dict(check, exit_code=101)]),
+                    ('success alone', [prepare, *resolve, dict(check, output='{"reason":"build-finished","success":true}')]),
+                    ('missing binary', [prepare, *resolve, dict(check, output=check['output'].partition('\n')[2])]),
+                    ('failed build', [prepare, *resolve, dict(check, output=check['output'] +
                                                             '{"reason":"build-finished","success":false}\n')])):
                 with self.subTest(consumer=name, change=change):
                     self.repin_witness(doc, name, dict(detail, cli=dict(cli, commands=commands)))

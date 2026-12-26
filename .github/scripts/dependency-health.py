@@ -316,9 +316,11 @@ def cli_package(archive, version, project=None):
     package = manifest.get("package")
     dependencies = manifest.get("dependencies")
     features = manifest.get("features")
+    # Since 0.5.3 the CLI names its library exactly. The published 0.5.0 used a caret.
+    exact = version if version == PUBLISHED_CORE else "=" + version
     if (not isinstance(package, dict) or package.get("name") != "tirith" or package.get("version") != version
             or "workspace" in package or any(key in manifest for key in ("workspace", "patch", "replace"))
-            or not isinstance(dependencies, dict) or dependencies.get("tirith-core") != {"version": version}
+            or not isinstance(dependencies, dict) or dependencies.get("tirith-core") != {"version": exact}
             or not isinstance(features, dict) or features.get("default") != [] or not metadata.get("Cargo.lock")):
         raise ValueError("wrong normalized CLI package, core dependency or default features")
     return metadata["Cargo.lock"]
@@ -612,8 +614,11 @@ def cli_commands(case, version, toolchain, packager):
         prepare = ["cargo", "+" + toolchain, "info", "--registry", "crates-io", "tirith@" + version]
     else:
         raise ValueError("unknown CLI consumer")
-    return [prepare, ["cargo", "+" + toolchain, "generate-lockfile"],
-            ["cargo", "+" + toolchain, "check", "--locked", "--bins", "--message-format=json", "--quiet"]]
+    commands = [prepare, ["cargo", "+" + toolchain, "generate-lockfile"]]
+    if case == "published":
+        # 0.5.0 accepts any later 0.5 library, and 0.5.3 changed the API.
+        commands.append(["cargo", "+" + toolchain, "update", "--package", "tirith-core", "--precise", version])
+    return [*commands, ["cargo", "+" + toolchain, "check", "--locked", "--bins", "--message-format=json", "--quiet"]]
 
 
 def _cargo_message(line):
@@ -937,7 +942,7 @@ def cli_check(case, detail, scratch, toolchain, output, version, deadline):
     scratch.mkdir(parents=True)
     project = scratch / "consumer"
     cli = detail["cli"]
-    prepare, resolve, check = cli_commands(case, version, toolchain, os.getenv("PACKAGE_TOOLCHAIN"))
+    prepare, *resolve, check = cli_commands(case, version, toolchain, os.getenv("PACKAGE_TOOLCHAIN"))
     cli["version"] = version
     cargo(cli, scratch, prepare[1][1:], prepare[2:], deadline, cwd=ROOT if case == "packaged" else scratch)
     if case == "packaged":
@@ -965,7 +970,8 @@ def cli_check(case, detail, scratch, toolchain, output, version, deadline):
     if case == "published" and cli["packaged_lock"]["sha256"] != PUBLISHED_CLI_LOCK_SHA256:
         raise ValueError("wrong published CLI lock")
     cli_registry_identity(embedded, version, "registry+" + CRATES_IO, checksum)
-    cargo(cli, scratch, toolchain, resolve[2:], deadline, cwd=project)
+    for command in resolve:
+        cargo(cli, scratch, toolchain, command[2:], deadline, cwd=project)
     retained = output / f"{case}-cli.Cargo.lock"
     shutil.copyfile(bounded_file(project / "Cargo.lock", MAX_LOCK), retained)
     cli["resolved_lock"] = {"path": retained.name, "sha256": sha256(retained)}

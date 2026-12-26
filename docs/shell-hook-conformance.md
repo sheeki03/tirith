@@ -132,7 +132,7 @@ hook supplies no checker: a fresh interactive load stays `off` and installs
 neither key handler. Re-sourcing an already loaded hook does not switch
 checkers.
 
-The published 0.5.0 managed block instead invoked `init` without authenticating
+The managed block of 0.5.0 and 0.5.1 instead invoked `init` without authenticating
 a replacement. [Review and repair that block](user-journeys.md#refresh-a-managed-powershell-profile)
 before loading it against a changed installation, including after an
 [undo](user-journeys.md#undo-a-powershell-profile-change).

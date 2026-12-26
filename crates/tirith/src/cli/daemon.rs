@@ -404,10 +404,37 @@ pub struct DaemonResponse {
     /// analysis rather than accept a verdict without that reading.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interactive_comments_read: bool,
+    /// The program version of the daemon, set when the answer is sent. A daemon
+    /// up to 0.5.1 sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
-/// Connect to the daemon and run a check; `None` if unavailable (caller falls
-/// back to local analysis).
+#[cfg(unix)]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Ends the name of a check request. A daemon of another version refuses the
+/// unknown name before it analyzes or records anything. The local check would
+/// otherwise count the same command a second time. Older clients send none.
+#[cfg(unix)]
+const FOR_THIS_VERSION: &str = concat!("@", env!("CARGO_PKG_VERSION"));
+
+/// A daemon outlives an update and goes on deciding with the rules it was
+/// built with, so only a daemon of this very version may answer.
+#[cfg(unix)]
+fn from_another_version(response: &DaemonResponse) -> Option<String> {
+    match response.version.as_deref() {
+        Some(VERSION) => None,
+        Some(other) => Some(format!(
+            "version {}",
+            tirith_core::agent_origin::sanitize_caller_version(other)
+        )),
+        None => Some("an older version".to_string()),
+    }
+}
+
+/// Connect to the daemon and run a check; `None` if unavailable or from another
+/// version (caller falls back to local analysis).
 #[cfg(unix)]
 pub fn try_daemon_check(
     input: &str,
@@ -439,7 +466,10 @@ pub fn try_daemon_check(
 
     let offline = offline || super::offline_env_active();
     let req = DaemonRequest {
-        command: if offline { OFFLINE_CHECK } else { "check" }.into(),
+        command: format!(
+            "{}{FOR_THIS_VERSION}",
+            if offline { OFFLINE_CHECK } else { "check" }
+        ),
         input: input.to_string(),
         context: "exec".to_string(),
         cwd: cwd.map(|s| s.to_string()),
@@ -463,6 +493,13 @@ pub fn try_daemon_check(
     reader.take(1024 * 1024).read_line(&mut line).ok()?;
 
     let response: DaemonResponse = serde_json::from_str(line.trim()).ok()?;
+    if let Some(other) = from_another_version(&response) {
+        eprintln!(
+            "tirith: the daemon is from {other} — falling back to local analysis. \
+             Run `tirith daemon stop`, then start it again."
+        );
+        return None;
+    }
     if offline && response.error.is_some() {
         // Never retry as `check`: the caller will analyze under its offline scope.
         eprintln!("tirith: daemon rejected offline check — falling back to local analysis");
@@ -505,9 +542,11 @@ fn handle_request(mut req: DaemonRequest) -> DaemonResponse {
         approval_description: None,
         manifest_allowed_match: None,
         interactive_comments_read: false,
+        version: None,
     };
 
-    match req.command.as_str() {
+    let command = req.command.as_str();
+    match command.strip_suffix(FOR_THIS_VERSION).unwrap_or(command) {
         "ping" => return empty_resp(None, 0),
         "check" => {}
         OFFLINE_CHECK => req.offline = true,
@@ -575,6 +614,7 @@ fn handle_request_with_analysis(
                 approval_description: None,
                 manifest_allowed_match: None,
                 interactive_comments_read: true,
+                version: None,
             };
         }
     }
@@ -677,6 +717,7 @@ fn handle_request_with_analysis(
         approval_description,
         manifest_allowed_match,
         interactive_comments_read: true,
+        version: None,
     }
 }
 
@@ -959,7 +1000,7 @@ fn run_server(sock: &std::path::Path, pid: &std::path::Path) -> i32 {
                                     Ok(_) => {}
                                 }
 
-                                let resp = match serde_json::from_str::<DaemonRequest>(line.trim()) {
+                                let mut resp = match serde_json::from_str::<DaemonRequest>(line.trim()) {
                                     Ok(req) => {
                                         // Engine + network checks block — offload so
                                         // the accept loop stays responsive.
@@ -977,6 +1018,7 @@ fn run_server(sock: &std::path::Path, pid: &std::path::Path) -> i32 {
                                                 approval_description: None,
                                                 manifest_allowed_match: None,
                                                 interactive_comments_read: false,
+                                                version: None,
                                             })
                                     }
                                     Err(e) => DaemonResponse {
@@ -991,9 +1033,11 @@ fn run_server(sock: &std::path::Path, pid: &std::path::Path) -> i32 {
                                         approval_description: None,
                                         manifest_allowed_match: None,
                                         interactive_comments_read: false,
+                                        version: None,
                                     },
                                 };
 
+                                resp.version = Some(VERSION.to_string());
                                 if let Ok(mut payload) = serde_json::to_string(&resp) {
                                     payload.push('\n');
                                     let _ = writer.write_all(payload.as_bytes()).await;
@@ -1403,7 +1447,7 @@ pub fn status() -> i32 {
         interactive_comments: true,
     };
 
-    let ok = (|| -> Option<()> {
+    let answer = (|| -> Option<DaemonResponse> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
@@ -1425,17 +1469,23 @@ pub fn status() -> i32 {
         let mut line = String::new();
         reader.take(4096).read_line(&mut line).ok()?;
 
-        serde_json::from_str::<DaemonResponse>(line.trim()).ok()?;
-        Some(())
+        serde_json::from_str(line.trim()).ok()
     })();
 
     let latency = start.elapsed();
 
-    if ok.is_some() {
+    if let Some(answer) = answer {
         eprintln!(
             "tirith: daemon running (PID {pid_num}), latency {:.1}ms",
             latency.as_secs_f64() * 1000.0
         );
+        if let Some(other) = from_another_version(&answer) {
+            eprintln!(
+                "tirith: this daemon is from {other} and its answers are not used. \
+                 Run `tirith daemon stop`, then start it again."
+            );
+            return 1;
+        }
         0
     } else {
         eprintln!("tirith: daemon running (PID {pid_num}) but not responding on socket");
@@ -1514,6 +1564,7 @@ mod tests {
             ("check", Some(true)),
             ("check_offline", Some(false)),
             ("check_offline", None),
+            (concat!("check_offline@", env!("CARGO_PKG_VERSION")), None),
         ] {
             let mut wire = serde_json::json!({
                 "command": command,
@@ -1823,7 +1874,42 @@ mod tests {
             approval_description: None,
             manifest_allowed_match: None,
             interactive_comments_read: false,
+            version: None,
         }
+    }
+
+    /// Refused before the analysis, which would record the command.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_for_another_version_is_refused_unread() {
+        for command in ["check@0.0.1", "check_offline@0.0.1", "check@"] {
+            let wire = serde_json::json!({ "command": command, "input": "echo ready" });
+            let response = super::handle_request(serde_json::from_value(wire).unwrap());
+            assert_eq!(
+                response.error,
+                Some(format!("unknown command: {command}")),
+                "{command}"
+            );
+            assert_eq!(response.tier_reached, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_daemon_of_this_version_may_answer() {
+        let from = |version: Option<&str>| {
+            super::from_another_version(&DaemonResponse {
+                version: version.map(str::to_string),
+                ..base_response()
+            })
+        };
+        assert_eq!(from(Some(super::VERSION)), None);
+        assert_eq!(from(Some("0.0.1")).as_deref(), Some("version 0.0.1"));
+        assert_eq!(from(None).as_deref(), Some("an older version"));
+        // 0.5.1 and older send no version.
+        let old: DaemonResponse =
+            serde_json::from_str(r#"{"action":"allow","findings":[],"exit_code":0}"#).unwrap();
+        assert_eq!(old.version, None);
     }
 
     /// CodeRabbit R3 #4: the matched `allowed[]` entry must survive the

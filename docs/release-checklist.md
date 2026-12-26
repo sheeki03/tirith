@@ -13,7 +13,9 @@ tagged `v0.4.2`). Choose `<VERSION>` by the `tirith-core` library contract:
 `tirith-core` is published on crates.io, and Cargo treats every `0.x.y` with the
 same `x` as compatible, so if `[Unreleased]` → `Removed` lists any `tirith-core`
 public API removal or other breaking library change, bump the minor version
-(`0.4.x` → `0.5.0`), never only the patch version. The changelog and release notes describe the final tree. The
+(`0.4.x` → `0.5.0`), never only the patch version. The one exception is 0.5.3:
+the owner chose that number for a breaking release on 2026-12-26. Do not take it
+as a precedent. The changelog and release notes describe the final tree. The
 workspace version stays on the previous release until the integration tree is
 known, then the release commit performs the version and documentation
 transition below:
@@ -30,8 +32,8 @@ transition below:
    separate decision gated by `ENABLE_THREATDB_V2`, not a release requirement
    (0.5.0 shipped with v2 publication disabled).
 5. Change the workspace version to `<VERSION>` in BOTH root `Cargo.toml`
-   lines (`[workspace.package] version` and the `[workspace.dependencies]
-   tirith-core` version), regenerate `Cargo.lock` AND `fuzz/Cargo.lock` (a
+   lines (`[workspace.package] version` and the exact `=<VERSION>` of
+   `tirith-core` in `[workspace.dependencies]`), regenerate `Cargo.lock` AND `fuzz/Cargo.lock` (a
    separate cargo workspace; `.github/workflows/fuzz.yml` runs
    `cargo +nightly fetch --manifest-path fuzz/Cargo.toml --locked` followed by
    `git diff --exit-code`, and fuzz-gate blocks the release job), regenerate
@@ -186,12 +188,12 @@ Retain the original workspace and fuzz locks from each checkout separately.
   The candidate's probe records the historical locks separately from the
   dispatch's lock-integrity evidence. Candidate builds and fresh resolutions
   are unsupported in this lane, not passes.
-- **Next minor release — Rust and Cargo 1.89.0.** Require the locked candidate
+- **0.5.3 and later — Rust and Cargo 1.89.0.** Require the locked candidate
   workspace and fresh library and CLI checks for **both** pairs below.
   Use release Cargo **1.97.0** to produce the candidate archives, not to
   stand in for their 1.89.0 consumers. Keep the separate stable, release
   and pinned nightly fuzz checks.
-- **0.5.x maintenance patch — separate supported tree.** Require that patch's
+- **A patch for the older 0.5.1 tree, if one is ever needed.** Require that patch's
   locked workspace and both fresh consumer pairs on **1.83.0**. Retain the
   separate 1.89.0 comparison on the supported graph. Neither the historical
   checkout nor the 1.89.0 graph can qualify the patch or waive a failed check.
@@ -209,6 +211,8 @@ For each release candidate, use these two package pairs:
 
 For **each** pair, require a fresh downstream library resolution and a
 separate fresh CLI resolution without seeding either from an existing lock.
+After it, pin `tirith-core` to 0.5.0 for the published CLI only: its caret
+dependency otherwise selects a later 0.5 library with another API.
 Retain their generated locks, the original CLI lock and the Cargo command
 outcomes and compiler records. Check the direct core edge, registry, version,
 checksum and default features against the [compiled graph](../.github/scripts/dependency-consumer.rs).
@@ -277,7 +281,8 @@ block the merge window itself.
   Rust 1.89.0 candidate, including the rollback rehearsal.
 - **Agent skill sources:** the binary ships
   [the reviewed list](../crates/tirith-core/assets/data/malicious_skill_sources.txt)
-  as it is on the release commit. Review new reports before the tag. Add exact
+  as it is on the release commit. Read the reports named in it again before the
+  tag; they are updated after publication. Add exact
   hosts, repositories and file hashes only, never a shared hosting domain or a
   name pattern. The ThreatDB job reads the same file, so hosts added later
   reach installed clients without a release. Repositories and file hashes do not,
@@ -285,11 +290,11 @@ block the merge window itself.
 
 ### Time and YAML migration
 
-**Adopted for the next minor line on 2026-12-22; release still held.** This
+**Adopted on 2026-12-22 and released with 0.5.3.** This
 tree requires Rust 1.89.0 and replaces `chrono` with `jiff` and `serde_yaml`
 with `yaml_serde`. Both replacements change public Rust types and some
 [readers](compatibility.md#time-and-yaml-migration). Complete all five checks
-below on the exact release candidate. The supported 0.5.x line remains on
+below on the exact release candidate. The 0.5.0 and 0.5.1 trees keep
 Rust 1.83.0.
 
 1. **Separate compiler evidence.** Require the historical comparison and
@@ -353,8 +358,8 @@ Rust 1.83.0.
 [Native platform observations](../.github/workflows/native-platform-qualification.yml)
 on `qualification/rust-*` are separate from candidate qualification and
 installed-host evidence. On this line, require Rust 1.89.0 for the
-native observation harnesses, CLI and Android link job. Keep 0.5.x
-maintenance observations on Rust 1.83.0. Hold each required host until
+native observation harnesses, CLI and Android link job. Keep
+observations of the 0.5.1 tree on Rust 1.83.0. Hold each required host until
 its own observations are available. Do not infer a pass from a cross-build,
 hosted runner, private profile, emulation or another platform.
 

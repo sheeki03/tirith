@@ -154,20 +154,6 @@ A directory that you may no longer enter is different: Tirith cannot see whether
 a policy is in it, so it refuses and names the file it could not read. Give the
 access back from another terminal, or open a new one.
 
-### The current directory was deleted, renamed or replaced
-
-Tirith up to 0.5.0 refuses every command in such a shell, with `resolve shell
-receipt working directory: No such file or directory` or `execution receipt
-remains unresolved`. `cd` and `TIRITH=0` are refused too. Open a new terminal.
-
-Later versions go on checking. A deleted directory has no path, so Tirith finds
-the project's `.tirith/policy.yaml` by the name in `$PWD`. Run `cd` to leave, and
-`cd "$PWD"` if the directory was created again.
-
-A directory that you may no longer enter is different: Tirith cannot see whether
-a policy is in it, so it refuses and names the file it could not read. Give the
-access back from another terminal, or open a new one.
-
 ## Known issue: a full disk locks a zsh or fish shell out of every command
 
 **Who this affects.** zsh and fish. Bash is not affected: on the same failure it
@@ -467,7 +453,7 @@ A profile on disk, `doctor --compat` or a non-interactive script is not
 evidence those handlers are active. PowerShell provides preflight only,
 not strict execution receipts.
 
-**Activation refused or duplicated (unreleased, #296).** Close hooked
+**Activation refused or duplicated (#296).** Close hooked
 consoles, start a trusted console with `-NoProfile` and [save a private
 profile copy](user-journeys.md#before-changing-a-powershell-profile). Inspect
 the startup text without running it:
@@ -475,7 +461,9 @@ the startup text without running it:
 - A legacy bare dot-source of `powershell-hook.ps1` supplies no checker.
   On a fresh load the current hook stays off. [Current manual `init`](user-journeys.md#protect-a-powershell-console)
   supplies `-TirithExecutable`; it does not install managed activation.
-- The published 0.5.0 managed block runs `init` without checking a replacement.
+- The managed block of 0.5.0 and 0.5.1 runs `init` without checking a replacement,
+  and PowerShell rejects it with `Cannot convert 'System.Object[]'`. Tirith is
+  then not active. The same is true of a line `Invoke-Expression (& tirith init)`.
   Do not load it against a changed installation.
 - Current managed startup checks the selected path, physical executable and
   its digest. A move, changed bytes or a different Scoop `current` target
@@ -499,7 +487,7 @@ the chosen command without `--dry-run`. Save the operation ID and inspect
 the profile before opening a normal interactive window. [Undo](user-journeys.md#undo-a-powershell-profile-change)
 can restore a legacy command, not the binary it used.
 
-**Input moves after a message (unreleased, #294).** A refused Ctrl+V should
+**Input moves after a message (#294).** A refused Ctrl+V should
 leave the buffer, cursor and selection intact. An accepted paste replaces a
 selection or inserts at the cursor. A blocked command is cleared, not run.
 If the prompt edits the command during redraw, Tirith does not accept the
@@ -529,7 +517,7 @@ with logging disabled is not a comparison of the same protection.
 
 ## Offline checks and incomplete package lookups
 
-The following describes unreleased `check` behavior (#289). A
+The following describes `check` since 0.5.3 (#289). A
 `package_lookup_incomplete` warning means a configured check could not
 finish. It is neither a malware finding nor a clean bill of health. Read
 the reason and any independent findings. Policy can make this warning block.
@@ -656,7 +644,7 @@ and its canonical address when they differ. Values consumed by options such as
 `--local-port 8080` or `--output 8080` are not additional destinations. Netcat's
 separate `HOST PORT` grammar is different.
 
-For example, `curl -sv 134744072` names `8.8.8.8` (#255). The unreleased
+For example, `curl -sv 134744072` names `8.8.8.8` (#255). Since 0.5.3 the
 checker distinguishes numeric option values such as `git clone --depth 1`
 and `wget -t 3` from destinations. A later URL or a URL-valued option such
 as `wget --base` is still checked.
@@ -666,7 +654,7 @@ See curl's [URL operand rules](https://curl.se/docs/manpage.html#URL) and
 
 ## Clearing a library search path
 
-In the unreleased POSIX checker, `export LD_LIBRARY_PATH=`,
+Since 0.5.3, in the POSIX checker, `export LD_LIBRARY_PATH=`,
 `env LD_LIBRARY_PATH='' printf ok` and `LD_LIBRARY_PATH="" printf ok` set
 a provably empty value (#302). These alone do not trigger
 `code_injection_env`. `:` contains empty search components, not an empty
@@ -712,7 +700,7 @@ return Block while the agent's own shell tool still runs the command.
 - **Native tool:** identify the actual launcher. `--install-zshenv` helps
   only when zsh reads the managed `.zshenv` and checks its command string.
   A profile-free `bash --noprofile --norc -c` with `BASH_ENV` unset does
-  neither. The unreleased `tirith agent codex-pre-tool-use` adapter requires
+  neither. The `tirith agent codex-pre-tool-use` adapter (since 0.5.3) requires
   a separate, trusted, synchronous Bash hook (#288). It changes no settings.
   Verify that managed policy allows the hook and the matcher covers this tool.
   It always checks [offline](#offline-checks-and-incomplete-package-lookups):
@@ -754,7 +742,7 @@ Tirith uses a **mixed fail-safe policy** for unexpected exit codes (crashes, OOM
 - **Zsh / Fish, legacy protocol-off fallback**: Warns and executes on an
   unexpected preflight exit code to preserve the historical terminal behavior.
   Expected legacy results still honor allow, block, warn, and warn-ack flows.
-- **PowerShell (unreleased handler)**: An unknown preflight exit code with
+- **PowerShell (handler since 0.5.3)**: An unknown preflight exit code with
   no approval metadata still warns and runs unprotected. A missing checker,
   temporary storage failure or invalid required metadata instead stops the
   command. Restore the executable or storage and retry. An explicit block or

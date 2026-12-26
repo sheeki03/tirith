@@ -1,21 +1,36 @@
 # Compatibility and Stability
 
-This matrix describes Tirith 0.5.1. The
-[0.5.1 release notes](release-notes-0.5.1.md) cover what that release changes
+This matrix describes Tirith 0.5.3. The
+[0.5.3 release notes](release-notes-0.5.3.md) cover what that release changes
 and how to upgrade, the [0.5.0 release notes](release-notes-0.5.0.md) describe
 the 0.5 line, and the [0.4.0 release notes](release-notes-0.4.0.md)
 summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
 
-## Unreleased compatibility changes
+## Compatibility changes in 0.5.3
+
+**0.5.3 breaks the `tirith-core` library API and needs Rust 1.89, although only
+the patch number moves.** Cargo treats 0.5.1 and 0.5.3 as interchangeable, so
+`cargo update` can move a Rust program that depends on `tirith-core = "0.5"` to
+it. Stay on the old library with `tirith-core = "=0.5.1"`, or follow the
+changes below. For the same reason, install an older command-line release from
+source only with its lock file: `cargo install tirith --version 0.5.1 --locked`.
+Without `--locked`, that build now fails. From 0.5.3 on, `tirith` names the exact
+library version it was released with, so this cannot happen again. The stable
+command-line promises below are not affected.
 
 **Rust callers:** `tirith_core::policy_migrations::MigrationError` adds
 `InvalidField { field, expected }`. This breaks exhaustive matches against
-the 0.5 enum and requires the next minor release, not a 0.5.x patch. Handle
+the enum of 0.5.0 and 0.5.1. Handle
 `MigrationError::InvalidField { field, expected }` as a rejected policy:
 `field` identifies the declaration and `expected` describes the required
 shape. This is distinct from an invalid or unsupported schema version.
+
+`RuleId` has six new variants for [agent skills](troubleshooting.md#agent-skills),
+so an exhaustive match needs arms for them. `Policy` has the new fields
+`block_skill_installs` and `audit_flush_to_disk`; a struct literal needs them or
+`..Default::default()`.
 
 `audit_aggregator::filter_records` is removed. Call `try_filter_records` and
 handle its error: an unreadable bound or stored timestamp means the answer is
@@ -36,7 +51,7 @@ in memory, preserving existing entries and each legacy name's coverage
 across ecosystems. In **both v1 and v2**, each nested entry needs a nonblank
 string `name` and, if present, a string or null `ecosystem`.
 
-A policy that loaded in 0.5.x can now be rejected **before migration**.
+A policy that loaded in 0.5.1 can now be rejected **before migration**.
 Examples include a v1 list such as `[tool, 123]`, an empty or whitespace-only
 name, or a nested entry missing `name`. If the selected policy fails to load,
 even a clean command blocks by default (`tirith check` exits 1). Look for
@@ -58,21 +73,21 @@ denies on `requires_approval: true` needs no change. Six rule IDs are new:
 `skill_runs_on_install`, `skill_unverified` and `skill_install_blocked`.
 
 The policy key `block_skill_installs` is optional and defaults to `false`.
-Tirith 0.5.x does not know the key, so it does not enforce it. Upgrade every
-machine that has to follow it.
+Tirith 0.5.1 and older do not know the key, so they do not enforce it. Upgrade
+every machine that has to follow it.
 
-**Audit log on macOS:** Tirith 0.5.x waits until the drive has stored every audit
-entry. The next minor release writes the entries in the same order but does not
-wait, because that wait was most of the delay before a command. After a power cut
+**Audit log on macOS:** Tirith 0.5.1 waits until the drive has stored every audit
+entry. Tirith 0.5.3 writes the entries in the same order but does not wait,
+because that wait was most of the delay before a command. After a power cut
 the last entries can be missing. Set the optional policy key
 `audit_flush_to_disk: true` to keep the wait. It defaults to `false`, a repository
-policy can only turn it on, and 0.5.x ignores it. Linux and Windows still wait.
+policy can only turn it on, and 0.5.1 ignores it. Linux and Windows still wait.
 
 ### Time and YAML migration
 
-**Not published yet.** The next minor release requires Rust **1.89.0** for
-native builds and for Rust programs that use `tirith-core`. The published
-0.5.x releases keep their **1.83.0** minimum. The patched DNS,
+Tirith 0.5.3 requires Rust **1.89.0** for native builds and for Rust programs
+that use `tirith-core`. The published 0.5.0 and 0.5.1 need **1.83.0**. The
+ready-made programs do not need Rust at all. The patched DNS,
 PDF, archive and signature libraries need Rust 1.85 to 1.88, so staying on 1.83
 would mean excusing known advisories in every release.
 
@@ -80,14 +95,14 @@ In the [dependency checks](release-checklist.md#package-and-cli-evidence),
 Rust 1.83.0 builds only the pristine pre-migration `main` checkout at
 `3a1a806ce4f20f824f6dccdb0898b8f8345ad39c` with its original locks.
 That historical comparison is neither a test of the published binaries nor
-evidence that the candidate or a fresh dependency resolution works on 1.83.0.
+evidence that 0.5.3 or a fresh dependency resolution works on 1.83.0.
 
 #### Updating a Rust caller
 
-Use `jiff` 0.2 (the candidate uses 0.2.35 with `std` and `serde`). The types
+Use `jiff` 0.2 (Tirith uses 0.2.35 with `std` and `serde`). The types
 are not interchangeable with `chrono`:
 
-| Previously | Candidate | Examples in `tirith_core` |
+| Up to 0.5.1 | Since 0.5.3 | Examples in `tirith_core` |
 |---|---|---|
 | `chrono::DateTime<chrono::Utc>` | `jiff::Timestamp` | Clock supplied to `trust_grants::expiry`, `policy_rollout::ImpactRequest::now` and `history_aggregate::summarize` |
 | `chrono::DateTime<chrono::Utc>` grant expiry | `utc::GrantDeadline` | `Expiry::Active` payload and `policy_rollout::ExceptionImpact::expires_at` |
@@ -173,9 +188,9 @@ manifest. The package change does not require a new policy schema or file name.
   time of day. The timestamp fallback above does not apply to calendar dates.
 
 **Before switching binaries**, retain the original reader and a consistent
-private snapshot taken before any candidate writes. On disposable copies,
-use the old reader to identify previously valid records the candidate rejects.
-Also test the old reader on candidate output. If either direction fails,
+private snapshot taken before the new version writes. On disposable copies,
+use the old reader to identify previously valid records the new one rejects.
+Also test the old reader on output of the new version. If either direction fails,
 stop the upgrade. Unsupported timestamps require an explicit, reviewed
 [migration and recovery rehearsal](release-checklist.md#time-and-yaml-migration)
 with the old reader. Never round a leap second, substitute an expiry, delete
@@ -211,7 +226,7 @@ verdict on any routed request.
 ### Persisted state and rollback
 
 **Do not downgrade a live installation to a contract-1-only reader.**
-The new build reads persisted-state contracts 1 and 2 but requires a
+Tirith 0.5.3 reads persisted-state contracts 1 and 2 but requires a
 replacement that reads 2. Contract 2 adds offline shell receipts (5 before
 acknowledgement, 6 after) alongside online receipts (3 and 4). These are
 [storage formats](internals.md#signed-compatibility-artifact), not changes
@@ -389,7 +404,7 @@ deferral; a Critical finding still exits 1.
 An exit code alone is not execution permission. Since 0.5.0, `tirith check`
 JSON (schema 3 and 4) always carries a boolean `requires_approval`. It is
 `true` for an active approval-rule gate, `WarnAck`, a required strict-warning
-acknowledgement or, in the next minor version, an open question about an
+acknowledgement or, since 0.5.3, an open question about an
 [agent skill](troubleshooting.md#agent-skills). It can accompany exit 0 or exit 2. A
 caller that executes commands must deny on `requires_approval: true` instead
 of branching on the exit code alone. The shipped agent adapters do so, and
@@ -405,7 +420,7 @@ know before the command (`tirith check --json --bogus -- cmd`) prints clap's
 error on stderr and nothing on stdout. A caller that reads JSON should treat
 exit 2 with empty stdout as an error, not a warning.
 
-### Codex Bash hook (unreleased)
+### Codex Bash hook (since 0.5.3)
 
 `tirith agent codex-pre-tool-use` reads one `PreToolUse` event and checks
 the POSIX command **offline**, even without `TIRITH_OFFLINE=1`. It never
@@ -484,7 +499,7 @@ backend; pass text directly to `tirith paste` instead.
 - Both `policy.yaml` and `policy.yml` extensions are accepted (`.yaml` preferred)
 - Policy format is additive: new keys may appear
 - Existing keys keep their semantics within a major version. Check the
-  [unreleased validation changes](#unreleased-compatibility-changes) for
+  [0.5.3 validation changes](#compatibility-changes-in-053) for
   malformed package declarations that older readers accepted.
 - `web3_guard` and `task_gate` are optional top-level sections. Both default
   to inert, so omitting them does not enable either guard. See
@@ -544,7 +559,7 @@ remote-script execution is Linux-only. Windows supports `tirith check`,
 `pwsh`. The handler checks Enter and Ctrl+V before delivery; it does not
 issue protocol-v3 execution receipts.
 
-**Unreleased PowerShell changes:** setup preserves a recognized manual
+**PowerShell changes in 0.5.3:** setup preserves a recognized manual
 activation for the selected executable and shell without certifying it.
 A conflicting manual invocation needs review even with `--force`. Check
 the live Enter and Ctrl+V bindings after changing the profile. The hook

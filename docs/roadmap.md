@@ -105,6 +105,15 @@ Custom-rule compilation, regex retention, recent-log reads, and legacy session
 correlation perform less repeated work. The
 [0.4.2 release notes](release-notes-0.4.2.md) describe the fixes and upgrade steps.
 
+## Published: 0.5.3
+
+Agent skill protection, more command forms, less work before each command, and
+current libraries on Rust 1.89. It changes the `tirith-core` library API and
+stored formats, so the version rule asked for 0.6.0; the owner chose 0.5.3. The
+[0.5.3 release notes](release-notes-0.5.3.md) describe the upgrade steps, and
+[compatibility](compatibility.md#compatibility-changes-in-053) what Rust callers
+have to do. There is no 0.5.2.
+
 ## Published: 0.5.1
 
 A security and reliability patch for the 0.5 line. It closes gaps in command
@@ -208,10 +217,6 @@ managed configurations or other hosts.
 
 ### Still open after 0.5.0
 
-- Publish the next minor version. Its [Rust 1.89 line](implementation-plan.md#next-minor-branch)
-  replaces the deprecated `serde_yaml` 0.9 (RUSTSEC-2024-0449) and needs no
-  advisory exception. It also adds [agent skill protection](implementation-plan.md#12-agent-skill-protection).
-  Hosted qualification and the release decision are open.
 - Complete production ThreatDB signing/feed rollout on released artifacts.
 - **Android (#261):** CI cross-compiles for `aarch64-linux-android`; it does
   not run on a device. Physical Android/Termux qualification is pending.

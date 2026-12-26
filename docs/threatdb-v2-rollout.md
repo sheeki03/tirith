@@ -98,6 +98,9 @@ exists before enabling v2.
 **Check publication authority first.** The direct publisher in
 `threatdb.yml` requires a positively unprotected `main`, no effective rules
 on `main`, no active push ruleset and a non-admin job token with push access.
+GitHub reports the same roles for a read-only and a writing job token, so the
+publisher confirms write access with a dry-run push of the commit `main`
+already has. That sends no update.
 It checks the exact head and live policy at snapshot and again before moving
 discovery. Missing or inconsistent evidence stops the run. These checks also
 apply to v1 refreshes and to **retirement with v2 disabled**.

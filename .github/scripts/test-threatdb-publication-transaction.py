@@ -38,8 +38,12 @@ class ReleaseStore(TX.GitHub):
 
     def __init__(self, files):
         self.publisher = {"THREATDB_REF_PROTECTED": "false", "GH_TOKEN": "inert", "GITHUB_REPOSITORY_ID": "17"}
+        # The roles GitHub reports for a job token, observed on 2026-12-26 with
+        # contents: write and, identically, with contents: read.
         self.repository = {"full_name": TX.REPOSITORY, "id": 17, "default_branch": "main",
-                           "archived": False, "disabled": False, "permissions": {"push": True, "admin": False}}
+                           "archived": False, "disabled": False, "permissions": dict.fromkeys(
+                               ("admin", "maintain", "push", "triage", "pull"), False)}
+        self.installed = {"total_count": 1, "repositories": [self.repository]}
         self.branch = {"name": "main", "protected": False, "protection": {"enabled": False,
                        "required_status_checks": {"enforcement_level": "off", "contexts": [], "checks": []}}}
         self.rulesets = [{"id": 17, "source": TX.REPOSITORY, "target": "tag", "enforcement": "active"}]
@@ -63,7 +67,8 @@ class ReleaseStore(TX.GitHub):
         elif path.startswith("/rulesets/"):
             document = self.ruleset_details[path]
         else:
-            document = {"": self.repository, "/rulesets?includes_parents=true&per_page=100": self.rulesets,
+            document = {"": self.repository, self.installation: self.installed,
+                        "/rulesets?includes_parents=true&per_page=100": self.rulesets,
                         "/rules/branches/main?per_page=100": self.rules}[path]
         headers = f"HTTP/2.0 200 OK\r\nDate: {formatdate(usegmt=True)}\r\n\r\n"
         return headers.encode() + TX.VERIFY.canonical(document)
@@ -576,12 +581,24 @@ class TransactionTests(unittest.TestCase):
             ("unknown event", "publisher", api.publisher | {"THREATDB_REF_PROTECTED": ""}, "workflow ref"),
             ("missing token", "publisher", api.publisher | {"GH_TOKEN": ""}, "publisher identity"),
             ("other repository", "repository", api.repository | {"id": 18}, "workflow repository"),
-            ("read only", "repository", api.repository | {"permissions": {"push": False, "admin": False}},
-             "push permission"),
             ("administrator", "repository", api.repository | {"permissions": {"push": True, "admin": True}},
              "non-admin"),
             ("missing role", "repository", api.repository | {"permissions": {"push": True}}, "non-admin"),
-            ("redacted", "repository", api.repository | {"permissions": None}, "push permission"),
+            ("unknown role", "repository", api.repository | {"permissions": {"admin": False, "owner": False}},
+             "non-admin"),
+            ("unclear role", "repository", api.repository | {"permissions": {"admin": False, "push": None}},
+             "non-admin"),
+            ("redacted", "repository", api.repository | {"permissions": None}, "non-admin"),
+            ("other installation", "installed", {"total_count": 1, "repositories": [api.repository | {"id": 18}]},
+             "job token"),
+            ("renamed installation", "installed", {"total_count": 1, "repositories": [
+                api.repository | {"full_name": "other/repository"}]}, "job token"),
+            ("wider installation", "installed", {"total_count": 2, "repositories": [
+                api.repository, api.repository | {"id": 18}]}, "job token"),
+            ("hidden installation", "installed", {"total_count": 2, "repositories": [api.repository]}, "job token"),
+            ("empty installation", "installed", {"total_count": 0, "repositories": []}, "job token"),
+            ("boolean count", "installed", {"total_count": True, "repositories": [api.repository]}, "job token"),
+            ("no inventory", "installed", {"message": "Resource not accessible"}, "job token"),
             ("archived", "repository", api.repository | {"archived": True}, "workflow repository"),
             ("stale head", "branch", api.branch | {"commit": {"sha": "0" * 40}}, "stale or mismatched"),
             ("different branch", "branch", api.branch | {"name": "other"}, "stale or mismatched"),
@@ -606,6 +623,48 @@ class TransactionTests(unittest.TestCase):
                 self.assertEqual(self.head(), self.source)
                 self.assertEqual(tx.git.head(), self.source)
                 self.assertFalse((tx.state / "manifest.confirmed").exists())
+
+    def test_job_token_without_write_access_stops_before_any_change(self):
+        # GitHub answers a read-only job token with 403 at its receive service,
+        # although every API answer equals the one for a writing token.
+        class ReadOnly(TX.Git):
+            def run(self, *args, check=True):
+                if "push" in args:
+                    pushes.append(args)
+                    return subprocess.CompletedProcess(args, 128, b"", b"")
+                return super().run(*args, check=check)
+
+        pushes = []
+        tx = self.workflow("false")
+        before = tx.api.view()
+        tx.git = ReadOnly(self.work, str(self.remote), self.env)
+        with self.assertRaisesRegex(ValueError, "cannot push to main"):
+            tx.publish("manifest", 8)
+        attempt = self.next_attempt(tx)
+        attempt.git = ReadOnly(attempt.repo, str(self.remote), self.env)
+        with self.assertRaisesRegex(ValueError, "cannot push to main"):
+            attempt.capture()
+        self.assertEqual(len(pushes), 2)
+        self.assertTrue(all("--dry-run" in args for args in pushes))
+        self.assertEqual(tx.api.view(), before)
+        self.assertEqual(self.head(), self.source)
+
+    def test_push_access_check_changes_nothing_and_needs_the_exact_main(self):
+        git = TX.Git(self.clone(), str(self.remote), self.env)
+        refs = self.git(self.remote, "for-each-ref").stdout
+        git.confirm_push_access(self.source)
+        self.assertEqual(self.git(self.remote, "for-each-ref").stdout, refs)
+        # The same call for a new commit would be a real update, so it is refused.
+        (git.repo / "next.txt").write_text("next\n")
+        self.git(git.repo, "add", "next.txt")
+        self.git(git.repo, "commit", "-q", "-m", "next")
+        with self.assertRaisesRegex(ValueError, "main moved"):
+            git.confirm_push_access(git.head())
+        self.assertEqual(self.git(self.remote, "for-each-ref").stdout, refs)
+        self.git(git.repo, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+        with self.assertRaisesRegex(ValueError, "main moved"):
+            git.confirm_push_access(self.source)
+        self.assertEqual(self.head(), git.head())
 
     def test_incomplete_ruleset_summaries_cannot_hide_active_push_or_justify_writes(self):
         tx = self.workflow("false")
@@ -658,7 +717,7 @@ class TransactionTests(unittest.TestCase):
              TX.VERIFY.canonical(tx.api.repository)),
             ("cached", good.replace(b"Date:", b"Age: 1\r\nDate:")),
             ("truncated", good.replace(b"Date:", b'Link: </next>; rel="next"\r\nDate:')),
-            ("ambiguous", good.replace(b'"push":true', b'"push":false,"push":true')),
+            ("ambiguous", good.replace(b'"push":false', b'"push":true,"push":false')),
             ("malformed", good[:-1]),
         ):
             with self.subTest(case=label), patch.object(tx.api, "_authorization_get", return_value=response):
@@ -695,8 +754,10 @@ class TransactionTests(unittest.TestCase):
                                             "--include", "-H", "Cache-Control: no-cache",
                                             "-H", "X-GitHub-Api-Version: 2022-11-28"])
             prefix = "repos/" + TX.REPOSITORY
-            self.assertTrue(command[-1].startswith(prefix))
-            path = command[-1][len(prefix):]
+            path = command[-1]
+            if path != "installation/repositories?per_page=2":
+                self.assertTrue(path.startswith(prefix))
+                path = path[len(prefix):]
             requests.append(path)
             data = api._authorization_get(path, 0)
             return popen([sys.executable, "-I", "-c", "import sys; sys.stdout.buffer.write(" + repr(data) + ")"],
@@ -704,7 +765,8 @@ class TransactionTests(unittest.TestCase):
 
         with patch.dict(os.environ, api.publisher, clear=True), patch.object(TX.subprocess, "Popen", respond):
             TX.GitHub().authorize_main(self.source)
-            self.assertEqual(requests, ["", "/rulesets?includes_parents=true&per_page=100",
+            self.assertEqual(requests, ["", "installation/repositories?per_page=2",
+                                        "/rulesets?includes_parents=true&per_page=100",
                                         "/rulesets/17", "/rulesets/19",
                                         "/rules/branches/main?per_page=100", "/branches/main"])
             with patch.object(TX, "EVIDENCE_LIMIT", 64), self.assertRaisesRegex(ValueError, "oversized"):

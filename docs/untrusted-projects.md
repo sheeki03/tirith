@@ -22,7 +22,7 @@ prompt-injection seeds in AI config files, credential material, and the
 single-file `tirith check` does not.
 
 A folder with a `SKILL.md` is read in full, including its own `node_modules`
-(unreleased). See [agent skills](troubleshooting.md#agent-skills).
+(since 0.5.3). See [agent skills](troubleshooting.md#agent-skills).
 
 ```bash
 tirith ecosystem scan /path/to/project

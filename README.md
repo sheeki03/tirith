@@ -712,11 +712,12 @@ newest release is required before Chocolatey moderation finishes.
 #### Activate PowerShell
 
 Installation and profile setup are separate. If you have a startup block
-from the **published 0.5.0 release**, do not load it against a replacement.
-It runs `init` without verifying the replacement. Start with `-NoProfile`
-and [review and repair the block](docs/user-journeys.md#refresh-a-managed-powershell-profile).
+from **0.5.0 or 0.5.1**, do not load it against a replacement.
+PowerShell rejects it with `Cannot convert 'System.Object[]'`, so Tirith was
+not active, and it runs `init` without verifying the program. Start with
+`-NoProfile` and [review and repair the block](docs/user-journeys.md#refresh-a-managed-powershell-profile).
 
-For the managed hook in this source tree, verify the native executable
+For the managed hook of 0.5.3 and later, verify the native executable
 **before running it**, even for a preview. Use its absolute path, not a
 `PATH` lookup or package-manager shim. For Scoop, substitute your own
 installation's `apps\tirith\current\tirith.exe`:
@@ -938,9 +939,9 @@ See `mcp/clients/` for the host-specific guides that are available.
 **GitHub Action** with SARIF upload to GitHub Security tab:
 
 ```yaml
-- uses: sheeki03/tirith@v0.5.1
+- uses: sheeki03/tirith@v0.5.3
   with:
-    version: 0.5.1
+    version: 0.5.3
     fail_on: high
     sarif: true
 ```
@@ -1006,7 +1007,7 @@ Optional background process for sub-millisecond latency and network-aware enrich
 
 ```bash
 tirith daemon start       # tirith check auto-delegates when running
-tirith daemon stop
+tirith daemon stop        # stop and start it again after an update
 ```
 
 > [!NOTE]
@@ -1382,7 +1383,7 @@ Disable: `export TIRITH_LOG=0`
 - [Cookbook](docs/cookbook.md), policy examples for common setups
 - [Troubleshooting](docs/troubleshooting.md), shell quirks, latency, false positives
 - [Compatibility](docs/compatibility.md), stable vs experimental surface
-- [0.5.1 release notes](docs/release-notes-0.5.1.md), what the current release changes and how to upgrade, the [0.5.0 release notes](docs/release-notes-0.5.0.md) for the 0.5 line, and the [0.4.0 release notes](docs/release-notes-0.4.0.md) for the platform boundaries and publication contract it builds on
+- [0.5.3 release notes](docs/release-notes-0.5.3.md), what the current release changes and how to upgrade, the [0.5.0 release notes](docs/release-notes-0.5.0.md) for the 0.5 line, and the [0.4.0 release notes](docs/release-notes-0.4.0.md) for the platform boundaries and publication contract it builds on
 - [Release checklist](docs/release-checklist.md), protected publication sequence and registry verification
 - [Security policy](SECURITY.md), vulnerability reporting
 - [Uninstall](docs/uninstall.md), clean removal per shell and package manager

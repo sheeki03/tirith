@@ -1,6 +1,8 @@
 # Tirith implementation plan and decision register
 
-**Local work committed and pushed for hosted checks on 2026-12-23 and 24 UTC · release held.** [v0.5.0](release-notes-0.5.0.md), released 2026-11-02, is the current published release. No successor is qualified. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection), the [speed work](#speed-work-on-the-next-minor-line) and [what followed it](#work-after-the-speed-commits) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
+**2026-12-26 · version decision.** The owner named the next release **0.5.3** and approved publishing it after that day's ThreatDB run was checked. Where this register says *next minor line*, *next minor release* or *Rust 1.89 line*, it means the tree that is released as 0.5.3; where it says that 0.5.x keeps Rust 1.83, that holds for 0.5.0 and 0.5.1. The rule that a breaking library change needs a new minor number stays for later releases. [Its consequences for Rust callers](compatibility.md#compatibility-changes-in-053) are documented, and the published `tirith` crate now names its exact library version. The dated records below are unchanged.
+
+**Local work committed and pushed for hosted checks on 2026-12-23 and 24 UTC.** [v0.5.1](release-notes-0.5.1.md) was released on 2026-12-25 and [v0.5.0](release-notes-0.5.0.md) on 2026-11-02. Start with the [handoff](#handoff-pause), then the [checkpoint](#current-checkpoint), [32-item queue](#10-execution-order-and-working-procedure), [open decisions](#next-steps-and-owner-decisions) and [freeze protocol](#freeze-and-evidence-protocol). The current local subject is the [next-minor branch](#next-minor-branch), with [agent skill protection](#12-agent-skill-protection), the [speed work](#speed-work-on-the-next-minor-line) and [what followed it](#work-after-the-speed-commits) on top. A qualification branch collects observations only. This register grants no authority to push, merge, change settings, adopt data, sign, tag or publish. The owner authorized local coding again on 2026-12-22.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
@@ -103,7 +105,7 @@ Still open, and still blocking a successor release:
 |---|---|
 | Push of the [speed work](#speed-work-on-the-next-minor-line) and [what followed](#work-after-the-speed-commits) | Approved on 2026-12-24, in separate commits, for the hosted checks of Windows, Linux x86_64 and Android. Done: [all 27 jobs passed](#fourteenth-hosted-attempt) at the second attempt. |
 | Pull requests of the owner for this work | Approved on 2026-12-24. #305 has skill protection, #306 the speed work, and a third the fix for #303. They wait for 0.5.1, a patch release on Rust 1.83. |
-| Release on Rust 1.89 | Yes, as the next minor line, after 0.5.1. The [reasons](#6-dependency-and-toolchain-track) are recorded. 0.5.x keeps 1.83. |
+| Release on Rust 1.89 | Decided on 2026-12-26: released as **0.5.3**, after 0.5.1. The [reasons](#6-dependency-and-toolchain-track) for the compiler are recorded. The recommendation was a new minor number. |
 | Exception for RUSTSEC-2026-0491 | Do not extend it. It is valid up to and including **2026-12-26** and exists only on the Rust 1.83 integration branch. The next minor line does not need it. |
 | New ThreatDB pins | Approved on 2026-12-23 and [adopted on the speed branch](#4-threatdb-recovery). They reach users only with a merge of this branch, because the OpenSSF pin needs its compiler. |
 | The 26 pending contract rows | They need independent acceptance on `main`. |
@@ -1227,6 +1229,10 @@ Plain Rust enumeration can cover every member of a declared finite domain. It do
 
 ## 4. ThreatDB recovery
 
+**2026-12-26 UTC · the new publisher refused its first live run.** The [daily build](https://github.com/sheeki03/tirith/actions/runs/51895653200) with the adopted pins fetched every source, then stopped at the snapshot, before any write. Both discovery pointers stayed at the generation of 25 December. The publisher required `push: true` among the repository roles, but GitHub reports every role as false for a job token, whether or not the job can write. The fixtures had assumed another answer.
+
+The publisher now identifies the job token by its installation, which must cover this repository only, and confirms write access with a dry-run push of the commit `main` already has. Tried on GitHub with real tokens, it accepted `contents: write` and refused `contents: read`; `main` did not move. The other policy checks are unchanged and passed against live answers. Upload, exchange and cleanup have not run live yet.
+
 **2026-12-21 UTC.** [Publication](https://github.com/sheeki03/tirith/actions/runs/50727238368) advanced to `1797827330391`. Both discovery pointers and a cold signed 0.5.0 client matched the new generation. The [pin watcher](https://github.com/sheeki03/tirith/actions/runs/50715672519) still rejected unsupported Go ranges. OpenSSF was 2,953 commits ahead, ecosyste.ms two, and Datadog's comparison returned HTTP 422. Observed revision lags were 100.8, 317.2 and 95.4 days respectively. No source adoption follows from successful publication.
 
 The [watcher failure](https://github.com/sheeki03/tirith/actions/runs/50432787783) and [successful publication](https://github.com/sheeki03/tirith/actions/runs/50442392406) are compatible: signing an older selection does not update it. At the earlier snapshot, 15 watcher runs had failed since the last success. Observed revision lag was about 99/95/317 days against 2/7/30 day budgets for OpenSSF/Datadog/ecosyste.ms respectively. These are historical commit-time differences, not missed-package counts. Re-observe before adopting anything.
@@ -1362,7 +1368,7 @@ Four outcomes deliberately differ from v0.5.0:
 
 - The blank legacy v1 name and blank nested v2 `name` used to load. Both
   now reject the policy. A required policy fails closed even for a clean
-  command; see [how to correct the file](compatibility.md#unreleased-compatibility-changes).
+  command; see [how to correct the file](compatibility.md#compatibility-changes-in-053).
 - In both v1 overlaps (legacy first and nested first), a nested npm-only
   entry used to suppress the same unscoped name. Both readers now keep
   the unscoped declaration, preserving PyPI as well as npm coverage.
@@ -1588,7 +1594,7 @@ They replace one local commit, `e0e31f0e`, which was never pushed. Results that 
 | SKILL-02 | Look inside skill folders | `tirith scan` reads everything in a folder that holds a `SKILL.md`, including `node_modules` and build folders. Folders outside a skill keep their existing exclusions. |
 | SKILL-03 | Recognize the method, not the name | A long encoded string unpacked and run as code; a skill that ships its own `node_modules`; instructions to run a script on installation. |
 | SKILL-04 | Check a skill script before it runs | When a command is about to run a file inside a skill folder, read that file and the local files it loads. For an installed skill, read the rest of its folder too. |
-| SKILL-05 | Block known bad sources | One reviewed list of exact hosts, exact GitHub repositories and file hashes. It holds 39 reported hosts and 349 repositories. It ships in the binary, so it works offline, and the ThreatDB compiler can read the same file. |
+| SKILL-05 | Block known bad sources | One reviewed list of exact hosts, exact GitHub repositories and file hashes. It holds 49 reported hosts, 350 repositories and seven files. It ships in the binary, so it works offline, and the ThreatDB compiler can read the same file. |
 | SKILL-06 | Optional: block every skill install | `block_skill_installs`, **default false**. Offered in `tirith onboard` and on the dashboard's Protection page; also `tirith policy setting block_skill_installs true`. |
 
 ### Decisions
