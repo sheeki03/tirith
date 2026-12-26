@@ -11300,6 +11300,10 @@ const TEXT_LAUNCHERS: &[(&str, &[&str])] = &[
 /// How many readings of one launcher's arguments are analyzed.
 const MAX_LAUNCHED_LINES: usize = 6;
 
+/// How many launchers inside a launcher (`uv run poetry run …`) are read one
+/// by one. Of a longer chain only the last ones are.
+const MAX_LAUNCHERS_INSIDE: usize = 2;
+
 fn starts_other_commands(command: &str) -> bool {
     matches!(command, "trap" | "watch")
         || LAUNCHERS.iter().any(|(name, ..)| *name == command)
@@ -11366,6 +11370,18 @@ pub(crate) fn launched_command_lines(
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
         )
     };
+    let launchers: Vec<usize> = (first..words.len())
+        .filter(|index| {
+            let name = crate::rules::command::normalize_cmd_base(&words[*index], shell);
+            LAUNCHERS.iter().any(|(launcher, ..)| *launcher == name) || name == "watch"
+        })
+        .collect();
+    if launchers.len() > MAX_LAUNCHERS_INSIDE {
+        // Several readings of each would be more work with every launcher.
+        let at = launchers[launchers.len() - MAX_LAUNCHERS_INSIDE];
+        lines.push((args[at..].join(" "), shell));
+        return lines;
+    }
     let mut starts = Vec::new();
     let mut behind_option = false;
     let mut left = operands + 1;
@@ -11392,6 +11408,10 @@ pub(crate) fn launched_command_lines(
             continue;
         }
         starts.push(index);
+        if launchers.contains(&index) {
+            // The analysis of this one reads what is behind it.
+            break;
+        }
         // The word behind an option may be its value.
         if !std::mem::take(&mut behind_option) {
             left -= 1;
@@ -18997,29 +19017,97 @@ fn powershell_static_path_values(raw: &str) -> Result<Vec<String>, ()> {
 /// The path with its wildcards replaced: `dist\\*` names files wherever `dist`
 /// does, and a wildcard cannot stand for the drive of a path.
 fn powershell_path_without_wildcards(raw: &str) -> String {
-    raw.replace(['*', '?'], "_")
+    // The registry and the certificate store have no files: a pattern there
+    // stays unread, like every path nobody can judge.
+    let on_other_provider = raw.split(',').any(|path| {
+        let path = path.trim().trim_start_matches(['"', '\'']);
+        match path.split_once("::") {
+            Some((provider, _)) => !provider.to_ascii_lowercase().ends_with("filesystem"),
+            None => path
+                .split_once(':')
+                .is_some_and(|(drive, _)| drive.len() > 1 && !drive.starts_with(['$', '\\'])),
+        }
+    });
+    if on_other_provider {
+        raw.to_string()
+    } else {
+        raw.replace(['*', '?'], "_")
+    }
+}
+
+/// Variables of PowerShell that hold a folder.
+const POWERSHELL_FOLDER_VARIABLES: &[&str] = &[
+    "env:temp",
+    "env:tmp",
+    "env:userprofile",
+    "env:localappdata",
+    "env:appdata",
+    "env:programdata",
+    "home",
+    "pwd",
+    "psscriptroot",
+];
+
+/// Whether a script gives one of these variables a value that need not be a
+/// folder and removes something through it (`$env:TEMP='Function:'; ri
+/// $env:TEMP\\ls`).
+fn powershell_replaces_folder_variable(raw: &str) -> bool {
+    static REMOVES: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:remove-item|ri|del|erase|rd|rm|rmdir)\b").expect("REMOVES")
+    });
+    static SETS_BY_NAME: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)set-variable|new-variable|setenvironmentvariable|\b(?:sv|nv)\s")
+            .expect("SETS_BY_NAME")
+    });
+    let lower = raw.to_ascii_lowercase();
+    let mut used = false;
+    let mut replaced = false;
+    for name in POWERSHELL_FOLDER_VARIABLES {
+        for (at, _) in lower.match_indices(name) {
+            let before = &lower[..at];
+            let after = &lower[at + name.len()..];
+            if after.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_') {
+                continue;
+            }
+            if !before.ends_with('$') && !before.ends_with("${") {
+                // `Set-Item env:TEMP …`
+                replaced |= name.starts_with("env:");
+                continue;
+            }
+            let after = after.strip_prefix('}').unwrap_or(after);
+            used |= after.starts_with(['\\', '/']);
+            let after = after.trim_start();
+            let operator = after.find('=').map(|end| &after[..end]);
+            if operator
+                .is_some_and(|operator| matches!(operator, "+" | "-" | "*" | "/" | "%" | "??"))
+            {
+                replaced = true;
+            } else if let Some(value) = after.strip_prefix('=') {
+                let value = value
+                    .split([';', '\n', '|'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let path = value.trim_matches(['"', '\'']);
+                let on_drive = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && path.get(1..2) == Some(":");
+                replaced |= path.contains(['$', '(', '{', '+', '`', '"', '\''])
+                    || path.contains(':') && !on_drive;
+            }
+        }
+    }
+    used && REMOVES.is_match(raw) && (replaced || SETS_BY_NAME.is_match(raw))
 }
 
 /// `$env:TEMP\\build` as a path on a drive: these variables hold a folder.
 fn powershell_known_folder(raw: &str) -> String {
-    const FOLDERS: &[&str] = &[
-        "env:temp",
-        "env:tmp",
-        "env:userprofile",
-        "env:localappdata",
-        "env:appdata",
-        "env:programdata",
-        "home",
-        "pwd",
-        "psscriptroot",
-    ];
     let quoted = raw.strip_prefix('"').unwrap_or(raw);
     let quote = &raw[..raw.len() - quoted.len()];
     let Some(rest) = quoted.strip_prefix('$') else {
         return raw.to_string();
     };
     let lower = rest.to_ascii_lowercase();
-    FOLDERS
+    POWERSHELL_FOLDER_VARIABLES
         .iter()
         .find_map(|name| {
             let length = match lower.strip_prefix('{') {
@@ -19167,10 +19255,20 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
             match powershell_match_parameter(command, POWERSHELL_ITEM_PARAMETERS, raw_option).0 {
                 PowerShellParameterMatch::Unique(name) => format!("-{name}"),
                 PowerShellParameterMatch::NoMatch if program => return Ok(Vec::new()),
-                PowerShellParameterMatch::Ambiguous
-                    if program && matches!(option.as_str(), "-f" | "-i" | "-p") =>
-                {
+                PowerShellParameterMatch::Ambiguous if program && option == "-f" => {
                     return Ok(Vec::new())
+                }
+                // PowerShell may read `-p` as `-Path` and `-i` as `-Include`:
+                // each word counts as a path, no matter which.
+                PowerShellParameterMatch::Ambiguous
+                    if program && matches!(option.as_str(), "-i" | "-p") =>
+                {
+                    let mut paths = Vec::new();
+                    for word in args.iter().filter(|word| !word.starts_with('-')) {
+                        let word = powershell_path_without_wildcards(word);
+                        paths.extend(powershell_static_path_values(&word)?);
+                    }
+                    return Ok(paths);
                 }
                 _ => return Err(()),
             };
@@ -19937,6 +20035,9 @@ fn powershell_executable_substitution_scan(raw: &str) -> ExecutableSubstitutionS
     let mut unresolved_aliases = std::collections::HashSet::<String>::new();
     let mut dispatch_location = false;
     let mut location_stack = Vec::new();
+    if powershell_replaces_folder_variable(raw) {
+        record_shell_execution_gap(&mut scan, ShellExecutionGap::AmbiguousExecutableBody);
+    }
     // The tokenizer keeps separators inside PowerShell parens/braces nested, so
     // every fragment here begins at a real statement boundary.  This is what
     // disambiguates postfix background `&` from unary call `&`.
