@@ -6261,6 +6261,7 @@ fn check_env_var_in_command(
 ) {
     // `cd /tmp/x; export PYTHONPATH=.`: the folder is not the project's.
     let mut in_shared_folder = false;
+    let mut was_in_shared_folder = false;
     for segment in segments {
         // The tokenizer removes assignments before the command from argv.
         // Inspect each loader assignment, not the final environment map: a
@@ -6296,11 +6297,23 @@ fn check_env_var_in_command(
         };
         let cmd_base = assignment_command_base(cmd, shell);
         match cmd_base.as_str() {
-            "cd" | "pushd" => {
-                in_shared_folder = segment.args.iter().any(|folder| {
-                    let folder = normalize_shell_token(folder, shell);
-                    names_shared_temporary_folder("", &format!("{folder}/"))
-                });
+            "cd" | "chdir" | "pushd" | "popd" => {
+                let folder = segment
+                    .args
+                    .iter()
+                    .map(|arg| normalize_shell_token(arg, shell))
+                    .find(|arg| !matches!(arg.as_str(), "--" | "-P" | "-L" | "-e" | "-q"));
+                let next = match folder.as_deref() {
+                    _ if cmd_base == "popd" => was_in_shared_folder,
+                    None => cmd_base == "pushd" && was_in_shared_folder,
+                    Some("-") => was_in_shared_folder,
+                    Some(folder) => {
+                        names_shared_temporary_folder("", &format!("{folder}/"))
+                            // `cd /tmp; cd attacker`
+                            || in_shared_folder && !folder.starts_with(['/', '~', '$'])
+                    }
+                };
+                was_in_shared_folder = std::mem::replace(&mut in_shared_folder, next);
             }
             "export" => {
                 visit_export_assignments(

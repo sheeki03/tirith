@@ -274,14 +274,6 @@ fn check_inline_download_execute(
     findings: &mut Vec<Finding>,
 ) {
     for seg in segments {
-        // Pipe RHS is already covered by pipe_to_interpreter — skip. Non-pipe
-        // separators start fresh commands it does NOT match, so keep checking.
-        if let Some(sep) = seg.preceding_separator.as_deref() {
-            if is_pipe_separator(sep) {
-                continue;
-            }
-        }
-
         let Some((cmd_base, args)) = effective_command(seg, shell) else {
             continue;
         };
@@ -311,6 +303,13 @@ fn check_inline_download_execute(
                 custom_rule_id: None,
             });
             continue;
+        }
+        // Pipe RHS is already covered by pipe_to_interpreter — skip. Non-pipe
+        // separators start fresh commands it does NOT match, so keep checking.
+        if let Some(sep) = seg.preceding_separator.as_deref() {
+            if is_pipe_separator(sep) {
+                continue;
+            }
         }
         // Match `iex (iwr ...)` (space before `(` → clean `iex` + arg) and
         // `iex(iwr ...)` (no space → the tokenizer pulls `(` into the command
