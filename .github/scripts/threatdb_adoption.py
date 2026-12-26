@@ -383,12 +383,12 @@ def checked_files(review: Path, trials, source: str) -> tuple[dict[Path, bytes],
 
 
 def published_upstream(pin: dict) -> bool:
-    """GitHub also serves commits of forks by number. Accept only recent ones of the default branch."""
+    """GitHub also serves commits of forks by number. The list has only those of the default branch."""
+    when = pin["commit_timestamp"]
     listed = json.loads(subprocess.run(
-        ["gh", "api", "--method", "GET", f"repos/{pin['repository']}/commits?per_page=100"],
+        ["gh", "api", "--method", "GET", f"repos/{pin['repository']}/commits?since={when}&until={when}&per_page=100"],
         check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60).stdout)
-    return any(row["sha"] == pin["commit"] and row["commit"]["committer"]["date"] == pin["commit_timestamp"]
-               for row in listed)
+    return any(row["sha"] == pin["commit"] and row["commit"]["committer"]["date"] == when for row in listed)
 
 
 def sibling(filename: str):

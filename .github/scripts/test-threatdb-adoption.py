@@ -421,7 +421,9 @@ class AdoptionTests(unittest.TestCase):
             with mock.patch.object(adoption.subprocess, "run") as run:
                 run.return_value.stdout = json.dumps(rows).encode()
                 self.assertIs(adoption.published_upstream(pin), known)
-            self.assertIn(f"repos/{pin['repository']}/commits?per_page=100", run.call_args.args[0])
+            when = pin["commit_timestamp"]
+            self.assertIn(f"repos/{pin['repository']}/commits?since={when}&until={when}&per_page=100",
+                          run.call_args.args[0])
 
     def test_a_moved_main_wins(self):
         other = Path(self.repo.parent / "other")
