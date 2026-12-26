@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo add serde@1.0.200` and `cargo install ripgrep@14.1.0` no longer warn about an IP address. Tirith read them as a user name and the address `1.0.0.200`.
 - The value of an option such as `cargo add serde -F derive` is no longer looked up as a crate.
 - Package lookups stay incomplete less often: `npm install NAME@latest` and `cargo add NAME@1.2` are resolved to the registry's current release when that is the one they allow, and a missing publication date no longer matters when another release is more than 30 days old, as for `requests`.
+- **Everyday commands that Tirith refused now run.** A command continued with `\` on the next line, PowerShell's `New-Item -ItemType Directory`, `rm -r node_modules` and `Remove-Item .\dist\*`, `rm -rf ~/project/build/*`, `NODE_OPTIONS=--max-old-space-size=4096`, a read-only Docker mount of the clock or the certificates, a downloaded `.tgz` file, the setup lines of more version managers, and a token in a login header such as `Authorization: Bearer $(gh auth token)`.
+- **More dangerous commands are caught.** A download piped into `crontab -`, `at`, `make -f -`, `su` or `uv run -`; the command that `trap`, `busybox sh -c`, `su -c`, `watch` or `uv run` starts; secrets that leave through a function, a heredoc, `/dev/tcp` or a cloud copy; the deletion of a whole folder such as `~/Documents`, `~/projects` or `~/.ssh`, also with `find -delete`, or of a Windows drive; `mshta` and `regsvr32` with a web address; and macOS LaunchAgents as start-up files.
 
 ## [0.5.3] - 2026-12-26
 
