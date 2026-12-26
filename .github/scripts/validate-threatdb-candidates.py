@@ -41,6 +41,7 @@ BUILD_INPUTS = (
     ROOT / "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
     ROOT / "crates/tirith/assets/data/ossf_partial_records.json",
     ROOT / "crates/tirith/assets/data/shared_services.txt",
+    ROOT / "crates/tirith/assets/data/withheld_package_claims.txt",
     ROOT / "crates/tirith-core/src/threatdb.rs",
     ROOT / "crates/tirith/assets/data/popular_packages.csv",
     ROOT / "crates/tirith/assets/data/web3_package_anchors.csv",

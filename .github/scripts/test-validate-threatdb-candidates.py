@@ -385,6 +385,7 @@ exec "$THREATDB_COMPILER_BIN" fixture-fetch "$@"
                      "crates/tirith/src/bin/tirith_threatdb_compile/go_review.rs",
                      "crates/tirith/assets/data/ossf_partial_records.json",
                      "crates/tirith/assets/data/shared_services.txt",
+                     "crates/tirith/assets/data/withheld_package_claims.txt",
                      "crates/tirith/assets/data/popular_packages.csv"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
