@@ -9867,9 +9867,13 @@ fn push_control_prefix_body(
         return;
     }
     let body = args.join(" ");
-    let first_is_static = args
-        .first()
-        .is_some_and(|arg| crate::rules::command::command_name_is_statically_bound(arg, shell));
+    // `while IFS="$(printf '\\t')" read -r line`: the command stands behind the
+    // assignments, and what they run is read with the body.
+    let name = args
+        .iter()
+        .find(|arg| shell != ShellType::Posix || !tokenize::is_env_assignment(arg));
+    let first_is_static =
+        name.is_none_or(|arg| crate::rules::command::command_name_is_statically_bound(arg, shell));
     if !first_is_static {
         record_shell_execution_gap(scan, ShellExecutionGap::AmbiguousExecutableBody);
     } else if !body.trim().is_empty() {
@@ -13777,7 +13781,28 @@ fn trusted_init_emitter_argv(argv: &[&str]) -> bool {
             true
         }
         ("mise", ["activate", target]) => shell(target),
-        ("kubectl", ["completion", target]) => shell(target),
+        ("nodenv" | "jenv" | "goenv" | "plenv", ["init", "-"]) => true,
+        ("nodenv" | "jenv" | "goenv" | "plenv", ["init", "-", target]) => shell(target),
+        ("conda" | "mamba", [target, "hook"]) => target
+            .strip_prefix("shell.")
+            .is_some_and(|target| shell(target) || target == "posix"),
+        ("oh-my-posh", ["init", target]) => shell(target),
+        ("atuin", ["init", target, options @ ..]) => {
+            let known = |option: &&str| {
+                matches!(
+                    *option,
+                    "--disable-up-arrow" | "--disable-ctrl-r" | "--disable-ai"
+                )
+            };
+            shell(target) && options.iter().all(known)
+        }
+        ("opam", ["env"]) => true,
+        ("minikube", ["docker-env"] | ["podman-env"]) => true,
+        ("kubectl" | "helm" | "minikube" | "docker" | "k3d" | "kind", ["completion", target]) => {
+            shell(target)
+        }
+        ("rustup", ["completions", target]) => shell(target),
+        ("uv" | "uvx", ["generate-shell-completion", target]) => shell(target),
         ("fzf", ["--bash" | "--zsh" | "--fish"]) => true,
         _ => false,
     }
@@ -17306,6 +17331,69 @@ const POWERSHELL_WHERE_OBJECT_PARAMETERS: &[&str] = &[
     "value",
 ];
 
+/// The parameters of the commands that create, copy, move, change and remove
+/// items. A name that belongs to only some of them makes an abbreviation
+/// ambiguous here at worst.
+const POWERSHELL_ITEM_PARAMETERS: &[&str] = &[
+    "asbytestream",
+    "container",
+    "credential",
+    "destination",
+    "encoding",
+    "exclude",
+    "filter",
+    "force",
+    "fromsession",
+    "include",
+    "itemtype",
+    "literalpath",
+    "name",
+    "newname",
+    "noclobber",
+    "nonewline",
+    "passthru",
+    "path",
+    "recurse",
+    "stream",
+    "target",
+    "tosession",
+    "type",
+    "usetransaction",
+    "value",
+];
+
+fn is_powershell_item_command(command: &str) -> bool {
+    matches!(
+        command,
+        "set-item"
+            | "si"
+            | "new-item"
+            | "ni"
+            | "clear-item"
+            | "cli"
+            | "rename-item"
+            | "rni"
+            | "ren"
+            | "set-content"
+            | "sc"
+            | "move-item"
+            | "mi"
+            | "move"
+            | "mv"
+            | "copy-item"
+            | "cpi"
+            | "copy"
+            | "cp"
+            | "remove-item"
+            | "ri"
+            | "del"
+            | "erase"
+            | "rd"
+            | "rm"
+            | "rmdir"
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PowerShellParameterMatch {
     NoMatch,
@@ -17320,6 +17408,7 @@ fn powershell_command_parameters(command: &str) -> Option<&'static [&'static str
         "start-threadjob" => Some(POWERSHELL_START_THREADJOB_PARAMETERS),
         "foreach-object" | "%" | "foreach" => Some(POWERSHELL_FOREACH_OBJECT_PARAMETERS),
         "where-object" | "?" | "where" => Some(POWERSHELL_WHERE_OBJECT_PARAMETERS),
+        _ if is_powershell_item_command(command) => Some(POWERSHELL_ITEM_PARAMETERS),
         _ => None,
     }
 }
@@ -17388,6 +17477,10 @@ fn powershell_parameter_alias(command: &str, alias: &str) -> Option<&'static str
         },
         "foreach-object" | "%" | "foreach" => match alias {
             "args" => Some("argumentlist"),
+            _ => None,
+        },
+        _ if is_powershell_item_command(command) => match alias {
+            "lp" | "pspath" => Some("literalpath"),
             _ => None,
         },
         _ => None,
@@ -18630,6 +18723,12 @@ fn powershell_static_path_values(raw: &str) -> Result<Vec<String>, ()> {
     Ok(values)
 }
 
+/// The path with its wildcards replaced: `dist\\*` names files wherever `dist`
+/// does, and a wildcard cannot stand for the drive of a path.
+fn powershell_path_without_wildcards(raw: &str) -> String {
+    raw.replace(['*', '?'], "_")
+}
+
 fn powershell_path_value_continues(raw: &str) -> bool {
     let raw = raw.trim_end();
     if !raw.ends_with(',') {
@@ -18678,6 +18777,7 @@ fn powershell_path_values_from_args(
         raw.push_str(continuation);
         next += 1;
     }
+    let raw = powershell_path_without_wildcards(&raw);
     Ok((powershell_static_path_values(&raw)?, next))
 }
 
@@ -18730,21 +18830,27 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
             }
             continue;
         }
-        let lower = option.to_ascii_lowercase();
         let delimiter = raw_option
             .char_indices()
             .find_map(|(offset, ch)| matches!(ch, ':' | '=').then_some(offset));
-        let (name, attached) = delimiter.map_or((lower, None), |offset| {
-            let raw_name = raw_option.get(..offset).unwrap_or_default();
-            (
-                crate::rules::command::normalize_powershell_parameter_token(
-                    raw_name,
-                    ShellType::PowerShell,
-                )
-                .to_ascii_lowercase(),
-                raw_option.get(offset + 1..),
-            )
-        });
+        let attached = delimiter
+            .and_then(|offset| raw_option.get(offset + 1..))
+            .map(powershell_path_without_wildcards);
+        let attached = attached.as_deref();
+        // `rm`, `cp` and `mv` are programs outside Windows. Their options
+        // that PowerShell does not know, or cannot tell apart, stop its own
+        // command with an error, so neither changes a function or an alias.
+        let program = matches!(command, "rm" | "rmdir" | "cp" | "mv");
+        let name = match powershell_resolve_parameter(command, raw_option).0 {
+            PowerShellParameterMatch::Unique(name) => format!("-{name}"),
+            PowerShellParameterMatch::NoMatch if program => return Ok(Vec::new()),
+            PowerShellParameterMatch::Ambiguous
+                if program && matches!(option.as_str(), "-f" | "-i" | "-p") =>
+            {
+                return Ok(Vec::new())
+            }
+            _ => return Err(()),
+        };
         if matches!(name.as_str(), "-path" | "-literalpath" | "-destination") {
             let (paths, next) = if let Some(attached) = attached.filter(|value| !value.is_empty()) {
                 (powershell_static_path_values(attached)?, index + 1)
@@ -18779,6 +18885,11 @@ fn powershell_provider_path_arguments(command: &str, args: &[String]) -> Result<
         if matches!(
             name.as_str(),
             "-value"
+                | "-itemtype"
+                | "-type"
+                | "-target"
+                | "-fromsession"
+                | "-tosession"
                 | "-newname"
                 | "-filter"
                 | "-include"
@@ -24149,11 +24260,46 @@ mod tests {
             assert!(scan.gap.is_none(), "{control:?} -> {scan:?}");
         }
 
-        let filesystem_provider = executable_substitution_scan(
+        for input in [
             "Set-Location C:\\Temp; New-Item report.txt -Value safe",
-            ShellType::PowerShell,
-        );
-        assert!(filesystem_provider.gap.is_none(), "{filesystem_provider:?}");
+            "New-Item -ItemType Directory -Path src",
+            "New-Item -ItemType Directory -Force logs | Out-Null",
+            "New-Item -Type File notes.txt",
+            "New-Item -ItemType SymbolicLink -Path link -Target C:\\Temp",
+            "ni -it Directory out",
+            "rm -r node_modules",
+            "rm -rf node_modules",
+            "rm -f old.log",
+            "Remove-Item -r -fo dist",
+            "Remove-Item .\\dist\\* -Recurse -Force",
+            "del *.log",
+            "cp -r src dst",
+            "cp -a src dst",
+            "Copy-Item *.dll -Destination bin",
+        ] {
+            let scan = executable_substitution_scan(input, ShellType::PowerShell);
+            assert!(scan.gap.is_none(), "{input:?} -> {scan:?}");
+        }
+        for input in [
+            "rm -r Function:prompt",
+            "rm -v Function:prompt",
+            "Remove-Item Function:*",
+            "Remove-Item Alias:cu?l",
+            "Remove-Item -li Alias:curl",
+            "Copy-Item -dest Function:ls -pat Function:evil",
+            "New-Item -ItemType Function -Path Function:ls -Value { whoami }",
+            "New-Item -it File Alias:ls -Target whoami",
+            "Remove-Item F*:\\x",
+            "Remove-Item -Options None x",
+            "Set-Location Function:; rm -r *",
+        ] {
+            let scan = executable_substitution_scan(input, ShellType::PowerShell);
+            assert_eq!(
+                scan.gap,
+                Some(ShellExecutionGap::AmbiguousExecutableBody),
+                "{input:?} -> {scan:?}"
+            );
+        }
 
         for input in [
             "function Wrapper { Set-Item Env:NOTE 'Function:global:Evil' }; Wrapper",
