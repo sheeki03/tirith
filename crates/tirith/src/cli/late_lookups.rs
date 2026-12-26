@@ -35,6 +35,8 @@ pub fn start(lookups: &LateLookups) -> Option<Child> {
         .stdin(reader)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Do not keep a caller waiting that reads this check's output.
+    tirith_core::util::keep_open_pipes_from_children();
     // Do not keep the caller's folder in use.
     if let Some(home) = home::home_dir() {
         command.current_dir(home);

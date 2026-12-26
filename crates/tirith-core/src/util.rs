@@ -885,6 +885,47 @@ pub(crate) fn thread_cpu_time() -> std::time::Duration {
     std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
 }
 
+/// Stop later child processes from inheriting this process's open pipes.
+///
+/// A caller that reads Tirith's output waits until every copy of the pipe is
+/// closed, so a background process that holds one delays the caller although
+/// Tirith itself has ended. Rust marks the files it opens as private, but not
+/// what the caller passed on: descriptors above 2 on Unix and the standard
+/// handles on Windows. A child that is given the standard streams on purpose
+/// still gets them.
+pub fn keep_open_pipes_from_children() {
+    #[cfg(unix)]
+    for entry in std::fs::read_dir("/dev/fd").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let descriptor = name.to_str().and_then(|name| name.parse::<i32>().ok());
+        if let Some(descriptor) = descriptor.filter(|descriptor| *descriptor > 2) {
+            // SAFETY: both calls only read and set the flags of a descriptor.
+            // One that was closed in the meantime makes them fail.
+            unsafe {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags != -1 {
+                    libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+
+        for handle in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            // SAFETY: this only clears a flag of a standard handle, which lives
+            // as long as the process. A missing one makes the call fail.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod encoding_tests {
     use super::{has_hex_run, hex, is_lower_hex, is_uuid, now_ms, sha256_hex};
@@ -1688,5 +1729,69 @@ mod flush_tests {
         let file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
         assert!(Flush::Order.file(&file).is_err());
         assert!(Flush::Drive.file(&file).is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_pipe_tests {
+    use super::keep_open_pipes_from_children;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_from_the_caller_does_not_reach_later_children() {
+        use std::os::fd::AsRawFd as _;
+
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let descriptor = writer.as_raw_fd();
+        // SAFETY: `writer` keeps the descriptor open for both calls.
+        let flags = |set: Option<i32>| unsafe {
+            if let Some(set) = set {
+                assert_ne!(libc::fcntl(descriptor, libc::F_SETFD, set), -1);
+            }
+            libc::fcntl(descriptor, libc::F_GETFD)
+        };
+        assert_eq!(flags(Some(0)) & libc::FD_CLOEXEC, 0);
+        keep_open_pipes_from_children();
+        assert_eq!(flags(None) & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    }
+
+    /// Three processes of this program: a caller that reads the output of a
+    /// check, and the check, which ends and leaves a background process.
+    #[test]
+    #[allow(clippy::zombie_processes)] // The check ends before the background process.
+    fn a_background_process_does_not_keep_the_caller_waiting() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const ROLE: &str = "TIRITH_TEST_OPEN_PIPE_ROLE";
+        const BACKGROUND: Duration = Duration::from_secs(20);
+        let start = |role: &str| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "util::open_pipe_tests::a_background_process_does_not_keep_the_caller_waiting",
+                ])
+                .env(ROLE, role);
+            command
+        };
+        match std::env::var(ROLE).as_deref() {
+            Ok("background") => std::thread::sleep(BACKGROUND),
+            Ok(_) => {
+                keep_open_pipes_from_children();
+                start("background")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+            }
+            Err(_) => {
+                let started = Instant::now();
+                let output = start("check").output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(started.elapsed() < BACKGROUND / 2);
+            }
+        }
     }
 }
