@@ -2,7 +2,9 @@
 
 **2026-12-26 · version decision.** The owner named the next release **0.5.3** and approved publishing it after that day's ThreatDB run was checked. Where this register says *next minor line*, *next minor release* or *Rust 1.89 line*, it means the tree that is released as 0.5.3; where it says that 0.5.x keeps Rust 1.83, that holds for 0.5.0 and 0.5.1. The rule that a breaking library change needs a new minor number stays for later releases. [Its consequences for Rust callers](compatibility.md#compatibility-changes-in-053) are documented, and the published `tirith` crate now names its exact library version. The dated records below are unchanged.
 
-**Start with the [current state](#current-state).** It says what is released, what waits for the next release and what is left. The [32-item queue](#10-execution-order-and-working-procedure) holds the requirement and the state of each item. Everything under [handoff pause](#handoff-pause) and the [checkpoint of 23 December](#current-checkpoint) is the record of the work before 0.5.1 and is kept as it was written. This register grants no authority to push, merge, change settings, sign, tag or publish.
+**2026-12-27 · version decision.** The owner named the following release **0.5.4** and asked for it after the dashboard and the first setup show the new features. It also changes the library interface, so it is the second exception to that rule.
+
+**Start with the [current state](#current-state).** It says what is released and what is left. The [32-item queue](#10-execution-order-and-working-procedure) holds the requirement and the state of each item. Everything under [handoff pause](#handoff-pause) and the [checkpoint of 23 December](#current-checkpoint) is the record of the work before 0.5.1 and is kept as it was written. This register grants no authority to push, merge, change settings, sign, tag or publish.
 
 **Decision:** Rust owns the runtime and the required verification work. All 21 [security invariants](#required-invariant-register) are required. Kani is an optional additional verifier, never a prerequisite for a normal build or an interactive check.
 
@@ -10,7 +12,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 
 ## Current state
 
-**2026-12-26 UTC.** Signed [v0.5.3](https://github.com/sheeki03/tirith/releases/tag/v0.5.3), source `de3b4515`, is the current release. It followed [v0.5.1](release-notes-0.5.1.md) of 25 December and [v0.5.0](release-notes-0.5.0.md) of 2 November; there is no 0.5.2. `main` is ahead of it.
+**2026-12-27 UTC.** Signed [v0.5.4](https://github.com/sheeki03/tirith/releases/tag/v0.5.4) is the current release. It followed [v0.5.3](release-notes-0.5.3.md) of 26 December, source `de3b4515`, [v0.5.1](release-notes-0.5.1.md) of 25 December and [v0.5.0](release-notes-0.5.0.md) of 2 November; there is no 0.5.2.
 
 ### What is done
 
@@ -27,15 +29,12 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | New threat data pins, a publisher that proves its own token, and daily builds that pass again (04–06) | #306, #324 | With the database, for every version |
 | 43 npm packages no longer blocked in every version | #325 | With the database, for every version |
 | Tested source updates adopted every night, without a person | #326 | Does not need a release |
-| Four more threat sources | #327 | Incident hosts now; the other three with the next release |
-
-### Waiting for the next release
-
-- Package lookups that need more than 500 ms finish in the background, and the next check uses the answer (#289, row 17; #328). The limit for a command did not change.
-- `tirith install --online` and `tirith ecosystem scan --online` ask OSV about known vulnerabilities (#330). In 0.5.3 they never did.
-- Packages are checked in more install commands, among them `python -m pip`, `uv add`, `uvx`, `pipx` and `poetry add` (#330).
-- Fewer false alarms for everyday commands, and more dangerous ones caught, now also in Git Bash on Windows (#329). Both kinds are pinned in [`command_forms.jsonl`](../tests/fixtures/command_forms.jsonl).
-- The labels for GitHub's reviewed advisories, RustSec and Emerging Threats.
+| Four more threat sources | #327 | Incident hosts with the database, for every version; the other three in 0.5.4 |
+| Package lookups that need more than 500 ms finish in the background, and the next check uses the answer (#289, row 17). The limit for a command did not change | #328 | 0.5.4 |
+| `tirith install --online` and `tirith ecosystem scan --online` ask OSV about known vulnerabilities. In 0.5.3 they never did | #330 | 0.5.4 |
+| Packages are checked in more install commands, among them `python -m pip`, `uv add`, `uvx`, `pipx` and `poetry add` | #330 | 0.5.4 |
+| Fewer false alarms for everyday commands, and more dangerous ones caught, now also in Git Bash on Windows. Both kinds are pinned in [`command_forms.jsonl`](../tests/fixtures/command_forms.jsonl) | #329 | 0.5.4 |
+| The first setup and the [dashboard](dashboard.md) show every terminal, agent, setting and missing step, and say so when a shell refuses or only warns (20) | #331 | 0.5.4 |
 
 ### What is left
 
@@ -43,7 +42,6 @@ This is the decision register for the 12 areas below, not the [published roadmap
 
 | Item | Rows | Why |
 |---|---|---|
-| Approve the next release and its number | 10 | The corrections above reach users only with it. A breaking library change needs a new minor number, unless the owner decides as for 0.5.3. |
 | A second person who approves releases, or a written exception | 29 | `v*` tags are protected. The release environment has one reviewer, who can also approve their own release. |
 | Independent acceptance of the 26 pending contract rows | 26, 27, 30 | The person who wrote the work cannot accept it. The review package is ready and unsent. |
 | A dedicated Mac and a dedicated Linux machine, and the version to compare with | 03, 11–13, 21 | No speed claim without them. The harness still compares with 0.5.0. |
@@ -55,7 +53,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 
 - #294 and #296: confirmation on the reporters' Windows installations, with Scoop and a later version (08, 18).
 - #261: a real Android device. #266: a KDE desktop with the affected file system.
-- Homebrew's own repository still offers 0.5.0. The project's tap has 0.5.3.
+- Homebrew's own repository still offers 0.5.0. The project's tap has 0.5.4.
 
 **Can be done without a decision**
 
@@ -64,6 +62,9 @@ This is the decision register for the 12 areas below, not the [published roadmap
 - Send audit uploads and webhook alerts from a background process, as package lookups now are.
 - `exec zsh` and `exec bash` leave a shell in its older mode until it is opened again (14, #281).
 - Compare a package with its repository in `tirith install` and the project scan too, not only in `tirith package risk`.
+- Let the production label cover an account that a Terraform, OpenTofu or Pulumi command chooses itself, as in `AWS_PROFILE=prod terraform destroy`. Until then Tirith reads the account that is active in the terminal.
+- Check the hooks of every coding agent in the real program after a setup, above all Cursor, whose project hook never started before 0.5.4 (20).
+- Let `tirith setup claude-code` follow `CLAUDE_CONFIG_DIR`. Tirith says so today and does not write there.
 - Full version ranges for Go modules (04), and a review of blocked packages below 5,000 downloads a month.
 - A publishing route that works with a protected `main` (29).
 - Tests of the state migration on Linux, Windows and team servers (31).
@@ -185,7 +186,7 @@ Still open, and still blocking a successor release:
 
 | Subject | Identity and permitted use |
 |---|---|
-| Shipping behavior | **0.5.3 is the current release; the comparisons in this file were made with 0.5.0, and the owner still has to choose the next reference.** Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3`. Use the verified archive, executable and its own hooks, not a source rebuild or a matching version string. Older releases are historical inputs only. |
+| Shipping behavior | **0.5.4 is the current release; the comparisons in this file were made with 0.5.0, and the owner still has to choose the next reference.** Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3`. Use the verified archive, executable and its own hooks, not a source rebuild or a matching version string. Older releases are historical inputs only. |
 | Upstream source | Reviewed `main` at [`ff8ede81938ec2550e8db4e5ce5675ea02531571`](https://github.com/sheeki03/tirith/commit/ff8ede81938ec2550e8db4e5ce5675ea02531571). Only `threatdb-manifest.json` changed from the [branch base](https://github.com/sheeki03/tirith/commit/6f406e88267e0b658eae5820fcc6a7bd73b6a6ee). The [signed generation](#4-threatdb-recovery) was verified separately. Do not transfer branch evidence to a different commit. |
 | Technical comparisons | Keep the separate #295 patch, the integrated Rust 1.83 changes, the earlier Rust 1.89 trial and the [next minor line](#next-minor-branch) distinct. None is a shipping artifact or an approved inventory base. If the exact source is unavailable, record that gap; do not substitute another revision. |
 | Qualification | Pin the exact candidate and workflow revision, an [independently reviewed ancestor](#verification-levels-and-independent-inventory), and the toolchain, locks, harnesses and artifacts used. Do not transfer results between subjects. |
@@ -853,7 +854,7 @@ Start from the reviewed upstream revision in a clean checkout. Select one item f
 
 | Area | Pre-freeze status | Required decision or stop condition |
 |---|---|---|
-| [1. Release](#1-release-strategy) | 0.5.1 and 0.5.3 shipped; #295 is part of both. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
+| [1. Release](#1-release-strategy) | 0.5.1, 0.5.3 and 0.5.4 shipped; #295 is part of all three. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
 | [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. So are the local measurements of the [speed work](#speed-work-on-the-next-minor-line). | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
 | [3. Rust contracts](#3-rust-only-security-contracts) | Independent local review, 26 formally pending. | Require the accepted prior inventory, each decision and obligation witness, and native evidence beyond finite bounds. |
 | [4. ThreatDB](#4-threatdb-recovery) | New pins and compiler published on 2026-12-26. Tested updates are adopted every night. | Keep the last good revision when a trial fails or something unusual would be blocked. Three Go records stay partial. |
@@ -1574,7 +1575,7 @@ All rows use the [reviewed base](#select-the-comparison-subjects) unless an atte
 | 14 | 27 | active · B | #281, INV-05/06/14/19. Require fresh sessions or authenticated recovery. Repeat the verified sibling race and write-failure controls on the frozen source. | `two_processes_consume_one_armed_receipt_exactly_once`, `local_audit_write_matrix_preserves_online_and_offline_preflight_decisions`, [native cases](#pre-freeze-observations) | Refuse uncertain recovery; require a fresh shell. |
 | 15 | 27 | done, 0.5.3 · M | #293, closed. INV-13/15. Repeat the static wheel result with native facts, coverage gaps, caller action and positive controls. Do not execute artifacts. | [native_context](../crates/tirith/tests/native_context.rs), [earlier observations](#earlier-control-results) | Isolate classifier change; no package exception. |
 | 16 | 27 | done, 0.5.3 · M | Separate credential detector: distinguish delimiters from complete synthetic key material through callers. | [key_material](../crates/tirith/tests/key_material.rs), [earlier observations](#earlier-control-results) | Revert detector change alone; retain material controls. |
-| 17 | 03, 27 | active · A | #289, INV-07/09/12/16/18. Both isolated graphs passed 42 cases. Late lookups now finish in the background, and the traced stall control observes that process. Waiting for the next release. Preserve request reductions, bounded cancellation and explicit coverage gaps. | `provider_request_diagnostics`, [offline effects](../scripts/certify-offline-effects.py), [network observations](#pre-freeze-observations) | Remove reuse independently; do not widen deadlines. |
+| 17 | 03, 27 | done, 0.5.4 · A | #289, INV-07/09/12/16/18. Both isolated graphs passed 42 cases. Late lookups now finish in the background, and the traced stall control observes that process. Preserve request reductions, bounded cancellation and explicit coverage gaps. | `provider_request_diagnostics`, [offline effects](../scripts/certify-offline-effects.py), [network observations](#pre-freeze-observations) | Remove reuse independently; do not widen deadlines. |
 | 18 | 27; 02 for #294 | active · D | #294: compare native editing against an independent control. #295 is closed: trusted layout, sanitized output and JSON are released. | [Console](../scripts/certify-powershell-console.py), [remediation_layout](../crates/tirith/tests/remediation_layout.rs), [patch controls](#pre-freeze-observations) | Isolate redraw from rendering; never relax cursor checks. |
 | 19 | 27 | active · M | #255. Distinguish positionals, option values and later destinations. Qualify #302 literal clears separately from dynamic search lists. | [command_operand_contract](../crates/tirith/tests/command_operand_contract.rs), `curl_destination_extraction` | Revert each classification independently. |
 | 20 | 09, 27 | active · D | #288. Retain Codex override failure, controlled-provider Claude limits and isolated Hermes results. Require each installed route, host error, trust and single-enforcement control. Three adapters ignored real shell tools, and the VS Code hook was registered where VS Code does not read hooks; both are corrected on the [next-minor branch](#next-minor-branch). [Copilot CLI was tried live](#hooks-in-the-real-copilot-program), and Kiro's hook now knows every documented name of the shell tool. **Open:** a live VS Code window and a live Kiro session. | [Codex](../scripts/certify-codex-host.py), [gateway](../scripts/codex-upgrade-smoke.sh), [installed hosts](#installed-host-observations) | Exclude unqualified hosts; keep adapter claims separate. |

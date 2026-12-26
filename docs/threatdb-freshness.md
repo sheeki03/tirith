@@ -130,7 +130,7 @@ python3 .github/scripts/update-threat-indicators.py domains --references /tmp/li
 ```
 
 Tirith 0.5.3 and older ignore records whose source they do not know, so the
-Emerging Threats, GitHub and RustSec entries work from the next release on. When
+Emerging Threats, GitHub and RustSec entries work from 0.5.4 on. When
 an older source reports the same package, its label stays and nobody loses the
 block. The hosts from incident reports work with every installed version.
 

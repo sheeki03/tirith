@@ -356,9 +356,9 @@ Tirith ships a signed local threat database for package, hostname, and IP reputa
 - Known-malicious packages from [OpenSSF Malicious Packages](https://github.com/ossf/malicious-packages) and [Datadog Security Labs](https://github.com/DataDog/malicious-software-packages-dataset)
 - Malicious IP infrastructure from [Feodo Tracker](https://feodotracker.abuse.ch/) (abuse.ch)
 - Confirmed typosquats and popular-package baselines from [ecosyste.ms](https://ecosyste.ms/)
-- Malicious packages from reviewed advisories of the [GitHub Advisory Database](https://github.com/advisories) and from [RustSec](https://rustsec.org/), left out when they would also block a release that people can still install (from the version after 0.5.3)
+- Malicious packages from reviewed advisories of the [GitHub Advisory Database](https://github.com/advisories) and from [RustSec](https://rustsec.org/), left out when they would also block a release that people can still install (since 0.5.4)
 - Hosts from [Cisco Talos](https://github.com/Cisco-Talos/IOCs), [Huntress](https://github.com/huntresslabs/threat-intel) and [Datadog](https://github.com/DataDog/indicators-of-compromise) incident reports, picked one by one
-- Recent malware, fake-update and phishing host names from [Emerging Threats Open](https://rules.emergingthreats.net/open/), which only warn (from the version after 0.5.3)
+- Recent malware, fake-update and phishing host names from [Emerging Threats Open](https://rules.emergingthreats.net/open/), which only warn (since 0.5.4)
 - [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog for runtime advisory correlation
 
 ThreatDB v2 adds exact artifact SHA-256 values, installed-file hashes,
@@ -968,9 +968,9 @@ See `mcp/clients/` for the host-specific guides that are available.
 **GitHub Action** with SARIF upload to GitHub Security tab:
 
 ```yaml
-- uses: sheeki03/tirith@v0.5.3
+- uses: sheeki03/tirith@v0.5.4
   with:
-    version: 0.5.3
+    version: 0.5.4
     fail_on: high
     sarif: true
 ```
@@ -1420,7 +1420,7 @@ Disable: `export TIRITH_LOG=0`
 - [Cookbook](docs/cookbook.md), policy examples for common setups
 - [Troubleshooting](docs/troubleshooting.md), shell quirks, latency, false positives
 - [Compatibility](docs/compatibility.md), stable vs experimental surface
-- [0.5.3 release notes](docs/release-notes-0.5.3.md), what the current release changes and how to upgrade, the [0.5.0 release notes](docs/release-notes-0.5.0.md) for the 0.5 line, and the [0.4.0 release notes](docs/release-notes-0.4.0.md) for the platform boundaries and publication contract it builds on
+- [0.5.4 release notes](docs/release-notes-0.5.4.md), what the current release changes and how to upgrade, the [0.5.3 release notes](docs/release-notes-0.5.3.md) for agent skills and Rust 1.89, the [0.5.0 release notes](docs/release-notes-0.5.0.md) for the 0.5 line, and the [0.4.0 release notes](docs/release-notes-0.4.0.md) for the platform boundaries and publication contract it builds on
 - [Release checklist](docs/release-checklist.md), protected publication sequence and registry verification
 - [Security policy](SECURITY.md), vulnerability reporting
 - [Uninstall](docs/uninstall.md), clean removal per shell and package manager

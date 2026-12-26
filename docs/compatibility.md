@@ -1,12 +1,41 @@
 # Compatibility and Stability
 
-This matrix describes Tirith 0.5.3. The
-[0.5.3 release notes](release-notes-0.5.3.md) cover what that release changes
-and how to upgrade, the [0.5.0 release notes](release-notes-0.5.0.md) describe
+This matrix describes Tirith 0.5.4. The
+[0.5.4 release notes](release-notes-0.5.4.md) cover what that release changes
+and how to upgrade, the [0.5.3 release notes](release-notes-0.5.3.md) describe
+agent skills and the move to Rust 1.89, the [0.5.0 release notes](release-notes-0.5.0.md) describe
 the 0.5 line, and the [0.4.0 release notes](release-notes-0.4.0.md)
 summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
+
+## Compatibility changes in 0.5.4
+
+**0.5.4 breaks the `tirith-core` library API, although only the patch number
+moves**, as 0.5.3 did. Stay on the old library with `tirith-core = "=0.5.3"`, or
+make these changes:
+
+- `threatdb::ThreatSource` has the new variants `GithubAdvisory`, `RustSec` and
+  `EmergingThreats`, so an exhaustive match needs arms for them, and
+  `ThreatSource::ALL` has 16 entries. A record from `EmergingThreats` only warns;
+  ask `only_warns()` before you block.
+- `OsvLookupState` has the new variant `NotApplicable`. `ApiProvenance` and
+  `OsvAdvisorySummary` have new fields.
+- The closure in `ecosystem_scan::OnlineMode::Resolver` also gets the exact
+  version, as `Option<&str>`.
+- `registry_history::diff_and_transfer_recent` is replaced by `change_since`.
+
+The policy format, the stored formats and the exit codes did not change, so you
+can go back to 0.5.3: with `tirith update --rollback` if you upgraded with
+`tirith update`, otherwise with your package manager. Two outputs did change:
+
+- `tirith setup recommended --dry-run` and `--plan-only` print a short summary.
+  Add `--json` for the full plan that they printed before.
+- `tirith install --online` and `tirith ecosystem scan --online` look for known
+  vulnerabilities now. They can warn or block where 0.5.3 reported success.
+
+Clients up to 0.5.3 ignore threat database records with a source they do not
+know, so one database serves all versions.
 
 ## Compatibility changes in 0.5.3
 

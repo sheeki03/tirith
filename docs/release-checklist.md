@@ -13,9 +13,9 @@ tagged `v0.4.2`). Choose `<VERSION>` by the `tirith-core` library contract:
 `tirith-core` is published on crates.io, and Cargo treats every `0.x.y` with the
 same `x` as compatible, so if `[Unreleased]` → `Removed` lists any `tirith-core`
 public API removal or other breaking library change, bump the minor version
-(`0.4.x` → `0.5.0`), never only the patch version. The one exception is 0.5.3:
-the owner chose that number for a breaking release on 2026-12-26. Do not take it
-as a precedent. The changelog and release notes describe the final tree. The
+(`0.4.x` → `0.5.0`), never only the patch version. The exceptions are 0.5.3
+and 0.5.4: the owner chose these numbers for breaking releases on 2026-12-26. Do
+not take them as a precedent. The changelog and release notes describe the final tree. The
 workspace version stays on the previous release until the integration tree is
 known, then the release commit performs the version and documentation
 transition below:
