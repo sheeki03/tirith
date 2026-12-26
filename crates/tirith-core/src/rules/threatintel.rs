@@ -428,6 +428,37 @@ fn normalize_pypi_name(name: &str) -> String {
     threatdb::canonical_package_name(Ecosystem::PyPI, name)
 }
 
+/// The long options of `cargo binstall` that take no value. The values of the
+/// others include a GitHub token and mirror credentials, and a crate name is
+/// sent to the lookup services. So the word after an option that is not listed
+/// here is never taken for a crate.
+const BINSTALL_FLAGS: [&str; 24] = [
+    "--all-features",
+    "--allow-insecure-http",
+    "--continue-on-failure",
+    "--disable-telemetry",
+    "--dry-run",
+    "--force",
+    "--help",
+    "--json-output",
+    "--list",
+    "--locked",
+    "--markdown-help",
+    "--no-cleanup",
+    "--no-confirm",
+    "--no-default-features",
+    "--no-discover-github-token",
+    "--no-symlinks",
+    "--no-track",
+    "--only-signed",
+    "--prune",
+    "--quiet",
+    "--secure",
+    "--self-install",
+    "--skip-signatures",
+    "--verbose",
+];
+
 fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
     let Some(start) = args.iter().position(|arg| {
         ["install", "add", "binstall"]
@@ -443,6 +474,7 @@ fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
     } else {
         VersionIntent::from_cargo_version
     };
+    let binstall = args[start].eq_ignore_ascii_case("binstall");
     let first = packages.len();
     let mut version = None;
     let mut iter = args[start + 1..].iter();
@@ -452,35 +484,42 @@ fn extract_cargo_packages(args: &[String], packages: &mut Vec<PackageRef>) {
             _ => (arg.as_str(), None),
         };
         if arg.starts_with('-') {
-            let takes_value = matches!(
-                option,
-                "--version"
-                    | "--vers"
-                    | "--git"
-                    | "--branch"
-                    | "--tag"
-                    | "--rev"
-                    | "--path"
-                    | "--registry"
-                    | "--index"
-                    | "--features"
-                    | "-F"
-                    | "--target"
-                    | "--target-dir"
-                    | "--root"
-                    | "--jobs"
-                    | "-j"
-                    | "--rename"
-                    | "--package"
-                    | "-p"
-                    | "--manifest-path"
-                    | "--profile"
-                    | "--bin"
-                    | "--example"
-                    | "--color"
-                    | "--config"
-                    | "-Z"
-            );
+            let takes_value = if binstall {
+                option.len() > 2 && option.starts_with("--") && !BINSTALL_FLAGS.contains(&option)
+            } else {
+                matches!(
+                    option,
+                    "--version"
+                        | "--vers"
+                        | "--git"
+                        | "--branch"
+                        | "--tag"
+                        | "--rev"
+                        | "--path"
+                        | "--registry"
+                        | "--index"
+                        | "--features"
+                        | "-F"
+                        | "--target"
+                        | "--target-dir"
+                        | "--root"
+                        | "--jobs"
+                        | "-j"
+                        | "--rename"
+                        | "--package"
+                        | "-p"
+                        | "--manifest-path"
+                        | "--profile"
+                        | "--bin"
+                        | "--example"
+                        | "--color"
+                        | "--config"
+                        | "--message-format"
+                        | "--base"
+                        | "-m"
+                        | "-Z"
+                )
+            };
             let value = attached.or_else(|| {
                 takes_value
                     .then(|| iter.next().map(String::as_str))
@@ -2250,6 +2289,36 @@ mod tests {
             let pkgs = tokenize_and_extract(command);
             let names: Vec<_> = pkgs.iter().map(|p| p.name.as_str()).collect();
             assert_eq!(names, ["serde"], "{command}");
+        }
+    }
+
+    #[test]
+    fn cargo_binstall_never_reads_an_option_value_as_a_crate() {
+        for option in [
+            "--github-token",
+            "--mirror",
+            "--targets",
+            "--strategies",
+            "--install-path",
+            "--log-level",
+            "--an-option-of-a-later-version",
+        ] {
+            let input = format!("cargo binstall {option} ghp_EXAMPLEONLY ripgrep");
+            let names: Vec<_> = extract_packages_from_input(&input, ShellType::Posix)
+                .into_iter()
+                .map(|package| package.name)
+                .collect();
+            assert_eq!(names, ["ripgrep"], "{input}");
+        }
+        for input in [
+            "cargo binstall --no-confirm --locked ripgrep",
+            "cargo binstall -y ripgrep",
+            "cargo binstall -- ripgrep",
+            "cargo binstall ripgrep --github-token=ghp_EXAMPLEONLY",
+        ] {
+            let packages = extract_packages_from_input(input, ShellType::Posix);
+            assert_eq!(packages.len(), 1, "{input}");
+            assert_eq!(packages[0].name, "ripgrep", "{input}");
         }
     }
 

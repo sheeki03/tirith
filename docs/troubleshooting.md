@@ -531,7 +531,7 @@ the reason and any independent findings. Policy can make this warning block.
   process, `tirith threat-db finish-lookups`. It asks the same services about
   the same packages and keeps the answers for an hour. **The first check still
   only warns.** Run it again after a few seconds to get the complete result.
-  At most four of these processes work at a time, each for two minutes at most,
+  At most four of these processes work at a time, each for 30 seconds at most,
   and none starts in offline mode. In 0.5.3, a service that needs longer than
   the limit never answers.
 - `threat_intel.osv_enabled` and `threat_intel.deps_dev_enabled` default to
