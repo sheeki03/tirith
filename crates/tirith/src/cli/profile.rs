@@ -101,7 +101,12 @@ pub fn operation(id: &str, action: &str, json: bool) -> i32 {
             _ => return Err("operation action must be status, apply, cancel, or undo".into()),
         }
         .map_err(redact_error)?;
-        show_status(&status, &compiled, json)
+        let code = show_status(&status, &compiled, json)?;
+        #[cfg(unix)]
+        if code == 0 && action == "apply" && service.sets_up_bash(id) {
+            super::setup::shell_service::test_bash_blocking_and_tell();
+        }
+        Ok(code)
     })();
     result.unwrap_or_else(|error: String| {
         eprintln!(

@@ -8,9 +8,11 @@ use pty_support::{tirith_bin, IsolatedEnv, PtySession};
 /// Decline the ordinary steps, then answer the question about skills.
 fn onboard(env: &IsolatedEnv, answer: &str) {
     let mut session = PtySession::spawn(env, &tirith_bin(), &["onboard", "--apply"]);
-    session.expect("shell-hook line to install?");
+    session.expect("start-up file of");
     session.send_line("n");
-    session.expect("change plan?");
+    session.expect("Save the Balanced profile");
+    session.send_line("n");
+    session.expect("Download the signed list");
     session.send_line("n");
     session.expect("Block every agent skill install and update? [y/N]");
     session.send_line(answer);

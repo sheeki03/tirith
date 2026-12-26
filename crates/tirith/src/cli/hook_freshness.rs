@@ -128,7 +128,28 @@ fn report(
     }
 }
 
+/// How many open terminals have loaded a Tirith hook, for the dashboard. It
+/// counts terminals that Tirith can see, and says nothing about blocking.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct OpenTerminals {
+    pub current: u32,
+    pub stale: u32,
+    /// There may be more: the search stops after a fixed number of records.
+    pub more_possible: bool,
+}
+
 impl HookFreshnessReport {
+    /// The calling terminal together with all others. `None` on Windows, where
+    /// hooks leave no record: zero would claim that no terminal runs Tirith.
+    pub(crate) fn open_terminals(&self) -> Option<OpenTerminals> {
+        let this = |state| u32::from(self.this_shell == state);
+        cfg!(unix).then(|| OpenTerminals {
+            current: self.other_live_current + this(HookFreshnessState::Current),
+            stale: self.other_live_stale + this(HookFreshnessState::Stale),
+            more_possible: self.scan_limited,
+        })
+    }
+
     /// Human lines, without indentation.
     pub(crate) fn human_lines(&self) -> Vec<String> {
         let mut lines = vec![match self.this_shell {
@@ -139,7 +160,7 @@ impl HookFreshnessReport {
                 "this terminal's hook: stale: open a new terminal to load the upgraded hook"
                     .to_string()
             }
-            HookFreshnessState::Unregistered => "this terminal's hook: not registered: open a new terminal after setup, or run `tirith init`".to_string(),
+            HookFreshnessState::Unregistered => "this terminal's hook: not loaded: open a new terminal once Tirith is set up".to_string(),
             HookFreshnessState::Unknown => match &self.inherited_integration_version {
                 Some(version) => format!(
                     "this terminal's hook: unknown (inherited integration version {version}, unverified)"
@@ -192,7 +213,7 @@ mod tests {
             (
                 HookFreshnessState::Unregistered,
                 "unregistered",
-                "run `tirith init`",
+                "not loaded: open a new terminal",
             ),
         ] {
             let report = report(

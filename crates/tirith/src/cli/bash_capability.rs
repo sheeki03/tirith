@@ -119,11 +119,29 @@ pub struct CachedDecision {
     pub reason: String,
 }
 
-/// Locate the bash to probe via `command -v bash` (the same bash the user
-/// runs). Returned UNCANONICALIZED — the hook compares the cache against bash's
-/// `$BASH` (also the user-facing path), and resolving symlinks would falsely
-/// mismatch the Homebrew Cellar layout. `None` when bash is not on `PATH`.
+/// The bash to test: the one a person types in now, else the shell of this
+/// account, else the first one on `PATH`. The saved answer holds only for the
+/// bash that was tested, so another one than the next terminal starts would
+/// leave that terminal in the mode that only warns.
 pub fn discover_bash() -> Option<PathBuf> {
+    crate::cli::init::bash_a_person_types_in()
+        .or_else(|| account_bash(std::env::var_os("SHELL")))
+        .or_else(bash_on_path)
+}
+
+fn account_bash(shell: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let shell = PathBuf::from(shell?);
+    (shell.is_absolute() && shell.file_name()? == "bash" && shell.is_file()).then_some(shell)
+}
+
+/// Whether two paths lead to the same file, as `-ef` in the hook asks.
+pub fn same_bash(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path| std::fs::metadata(path).map(|file| (file.dev(), file.ino()));
+    matches!((identity(one), identity(other)), (Ok(one), Ok(other)) if one == other)
+}
+
+fn bash_on_path() -> Option<PathBuf> {
     let out = std::process::Command::new("sh")
         .args(["-c", "command -v bash"])
         .output()
@@ -814,7 +832,7 @@ pub fn decision_is_fresh(decision: &CachedDecision) -> bool {
     let Some(bash) = discover_bash() else {
         return false;
     };
-    if bash.display().to_string() != decision.bash_path {
+    if !same_bash(&bash, Path::new(&decision.bash_path)) {
         return false;
     }
     // repo-0211: an in-place rebuild/replacement keeps the same path and can
@@ -842,10 +860,118 @@ pub fn decision_is_fresh(decision: &CachedDecision) -> bool {
     }
 }
 
+/// The saved answer, when this Tirith got a yes or a no for this bash.
+pub fn saved_answer() -> Option<EnterCapability> {
+    read_cache()
+        .filter(|decision| {
+            decision.capability != EnterCapability::Inconclusive
+                && decision.tirith_version == env!("CARGO_PKG_VERSION")
+                && decision_is_fresh(decision)
+        })
+        .map(|decision| decision.capability)
+}
+
+/// How Tirith starts in the next Bash terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextTerminal {
+    Blocks,
+    WarnsOnly(WarnsBecause),
+    /// It only warns until a self-test has given an answer.
+    NotTested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarnsBecause {
+    SelfTest,
+    Mode,
+    SafeMode,
+    Ssh,
+}
+
+impl NextTerminal {
+    /// Looks at everything that the hook looks at (see the choice of
+    /// `_TIRITH_BASH_MODE` in `bash-hook.bash`).
+    pub fn expected() -> Self {
+        let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        // Opt-in blocking in the mode that otherwise warns. The hook refuses it
+        // for some history settings, so only its own report counts.
+        if set("TIRITH_BASH_PREEXEC_ENFORCE").is_some()
+            && set("TIRITH_BASH_EFFECTIVE_PROTECTION").as_deref() == Some("blocks")
+        {
+            return Self::Blocks;
+        }
+        Self::choose(
+            set("TIRITH_BASH_MODE").as_deref(),
+            tirith_core::policy::state_dir().is_some_and(|dir| dir.join("bash-safe-mode").exists()),
+            ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+                .into_iter()
+                .any(|name| set(name).is_some()),
+            read_cache()
+                .filter(decision_is_fresh)
+                .map(|decision| decision.capability),
+        )
+    }
+
+    fn choose(
+        mode: Option<&str>,
+        safe_mode: bool,
+        over_ssh: bool,
+        tested: Option<EnterCapability>,
+    ) -> Self {
+        let tested = match tested {
+            Some(EnterCapability::Works) => Self::Blocks,
+            Some(EnterCapability::Broken) => Self::WarnsOnly(WarnsBecause::SelfTest),
+            Some(EnterCapability::Inconclusive) | None => Self::NotTested,
+        };
+        match mode {
+            Some("enter") => tested,
+            Some(_) => Self::WarnsOnly(WarnsBecause::Mode),
+            None if safe_mode => Self::WarnsOnly(WarnsBecause::SafeMode),
+            // Without a test that passed, its advice would not help either.
+            None if over_ssh && tested == Self::Blocks => Self::WarnsOnly(WarnsBecause::Ssh),
+            None => tested,
+        }
+    }
+
+    /// For a person who has just set Bash up, or asks why it only warns.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Blocks => {
+                "Tirith can block commands in this Bash. Open a new terminal to use it."
+            }
+            Self::NotTested => {
+                "The test whether Tirith can block here did not finish, so new terminals only \
+                 warn. Run `tirith doctor` in Bash to repeat it."
+            }
+            Self::WarnsOnly(WarnsBecause::SelfTest) => {
+                "Tirith can only warn in this Bash, not block. Run `tirith doctor` to see why."
+            }
+            Self::WarnsOnly(WarnsBecause::Mode) => {
+                "TIRITH_BASH_MODE is set, so Tirith only warns in Bash. Remove that setting, \
+                 then open a new terminal."
+            }
+            Self::WarnsOnly(WarnsBecause::SafeMode) => {
+                "Tirith had a problem in Bash earlier and only warns there since. To let it \
+                 block again, run `tirith doctor --reset-bash-safe-mode`, then open a new terminal."
+            }
+            Self::WarnsOnly(WarnsBecause::Ssh) => {
+                "Over SSH, Tirith only warns in Bash. To block there too, put \
+                 `export TIRITH_BASH_MODE=enter` before the Tirith line in ~/.bashrc, then open \
+                 a new terminal."
+            }
+        }
+    }
+}
+
 /// Run the self-test and persist the result (entry point for `tirith
 /// setup`/`doctor`). Always returns a [`ProbeOutcome`]; a cache-write failure
 /// just leaves `cache_path` `None` (the hook keeps its safe default).
 pub fn run_and_cache() -> ProbeOutcome {
+    // Two tests at once would share one machine and one saved answer.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut outcome = probe();
     match write_cache(&outcome) {
         Ok(path) => outcome.cache_path = Some(path),
@@ -859,6 +985,61 @@ pub fn run_and_cache() -> ProbeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_terminal_blocks_only_when_the_hook_picks_that_mode() {
+        use EnterCapability::{Broken, Inconclusive, Works};
+        use NextTerminal::{Blocks, NotTested, WarnsOnly};
+        use WarnsBecause::{Mode, SafeMode, SelfTest, Ssh};
+        for (mode, safe_mode, over_ssh, tested, expected) in [
+            (None, false, false, Some(Works), Blocks),
+            (None, false, false, Some(Broken), WarnsOnly(SelfTest)),
+            (None, false, false, Some(Inconclusive), NotTested),
+            (None, false, false, None, NotTested),
+            (None, false, true, Some(Works), WarnsOnly(Ssh)),
+            (None, false, true, Some(Broken), WarnsOnly(SelfTest)),
+            (None, true, true, Some(Works), WarnsOnly(SafeMode)),
+            (Some("preexec"), false, false, Some(Works), WarnsOnly(Mode)),
+            // The hook knows two exact words and falls back for any other.
+            (Some("ENTER"), false, false, Some(Works), WarnsOnly(Mode)),
+            // Asked for by name, it wins over the recorded problem and SSH.
+            (Some("enter"), true, true, Some(Works), Blocks),
+            (
+                Some("enter"),
+                false,
+                false,
+                Some(Broken),
+                WarnsOnly(SelfTest),
+            ),
+        ] {
+            assert_eq!(
+                NextTerminal::choose(mode, safe_mode, over_ssh, tested),
+                expected,
+                "{mode:?} {safe_mode} {over_ssh} {tested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shell_of_the_account_is_tested_when_it_is_bash() {
+        let home = tempfile::tempdir().unwrap();
+        let bash = home.path().join("bash");
+        std::fs::write(&bash, "").unwrap();
+        let other = home.path().join("zsh");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(account_bash(Some(bash.clone().into())), Some(bash.clone()));
+        for no in [other, home.path().join("gone/bash"), "bash".into()] {
+            assert_eq!(account_bash(Some(no.into())), None);
+        }
+        assert_eq!(account_bash(None), None);
+
+        // Two names of one file, as /bin/bash and /usr/bin/bash often are.
+        let second = home.path().join("second-name");
+        std::os::unix::fs::symlink(&bash, &second).unwrap();
+        assert!(same_bash(&bash, &second));
+        assert!(!same_bash(&bash, &home.path().join("zsh")));
+        assert!(!same_bash(&bash, &home.path().join("gone")));
+    }
 
     #[test]
     fn posix_quote_escapes_embedded_single_quotes() {

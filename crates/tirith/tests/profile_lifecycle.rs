@@ -434,6 +434,252 @@ fn profile_and_setting_edits_keep_comments_and_undo_restores_exact_bytes() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
 
+/// The package lookup and refresh settings live under `threat_intel`, next to
+/// keys that only the user writes. A change touches its own line, and undo
+/// restores every byte.
+#[test]
+fn threat_intel_settings_keep_the_rest_of_the_block_and_undo_restores_it() {
+    let state = state();
+    let path = tirith_core::policy::config_dir()
+        .unwrap()
+        .join("policy.yaml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "# my notes\nthreat_intel:\n  # why: we use this feed\n  phishing_army_enabled: true\n  osv_enabled: true   # set by hand\n\nparanoia: 2   # keep\n";
+    std::fs::write(&path, original).unwrap();
+
+    let set = |name: &str, value: &str| {
+        let changed = success(run(&state, &["policy", "setting", name, value, "--json"]));
+        assert_eq!(changed["state"], "completed", "{name}");
+        changed["operation_id"].as_str().unwrap().to_string()
+    };
+    let osv = set("osv_enabled", "false");
+    let after_osv = original.replace(
+        "osv_enabled: true   # set by hand",
+        "osv_enabled: false   # set by hand",
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), after_osv);
+    let deps_dev = set("deps_dev_enabled", "false");
+    let hours = set("auto_update_hours", "720");
+
+    let changed = std::fs::read_to_string(&path).unwrap();
+    for line in after_osv.lines() {
+        assert!(changed.contains(line), "{line:?} is missing: {changed}");
+    }
+    let document: serde_yaml::Value = serde_yaml::from_str(&changed).unwrap();
+    let block = &document["threat_intel"];
+    assert_eq!(block["osv_enabled"], false);
+    assert_eq!(block["deps_dev_enabled"], false);
+    assert_eq!(block["auto_update_hours"], 720);
+    assert_eq!(block["phishing_army_enabled"], true);
+    assert_eq!(document["paranoia"], 2);
+
+    let effective = success(run(&state, &["policy", "effective", "--runtime", "--json"]));
+    let controls = &effective["personal_controls"];
+    for (field, value) in [
+        ("threat_intel.osv_enabled", serde_json::json!(false)),
+        ("threat_intel.deps_dev_enabled", serde_json::json!(false)),
+        ("threat_intel.auto_update_hours", serde_json::json!(720)),
+    ] {
+        assert_eq!(controls[field]["effective_value"], value, "{field}");
+        assert_eq!(controls[field]["effective_source"]["kind"], "user");
+    }
+
+    for (name, value) in [
+        ("auto_update_hours", "721"),
+        ("auto_update_hours", "1.5"),
+        ("auto_update_hours", "24h"),
+        ("auto_update_hours", "true"),
+    ] {
+        let output = run(&state, &["policy", "setting", name, value]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{value}: {stderr}");
+        assert!(
+            stderr.contains("auto_update_hours must be a whole number from 0 to 720"),
+            "{value}: {stderr}"
+        );
+    }
+    for name in ["osv_enabled", "deps_dev_enabled"] {
+        let output = run(&state, &["policy", "setting", name, "0"]);
+        assert!(!output.status.success(), "{name}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+
+    for id in [hours, deps_dev, osv] {
+        let undone = success(run(
+            &state,
+            &["policy", "operation", &id, "--action", "undo", "--json"],
+        ));
+        assert_eq!(undone["state"], "undone");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+/// `osv_enabled false` ends the OSV lookups of `tirith check`: a saved OSV
+/// answer is no longer read, and a missing one is no gap. With the setting on,
+/// the same command is blocked, or warns about the missing answer.
+#[test]
+fn osv_setting_off_makes_no_osv_lookup() {
+    use sha2::Digest as _;
+    let state = state();
+    let path = tirith_core::policy::config_dir()
+        .unwrap()
+        .join("policy.yaml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Only OSV is under test here, so the other service stays off.
+    std::fs::write(&path, "threat_intel:\n  deps_dev_enabled: false\n").unwrap();
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(b"osv:npm:tirith-setting-pkg:1.0.0")
+    );
+    let cache = tirith_core::policy::state_dir()
+        .unwrap()
+        .join("threatdb-api-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let answer = cache.join(format!("osv-{}.json", &digest[..32]));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        &answer,
+        serde_json::json!({"fetched_at": now, "value": {"vulns": [
+            {"id": "MAL-0000-00002", "aliases": [], "summary": "fixture", "references": []}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let check = || {
+        let output = run(
+            &state,
+            &[
+                "check",
+                "--offline",
+                "--no-daemon",
+                "--non-interactive",
+                "--format",
+                "json",
+                "--shell",
+                "posix",
+                "--",
+                "npm install tirith-setting-pkg@1.0.0",
+            ],
+        );
+        let verdict: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let has = |rule: &str| {
+            verdict["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["rule_id"] == rule)
+        };
+        (
+            verdict["action"] == "block",
+            has("threat_osv_vulnerable"),
+            has("package_lookup_incomplete"),
+        )
+    };
+    let set = |value: &str| {
+        success(run(
+            &state,
+            &["policy", "setting", "osv_enabled", value, "--json"],
+        ))
+    };
+
+    let (blocked, vulnerable, _) = check();
+    assert!(blocked && vulnerable);
+    set("false");
+    assert_eq!(check(), (false, false, false));
+
+    // Without a saved answer, only a check that asks OSV has a gap to report.
+    std::fs::remove_file(&answer).unwrap();
+    assert_eq!(check(), (false, false, false));
+    set("true");
+    assert_eq!(check(), (false, false, true));
+}
+
+/// The first `threat_intel` setting creates the block, and undo removes it.
+#[test]
+fn threat_intel_setting_creates_a_missing_block_and_undo_removes_it() {
+    let state = state();
+    let path = tirith_core::policy::config_dir()
+        .unwrap()
+        .join("policy.yaml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "# my notes\nparanoia: 2\n";
+    std::fs::write(&path, original).unwrap();
+    let changed = success(run(
+        &state,
+        &["policy", "setting", "auto_update_hours", "0", "--json"],
+    ));
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with(original), "{after}");
+    let document: serde_yaml::Value = serde_yaml::from_str(&after).unwrap();
+    assert_eq!(document["threat_intel"]["auto_update_hours"], 0);
+    success(run(
+        &state,
+        &[
+            "policy",
+            "operation",
+            changed["operation_id"].as_str().unwrap(),
+            "--action",
+            "undo",
+            "--json",
+        ],
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+/// Inside a project with its own policy, the setting still changes the personal
+/// policy. (`tirith iac require-plan-before-apply on` edits the project's file.)
+#[test]
+fn saved_plan_setting_changes_the_personal_policy_not_the_project() {
+    let state = state();
+    let path = tirith_core::policy::config_dir()
+        .unwrap()
+        .join("policy.yaml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "# my notes\nstrict_warn: false\n";
+    std::fs::write(&path, original).unwrap();
+    let cwd = &state.roots().cwd;
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    std::fs::create_dir_all(cwd.join(".tirith")).unwrap();
+    let project = cwd.join(".tirith/policy.yaml");
+    std::fs::write(&project, "paranoia: 2\n").unwrap();
+
+    let changed = success(run(
+        &state,
+        &[
+            "policy",
+            "setting",
+            "iac_require_plan_before_apply",
+            "true",
+            "--json",
+        ],
+    ));
+    assert_eq!(changed["state"], "completed");
+    let document: serde_yaml::Value =
+        serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(document["iac_require_plan_before_apply"], true);
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), "paranoia: 2\n");
+    let effective = success(run(&state, &["policy", "effective", "--runtime", "--json"]));
+    let control = &effective["personal_controls"]["iac_require_plan_before_apply"];
+    assert_eq!(control["effective_value"], true);
+    assert_eq!(control["effective_source"]["kind"], "user");
+
+    success(run(
+        &state,
+        &[
+            "policy",
+            "operation",
+            changed["operation_id"].as_str().unwrap(),
+            "--action",
+            "undo",
+            "--json",
+        ],
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
 #[test]
 fn setting_under_a_flow_style_parent_is_refused_with_a_diff_and_no_write() {
     let state = state();

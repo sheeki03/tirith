@@ -210,8 +210,8 @@ fn percent_decode(s: &str) -> String {
 /// read-only probe `onboard`/`doctor` use (never materializes hooks).
 fn build_snapshot() -> DashboardSnapshot {
     let detected_shell = crate::cli::init::detect_shell().to_string();
-    let (_profile, hook_installed) =
-        crate::cli::doctor::check_shell_profile(&detected_shell, "tirith: dashboard:");
+    let hook_installed = crate::cli::doctor::shell_state(&detected_shell, "tirith: dashboard:")
+        == crate::cli::doctor::ShellState::SetUp;
     let hook = HookSummary {
         shell: detected_shell,
         installed: hook_installed,

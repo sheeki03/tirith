@@ -395,7 +395,12 @@ fn select_existing_service(
         return Err("a different dashboard version is running; close its service from Settings before reopening".into());
     }
     if record.cwd != project {
-        return Err("the dashboard is attached to another project; close its service from Settings before opening this project".into());
+        return Err(format!(
+            "the dashboard is open for another folder: {}\n  \
+             To see that one, run `tirith dashboard` there.\n  \
+             To open it for this folder, first choose Settings, then \"Close local service\" there.",
+            tirith_core::output::sanitize_human_field(&record.cwd, &[])
+        ));
     }
     Ok(Some(record))
 }

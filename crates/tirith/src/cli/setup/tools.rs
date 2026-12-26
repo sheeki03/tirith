@@ -793,7 +793,9 @@ pub fn setup_cursor(opts: &SetupOpts) -> Result<(), String> {
 
     let hooks_json_path = target.join("hooks.json");
     let hook_cmd = match opts.scope {
-        Scope::Project => "hooks/tirith-hook.sh".to_string(),
+        // Cursor runs the hooks of a project from the project's own folder, not
+        // from `.cursor`. It lets a command through when the script is missing.
+        Scope::Project => ".cursor/hooks/tirith-hook.sh".to_string(),
         Scope::User => {
             let h = home.join(".cursor").join("hooks").join("tirith-hook.sh");
             path_to_utf8(&h, "Cursor hook")?

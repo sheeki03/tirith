@@ -253,7 +253,7 @@ policy_complete = true
 name = "onboard"
 group = "Setup & onboarding"
 inspected = "none"
-coverage = "Guided first-run wizard: detects the environment, lists the integrations it found and recommends the personal Balanced protection profile (a legacy policy template only with --team or --ai-agent-heavy). Offers the optional block on every agent-skill install, off by default. Configuration surface."
+coverage = "Guided first-run wizard: detects the environment, lists the coding agents and other integrations it found, and names one command for each missing setup step (the shell, the personal Balanced profile, agent hooks, the threat database). With --apply it does the steps after one question each. A legacy policy template only with --team or --ai-agent-heavy. Offers the optional block on every agent-skill install, off by default. Configuration surface."
 policy_complete = true
 
 [[command]]
@@ -267,7 +267,7 @@ policy_complete = true
 name = "install"
 group = "Setup & onboarding"
 inspected = "partial"
-coverage = "Records and risk-analyzes an install. npm/pip/cargo get content and registry signals; apt/brew/dnf/yum/pacman/scoop/docker/go are signal-weak (threat-DB name match plus install-command rules) and say so on every run. For npm, --online also reports registry identity facts (origin, registry-bound tarball URL, parsed dist.integrity SRI, legacy shasum status, signature and provenance-attestation state) and, on an unpinned spec, a name-existence probe; those facts are parsed, never verified, and tirith does not download, inspect, or bind the tarball bytes npm installs."
+coverage = "Records and risk-analyzes an install. npm/pip/cargo get content and registry signals; apt/brew/dnf/yum/pacman/scoop/docker/go are signal-weak (threat-DB name match plus install-command rules) and say so on every run. For npm, --online also reports registry identity facts (origin, registry-bound tarball URL, parsed dist.integrity SRI, legacy shasum status, signature and provenance-attestation state) and, on an unpinned spec, a name-existence probe; those facts are parsed, never verified, and tirith does not download, inspect, or bind the tarball bytes npm installs. With --online it also looks for known vulnerabilities of each exact version and for public copies of your internal package names."
 policy_complete = false
 
 [[command]]
@@ -454,7 +454,7 @@ policy_complete = false
 name = "ecosystem"
 group = "Supply-chain"
 inspected = "partial"
-coverage = "Scores every declared dependency in a project, slopsquat-aware. Inspects manifests and installed trees; registry depth needs --online."
+coverage = "Scores every declared dependency in a project, slopsquat-aware. Inspects manifests and installed trees; registry depth needs --online. With --online it also looks for known vulnerabilities of each exact version and for public copies of your internal package names."
 policy_complete = false
 
 [[command]]

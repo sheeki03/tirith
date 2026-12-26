@@ -20,6 +20,22 @@ fn powershell_single_quote(path: &str) -> String {
     format!("([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))")
 }
 
+/// The text of a literal that [`powershell_single_quote`] wrote.
+pub(super) fn powershell_literal_text(literal: &str) -> Option<String> {
+    use base64::Engine as _;
+    if let Some(encoded) = literal
+        .strip_prefix("([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+        .and_then(|rest| rest.strip_suffix("')))"))
+    {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?;
+        return String::from_utf8(bytes).ok();
+    }
+    let quoted = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(quoted.replace("''", "'"))
+}
+
 pub(super) fn powershell_path_literal(path: &Path) -> Result<String, String> {
     let text = path
         .to_str()
@@ -604,6 +620,34 @@ fn detect_shell_from_parent() -> Option<ShellIdentity> {
     }
 
     None
+}
+
+/// The Bash that a person types in, when the nearest shell above this process
+/// is one. A Bash that runs a script or a single command does not count.
+#[cfg(unix)]
+pub(crate) fn bash_a_person_types_in() -> Option<PathBuf> {
+    let shell = detect_shell_from_parent().filter(|shell| shell.shell == "bash")?;
+    let arguments = process_arguments(shell.process_id? as libc::pid_t)?;
+    takes_typed_commands(&arguments)
+        .then_some(shell.executable)?
+        .filter(|path| path.is_file())
+}
+
+/// Whether these arguments start a Bash that reads from its terminal.
+#[cfg(unix)]
+fn takes_typed_commands(arguments: &[String]) -> bool {
+    let mut value_follows = false;
+    for argument in arguments.iter().skip(1) {
+        if std::mem::take(&mut value_follows) {
+            continue;
+        }
+        value_follows = matches!(argument.as_str(), "--rcfile" | "--init-file" | "-o" | "-O");
+        let one_command = !argument.starts_with("--") && argument.contains('c');
+        if !argument.starts_with('-') || one_command {
+            return false;
+        }
+    }
+    true
 }
 
 /// Classify only shell options before a command/script payload. Arguments are
@@ -1291,13 +1335,26 @@ mod tests {
     use super::{
         integration_stamp, materialize_hooks_at, materialized_hooks_match_at,
         native_hook_source_line, normalize_shell_name, nushell_string_literal, posix_single_quote,
-        powershell_single_quote, prompt_status_snippet_for,
+        powershell_literal_text, powershell_single_quote, prompt_status_snippet_for,
     };
     use crate::assets;
     use std::path::Path;
 
     fn prompt_status_snippet(shell: &str) -> String {
         prompt_status_snippet_for(shell, Path::new("/opt/Tirith Bin/tirith"))
+    }
+
+    #[test]
+    fn powershell_literals_can_be_read_back() {
+        for path in [
+            r"C:\Tools\tirith.exe",
+            "/home/o'brien/tirith",
+            "/Users/J\u{f6}rg\u{2019}s/tirith",
+        ] {
+            let literal = powershell_single_quote(path);
+            assert_eq!(powershell_literal_text(&literal).as_deref(), Some(path));
+        }
+        assert_eq!(powershell_literal_text("$other"), None);
     }
 
     #[cfg(target_os = "macos")]

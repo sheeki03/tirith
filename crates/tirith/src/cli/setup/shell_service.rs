@@ -228,6 +228,11 @@ impl ShellPrecondition {
         })
     }
 
+    #[cfg(unix)]
+    pub(super) fn is_bash(&self) -> bool {
+        matches!(self.shell, ShellKind::Bash)
+    }
+
     pub(super) fn is_powershell_install_for(&self, selected: &Self) -> bool {
         self.shell.is_powershell()
             && self.shell == selected.shell
@@ -985,6 +990,35 @@ fn powershell_init_line(shell: ShellKind, image: &PinnedFile) -> Result<String, 
     ))
 }
 
+/// Whether the block of [`powershell_init_line`] in `profile` refuses to start
+/// Tirith, because the program it was reviewed for moved or changed. Every
+/// upgrade does that. Blocks of another form are not judged. Without `thorough`
+/// the program is not hashed, and only a moved one is noticed.
+pub(super) fn powershell_block_refuses(profile: &str, thorough: bool) -> bool {
+    let quoted = |name: &str| {
+        profile
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(" = "))
+            .and_then(crate::cli::init::powershell_literal_text)
+            .map(PathBuf::from)
+    };
+    let digest = profile
+        .lines()
+        .find(|line| line.contains("ComputeHash($file)"))
+        .and_then(|line| line.split('\'').rev().find(|part| part.len() == 64));
+    let (Some(physical), Some(invocation), Some(digest)) =
+        (quoted("$physical"), quoted("$invocation"), digest)
+    else {
+        return false;
+    };
+    let target = |path: &Path| path.canonicalize().ok();
+    target(&physical).is_none()
+        || target(&physical) != target(&invocation)
+        || (thorough
+            && !crate::cli::selfupdate::hash_file_opt(&physical)
+                .is_some_and(|now| now.eq_ignore_ascii_case(digest)))
+}
+
 fn init_line(shell: ShellKind, binary: &str) -> String {
     let name = shell.name();
     let executable = shell_quote(binary, name);
@@ -1011,6 +1045,28 @@ fn removal_candidates(target: &ShellTarget, remove: bool) -> Vec<ProfileTarget> 
     profiles
 }
 
+/// Bash can block only after a self-test has shown that it does so here, and a
+/// new terminal reads the saved answer (see `bash_capability`). Setup runs the
+/// test, so that the next Bash terminal does not start in the mode that only
+/// warns. An answer for the same Bash and the same Tirith stays valid.
+#[cfg(unix)]
+pub(crate) fn test_bash_blocking() {
+    if crate::cli::bash_capability::saved_answer().is_none() {
+        crate::cli::bash_capability::run_and_cache();
+    }
+}
+
+/// [`test_bash_blocking`] for a person who waits for it, with the result.
+#[cfg(unix)]
+pub(crate) fn test_bash_blocking_and_tell() {
+    if crate::cli::bash_capability::saved_answer().is_none() {
+        eprintln!("tirith: Testing whether Tirith can block in this Bash (about 10 seconds) ...");
+        test_bash_blocking();
+    }
+    let next = crate::cli::bash_capability::NextTerminal::expected();
+    eprintln!("tirith: {}", next.text());
+}
+
 /// CLI adapter over the same derived plan used by browser controls.
 pub(crate) fn run_cli(shell: Option<&str>, remove: bool, force: bool, dry_run: bool) -> i32 {
     let outcome = (|| {
@@ -1032,7 +1088,11 @@ pub(crate) fn run_cli(shell: Option<&str>, remove: bool, force: bool, dry_run: b
         let manual = prepared.manual_only();
         super::shell_profile::apply_prepared_shell(prepared, dry_run)?;
         if !dry_run && !manual {
-            eprintln!("tirith: open a fresh {} session to activate the configuration; current interception remains unverified", shell.name());
+            eprintln!("tirith: open a new {} terminal to start Tirith there, then run `tirith status`. This terminal has not changed.", shell.name());
+        }
+        #[cfg(unix)]
+        if !dry_run && matches!(shell, ShellKind::Bash) {
+            test_bash_blocking_and_tell();
         }
         Ok(())
     })();
@@ -1331,6 +1391,67 @@ mod tests {
 
     // Windows resolves Documents through the Known Folder API, even with
     // HOME redirected. Only drive actual profile transactions under Unix XDG.
+    /// The self-test takes some seconds. Bash is set up before it starts, so the
+    /// person can take the setup back while it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_bash_setup_can_be_undone_while_the_self_test_runs() {
+        use super::super::change_plan::JobState;
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let home = state.roots().home.clone();
+        // A Bash that gives no answer before it is told to, or its folder is gone.
+        let bash = home.join("bash");
+        let go = home.join("go");
+        fixture_executable(
+            &bash,
+            b"#!/bin/sh\nwhile [ -e \"$0\" ] && [ ! -e \"${0%/*}/go\" ]; do sleep 0.05; done\nexit 1\n",
+        );
+        state.set_env("SHELL", &bash);
+
+        let install = ShellChange::Install {
+            shell: ShellKind::Bash,
+            force: false,
+        };
+        let prepared = PreparedShell::capture(install, None).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        prepared.plan(&id).unwrap().unwrap();
+        let service = MutationService::current().unwrap();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(60),
+                    "{what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        service
+            .apply_async(id.clone(), prepared.snapshot.clone())
+            .unwrap();
+        until("apply", &|| {
+            service.status(&id).unwrap().state == JobState::Completed
+        });
+        // The worker lets go of the operation just after it says "completed".
+        until("undo is admitted", &|| {
+            service
+                .undo_async(id.clone(), prepared.snapshot.clone())
+                .is_ok()
+        });
+        until("undo", &|| {
+            service.status(&id).unwrap().state == JobState::Undone
+        });
+        let bashrc = std::fs::read_to_string(home.join(".bashrc")).unwrap_or_default();
+        assert_eq!(bashrc, "");
+        let answer = crate::cli::bash_capability::cache_path().unwrap();
+        // Only a stand-in can be held back, not a Bash that runs this test.
+        if crate::cli::init::bash_a_person_types_in().is_none() {
+            assert!(!answer.exists(), "the self-test ended before the undo");
+        }
+        std::fs::write(&go, "").unwrap();
+        until("self-test", &|| answer.exists());
+    }
+
     #[cfg(unix)]
     mod powershell {
         use super::super::super::change_plan::JobState;
@@ -1734,6 +1855,28 @@ mod tests {
             fs::write(&profile, installed).unwrap();
             super::super::super::shell_profile::remove_shell_hook("pwsh", false).unwrap();
             assert_eq!(fs::read_to_string(&profile).unwrap(), personal);
+        }
+
+        #[test]
+        fn an_upgraded_program_is_refused_until_setup_approves_it() {
+            let (_state, binary, profile) = fixture();
+            let approve = |force| {
+                super::super::super::shell_profile::apply_prepared_shell(
+                    capture(&binary, force).unwrap(),
+                    false,
+                )
+                .unwrap();
+            };
+            let refuses = || powershell_block_refuses(&fs::read_to_string(&profile).unwrap(), true);
+            approve(false);
+            assert!(!refuses());
+            fixture_executable(&binary, b"the next version");
+            assert!(refuses());
+            approve(true);
+            assert!(!refuses());
+            fs::remove_file(&binary).unwrap();
+            assert!(refuses());
+            assert!(!powershell_block_refuses("# another profile\n", true));
         }
 
         #[test]

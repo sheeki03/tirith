@@ -66,7 +66,11 @@ struct StatusSnapshot {
 
 impl StatusSnapshot {
     fn capture(include_shell_target: bool) -> Self {
-        let quick = doctor::gather_quick_info();
+        let mut quick = doctor::gather_quick_info();
+        // The quick report must stay cheap and only looks for Tirith's name.
+        quick.hook_configured &=
+            doctor::shell_state(super::init::detect_shell(), "tirith: status:")
+                == doctor::ShellState::SetUp;
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string());
@@ -174,23 +178,44 @@ impl StatusResult {
             "  audit recording: {}",
             self.snapshot.audit_recording.summary()
         );
-        let approval = &self.snapshot.approval;
-        println!("  pkg approval: {} (optional)", approval.state);
-        println!("    {}", approval.detail);
-        println!("    {}", approval.next_action);
         for line in self.snapshot.hook_freshness.human_lines() {
             println!("  {line}");
         }
+        let outdated: Vec<_> = doctor::agent_statuses()
+            .into_iter()
+            .filter(|agent| agent.state == doctor::AgentState::Outdated)
+            .map(|agent| agent.name)
+            .collect();
+        if !outdated.is_empty() {
+            println!(
+                "  coding agents: the hook of {} needs an update (`tirith doctor` names the command)",
+                outdated.join(", ")
+            );
+        }
+        if let Some(other) = super::daemon::outdated_daemon() {
+            println!(
+                "  daemon:      still {other}, so it is not used; run `tirith daemon stop`, then start it again"
+            );
+        }
         println!();
+        let shell = super::init::detect_shell();
         if evidence.verified_blocking {
             println!("tirith: blocking observed in this caller shell; evidence is limited to the authenticated diagnostic sequence");
         } else {
             match self.health {
-                ProtectionHealth::Guarded => println!("tirith: hook reports blocking; current-shell blocking has not been verified"),
-                ProtectionHealth::ConfiguredUnknown => println!(
-                    "tirith: hook configured; this external check can't see the live per-shell mode\n  (run `tirith doctor --verify-shell` for caller-shell verification instructions)"
+                ProtectionHealth::Guarded => println!(
+                    "tirith: hook reports blocking; current-shell blocking has not been verified"
                 ),
-                other => eprintln!("tirith: NOT FULLY PROTECTED — {}", health_reason(other)),
+                ProtectionHealth::ConfiguredUnknown => {
+                    println!("tirith: hook configured; this external check can't see the live per-shell mode");
+                    if matches!(shell, "bash" | "zsh" | "fish") {
+                        println!("  (run `tirith doctor --verify-shell` for caller-shell verification instructions)");
+                    }
+                }
+                other => eprintln!(
+                    "tirith: NOT FULLY PROTECTED — {}",
+                    health_reason(other, shell)
+                ),
             }
         }
         if self.require_verified_blocking && !evidence.verified_blocking {
@@ -261,16 +286,34 @@ fn threatdb_summary(t: &threatdb_cmd::ThreatDbStatus) -> String {
     format!("{age}, {sig}{stale}")
 }
 
-fn health_reason(h: ProtectionHealth) -> &'static str {
+fn health_reason(h: ProtectionHealth, shell: &str) -> String {
     match h {
-        ProtectionHealth::Guarded => "protected",
-        ProtectionHealth::WarnOnly => "the hook is warn-only and cannot block (TIRITH_BASH_MODE=enter or `tirith doctor --reset-bash-safe-mode`)",
-        ProtectionHealth::Degraded => "protection degraded to warn-only this session (`tirith doctor --fix`)",
-        ProtectionHealth::ConfiguredUnknown => {
-            "the hook is configured but its live mode is not visible to an external check"
+        ProtectionHealth::Guarded => "protected".into(),
+        ProtectionHealth::WarnOnly => {
+            "the hook in this terminal only warns and cannot block (run `tirith doctor` here to see why)"
+                .into()
         }
-        ProtectionHealth::HookMissing => "the shell hook is not configured (run `tirith init`)",
-        ProtectionHealth::Unknown => "protection state could not be determined",
+        ProtectionHealth::Degraded => {
+            "protection degraded to warn-only this session (`tirith doctor --fix`)".into()
+        }
+        ProtectionHealth::ConfiguredUnknown => {
+            "the hook is configured but its live mode is not visible to an external check".into()
+        }
+        ProtectionHealth::HookMissing => {
+            let startup = doctor::shell_startup(shell, "tirith: status:");
+            let next = startup.first_command(shell).map(|command| {
+                format!("(run `{command}`, then open a new terminal)")
+            });
+            match (startup.note, next) {
+                (Some(note), Some(next)) => format!("{note} {next}"),
+                (Some(note), None) => note,
+                (None, next) => format!(
+                    "the shell hook is not configured {}",
+                    next.unwrap_or_default()
+                ),
+            }
+        }
+        ProtectionHealth::Unknown => "protection state could not be determined".into(),
     }
 }
 

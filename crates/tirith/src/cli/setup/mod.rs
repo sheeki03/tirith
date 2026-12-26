@@ -26,6 +26,7 @@ mod claude_config;
 mod merge;
 mod shell_profile;
 pub(crate) mod shell_service;
+pub(crate) mod startup_file;
 mod tools;
 mod yaml_edit;
 pub(crate) use claude_config::unregistered_shell_matchers as unregistered_claude_shell_matchers;
@@ -37,10 +38,22 @@ pub(crate) use tools::{
     pi_cli_user_guard_path, prime_agent_user_guard_path,
 };
 
+/// Whether `raw`, a host's own JSON or JSONC settings text, names the MCP server
+/// `name` under `key`. Text setup could not edit counts as "no".
+pub(crate) fn settings_name_mcp_server(
+    path: &std::path::Path,
+    raw: &str,
+    key: &str,
+    name: &str,
+) -> bool {
+    merge::jsonc_mcp_server(path, raw, key, name).is_ok_and(|server| server.is_some())
+}
+
 #[cfg(unix)]
 mod zshenv;
 
 pub use self::run_impl::run;
+pub(crate) use self::run_impl::{host_label, suggested_setup};
 
 mod run_impl {
     use super::fs_helpers;
@@ -69,6 +82,8 @@ mod run_impl {
     /// `--scope project`, and the hook was unreachable from the command line.
     struct HostSpec {
         name: &'static str,
+        /// The name a person knows the host by.
+        label: &'static str,
         scopes: ScopeSupport,
         /// The integration runs a Python hook, so setup checks for python3.
         needs_python: bool,
@@ -78,31 +93,46 @@ mod run_impl {
     }
 
     const HOSTS: &[HostSpec] = &[
-        HostSpec { name: "claude-code", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_claude_code },
-        HostSpec { name: "cline", scopes: ScopeSupport::UserOnly("Cline's documented MCP registry and global hooks directory are user-global — omit --scope or use --scope user"), needs_python: true, shell_guard: false, setup: setup_cline },
-        HostSpec { name: "codex", scopes: ScopeSupport::UserOnly("Codex is always user-global — omit --scope or use --scope user"), needs_python: false, shell_guard: true, setup: setup_codex },
-        HostSpec { name: "copilot-cli", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_copilot_cli },
-        HostSpec { name: "continue", scopes: ScopeSupport::ProjectOnly("Continue user config is shared YAML; Tirith safely owns only a workspace .continue/mcpServers block — omit --scope or use --scope project"), needs_python: false, shell_guard: false, setup: setup_continue },
-        HostSpec { name: "cursor", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_cursor },
-        HostSpec { name: "fx", scopes: ScopeSupport::UserOnly("Vercel Labs fx loads native MCP servers from its trusted user profile only — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_fx },
-        HostSpec { name: "gemini-cli", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_gemini_cli },
-        HostSpec { name: "grok-build", scopes: ScopeSupport::Both(Scope::Project), needs_python: cfg!(unix), shell_guard: false, setup: setup_grok_build },
-        HostSpec { name: "kiro", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_kiro },
-        HostSpec { name: "omp", scopes: ScopeSupport::UserOnly("OMP project MCP setup is deferred because OMP merges settings from multiple project providers that can suppress it — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_omp },
-        HostSpec { name: "openclaw", scopes: ScopeSupport::Both(Scope::Project), needs_python: false, shell_guard: true, setup: setup_openclaw },
-        HostSpec { name: "opencode", scopes: ScopeSupport::Both(Scope::Project), needs_python: false, shell_guard: false, setup: setup_opencode },
+        HostSpec { name: "claude-code", label: "Claude Code", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_claude_code },
+        HostSpec { name: "cline", label: "Cline", scopes: ScopeSupport::UserOnly("Cline's documented MCP registry and global hooks directory are user-global — omit --scope or use --scope user"), needs_python: true, shell_guard: false, setup: setup_cline },
+        HostSpec { name: "codex", label: "Codex", scopes: ScopeSupport::UserOnly("Codex is always user-global — omit --scope or use --scope user"), needs_python: false, shell_guard: true, setup: setup_codex },
+        HostSpec { name: "copilot-cli", label: "GitHub Copilot CLI", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_copilot_cli },
+        HostSpec { name: "continue", label: "Continue", scopes: ScopeSupport::ProjectOnly("Continue user config is shared YAML; Tirith safely owns only a workspace .continue/mcpServers block — omit --scope or use --scope project"), needs_python: false, shell_guard: false, setup: setup_continue },
+        HostSpec { name: "cursor", label: "Cursor", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_cursor },
+        HostSpec { name: "fx", label: "Vercel Labs fx", scopes: ScopeSupport::UserOnly("Vercel Labs fx loads native MCP servers from its trusted user profile only — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_fx },
+        HostSpec { name: "gemini-cli", label: "Gemini CLI", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_gemini_cli },
+        HostSpec { name: "grok-build", label: "Grok Build", scopes: ScopeSupport::Both(Scope::Project), needs_python: cfg!(unix), shell_guard: false, setup: setup_grok_build },
+        HostSpec { name: "kiro", label: "Kiro CLI", scopes: ScopeSupport::Both(Scope::Project), needs_python: true, shell_guard: true, setup: setup_kiro },
+        HostSpec { name: "omp", label: "Oh My Pi", scopes: ScopeSupport::UserOnly("OMP project MCP setup is deferred because OMP merges settings from multiple project providers that can suppress it — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_omp },
+        HostSpec { name: "openclaw", label: "OpenClaw", scopes: ScopeSupport::Both(Scope::Project), needs_python: false, shell_guard: true, setup: setup_openclaw },
+        HostSpec { name: "opencode", label: "OpenCode", scopes: ScopeSupport::Both(Scope::Project), needs_python: false, shell_guard: false, setup: setup_opencode },
         // Both scopes are real: OpenHands searches `<work dir>/.openhands/hooks.json`
         // and then `~/.openhands/hooks.json`, while its MCP registry is user-level.
-        HostSpec { name: "openhands", scopes: ScopeSupport::Both(Scope::User), needs_python: cfg!(unix), shell_guard: false, setup: setup_openhands },
-        HostSpec { name: "pi-cli", scopes: ScopeSupport::Both(Scope::Project), needs_python: false, shell_guard: true, setup: setup_pi_cli },
-        HostSpec { name: "prime-agent", scopes: ScopeSupport::UserOnly("Prime Agent executes generic MCP servers from user settings only — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_prime_agent },
-        HostSpec { name: "roo-code", scopes: ScopeSupport::ProjectOnly("Roo Code's global MCP path is editor-managed; Tirith safely writes the documented project .roo/mcp.json — omit --scope or use --scope project"), needs_python: false, shell_guard: false, setup: setup_roo_code },
-        HostSpec { name: "vscode", scopes: ScopeSupport::ProjectOnly("VS Code user settings use JSONC — run tirith setup vscode in your project directory instead, or configure manually"), needs_python: true, shell_guard: true, setup: setup_vscode },
-        HostSpec { name: "windsurf", scopes: ScopeSupport::UserOnly("Windsurf is always user-global — omit --scope or use --scope user"), needs_python: true, shell_guard: true, setup: setup_windsurf },
+        HostSpec { name: "openhands", label: "OpenHands CLI", scopes: ScopeSupport::Both(Scope::User), needs_python: cfg!(unix), shell_guard: false, setup: setup_openhands },
+        HostSpec { name: "pi-cli", label: "Pi CLI", scopes: ScopeSupport::Both(Scope::Project), needs_python: false, shell_guard: true, setup: setup_pi_cli },
+        HostSpec { name: "prime-agent", label: "Prime Agent", scopes: ScopeSupport::UserOnly("Prime Agent executes generic MCP servers from user settings only — omit --scope or use --scope user"), needs_python: false, shell_guard: false, setup: setup_prime_agent },
+        HostSpec { name: "roo-code", label: "Roo Code", scopes: ScopeSupport::ProjectOnly("Roo Code's global MCP path is editor-managed; Tirith safely writes the documented project .roo/mcp.json — omit --scope or use --scope project"), needs_python: false, shell_guard: false, setup: setup_roo_code },
+        HostSpec { name: "vscode", label: "VS Code", scopes: ScopeSupport::ProjectOnly("VS Code user settings use JSONC — run tirith setup vscode in your project directory instead, or configure manually"), needs_python: true, shell_guard: true, setup: setup_vscode },
+        HostSpec { name: "windsurf", label: "Windsurf", scopes: ScopeSupport::UserOnly("Windsurf is always user-global — omit --scope or use --scope user"), needs_python: true, shell_guard: true, setup: setup_windsurf },
     ];
 
     fn host_spec(tool: &str) -> Option<&'static HostSpec> {
         HOSTS.iter().find(|spec| spec.name == tool)
+    }
+
+    /// The name a person knows `tool` by, for lists such as `tirith onboard`.
+    pub(crate) fn host_label(tool: &'static str) -> &'static str {
+        host_spec(tool).map_or(tool, |spec| spec.label)
+    }
+
+    /// The command that sets `tool` up and the scope it writes to. A host that
+    /// supports both gets the user scope: one setup then covers every project.
+    pub(crate) fn suggested_setup(tool: &str) -> (&'static str, String) {
+        match host_spec(tool).map(|spec| spec.scopes) {
+            Some(ScopeSupport::Both(_)) => ("user", format!("tirith setup {tool} --scope user")),
+            Some(ScopeSupport::ProjectOnly(_)) => ("project", format!("tirith setup {tool}")),
+            Some(ScopeSupport::UserOnly(_)) | None => ("user", format!("tirith setup {tool}")),
+        }
     }
 
     /// Kept as a plain list for the error text and the closest-match

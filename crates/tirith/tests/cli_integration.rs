@@ -8430,6 +8430,14 @@ fn policy_init_default_unchanged_without_template() {
         .output()
         .expect("failed to run tirith policy init");
     assert_eq!(out.status.code(), Some(0), "default init should exit 0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "This is a project policy. It can only make checks stricter. For your own choices \
+             run `tirith dashboard` or `tirith policy setting`."
+        ),
+        "init should say what a project policy can do: {stderr}"
+    );
 
     let body = fs::read_to_string(dir.path().join(".tirith/policy.yaml"))
         .expect("default init should write policy.yaml");
@@ -8994,6 +9002,252 @@ fn doctor_compat_surfaces_tirith_status_for_non_bash_shell() {
     );
 }
 
+/// A private home and project for the agent tests below.
+#[cfg(unix)]
+struct AgentHome {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    project: PathBuf,
+}
+
+#[cfg(unix)]
+impl AgentHome {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let (home, project) = (base.join("my home"), base.join("project"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        Self {
+            _root: root,
+            home,
+            project,
+        }
+    }
+
+    fn run(&self, folder: &std::path::Path, args: &[&str]) -> std::process::Output {
+        let mut command = tirith();
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "COPILOT_HOME",
+            "GEMINI_CLI_HOME",
+            "GROK_HOME",
+            "OPENHANDS_WORK_DIR",
+            "OPENHANDS_PERSISTENCE_DIR",
+            "CLINE_DIR",
+            "CLINE_DATA_DIR",
+            "CLINE_MCP_SETTINGS_PATH",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .args(args)
+            .current_dir(folder)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_DATA_HOME", self.home.join(".local/share"))
+            .env("XDG_STATE_HOME", self.home.join(".local/state"))
+            // Setup keeps only an interpreter that the system manages.
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/zsh")
+            .env("TIRITH_OFFLINE", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn agents(&self, folder: &std::path::Path) -> serde_json::Value {
+        let out = self.run(folder, &["doctor", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["agents"].clone()
+    }
+}
+
+#[cfg(unix)]
+fn find_agent<'a>(agents: &'a serde_json::Value, tool: &str, scope: &str) -> &'a serde_json::Value {
+    agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["tool"] == tool && agent["scope"] == scope)
+        .unwrap_or_else(|| panic!("{tool} ({scope}): {agents}"))
+}
+
+/// A fresh setup of every agent is "set up". When the agent's settings no
+/// longer start the hook, it is not, and the named command repairs it.
+#[cfg(unix)]
+#[test]
+fn doctor_calls_an_agent_set_up_only_while_its_settings_start_the_hook() {
+    let hosts = [
+        ("claude-code", "user", Some(".claude/settings.json")),
+        ("claude-code", "project", Some(".claude/settings.json")),
+        ("cursor", "user", Some(".cursor/hooks.json")),
+        ("cursor", "project", Some(".cursor/hooks.json")),
+        ("windsurf", "user", Some(".codeium/windsurf/hooks.json")),
+        ("gemini-cli", "user", Some(".gemini/settings.json")),
+        ("gemini-cli", "project", Some(".gemini/settings.json")),
+        (
+            "copilot-cli",
+            "user",
+            Some(".copilot/hooks/tirith-security.json"),
+        ),
+        (
+            "copilot-cli",
+            "project",
+            Some(".github/hooks/tirith-security.json"),
+        ),
+        (
+            "vscode",
+            "project",
+            Some(".github/hooks/tirith-vscode.json"),
+        ),
+        ("kiro", "user", Some(".kiro/agents/tirith-security.json")),
+        ("kiro", "project", Some(".kiro/hooks/tirith-security.json")),
+        ("grok-build", "user", Some(".grok/hooks/tirith.json")),
+        ("grok-build", "project", Some(".grok/hooks/tirith.json")),
+        ("openhands", "user", Some(".openhands/hooks.json")),
+        ("openhands", "project", Some(".openhands/hooks.json")),
+        // These load the script from a fixed folder.
+        ("pi-cli", "user", None),
+        ("pi-cli", "project", None),
+        ("omp", "user", None),
+        ("prime-agent", "user", None),
+        ("openclaw", "user", None),
+        // Its folder depends on the platform.
+        ("cline", "user", None),
+    ];
+    let place = AgentHome::new();
+    let run = |args: &[&str]| {
+        let out = place.run(&place.project, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    let all_set_up = |when: &str| {
+        let agents = place.agents(&place.project);
+        for (tool, scope, _) in hosts {
+            let agent = find_agent(&agents, tool, scope);
+            assert_eq!(agent["state"], "set_up", "{when}: {agent}");
+            assert!(agent.get("command").is_none(), "{when}: {agent}");
+        }
+    };
+    for (tool, scope, _) in hosts {
+        run(&["setup", tool, "--scope", scope]);
+    }
+    all_set_up("after the setup");
+
+    let remove_registrations = || {
+        for (_, scope, registration) in hosts {
+            let folder = if scope == "user" {
+                &place.home
+            } else {
+                &place.project
+            };
+            if let Some(registration) = registration {
+                fs::remove_file(folder.join(registration)).unwrap();
+            }
+        }
+    };
+    remove_registrations();
+    let agents = place.agents(&place.project);
+    for (tool, scope, registration) in hosts {
+        let agent = find_agent(&agents, tool, scope);
+        if registration.is_none() {
+            assert_eq!(agent["state"], "set_up", "{agent}");
+            continue;
+        }
+        assert_eq!(agent["state"], "outdated", "{agent}");
+        let command = format!("tirith setup {tool} --scope {scope} --force");
+        assert_eq!(agent["command"], command, "{agent}");
+        run(&command.split(' ').skip(1).collect::<Vec<_>>());
+    }
+    all_set_up("after the repair");
+
+    remove_registrations();
+    run(&["doctor", "--fix", "--yes"]);
+    all_set_up("after `tirith doctor --fix`");
+}
+
+/// Settings that setup cannot read get no hook, whatever else setup wrote.
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_call_a_failed_agent_setup_set_up() {
+    let place = AgentHome::new();
+    let hosts = [
+        ("claude-code", ".claude/settings.json"),
+        ("cursor", ".cursor/hooks.json"),
+        ("windsurf", ".codeium/windsurf/hooks.json"),
+        ("gemini-cli", ".gemini/settings.json"),
+    ];
+    for (tool, settings) in hosts {
+        let settings = place.home.join(settings);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "{ not json").unwrap();
+        let out = place.run(&place.project, &["setup", tool, "--scope", "user"]);
+        assert!(!out.status.success(), "{tool}: {out:?}");
+    }
+    let agents = place.agents(&place.project);
+    for (tool, _) in hosts {
+        let agent = find_agent(&agents, tool, "user");
+        assert_eq!(agent["state"], "outdated", "{agent}");
+    }
+}
+
+/// `tirith setup vscode` works for one project, and a new terminal starts in
+/// the home folder.
+#[cfg(unix)]
+#[test]
+fn doctor_and_onboard_send_a_project_agent_from_the_home_folder_to_a_project() {
+    let place = AgentHome::new();
+    fs::create_dir(place.home.join(".vscode")).unwrap();
+    let advice = "go to a project folder and run `tirith setup vscode` there";
+    let text = |folder: &std::path::Path, command: &str| {
+        let out = place.run(folder, &[command]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for command in ["onboard", "doctor"] {
+        let out = text(&place.home, command);
+        assert!(out.contains(advice), "{command}: {out}");
+        let out = text(&place.project, command);
+        assert!(!out.contains(advice), "{command}: {out}");
+        assert!(out.contains("`tirith setup vscode`"), "{command}: {out}");
+    }
+
+    // Written there all the same, it belongs to no folder below.
+    let out = place.run(&place.home, &["setup", "vscode"]);
+    assert!(out.status.success(), "{out:?}");
+    let below = place.home.join("notes");
+    fs::create_dir(&below).unwrap();
+    for folder in [&place.home, &below] {
+        let agents = place.agents(folder);
+        let agent = find_agent(&agents, "vscode", "project");
+        assert_eq!(agent["state"], "not_set_up", "{agent}");
+    }
+}
+
+/// An agent that only gets Tirith's tools may run a command without them.
+#[cfg(unix)]
+#[test]
+fn doctor_and_onboard_say_the_limit_of_an_agent_that_only_has_tools() {
+    let place = AgentHome::new();
+    fs::create_dir(place.home.join(".codex")).unwrap();
+    fs::write(
+        place.home.join(".codex/config.toml"),
+        "[mcp_servers.tirith-gateway]\ncommand = \"/opt/tirith\"\n",
+    )
+    .unwrap();
+    for command in ["onboard", "doctor"] {
+        let out = place.run(&place.project, &[command]);
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert!(out.contains("Codex"), "{command}: {out}");
+        assert!(
+            out.contains("has Tirith's tools; Tirith does not check every command"),
+            "{command}: {out}"
+        );
+    }
+}
+
 /// `tirith doctor --json` run from a subdirectory finds the repository's
 /// project adapters (walking up to the `.git` boundary), reports a stale one
 /// with the directory setup must run in, and reports a tampered placeholder
@@ -9013,12 +9267,27 @@ fn doctor_finds_project_adapters_from_a_subdirectory_and_flags_tampering() {
         "#!/usr/bin/env python3\n# an earlier release's adapter\n",
     )
     .unwrap();
+    fs::write(
+        root.join(".claude/settings.json"),
+        r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/tirith-check.py\""
+        }]}]}}"#,
+    )
+    .unwrap();
     let vscode = root.join(".vscode/hooks/tirith-hook.sh");
     fs::create_dir_all(vscode.parent().unwrap()).unwrap();
     let rendered = include_str!("../assets/hooks/vscode-hook.sh")
         .replace("__TIRITH_BIN__", "/opt/tirith/bin/tirith")
         .replace("__TIRITH_PYTHON__", "/usr/bin/python3");
     fs::write(&vscode, &rendered).unwrap();
+    let registration = root.join(".github/hooks/tirith-vscode.json");
+    fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    fs::write(
+        &registration,
+        r#"{"hooks": {"PreToolUse": [{"command": ".vscode/hooks/tirith-hook.sh"}]}}"#,
+    )
+    .unwrap();
 
     let doctor = || {
         let out = tirith()
@@ -9052,6 +9321,13 @@ fn doctor_finds_project_adapters_from_a_subdirectory_and_flags_tampering() {
     let current = find(&adapters, "vscode");
     assert_eq!(current["state"], "current", "{current}");
     assert!(current.get("remedy").is_none(), "{current}");
+
+    // Without its registration, as up to 0.5.1, VS Code never runs the script.
+    let registered = fs::read(&registration).unwrap();
+    fs::remove_file(&registration).unwrap();
+    assert_eq!(find(&doctor(), "vscode")["state"], "stale");
+    fs::write(&registration, registered).unwrap();
+    assert_eq!(find(&doctor(), "vscode")["state"], "current");
 
     // The finding's tamper: a command appended on the interpreter line.
     let tampered = rendered.replace(

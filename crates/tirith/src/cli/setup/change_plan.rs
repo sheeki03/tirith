@@ -417,6 +417,18 @@ pub(crate) struct OperationCoverage {
 }
 
 impl Journal {
+    /// Whether applying this operation makes Bash start Tirith.
+    #[cfg(unix)]
+    fn sets_up_bash(&self) -> bool {
+        matches!(
+            self.kind,
+            OperationKind::RecommendedSetup | OperationKind::SetupShell
+        ) && self
+            .shell_precondition
+            .as_ref()
+            .is_some_and(|shell| shell.is_bash())
+    }
+
     /// Repository cleanup is narrower than an ordinary owned-block rebase.
     /// Prove the exact direct installation, not merely a marker, a target
     /// in the operation inventory, or an executable with a familiar name.
@@ -1943,6 +1955,13 @@ impl MutationService {
             .public())
     }
 
+    /// See [`Journal::sets_up_bash`]. An operation that cannot be read does not.
+    #[cfg(unix)]
+    pub(crate) fn sets_up_bash(&self, operation_id: &str) -> bool {
+        self.read(operation_id)
+            .is_ok_and(|record| record.sets_up_bash())
+    }
+
     /// Bounded worker admission keeps long work out of HTTP request handlers.
     /// Excess requests are rejected explicitly; no unbounded pending queue.
     pub(crate) fn apply_async(
@@ -2015,7 +2034,7 @@ impl MutationService {
         std::thread::Builder::new()
             .name("tirith-mutation".into())
             .spawn(move || {
-                let _permit = permit;
+                let permit = permit;
                 // Native Windows mutex ownership belongs to the thread that
                 // waits on it. Acquire and release it inside this worker.
                 let lock_path = match service.path(&operation_id) {
@@ -2025,7 +2044,7 @@ impl MutationService {
                         return;
                     }
                 };
-                let _execution_lock = match fs_helpers::try_lock_operation(&lock_path, &service.scope) {
+                let execution_lock = match fs_helpers::try_lock_operation(&lock_path, &service.scope) {
                     Ok(Some(lock)) => lock,
                     Ok(None) => {
                         let result = service.read(&operation_id).and_then(|record| {
@@ -2077,6 +2096,9 @@ impl MutationService {
                     JobAction::Apply => service.apply_locked(&operation_id, &policy),
                     JobAction::Undo => service.undo_locked(&operation_id, &policy),
                 };
+                #[cfg(unix)]
+                let test_bash =
+                    outcome.is_ok() && action == JobAction::Apply && record.sets_up_bash();
                 if let Err(error) = outcome {
                     // This worker still owns the execution lock. A failed
                     // duplicate or opposing admission never writes this state.
@@ -2093,6 +2115,15 @@ impl MutationService {
                         }
                         Ok(())
                     });
+                }
+                // Finished: from here on it can be undone. The self-test takes
+                // some seconds and belongs to this computer, not to the
+                // operation.
+                drop(execution_lock);
+                drop(permit);
+                #[cfg(unix)]
+                if test_bash {
+                    super::shell_service::test_bash_blocking();
                 }
             })
             .map_err(|e| format!("cannot start operation worker: {e}"))?;
