@@ -936,7 +936,7 @@ pub fn enrich_command_for_policy(
 
 /// Time for all lookups that a check did not finish. Nobody waits for them, and
 /// each ends with its answer; this only bounds a service that never answers.
-const LATE_BUDGET: Duration = Duration::from_secs(120);
+const LATE_BUDGET: Duration = Duration::from_secs(30);
 
 /// Package lookups that a check had no time for. Another process finishes them
 /// and saves the answers, so the next check of the same packages has them.

@@ -287,11 +287,14 @@ class AdmissionControls(unittest.TestCase):
         case = 'cli-miss-dns-stall'
         facts = dict(decision='warn', rules=['package_lookup_incomplete'], limit_ms=2500,
                      gap_reason='deadline_exhausted')
-        check = dict(exit=2, elapsed_ms=1100, dns_unanswered=1, io=Counter(exec=1, network_socket=1, datagram=1))
+        sockets = dict(network_socket=1, datagram=1)
+        check = dict(exit=2, elapsed_ms=1100, dns_unanswered=1, io=Counter(exec=2, child_exec=1, **sockets))
         self.assertFalse(self.failures(case, {'check': check}, **facts))
         for change in (dict(elapsed_ms=0), dict(elapsed_ms=2500), dict(elapsed_ms=5682),
-                       dict(dns_unanswered=0), dict(dns_nxdomain=1), dict(io=Counter(exec=1)),
-                       dict(io=Counter(exec=1, network_socket=1)), dict(exit=0)):
+                       dict(dns_unanswered=0), dict(dns_nxdomain=1), dict(io=Counter(exec=2, child_exec=1)),
+                       dict(io=Counter(exec=2, child_exec=1, network_socket=1)),
+                       dict(io=Counter(exec=1, **sockets)), dict(io=Counter(exec=3, child_exec=2, **sockets)),
+                       dict(exit=0)):
             with self.subTest(change=change):
                 self.assertTrue(self.failures(case, {'check': {**check, **change}}, **facts))
         for change in (dict(gap_reason='transport_failed'), dict(gap_reason='offline'),
