@@ -84,7 +84,7 @@ scan:
 #   block_aggregate_score: 76
 #   warn_aggregate_score: 51
 #   block_osv_min_cvss: 7.0
-#   block_repo_mismatch: true
+#   block_repo_mismatch: true   # only `tirith package risk` compares the repository so far
 #   warn_install_script_network_call: true
 #   block_dependency_confusion: true
 #   internal_package_names: []

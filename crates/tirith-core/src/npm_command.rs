@@ -529,17 +529,6 @@ fn operation_for(launcher: NpmLauncher, subcommand: &str) -> NpmOperation {
     }
 }
 
-/// Flags for npm/yarn/pnpm installs that consume the next argument. Only npm's
-/// `-w` does so too: pnpm's `-w` and yarn's `-W` are switches.
-const NPM_ARG_FLAGS: &[&str] = &[
-    "--registry",
-    "--tag",
-    "--scope",
-    "--otp",
-    "--workspace",
-    "--prefix",
-];
-
 fn parse_install_body(
     launcher: NpmLauncher,
     args: &[String],
@@ -551,9 +540,7 @@ fn parse_install_body(
     while index < args.len() {
         let mut arg = args[index].as_str();
         if arg.starts_with('-') {
-            if NPM_ARG_FLAGS.contains(&arg)
-                || (launcher.manager() == NpmManager::Npm && (arg == "-w" || names_host(arg)))
-            {
+            if install_option_takes_value(launcher, args, index) {
                 index += 1;
             }
             let Some((word, _)) = attached_command_word(launcher, arg) else {
@@ -1315,6 +1302,22 @@ fn option_steps(launcher: NpmLauncher, args: &[String], index: usize) -> (bool, 
     }
 }
 
+/// Whether the word behind an option of `npm install`, `pnpm add` and the like
+/// is certainly its value. In doubt the word is a package: pnpm, Yarn and Bun
+/// have switches with the name of an npm option that takes a value.
+fn install_option_takes_value(launcher: NpmLauncher, args: &[String], index: usize) -> bool {
+    let arg = args[index].as_str();
+    match launcher.manager() {
+        NpmManager::Npm => !option_steps(launcher, args, index).0,
+        NpmManager::Pnpm => {
+            PNPM_VALUE_LONG_OPTIONS.contains(&arg) || matches!(arg, "-C" | "-F" | "--workspace")
+        }
+        NpmManager::Yarn => YARN_VALUE_LONG_OPTIONS.contains(&arg),
+        // Bun reads a configuration file only from `--config=FILE`.
+        NpmManager::Bun => BUN_VALUE_LONG_OPTIONS.contains(&arg) && arg != "--config",
+    }
+}
+
 /// npm splits `--name=value` into two words. When `--name` is a switch that
 /// does not accept the value, the value stays behind as an ordinary word:
 /// `npx --yes=NAME` runs the package NAME. The flag is false when not every npm
@@ -1367,6 +1370,39 @@ const PNPM_VALUE_LONG_OPTIONS: &[&str] = &[
     "--allow-build",
     "--resolution-mode",
     "--workspace-concurrency",
+    "--ca",
+    "--cache-dir",
+    "--cafile",
+    "--cert",
+    "--child-concurrency",
+    "--cpu",
+    "--fetch-retries",
+    "--fetch-timeout",
+    "--global-bin-dir",
+    "--global-dir",
+    "--hoist-pattern",
+    "--https-proxy",
+    "--key",
+    "--libc",
+    "--lockfile-dir",
+    "--loglevel",
+    "--minimum-release-age",
+    "--modules-dir",
+    "--network-concurrency",
+    "--node-linker",
+    "--noproxy",
+    "--os",
+    "--otp",
+    "--package-import-method",
+    "--prefix",
+    "--proxy",
+    "--public-hoist-pattern",
+    "--registry",
+    "--save-catalog-name",
+    "--save-prefix",
+    "--scope",
+    "--state-dir",
+    "--tag",
 ];
 
 /// yarn's own value-taking globals. `--network-timeout` and `--cache-folder`
@@ -1385,6 +1421,13 @@ const YARN_VALUE_LONG_OPTIONS: &[&str] = &[
     "--network-timeout",
     "--network-concurrency",
     "--use-yarnrc",
+    "--https-proxy",
+    "--mode",
+    "--otp",
+    "--prefix",
+    "--proxy",
+    "--scope",
+    "--tag",
 ];
 
 const BUN_VALUE_LONG_OPTIONS: &[&str] = &[
@@ -1394,6 +1437,19 @@ const BUN_VALUE_LONG_OPTIONS: &[&str] = &[
     "--backend",
     "--conditions",
     "--tsconfig-override",
+    "--ca",
+    "--cache-dir",
+    "--cafile",
+    "--concurrent-scripts",
+    "--cpu",
+    "--linker",
+    "--minimum-release-age",
+    "--network-concurrency",
+    "--omit",
+    "--os",
+    "--otp",
+    "--registry",
+    "--tag",
 ];
 
 /// Short options with a value, as pnpm, yarn and bun are read here.

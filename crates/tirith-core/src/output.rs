@@ -1015,11 +1015,12 @@ pub fn write_safe_suggestions(
         return Ok(());
     }
     let stream = crate::style::Stream::Stderr;
-    writeln!(
-        w,
-        "{}",
-        crate::style::bold("tirith: safer alternative", stream)
-    )?;
+    let heading = if suggestions.iter().any(|s| s.safe_command.is_some()) {
+        "tirith: safer alternative"
+    } else {
+        "tirith: what you can do"
+    };
+    writeln!(w, "{}", crate::style::bold(heading, stream))?;
     for s in suggestions {
         let rule_id = sanitize_suggestion_line(&s.rule_id, custom_patterns);
         let rationale = sanitize_suggestion_line(&s.rationale, custom_patterns);

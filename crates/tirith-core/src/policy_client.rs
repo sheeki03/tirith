@@ -42,7 +42,7 @@ impl fmt::Display for PolicyFetchError {
     }
 }
 
-/// Fetch remote policy YAML from `{url}/api/policy/fetch` (Bearer auth, 5s
+/// Fetch remote policy YAML from `{url}/api/policy/fetch` (Bearer auth, 3s
 /// connect / 10s total timeout).
 pub fn fetch_remote_policy(url: &str, api_key: &str) -> Result<String, PolicyFetchError> {
     fetch_remote_policy_with_metadata(url, api_key).map(|response| response.yaml)
@@ -65,7 +65,7 @@ pub fn fetch_remote_policy_with_metadata(
     }
 
     let client = crate::ssrf_guard::server_client_builder()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| PolicyFetchError::NetworkError(e.to_string()))?;

@@ -22,6 +22,8 @@ pub const DEFAULT_REPO_MISMATCH_CHECK_MAX: u32 = 50;
 /// HTTP timeout per request. Short — `--online` is interactive; a verdict of
 /// `Unverifiable` on a slow host is better than a hang.
 const REQUEST_TIMEOUT_SECS: u64 = 10;
+/// GitHub has several addresses. One that is dead must not use up the time.
+const CONNECT_TIMEOUT_SECS: u64 = 4;
 /// Hard cap on the size of the fetched manifest body. A package.json should
 /// never approach this.
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
@@ -69,6 +71,7 @@ pub fn verify(repository_url: &str, eco: Ecosystem, name: &str) -> RepoMismatchV
     let client = match reqwest::blocking::Client::builder()
         .no_proxy()
         .dns_resolver(crate::ssrf_guard::ssrf_guard_resolver())
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .redirect(crate::ssrf_guard::server_redirect_policy())
         .build()

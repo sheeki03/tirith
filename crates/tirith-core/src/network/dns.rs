@@ -24,7 +24,6 @@ use hickory_resolver::{
 const DNS_BLOCKLISTS: &[(&str, &str)] = &[
     ("zen.spamhaus.org", "Spamhaus ZEN"),
     ("bl.spamcop.net", "SpamCop"),
-    ("dnsbl.sorbs.net", "SORBS"),
 ];
 
 /// One daemon analysis shares this budget across every attacker-controlled host.
@@ -822,24 +821,31 @@ mod tests {
         // Put .8 last in the 32-address prefix and .0 just outside it. Only
         // sorting after staging and sampling exactly eight reaches .8 but
         // neither .0 nor .9. The refusal on .1 must not count as a listing.
-        let mut hosts = String::new();
+        let mut addresses = String::new();
         for n in (1..=32).filter(|&n| n != 8) {
-            writeln!(hosts, "192.0.2.{n} large.test").unwrap();
+            writeln!(addresses, "192.0.2.{n} large.test").unwrap();
         }
-        hosts.push_str(
-            "192.0.2.8 large.test\n\
-             192.0.2.0 large.test\n\
-             127.0.0.2 1.2.0.192.zen.spamhaus.org\n\
-             127.0.0.2 8.2.0.192.bl.spamcop.net\n\
-             127.0.0.2 0.2.0.192.dnsbl.sorbs.net 9.2.0.192.dnsbl.sorbs.net\n\
-             127.255.255.254 1.2.0.192.dnsbl.sorbs.net\n",
-        );
-        let resolver = hosts_resolver(&hosts);
-        let mut budget = DnsRequestBudget::dnsbl();
-        assert_eq!(
-            check_dns_blocklist_with("large.test", &resolver, &mut budget),
-            ["Spamhaus ZEN", "SpamCop"]
-        );
+        addresses.push_str("192.0.2.8 large.test\n192.0.2.0 large.test\n");
+        for (listings, expected) in [
+            (
+                "127.0.0.2 1.2.0.192.zen.spamhaus.org\n\
+                 127.0.0.2 8.2.0.192.bl.spamcop.net\n",
+                &["Spamhaus ZEN", "SpamCop"][..],
+            ),
+            (
+                "127.0.0.2 8.2.0.192.zen.spamhaus.org\n\
+                 127.0.0.2 0.2.0.192.bl.spamcop.net 9.2.0.192.bl.spamcop.net\n\
+                 127.255.255.254 1.2.0.192.bl.spamcop.net\n",
+                &["Spamhaus ZEN"][..],
+            ),
+        ] {
+            let resolver = hosts_resolver(&format!("{addresses}{listings}"));
+            let mut budget = DnsRequestBudget::dnsbl();
+            assert_eq!(
+                check_dns_blocklist_with("large.test", &resolver, &mut budget),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

@@ -1153,7 +1153,7 @@ fn check_suggest_safe_command_is_guidance_for_replaceable_test_binary() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("safer alternative"),
+        stderr.contains("tirith: what you can do"),
         "expected safe-command block: {stderr}"
     );
     assert!(
@@ -2945,7 +2945,7 @@ fn check_suggest_safe_command_allow_emits_no_suggestions() {
     assert_eq!(out.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !stderr.contains("safer alternative"),
+        !stderr.contains("tirith: what you can do"),
         "an allowed command needs no safe alternative: {stderr}"
     );
 }

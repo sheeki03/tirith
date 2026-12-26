@@ -44,6 +44,8 @@ const MAINTAINER_CHANGE_RECENT_WEIGHT: u32 = 12;
 const OWNERSHIP_TRANSFER_DIFF_WEIGHT: u32 = 18;
 /// An active OSV advisory (any CVSS) for the requested version.
 const OSV_ADVISORY_ACTIVE_WEIGHT: u32 = 18;
+/// OSV lists the version as malware: enough for a critical score alone.
+const OSV_MALWARE_WEIGHT: u32 = 100;
 /// Dependency-confusion heuristic match.
 const DEP_CONFUSION_WEIGHT: u32 = 18;
 /// Install-script analysis found a network call / shell spawn.
@@ -51,8 +53,8 @@ const INSTALL_SCRIPT_NETWORK_WEIGHT: u32 = 12;
 /// Registry-claimed repo URL did not verify (`Mismatch`).
 const REPO_MISMATCH_WEIGHT: u32 = 18;
 
-/// M6 ch6 — recency window: a snapshot diff is "recent" when the two snapshots
-/// are less than this many days apart.
+/// M6 ch6 — recency window: a change of maintainers is "recent" for this many
+/// days after it was first seen.
 pub const MAINTAINER_CHANGE_RECENT_DAYS: u32 = 30;
 
 // --- factor weights (all fixed, all inspectable) ---------------------------
@@ -216,8 +218,8 @@ pub struct MaintainerChangeHistory {
     pub added: Vec<MaintainerRef>,
     /// Maintainers in the older snapshot that are not in the newer one.
     pub removed: Vec<MaintainerRef>,
-    /// Number of whole days between the two snapshots, if both timestamps
-    /// were captured. `None` if the older snapshot lacks a timestamp.
+    /// Whole days since the change was first seen. For two snapshots alone:
+    /// the days between them, `None` if they are out of order.
     pub transfer_within_days: Option<u32>,
 }
 
@@ -257,7 +259,7 @@ impl MaintainerChangeHistory {
 
 /// M6 ch6 — a single OSV advisory summary, surfaced from the shipping
 /// `threatdb_api.rs` OSV cache (no new threat-DB feed).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct OsvAdvisorySummary {
     /// The OSV advisory ID (e.g. `GHSA-xxx-yyy-zzz`).
     pub id: String,
@@ -271,6 +273,12 @@ pub struct OsvAdvisorySummary {
     /// the same scale. `None` when the advisory lacks a CVSS string.
     #[serde(default)]
     pub cvss: Option<f32>,
+    /// The severity in one word (`HIGH`), when the record gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// The release itself is an attack, not a program with a mistake in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub malware: bool,
     /// A reference URL (preferring the advisory's own canonical URL).
     #[serde(default)]
     pub reference: Option<String>,
@@ -280,7 +288,18 @@ impl OsvAdvisorySummary {
     /// `true` when the advisory's CVSS is at or above the High threshold.
     /// Used to escalate severity from Medium to High for `PackageOsvAdvisoryActive`.
     pub fn is_high_cvss(&self) -> bool {
-        self.cvss.is_some_and(|c| c >= 7.0)
+        self.score().is_some_and(|c| c >= 7.0)
+    }
+
+    /// The CVSS score, or the lowest score of the named severity.
+    pub fn score(&self) -> Option<f32> {
+        self.cvss.or_else(|| match self.severity.as_deref()? {
+            "CRITICAL" => Some(9.0),
+            "HIGH" => Some(7.0),
+            "MODERATE" | "MEDIUM" => Some(4.0),
+            "LOW" => Some(0.1),
+            _ => None,
+        })
     }
 }
 
@@ -351,7 +370,8 @@ pub struct OwnershipTransfer {
     pub previous: Vec<MaintainerRef>,
     /// The maintainers active in the newer snapshot.
     pub current: Vec<MaintainerRef>,
-    /// Days between the two snapshots when both timestamps are present.
+    /// Whole days since the transfer was first seen. For two snapshots alone:
+    /// the days between them, `None` if they are out of order.
     #[serde(default)]
     pub within_days: Option<u32>,
 }
@@ -407,6 +427,13 @@ pub struct ApiProvenance {
     pub yanked_or_deprecated: bool,
     /// The latest version string, purely for display in the explanation.
     pub latest_version: Option<String>,
+    /// Why the registry gave no answer, when only advisories are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_gap: Option<String>,
+    /// The maintainers the registry names now, to compare with earlier ones.
+    /// `None` when it names none.
+    #[serde(skip)]
+    pub maintainers: Option<Vec<MaintainerRef>>,
     /// M6 ch6 — does the registry positively claim this package exists?
     /// Default `Unknown` — only a `--online` run that actually reached the
     /// registry resolves this to `Exists` or `NotFound`.
@@ -975,8 +1002,8 @@ pub fn api_factors(p: &ApiProvenance) -> Vec<RiskFactor> {
                 label: "Registry: maintainer set changed recently".to_string(),
                 points: MAINTAINER_CHANGE_RECENT_WEIGHT as i32,
                 detail: format!(
-                    "Snapshot-vs-snapshot diff shows {} maintainer(s) added and {} removed within \
-                     ~{} day(s). Contributing {} points.",
+                    "{} maintainer(s) added and {} removed since an earlier check; first seen {} \
+                     day(s) ago. Contributing {} points.",
                     hist.added.len(),
                     hist.removed.len(),
                     hist.transfer_within_days.unwrap_or(0),
@@ -1010,7 +1037,17 @@ pub fn api_factors(p: &ApiProvenance) -> Vec<RiskFactor> {
 
     // M6 ch6 — OSV advisory active for the requested version.
     if let Some(advs) = &p.osv_advisories {
-        if !advs.is_empty() {
+        if let Some(malware) = advs.iter().find(|advisory| advisory.malware) {
+            factors.push(RiskFactor {
+                id: "api_osv_malware",
+                label: "Registry: this version is known malware".to_string(),
+                points: OSV_MALWARE_WEIGHT as i32,
+                detail: format!(
+                    "OSV lists this package@version as malware ({}). Contributing {} points.",
+                    malware.id, OSV_MALWARE_WEIGHT
+                ),
+            });
+        } else if !advs.is_empty() {
             let ids: Vec<&str> = advs.iter().take(3).map(|a| a.id.as_str()).collect();
             factors.push(RiskFactor {
                 id: "api_osv_advisory_active",
@@ -1703,7 +1740,7 @@ mod tests {
             aliases: vec![],
             summary: None,
             cvss: Some(7.0),
-            reference: None,
+            ..Default::default()
         };
         assert!(high.is_high_cvss());
         let medium = OsvAdvisorySummary {
@@ -1711,7 +1748,7 @@ mod tests {
             aliases: vec![],
             summary: None,
             cvss: Some(6.9),
-            reference: None,
+            ..Default::default()
         };
         assert!(!medium.is_high_cvss());
         let unknown = OsvAdvisorySummary {
@@ -1719,7 +1756,7 @@ mod tests {
             aliases: vec![],
             summary: None,
             cvss: None,
-            reference: None,
+            ..Default::default()
         };
         assert!(!unknown.is_high_cvss());
     }
@@ -1756,7 +1793,7 @@ mod tests {
                 aliases: vec!["CVE-2024-x".to_string()],
                 summary: None,
                 cvss: Some(8.0),
-                reference: None,
+                ..Default::default()
             }]),
             ..Default::default()
         };

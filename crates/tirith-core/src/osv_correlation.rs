@@ -24,6 +24,9 @@ pub enum OsvLookupState {
     Verified,
     /// Full coverage is unavailable. Observed advisories still count.
     Unavailable(String),
+    /// Left out on purpose: the policy, the ecosystem or the version rules the
+    /// question out.
+    NotApplicable(String),
 }
 
 /// An OSV lookup's advisory list paired with its [`OsvLookupState`], so a failed
@@ -47,12 +50,20 @@ impl OsvLookupResult {
             state: OsvLookupState::Unavailable(reason.into()),
         }
     }
+    pub fn not_applicable(reason: impl Into<String>) -> Self {
+        Self {
+            advisories: Vec::new(),
+            state: OsvLookupState::NotApplicable(reason.into()),
+        }
+    }
 }
 
 /// Reuse the `threatdb_api.rs` OSV TTL (1 hour) so the two paths stay consistent.
 const CACHE_TTL_SECS: u64 = 3600;
 /// Per-call timeout — the CLI path is interactive; a degraded score beats a hang.
 const REQUEST_TIMEOUT_SECS: u64 = 10;
+/// OSV has several addresses. One that is dead must not use up the time.
+const CONNECT_TIMEOUT_SECS: u64 = 4;
 
 /// repo-0305: hard caps on the OSV response and its cached form. The timeout
 /// bounds time, not memory — a fast hostile upstream could otherwise allocate
@@ -66,14 +77,31 @@ const MAX_OSV_ID_LEN: usize = 256;
 const MAX_OSV_SUMMARY_LEN: usize = 4096;
 const MAX_OSV_URL_LEN: usize = 2048;
 
+/// Whether `v` names one version (`1.2.3`, `v1.2.3`) and not a range or tag.
+/// npm reads `4` and `4.17` as ranges.
+pub(crate) fn is_exact_version(eco: Ecosystem, v: &str) -> bool {
+    let v = v.trim();
+    if v.chars()
+        .any(|c| matches!(c, '^' | '~' | '>' | '<' | '=' | '*' | ',' | ' ' | '|'))
+    {
+        return false;
+    }
+    let number = v.strip_prefix('v').unwrap_or(v);
+    let release = number.split(['-', '+']).next().unwrap_or_default();
+    number.starts_with(|first: char| first.is_ascii_digit())
+        && !release
+            .split('.')
+            .any(|part| part.eq_ignore_ascii_case("x"))
+        && (eco != Ecosystem::Npm || release.split('.').count() == 3)
+}
+
 /// Resolve OSV advisories for `(eco, name, version)` with the lookup state — the
 /// canonical entry point. Distinguishes Verified-empty from Unavailable-empty,
 /// which the legacy [`for_package`] cannot.
 pub fn for_package_with_state(eco: Ecosystem, name: &str, version: &str) -> OsvLookupResult {
     let Some(eco_name) = osv_ecosystem_name(eco) else {
-        // No OSV mapping for distro/docker — a deterministic skip, rendered as
-        // Unavailable with an honest reason.
-        return OsvLookupResult::unavailable(format!(
+        // No OSV mapping for distro/docker — a deterministic skip.
+        return OsvLookupResult::not_applicable(format!(
             "{eco:?} has no OSV mapping; lookup deliberately skipped",
         ));
     };
@@ -189,6 +217,30 @@ struct OsvVuln {
     severity: Vec<OsvSeverity>,
     #[serde(default)]
     references: Vec<OsvReference>,
+    /// Free-form; GitHub's records name a severity and the weakness here.
+    #[serde(default)]
+    database_specific: serde_json::Value,
+}
+
+impl OsvVuln {
+    /// Whether the record says that the release itself is an attack: a record
+    /// of the malicious packages database, or CWE-506 (embedded malicious code).
+    fn is_malware(&self) -> bool {
+        let is_malware_id = |id: &String| id.starts_with("MAL-");
+        is_malware_id(&self.id)
+            || self.aliases.iter().any(is_malware_id)
+            || self.database_specific["cwe_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == "CWE-506"))
+    }
+
+    /// GitHub's word for the severity, for a record without a CVSS v3 score.
+    fn severity_word(&self) -> Option<String> {
+        let word = self.database_specific["severity"].as_str()?.to_uppercase();
+        ["LOW", "MODERATE", "MEDIUM", "HIGH", "CRITICAL"]
+            .contains(&word.as_str())
+            .then_some(word)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -210,8 +262,9 @@ fn query_osv_sync(ecosystem_name: &str, name: &str, version: &str) -> Option<Osv
     let endpoint = "https://api.osv.dev/v1/query";
     #[cfg(test)]
     let endpoint = tests::loopback_endpoint();
-    let builder =
-        reqwest::blocking::Client::builder().timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+    let builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
     #[cfg(test)]
     let builder = builder.no_proxy();
     let client = builder.build().ok()?;
@@ -267,6 +320,8 @@ fn decode_page(bytes: &[u8]) -> Option<OsvLookupResult> {
             let severity = &v.severity[..v.severity.len().min(MAX_OSV_SEVERITIES)];
             OsvAdvisorySummary {
                 cvss: parse_cvss3_base(severity),
+                severity: v.severity_word(),
+                malware: v.is_malware(),
                 id: truncate_str(v.id, MAX_OSV_ID_LEN),
                 aliases: v
                     .aliases

@@ -74,6 +74,9 @@ fn guarded_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, S
     reqwest::blocking::Client::builder()
         .no_proxy()
         .dns_resolver(tirith_core::ssrf_guard::ssrf_guard_resolver())
+        // GitHub has several addresses. One that is dead must not use up the
+        // whole time before the next one gets its turn.
+        .connect_timeout(std::time::Duration::from_secs(timeout_secs.min(4)))
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .redirect(tirith_core::ssrf_guard::server_redirect_policy())
         .build()
@@ -1273,11 +1276,6 @@ pub fn maybe_background_update(offline_flag: bool) {
         return;
     }
 
-    let policy = policy::Policy::discover(None);
-    if policy.threat_intel.auto_update_hours == 0 {
-        return;
-    }
-
     let state = match policy::state_dir() {
         Some(d) => d,
         None => return,
@@ -1292,6 +1290,15 @@ pub fn maybe_background_update(offline_flag: bool) {
                 return;
             }
         }
+    }
+
+    // Only now: finding the policy may ask a policy server.
+    if policy::Policy::discover(None)
+        .threat_intel
+        .auto_update_hours
+        == 0
+    {
+        return;
     }
 
     // Parent-side soft dedup so multiple `tirith check` processes in the same

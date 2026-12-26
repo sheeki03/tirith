@@ -1338,6 +1338,9 @@ const EXTERNALLY_TRIGGERED_RULES: &[&str] = &[
     "skill_runs_on_install",
     // M6 ch6 — package reputation rules from package_risk / install_txn /
     // ecosystem_scan, not the engine; need an `--online` registry-API run.
+    // Covered by the unit tests of `package_online` and `install_txn`, except
+    // `package_maintainer_change_recent` and `package_repo_mismatch`: nothing
+    // emits these two yet.
     "package_not_found_in_registry",
     "package_maintainer_change_recent",
     "package_ownership_transferred",

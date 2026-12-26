@@ -557,7 +557,7 @@ fn pypi_age_policy_distinguishes_incomplete_history_from_an_old_package() {
         let report = ecosystem_scan::scan(&ScanRequest {
             root,
             db: None,
-            online: ecosystem_scan::OnlineMode::Resolver(&|eco, pkg| {
+            online: ecosystem_scan::OnlineMode::Resolver(&|eco, pkg, _| {
                 gather_api_signals(&client, eco, pkg).0
             }),
             is_allowlisted: &|_, _| false,
