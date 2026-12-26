@@ -345,7 +345,7 @@ macro_rules! file_changer {
     () => {
         concat!(
             r"\b(?:g?(?:cp|mv|ln|install|sed)|perl|ruby|curl|wget|https?|xh|aria2c|scp|rsync",
-            r"|(?i-u:(?:add|set|clear)-content|out-file|tee-object|(?:copy|move)-item|copy|move|cpi|mi|sc|ac",
+            r"|(?i-u:(?:add|set|clear)-content|out-file|tee-object|(?:copy|move|new)-item|copy|move|cpi|mi|ni|sc|ac",
             r"|invoke-(?:webrequest|restmethod)|iwr|irm|start-bitstransfer|(?:curl|wget)\.exe))\s"
         )
     };

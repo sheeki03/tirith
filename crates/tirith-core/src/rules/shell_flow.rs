@@ -583,11 +583,18 @@ fn changed_words(step: &Step, shell: ShellType) -> Vec<(String, StartUpWrite)> {
                 .or_else(|| powershell_operands(&args).into_iter().next());
             (target.into_iter().collect(), StartUpWrite::Output)
         }
-        // `New-Item x.ps1 -Value TEXT` writes the text.
-        "new-item" | "ni" if powershell && parameter_value(&args, &["value"], 1).is_some() => {
-            let target = parameter_value(&args, &["name"], 1)
-                .or_else(|| parameter_value(&args, &["path"], 1))
+        // `New-Item x.ps1 -Value TEXT` and `TEXT | New-Item x.ps1` write the text.
+        "new-item" | "ni"
+            if powershell && (step.piped_in || parameter_value(&args, &["value"], 1).is_some()) =>
+        {
+            let name = parameter_value(&args, &["name"], 1);
+            let path = parameter_value(&args, &["path"], 1)
                 .or_else(|| powershell_operands(&args).into_iter().next());
+            let target = match (path, name) {
+                // `-Path FOLDER -Name FILE`
+                (Some(path), Some(name)) => Some(format!("{path}/{name}")),
+                (path, name) => path.or(name),
+            };
             (target.into_iter().collect(), StartUpWrite::Output)
         }
         "copy-item" | "move-item" | "copy" | "move" | "cpi" | "mi" | "cp" | "mv" if powershell => {

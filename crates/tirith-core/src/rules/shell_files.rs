@@ -702,6 +702,7 @@ const START_UP_FILES: &[&str] = &[
     ".ssh/rc",
 ];
 
+/// In small letters, as the files above: [`is_start_up_file`] ignores case.
 const START_UP_DIRECTORIES: &[&str] = &[
     ".config/autostart/",
     ".config/fish/conf.d/",
@@ -709,17 +710,18 @@ const START_UP_DIRECTORIES: &[&str] = &[
     ".config/environment.d/",
     ".config/powershell/",
     ".config/systemd/user/",
-    "Library/LaunchAgents/",
+    "library/launchagents/",
 ];
 
-/// The part of an absolute path below a home directory (`/home/name/…`).
+/// The part of an absolute path, in small letters, below a home directory
+/// (`/home/name/…`).
 fn below_absolute_home(path: &str) -> Option<&str> {
     for root in ["/root/", "/var/root/"] {
         if let Some(rest) = path.strip_prefix(root) {
             return Some(rest);
         }
     }
-    for root in ["/home/", "/Users/"] {
+    for root in ["/home/", "/users/"] {
         if let Some((_, rest)) = path
             .strip_prefix(root)
             .and_then(|rest| rest.split_once('/'))
@@ -763,7 +765,7 @@ fn loads_from(directory: &str, name: &str) -> bool {
     }
     let kinds: &[&str] = if directory.contains("autostart") {
         &[".desktop"]
-    } else if directory.contains("LaunchAgents") {
+    } else if directory.contains("launchagents") {
         &[".plist"]
     } else if directory.contains("fish") {
         &[".fish"]
@@ -792,8 +794,10 @@ fn loads_from(directory: &str, name: &str) -> bool {
 /// directory. Other dotfiles (logs, `known_hosts`, a project below `~/.x/`) are
 /// written by ordinary commands all the time.
 pub(super) fn is_start_up_file(key: &str) -> bool {
+    // macOS and Windows open `~/library/launchagents` as `~/Library/LaunchAgents`.
+    let key = key.to_ascii_lowercase();
     key.strip_prefix("~/")
-        .or_else(|| below_absolute_home(key))
+        .or_else(|| below_absolute_home(&key))
         .is_some_and(|rest| {
             // `~/.${SHELL##*/}rc`: a start-up file named by a variable.
             let named_by_variable = rest.starts_with('.')
