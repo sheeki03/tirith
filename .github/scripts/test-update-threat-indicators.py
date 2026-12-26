@@ -105,11 +105,19 @@ class PackageTests(unittest.TestCase):
             return lists.package_line(("github", ecosystem, name, "GHSA-1", expression))
 
     def test_versions_are_compared_like_a_registry_does(self):
-        for version, expression, inside in (
-                ("1.10.0", "< 1.9.0", False), ("1.9.9", "< 1.10.0", True), ("2.0.0-rc.1", "< 2.0.0", True),
-                ("2.0.0-rc.10", "> 2.0.0-rc.9", True), ("2.0.0", ">= 1.0.0, <= 2.0.0", True), ("2", "= 2.0.0", True),
-                ("0.33.0", ">= 0.16.0, <= 0.33.0", True), ("0.33.1", ">= 0.16.0, <= 0.33.0", False)):
-            self.assertEqual(lists.in_range(version, expression), inside, (version, expression))
+        for ecosystem, version, expression, inside in (
+                ("npm", "1.10.0", "< 1.9.0", False), ("npm", "1.9.9", "< 1.10.0", True),
+                ("npm", "2.0.0-rc.1", "< 2.0.0", True), ("npm", "2.0.0-rc.10", "> 2.0.0-rc.9", True),
+                ("npm", "2.0.0", ">= 1.0.0, <= 2.0.0", True), ("npm", "0.33.0", ">= 0.16.0, <= 0.33.0", True),
+                ("npm", "0.33.1", ">= 0.16.0, <= 0.33.0", False), ("npm", "1.0.0-a-b", "= 1.0.0-a", False),
+                ("pypi", "2", "= 2.0.0", True), ("pypi", "1.0.1", "= 1.0.post1", False),
+                ("pypi", "1.0-1", "= 1.0.post1", True), ("pypi", "1.0.post1", "> 1.0", True),
+                ("pypi", "1.0.dev3", "< 1.0a1", True), ("pypi", "1.0a2", "< 1.0b1", True),
+                ("pypi", "1.0rc1", "= 1.0-c1", True), ("pypi", "1.0rc1", "< 1.0", True),
+                ("pypi", "1.0rc1.dev2", "< 1.0rc1", True), ("pypi", "1!0.1", "> 2026.12", True),
+                # Unreadable: treat it as affected, so that a person looks.
+                ("pypi", "2004d", "< 1.0", True)):
+            self.assertEqual(lists.in_range(ecosystem, version, expression), inside, (version, expression))
 
     def test_releases_that_people_can_install_are_never_blocked(self):
         line, note = self.line("<= 2.0.0", ever=["1.0.0", "2.0.0", "3.0.0"], live=["1.0.0", "3.0.0"])

@@ -137,20 +137,47 @@ def reasonable(old: str, new: str) -> bool:
 # Packages
 
 
-def version_key(version: str):
-    """Order versions like the registries do, well enough to apply an advisory's range."""
+# The Python version scheme, https://peps.python.org/pep-0440/
+PYTHON_VERSION = re.compile(
+    r"v?(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[-_.]?(a|b|c|rc|alpha|beta|pre|preview)[-_.]?(\d*))?"
+    r"(?:-(\d+)|[-_.]?(post|rev|r)[-_.]?(\d*))?(?:[-_.]?(dev)[-_.]?(\d*))?(?:\+[a-z0-9._-]+)?", re.I)
+
+
+def version_key(ecosystem: str, version: str):
+    """Order versions like the registry does. None if the text is no such version."""
+    if ecosystem == "pypi":
+        if not (match := PYTHON_VERSION.fullmatch(version)):
+            return None
+        epoch, numbers, phase, phase_number, dash, post, post_number, dev, dev_number = match.groups()
+        after = int(dash or post_number or 0) if dash or post else -1
+        # A development version comes before the first alpha.
+        rank = {"a": 0, "b": 1, "c": 2, "r": 2, "p": 2}[phase[0].lower()] if phase else -1 if dev and after < 0 else 3
+        return (int(epoch or 0), release(numbers), rank, int(phase_number or 0), after,
+                int(dev_number or 0) if dev else float("inf"))
     main, _, pre = version.partition("+")[0].partition("-")
-    numbers = [int(part) for part in re.findall(r"\d+", main)][:6]
-    parts = [(0, int(part), "") if part.isdigit() else (1, 0, part) for part in re.split(r"[.-]", pre)] if pre else []
-    return numbers + [0] * (6 - len(numbers)), not pre, parts
+    if not re.fullmatch(r"v?\d+(?:\.\d+)*", main):
+        return None
+    parts = [(0, int(part), "") if part.isdigit() else (1, 0, part) for part in pre.split(".")] if pre else []
+    return release(main.removeprefix("v")), not pre, parts
 
 
-def in_range(version: str, expression: str) -> bool:
+def release(numbers: str) -> list[int]:
+    found = [int(part) for part in numbers.split(".")]
+    while len(found) > 1 and not found[-1]:
+        found.pop()
+    return found
+
+
+def in_range(ecosystem: str, version: str, expression: str) -> bool:
+    key = version_key(ecosystem, version)
+    if key is None:
+        # Count it as affected. Then a person decides if people can install it.
+        return True
     compare = {"=": lambda a, b: a == b, "<": lambda a, b: a < b, "<=": lambda a, b: a <= b,
                ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
     for clause in expression.split(","):
         operator, _, limit = clause.strip().partition(" ")
-        if not compare[operator](version_key(version), version_key(limit)):
+        if not compare[operator](key, version_key(ecosystem, limit)):
             return False
     return True
 
@@ -226,14 +253,15 @@ def package_line(record):
     label = f"{source} {ecosystem} {name} {advisory}"
     if expression == "see advisory":
         return None, f"{label}: affects some releases only"
-    affected = {version for version in ever if every_version(expression) or in_range(version, expression)}
+    affected = {version for version in ever if every_version(expression) or in_range(ecosystem, version, expression)}
     # npm took the name over only if nothing but its own release is left.
     held = held and all(version.endswith("-security") for version in live - affected)
     if (affected & live) and not held:
         return None, f"{label}: {len(affected & live)} of {len(live)} installable releases are in `{expression}`"
     # A name that the registry deleted can be taken again by an honest owner.
     single = re.fullmatch(r"= (\S+)", expression.strip())
-    versions = sorted(affected, key=version_key) or ([single[1]] if single else [])
+    versions = sorted(affected, key=lambda text: (version_key(ecosystem, text) or (), text)) or \
+        ([single[1]] if single else [])
     if held or every_version(expression):
         versions = ["*"]
     if not versions:
