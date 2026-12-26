@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::context_detect::{self, Provider};
+use crate::context_detect::{self, ContextDetectFailure, DetectionResult, Provider};
 use crate::iac_plan;
 use crate::policy::Policy;
 use crate::rules::command::{
@@ -1845,7 +1845,7 @@ fn check_segment(
     };
     let pre_verb = &args[..args.len() - post_verb.len() - 1];
     let is_apply = matches!(verb, IacVerb::Apply | IacVerb::Up);
-    let is_destroy = matches!(verb, IacVerb::Destroy);
+    let is_destroy = destroys(tool, verb, post_verb);
     if !is_apply && !is_destroy {
         return Vec::new();
     }
@@ -1857,11 +1857,41 @@ fn check_segment(
 
     // Prod-context detection gates the prod-aware rules only; the others fire
     // regardless.
-    let prod_context = if policy.context_guard_enabled && !policy.context_labels.is_empty() {
-        find_prod_context(policy)
+    let detection = if policy.context_guard_enabled && !policy.context_labels.is_empty() {
+        context_detect::detect_all()
     } else {
-        None
+        DetectionResult::default()
     };
+    let prod_context = find_prod_context(policy, &detection);
+
+    // `gcloud` or `az` that gave no answer says nothing about production. The
+    // guard of the provider's own commands refuses then too.
+    if (is_destroy || auto_approve) && prod_context.is_none() {
+        if let Some((provider, failure)) = unread_prod_context(policy, &detection) {
+            findings.push(make_finding(
+                RuleId::AnalysisIncomplete,
+                Severity::High,
+                format!(
+                    "{} {} with an unknown {} context",
+                    tool.as_str(),
+                    if is_destroy {
+                        "destroy"
+                    } else {
+                        "apply -auto-approve"
+                    },
+                    provider.as_str()
+                ),
+                format!(
+                    "The policy labels a {} context as production, and tirith could not find out \
+                     which one is active ({failure}). Check it with `tirith context status`.",
+                    provider.as_str(),
+                ),
+                tool,
+                input,
+                None,
+            ));
+        }
+    }
 
     if is_destroy && prod_context.is_some() {
         let label_text = prod_context.as_deref().unwrap_or("(prod)");
@@ -2090,9 +2120,28 @@ fn check_plan_hash(
     findings
 }
 
+/// The provider whose active context could not be read, although the policy
+/// labels one of its contexts critical/prod.
+fn unread_prod_context<'a>(
+    policy: &Policy,
+    detection: &'a DetectionResult,
+) -> Option<(Provider, &'a ContextDetectFailure)> {
+    detection.failures.iter().find_map(|(provider, failure)| {
+        policy
+            .context_labels
+            .iter()
+            .any(|(key, label)| {
+                is_critical_label(label)
+                    && key
+                        .strip_prefix(provider.as_str())
+                        .is_some_and(|rest| rest.starts_with(':'))
+            })
+            .then_some((*provider, failure))
+    })
+}
+
 /// `Some(label)` when an active provider context is labeled critical/prod.
-fn find_prod_context(policy: &Policy) -> Option<String> {
-    let detection = context_detect::detect_all();
+fn find_prod_context(policy: &Policy, detection: &DetectionResult) -> Option<String> {
     for provider in [
         Provider::Kube,
         Provider::Aws,
@@ -2134,6 +2183,23 @@ fn locate_verb(tool: IacTool, args: &[String]) -> Option<(IacVerb, &[String])> {
         return Some((verb, &args[i + 1..]));
     }
     None
+}
+
+/// `terraform apply -destroy` is the long form of `terraform destroy`.
+fn destroys(tool: IacTool, verb: IacVerb, post_verb: &[String]) -> bool {
+    match verb {
+        IacVerb::Destroy => true,
+        IacVerb::Up => false,
+        IacVerb::Apply => {
+            tool != IacTool::Pulumi
+                && post_verb.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "-destroy" | "--destroy" | "-destroy=true" | "--destroy=true"
+                    )
+                })
+        }
+    }
 }
 
 /// Detect the auto-approve flag (`-auto-approve` for terraform/tofu, `--yes` /
@@ -2442,6 +2508,20 @@ mod tests {
                 .any(|f| matches!(f.rule_id, RuleId::IacDestroyProd)),
             "{findings:?}",
         );
+    }
+
+    #[test]
+    fn an_apply_that_destroys_is_a_destroy() {
+        let is_destroy = |command: &str| {
+            let words: Vec<String> = command.split(' ').map(str::to_string).collect();
+            locate_verb(IacTool::Terraform, &words)
+                .is_some_and(|(verb, rest)| destroys(IacTool::Terraform, verb, rest))
+        };
+        assert!(is_destroy("apply -destroy"));
+        assert!(is_destroy("apply -auto-approve --destroy"));
+        assert!(is_destroy("destroy"));
+        assert!(!is_destroy("apply -auto-approve"));
+        assert!(!is_destroy("plan -destroy"));
     }
 
     #[test]
@@ -4399,7 +4479,25 @@ mod tests {
     fn find_prod_context_with_empty_labels_returns_none() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let policy = Policy::default();
-        assert!(find_prod_context(&policy).is_none());
+        assert!(find_prod_context(&policy, &context_detect::detect_all()).is_none());
+    }
+
+    #[test]
+    fn a_production_context_that_cannot_be_read_is_named() {
+        let mut detection = DetectionResult::default();
+        detection
+            .failures
+            .insert(Provider::Gcp, ContextDetectFailure::Timeout);
+        let mut policy = Policy::default();
+        let mut unread = |key: &str, label: &str| {
+            policy.context_labels.clear();
+            policy.context_labels.insert(key.into(), label.into());
+            unread_prod_context(&policy, &detection).map(|(provider, _)| provider)
+        };
+        assert_eq!(unread("gcp:me@prod", "critical"), Some(Provider::Gcp));
+        assert_eq!(unread("gcp:me@test", "dev"), None);
+        // That context was read, so its label already decided.
+        assert_eq!(unread("aws:prod", "critical"), None);
     }
 
     #[test]
