@@ -1889,6 +1889,12 @@ pub fn ambient_denied_roots() -> Vec<PathBuf> {
             .into_iter()
             .map(PathBuf::from),
     );
+    #[cfg(target_os = "android")]
+    roots.extend(
+        ["/data/data/com.termux/files/usr/tmp", "/data/local/tmp"]
+            .into_iter()
+            .map(PathBuf::from),
+    );
     #[cfg(windows)]
     roots.extend(trusted_windows_temp_roots());
     roots.sort();
@@ -3557,6 +3563,38 @@ mod linux_acl_policy_tests {
         }
         assert!(accepted(temp.path(), 0o700, true));
         assert!(accepted(&program, 0o755, false));
+    }
+
+    /// `TMPDIR` comes from the environment and may name another folder.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn a_program_in_termuxs_temporary_folder_is_refused_whatever_tmpdir_says() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const TERMUX_TMP: &str = "/data/data/com.termux/files/usr/tmp";
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let planted = tempfile::tempdir_in(TERMUX_TMP).unwrap();
+        let program = planted.path().join("planted-tool");
+        std::fs::write(&program, b"#!/system/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let elsewhere = state.roots().home.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        state.set_env("TMPDIR", &elsewhere);
+
+        let denied = super::ambient_denied_roots();
+        assert!(denied.contains(&elsewhere));
+        assert!(denied.contains(&std::path::PathBuf::from("/data/local/tmp")));
+        let error = super::TrustedExecutable::resolve_on_path(
+            "planted-tool",
+            planted.path().as_os_str(),
+            &denied,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, super::TrustedExecutableError::Untrusted { root, .. }
+                if root.ends_with("com.termux/files/usr/tmp")),
+            "{error}"
+        );
     }
 
     /// The app can change Termux's programs, but not the ones of the system.
