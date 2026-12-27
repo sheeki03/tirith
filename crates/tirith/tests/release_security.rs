@@ -889,6 +889,7 @@ fn release_workflow_keeps_manual_dispatch_non_publishing() {
         "smoke-test",
         "linux-runtime-compat",
         "native-arm-runtime",
+        "android-runtime",
         "build-deb",
         "build-rpm",
         "rpm-runtime-compat",
@@ -1110,6 +1111,7 @@ fn candidate_qualification_rejects_missing_skipped_and_failed_dependencies() {
         "build",
         "smoke-test",
         "native-arm-runtime",
+        "android-runtime",
         "linux-runtime-compat",
         "rpm-runtime-compat",
     ] {
@@ -1488,6 +1490,7 @@ fn release_downloads_retain_artifact_producer_identity() {
     );
     for producer_path in [
         "downloaded/tirith-aarch64-apple-darwin/tirith-aarch64-apple-darwin.tar.gz",
+        "downloaded/tirith-aarch64-linux-android/tirith-aarch64-linux-android.tar.gz",
         "downloaded/tirith-aarch64-unknown-linux-gnu/tirith-aarch64-unknown-linux-gnu.tar.gz",
         "downloaded/tirith-aarch64-unknown-linux-musl/tirith-aarch64-unknown-linux-musl.tar.gz",
         "downloaded/tirith-x86_64-apple-darwin/tirith-x86_64-apple-darwin.tar.gz",
@@ -1926,7 +1929,7 @@ fn linux_release_keeps_glibc_and_canonical_package_contracts() {
 
 #[cfg(all(unix, not(target_os = "android")))]
 #[test]
-fn installer_refuses_termux_before_tools_downloads_or_destination_changes() {
+fn installer_refuses_android_outside_termux_before_downloads_or_destination_changes() {
     let root = tempfile::tempdir().expect("fixture");
     let destination = root.path().join("must-not-exist");
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1945,7 +1948,7 @@ fn installer_refuses_termux_before_tools_downloads_or_destination_changes() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Android/Termux release installation is not supported"),
+        stderr.contains("run this installer in the Termux app"),
         "{stderr}"
     );
     assert!(stderr.contains("Do not use sudo"), "{stderr}");

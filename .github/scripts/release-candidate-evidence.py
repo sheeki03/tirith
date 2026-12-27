@@ -10,7 +10,8 @@ import re
 
 ARCHIVE_TARGETS = {
     "aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu",
-    "aarch64-unknown-linux-musl", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc",
+    "aarch64-unknown-linux-musl", "aarch64-linux-android", "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
 }
 DISTROS = {"almalinux-8", "amazonlinux-2023", "rocky-9"}
 LINUX_X64 = "x86_64-unknown-linux-gnu"
@@ -18,6 +19,7 @@ RELEASE_MATRIX = {
     "build": ARCHIVE_TARGETS,
     "smoke-test": {"aarch64-apple-darwin", LINUX_X64, "x86_64-pc-windows-msvc"},
     "native-arm-runtime": {"aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"},
+    "android-runtime": {"aarch64-linux-android"},
     "linux-runtime-compat": {f"{distro}-{arch}" for distro in DISTROS for arch in ("x86_64", "aarch64")},
     "rpm-runtime-compat": DISTROS,
 }

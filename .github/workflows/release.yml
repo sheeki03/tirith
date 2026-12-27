@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - ".github/workflows/fuzz.yml"
+      - ".github/scripts/*android*"
       - ".github/scripts/smoke-linux-release.sh"
       - ".github/scripts/verify-glibc-compat.sh"
       - ".github/scripts/release-compatibility.py"
@@ -253,6 +254,7 @@ jobs:
       x86_64-unknown-linux-gnu: ${{ steps.witness.outputs.x86_64-unknown-linux-gnu }}
       aarch64-unknown-linux-gnu: ${{ steps.witness.outputs.aarch64-unknown-linux-gnu }}
       aarch64-unknown-linux-musl: ${{ steps.witness.outputs.aarch64-unknown-linux-musl }}
+      aarch64-linux-android: ${{ steps.witness.outputs.aarch64-linux-android }}
       x86_64-pc-windows-msvc: ${{ steps.witness.outputs.x86_64-pc-windows-msvc }}
     strategy:
       fail-fast: false
@@ -263,6 +265,7 @@ jobs:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04, target: aarch64-unknown-linux-gnu }
           - { os: ubuntu-22.04, target: aarch64-unknown-linux-musl }
+          - { os: ubuntu-22.04, target: aarch64-linux-android }
           - { os: windows-2022, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -334,6 +337,12 @@ jobs:
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc"
           } >> "$GITHUB_ENV"
 
+      - name: Point Cargo and cc at the NDK toolchain (Android)
+        if: endsWith(matrix.target, '-linux-android')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: .github/scripts/android-toolchain.sh "$TARGET"
+
       - name: Build release binaries (Linux gnu, GLIBC 2.28 ceiling)
         if: endsWith(matrix.target, '-unknown-linux-gnu')
         run: >-
@@ -344,11 +353,17 @@ jobs:
         if: ${{ !endsWith(matrix.target, '-unknown-linux-gnu') }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p tirith
 
-      # The aarch64 musl artifact is a generic, fully static Linux build (it
-      # does not qualify Android/Termux; the installer refuses Android and no
-      # Android asset is published). The x86_64 runner cannot execute an aarch64
-      # binary natively, so verify it under QEMU user-mode emulation: confirm
-      # it is fully static (no dynamic linker) and that `--version` runs.
+      - name: Check that every supported Android device can load the program
+        if: endsWith(matrix.target, '-linux-android')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: .github/scripts/verify-android-elf.sh "target/$TARGET/release/tirith" "$TARGET"
+
+      # The aarch64 musl artifact is a generic, fully static Linux build. It is
+      # not the Android build: that one has its own target above and runs in
+      # Termux in the android-runtime job. The x86_64 runner cannot execute an
+      # aarch64 binary natively, so verify it under QEMU user-mode emulation:
+      # confirm it is fully static (no dynamic linker) and that `--version` runs.
       - name: Smoke-test musl artifact under QEMU (Linux aarch64 musl)
         if: matrix.target == 'aarch64-unknown-linux-musl'
         env:
@@ -641,6 +656,48 @@ jobs:
           EXECUTION: ${{ steps.execute.outcome }}
         run: *release_witness
 
+  # Run the exact archive in Termux, on arm64 with Android's own C library and
+  # linker. android.yml also runs this source on a real Android kernel.
+  android-runtime:
+    name: Termux Runtime (${{ matrix.target }})
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    outputs:
+      aarch64-linux-android: ${{ steps.witness.outputs.aarch64-linux-android }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tirith-${{ matrix.target }}
+          path: artifacts
+      - name: Use the exact release archive in Termux
+        id: execute
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          .github/scripts/android-container.sh "artifacts/tirith-$TARGET.tar.gz" program
+
+      - name: Record dispatch execution
+        id: witness
+        if: always() && github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          SUBJECT: ${{ matrix.target }}
+          SOURCE_SHA: ${{ steps.checkout.outputs.commit }}
+          EXECUTION: ${{ steps.execute.outcome }}
+        run: *release_witness
+
   linux-runtime-compat:
     name: GNU Runtime (${{ matrix.distro }}, ${{ matrix.arch }})
     needs: build
@@ -861,6 +918,7 @@ jobs:
        needs.build.outputs.x86_64-unknown-linux-gnu != '' &&
        needs.build.outputs.aarch64-unknown-linux-gnu != '' &&
        needs.build.outputs.aarch64-unknown-linux-musl != '' &&
+       needs.build.outputs.aarch64-linux-android != '' &&
        needs.build.outputs.x86_64-pc-windows-msvc != '') ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-22.04
@@ -926,7 +984,7 @@ jobs:
           scripts/prepare-npm-packages.sh "$VERSION" artifacts
           node scripts/validate-npm-packages.mjs "$VERSION" artifacts
 
-      # Reuse the six archives already downloaded here. Hard links give the
+      # Reuse the archives already downloaded here. Hard links give the
       # release identity reader its flat layout without copying or rebuilding.
       - name: Identify candidate binaries, archives and offline npm packs
         if: github.event_name == 'workflow_dispatch'
@@ -980,6 +1038,7 @@ jobs:
           set -euo pipefail
           expected_producers=(
             tirith-aarch64-apple-darwin
+            tirith-aarch64-linux-android
             tirith-aarch64-unknown-linux-gnu
             tirith-aarch64-unknown-linux-musl
             tirith-deb
@@ -1005,6 +1064,7 @@ jobs:
 
           mkdir artifacts
           cp downloaded/tirith-aarch64-apple-darwin/tirith-aarch64-apple-darwin.tar.gz artifacts/
+          cp downloaded/tirith-aarch64-linux-android/tirith-aarch64-linux-android.tar.gz artifacts/
           cp downloaded/tirith-aarch64-unknown-linux-gnu/tirith-aarch64-unknown-linux-gnu.tar.gz artifacts/
           cp downloaded/tirith-aarch64-unknown-linux-musl/tirith-aarch64-unknown-linux-musl.tar.gz artifacts/
           cp downloaded/tirith-x86_64-apple-darwin/tirith-x86_64-apple-darwin.tar.gz artifacts/
@@ -1047,6 +1107,7 @@ jobs:
             tirith-x86_64-apple-darwin.tar.gz
             tirith-aarch64-unknown-linux-gnu.tar.gz
             tirith-aarch64-unknown-linux-musl.tar.gz
+            tirith-aarch64-linux-android.tar.gz
             tirith-x86_64-unknown-linux-gnu.tar.gz
             tirith-x86_64-pc-windows-msvc.zip
             "tirith_${VER}_amd64.deb"
@@ -2002,6 +2063,7 @@ jobs:
       - build
       - smoke-test
       - native-arm-runtime
+      - android-runtime
       - linux-runtime-compat
       - npm-package-validation
       - build-deb
@@ -2013,6 +2075,7 @@ jobs:
       build: ${{ needs.build.result }}
       smoke: ${{ needs.smoke-test.result }}
       native_arm: ${{ needs.native-arm-runtime.result }}
+      android: ${{ needs.android-runtime.result }}
       linux_runtime: ${{ needs.linux-runtime-compat.result }}
       rpm_runtime: ${{ needs.rpm-runtime-compat.result }}
       observations: ${{ steps.legs.outputs.observations }}
@@ -2025,6 +2088,7 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           SMOKE_RESULT: ${{ needs.smoke-test.result }}
           ARM_RESULT: ${{ needs.native-arm-runtime.result }}
+          ANDROID_RESULT: ${{ needs.android-runtime.result }}
           GNU_RUNTIME_RESULT: ${{ needs.linux-runtime-compat.result }}
           NPM_RESULT: ${{ needs.npm-package-validation.result }}
           DEB_RESULT: ${{ needs.build-deb.result }}
@@ -2034,7 +2098,7 @@ jobs:
           set -euo pipefail
           for result in \
             "$CONTRACT_RESULT" "$COMPLETIONS_RESULT" "$BUILD_RESULT" \
-            "$SMOKE_RESULT" "$ARM_RESULT" "$GNU_RUNTIME_RESULT" \
+            "$SMOKE_RESULT" "$ARM_RESULT" "$ANDROID_RESULT" "$GNU_RUNTIME_RESULT" \
             "$NPM_RESULT" "$DEB_RESULT" "$RPM_RESULT" "$RPM_RUNTIME_RESULT"; do
             if [[ "$result" != success ]]; then
               echo "ERROR: a required release-validation dependency finished as: $result"
