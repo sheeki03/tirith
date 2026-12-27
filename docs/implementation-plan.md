@@ -51,16 +51,17 @@ This is the decision register for the 12 areas below, not the [published roadmap
 
 **Needs somebody else's machine or answer**
 
-- #294 and #296: confirmation on the reporters' Windows installations, with Scoop and a later version (08, 18).
+- #294 and #296 are fixed and closed. Nobody has confirmed them on the reporters' Windows installations, with Scoop and a later version, yet (08, 18).
 - #261: a real Android device. #266: a KDE desktop with the affected file system.
-- Homebrew's own repository still offers 0.5.0. The project's tap has 0.5.4.
+- Homebrew's own repository offers 0.5.1 since 27 December. The project's tap has 0.5.4.
 
 **Can be done without a decision**
 
 - Move the npm packages to trusted publishing before the current token ends, and the release jobs from Ubuntu 22.04 to 24.04 before GitHub removes the older image on 17 April 2027.
-- Watch the first unattended night of source adoption and the first scheduled dependency check.
+- Watch the first scheduled dependency check on 30 December. The first unattended night of source adoption, 27 December, passed.
+- Show PowerShell messages in colour and without garbled characters in a console that does not use UTF-8 (#301, still open).
 - Send audit uploads and webhook alerts from a background process, as package lookups now are.
-- `exec zsh` and `exec bash` leave a shell in its older mode until it is opened again (14, #281).
+- `exec zsh` and `exec bash` leave a shell in its older mode until it is opened again (14, #281). #282 stays open until this is solved.
 - Compare a package with its repository in `tirith install` and the project scan too, not only in `tirith package risk`.
 - Let the production label cover an account that a Terraform, OpenTofu or Pulumi command chooses itself, as in `AWS_PROFILE=prod terraform destroy`. Until then Tirith reads the account that is active in the terminal.
 - Check the hooks of every coding agent in the real program after a setup, above all Cursor, whose project hook never started before 0.5.4 (20).
@@ -1513,12 +1514,13 @@ Start from current upstream and independently stated requirements. Do not merge,
 
 | Proposal references | Owner action, not a merge instruction |
 |---|---|
-| #251, #252, #254, #256, #258 | Compare historical drafts with shipped behavior; retain distinct residual cases only. |
-| #262, #276, #279 | Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
+| #251, #252, #254, #256, #258 | Own drafts, closed on 2026-12-27. Nearly all of their code is in `main`. |
+| #262, #276, #279 | All closed; #262 and #279 on 2026-12-27 with thanks. Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
 | #282 | Follow #281 authority requirements, not registration replacement. |
-| #298, #299, #300, #301 | Use the Windows lifecycle and output requirements in section 7. Defer cosmetic redesign. |
-| #302 | Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
-| #253, #259 | Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
+| #298, #299, #300 | Superseded by the released code. Closed on 2026-12-27 with thanks. |
+| #301 | Open. 0.5.4 has neither its colours nor its UTF-8 output. Use the output requirements in section 7. |
+| #302 | Shipped in 0.5.1. Closed on 2026-12-27 with thanks. Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
+| #253, #259 | Both closed. #253 held source pins of 4 December. Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
 | #304 | Replaces #259. All 12 pins match their upstream release tags. Ten are adopted here, in every workflow. CodeQL was already current, and `action-gh-release` is no longer used. Its three failed jobs come from `main`: Clippy, Cargo Deny and the Windows runner, all corrected here. Dependabot does not see `cosign-release`: it moves from 2.6.1 to 2.6.6, which verifies the signed 0.5.0 release and refuses a changed copy. |
 
 Keep reporting channels open. Before restricting public PR creation to collaborators, confirm owner intent and test desired bot behavior. A nonpublishing qualification run grants no authority to change branches, proposals or permissions. SEC-04 applies even to a watcher test: never refresh #253 or reuse its branch. Any future authorized publication must use a fresh owner-controlled destination and stop on an existing proposal or branch collision.
