@@ -708,7 +708,11 @@ _tirith_accept_line() {
     _tirith_output ""
     _tirith_output "command> $v3_malformed_buf"
     [[ -n "$output" ]] && _tirith_output "$output"
-    _tirith_output "tirith: invalid execution-receipt response; command blocked"
+    if [[ -x "$_TIRITH_BIN" ]]; then
+      _tirith_output "tirith: invalid execution-receipt response; command blocked"
+    else
+      _tirith_output "tirith: Tirith was updated or removed while this terminal was open; command blocked. Open a new terminal."
+    fi
     BUFFER=""
     zle send-break
     return
@@ -941,7 +945,7 @@ if [[ -o interactive ]]; then
     if [[ -n "$_TIRITH_RECEIPT_REGISTER_ERROR" ]]; then
       _tirith_output "$_TIRITH_RECEIPT_REGISTER_ERROR"
       if builtin test "$_TIRITH_RECEIPT_REGISTER_ERROR" = "tirith: failed to register shell receipt hook: shell hook process already has a protocol-v3 registration"; then
-        _tirith_output "  Open a new terminal or start a child shell; exec and re-sourcing cannot restore receipts."
+        _tirith_output "  Open a new terminal or start a child shell; re-sourcing cannot restore receipts."
       else
         _tirith_output "  Fix the reported cause before retrying registration in a new shell."
       fi

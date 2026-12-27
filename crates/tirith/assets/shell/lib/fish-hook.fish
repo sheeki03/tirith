@@ -765,7 +765,11 @@ function _tirith_check_command
         if test -n "$output"
             _tirith_output "$output"
         end
-        _tirith_output "tirith: invalid execution-receipt response; command blocked"
+        if test -x "$_TIRITH_BIN"
+            _tirith_output "tirith: invalid execution-receipt response; command blocked"
+        else
+            _tirith_output "tirith: Tirith was updated or removed while this terminal was open; command blocked. Open a new terminal."
+        end
         commandline -r ""
         commandline -f repaint
         return 1
@@ -950,7 +954,7 @@ if status is-interactive
         if test -n "$_TIRITH_RECEIPT_REGISTER_ERROR"
             _tirith_output "$_TIRITH_RECEIPT_REGISTER_ERROR"
             if test "$_TIRITH_RECEIPT_REGISTER_ERROR" = "tirith: failed to register shell receipt hook: shell hook process already has a protocol-v3 registration"
-                _tirith_output "  Open a new terminal or start a child shell; exec and re-sourcing cannot restore receipts."
+                _tirith_output "  Open a new terminal or start a child shell; re-sourcing cannot restore receipts."
             else
                 _tirith_output "  Fix the reported cause before retrying registration in a new shell."
             end

@@ -750,6 +750,10 @@ _TIRITH_SAFE_MODE_FLAG="$_TIRITH_STATE_DIR/bash-safe-mode"
 _tirith_check_safe_mode() { [[ -f "$_TIRITH_SAFE_MODE_FLAG" ]]; }
 
 _tirith_persist_safe_mode() {
+  # Without its program this terminal cannot tell whether enter mode works.
+  # Package managers remove the old version during an upgrade, and terminals
+  # opened later use the new one.
+  [[ -x "$_TIRITH_BIN" ]] || return 0
   if [[ -z "$_TIRITH_MKDIR_BIN" ]] \
      || ! builtin command "$_TIRITH_MKDIR_BIN" -p -- "$_TIRITH_STATE_DIR" 2>/dev/null \
      || ! builtin printf '1\n' > "$_TIRITH_SAFE_MODE_FLAG" 2>/dev/null; then
@@ -2120,8 +2124,13 @@ _tirith_degrade_to_preexec() {
   # One consolidated, one-shot degraded-protection banner — same wording as
   # every other degrade path. The enter-mode specifics (what failed, how to
   # re-enable) go on the detail line so the message stays a single clear shape.
-  _tirith_warn_degraded_once \
-    "enter mode failed ($reason); now warn-only. Persistent — restart your shell, or re-enable with TIRITH_BASH_MODE=enter."
+  if [[ -x "$_TIRITH_BIN" ]]; then
+    _tirith_warn_degraded_once \
+      "enter mode failed ($reason); now warn-only. Persistent — restart your shell, or re-enable with TIRITH_BASH_MODE=enter."
+  else
+    _tirith_warn_degraded_once \
+      "Tirith was updated or removed while this terminal was open; it cannot check commands here any more. Open a new terminal."
+  fi
 }
 
 
@@ -2452,7 +2461,7 @@ if [[ $- == *i* ]] && [[ $_TIRITH_RECEIPT_PROTOCOL -ne 3 ]]; then
     if [[ -n "$_TIRITH_RECEIPT_REGISTER_ERROR" ]]; then
       _tirith_output "$_TIRITH_RECEIPT_REGISTER_ERROR"
       if builtin test "$_TIRITH_RECEIPT_REGISTER_ERROR" = "tirith: failed to register shell receipt hook: shell hook process already has a protocol-v3 registration"; then
-        _tirith_output "  Open a new terminal or start a child shell; exec and re-sourcing cannot restore receipts."
+        _tirith_output "  Open a new terminal or start a child shell; re-sourcing cannot restore receipts."
       else
         _tirith_output "  Fix the reported cause before retrying registration in a new shell."
       fi
