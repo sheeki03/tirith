@@ -78,14 +78,10 @@ if [[ $phase != owner ]]; then
     builtin read -r action && [[ $action == proceed ]] || exit 34
 fi
 if [[ $phase == replaced ]]; then
-    [[ $$ == "$2" && $protocol == 0 && -z $instance ]] || exit 20
+    # The same process, but a program that never held the first bearer.
+    [[ $$ == "$2" && $instance != "$foreign_instance" ]] || exit 20
     # Preexec has not reached the prompt where interception can start.
     [[ $TIRITH_STATUS == off && $TIRITH_BASH_EFFECTIVE_PROTECTION == off ]] || exit 29
-    _tirith_verification_probe start
-    [[ $? == 1 ]] || exit 30
-    builtin printf 'REPLACEMENT_REFUSED\n'
-    builtin read -r done
-    exit 0
 fi
 [[ $protocol == 3 && ${#instance} == 64 ]] || exit 21
 arm "$instance" || exit 22
@@ -104,12 +100,12 @@ if [[ $phase == owner ]]; then
         consume) ;;
         *) exit 26 ;;
     esac
-else
-    [[ $phase == nested && $PPID == "$2" && $$ != "$2" && $instance != "$foreign_instance" ]] || exit 27
+elif [[ $phase == nested ]]; then
+    [[ $PPID == "$2" && $$ != "$2" && $instance != "$foreign_instance" ]] || exit 27
 fi
 _tirith_receipt_call consume bash-preexec "$token" "$inert" || exit 28
 builtin printf 'CONSUMED:%s\n' "$phase"
-if [[ $phase == owner ]]; then builtin read -r done; fi
+if [[ $phase != nested ]]; then builtin read -r done; fi
 "#;
 
 fn shell_env(hook: &str) -> IsolatedEnv {
@@ -184,6 +180,34 @@ fn registration(env: &IsolatedEnv, shells: usize) -> Records {
         "one capability and anchor per shell"
     );
     pair
+}
+
+/// `IsolatedEnv::session_id` keeps the first answer, so it cannot see an exec.
+fn only_registered_session(env: &IsolatedEnv) -> String {
+    let pair = registration(env, 1);
+    let (_, (_, bytes)) = pair
+        .iter()
+        .find(|(path, _)| path.extension().is_some_and(|kind| kind == "capability"))
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    record["session_id"].as_str().unwrap().to_owned()
+}
+
+/// The record of the shell that the terminal started. Only one can exist.
+fn registration_of_owner(env: &IsolatedEnv) -> Vec<u8> {
+    let session = env.session_id();
+    let mut records = fs::read_dir(store(env))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "capability"))
+        .map(|path| fs::read(path).unwrap())
+        .filter(|bytes| {
+            let record: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            record["session_id"] == session.as_str()
+        });
+    let record = records.next().expect("the owner is registered");
+    assert!(records.next().is_none());
+    record
 }
 
 fn checked_slots(path: &Path, visit: impl FnMut(u64, &[u8], &[u8])) {
@@ -265,7 +289,17 @@ fn reject_foreign(env: &IsolatedEnv, shell: &mut PtySession, action: &str) -> St
     let mut output = stage(shell, "FOREIGN_READY");
     let shells = if action == "replace" { 1 } else { 2 };
     let registered = unspent_authority(env, shells);
-    assert!(original.iter().all(|(k, v)| registered.get(k) == Some(v)));
+    if action == "replace" {
+        // The new program takes over the place of the old registration, with
+        // another bearer. The approval of the old program stays as it was.
+        assert!(original.keys().eq(registered.keys()));
+        for (path, (_, bytes)) in &original {
+            let kept = path.extension().is_some_and(|kind| kind == "json");
+            assert_eq!(registered[path].1 == *bytes, kept);
+        }
+    } else {
+        assert!(original.iter().all(|(k, v)| registered.get(k) == Some(v)));
+    }
     assert!(empty_ledgers(env) == owner_ledger);
 
     shell.send_line("try-arm");
@@ -281,13 +315,14 @@ fn reject_foreign(env: &IsolatedEnv, shell: &mut PtySession, action: &str) -> St
     assert!(empty_ledgers(env) == prepared);
 
     shell.send_line("proceed");
-    if action == "replace" {
-        output.push_str(&stage(shell, "REPLACEMENT_REFUSED"));
-        assert!(unspent_authority(env, shells) == registered);
-        assert!(empty_ledgers(env) == prepared, "probe changed strict state");
-    } else {
-        output.push_str(&stage(shell, "CONSUMED:owner"));
-    }
+    output.push_str(&stage(
+        shell,
+        if action == "replace" {
+            "CONSUMED:replaced"
+        } else {
+            "CONSUMED:owner"
+        },
+    ));
     output
 }
 
@@ -317,9 +352,8 @@ fn assert_registration_refused(output: &str) {
     assert!(output.contains("already has a protocol-v3 registration"));
     let advice = "Open a new terminal or start a child shell";
     assert_eq!(output.matches(advice).count(), 1);
-    assert!(output.contains("exec and re-sourcing cannot restore receipts"));
+    assert!(output.contains("re-sourcing cannot restore receipts"));
     assert!(!output.contains("Fix the reported cause"));
-    assert!(output.contains("authenticated shell verification requires the current protocol-v3"));
 }
 
 // Unlike an issued marker, a full registry refuses *before* registration.
@@ -372,7 +406,7 @@ builtin read finish'
     assert!(refused.contains("live shell receipt capacity is exhausted"));
     assert!(refused.contains("Fix the reported cause before retrying registration"));
     assert!(!refused.contains("Open a new terminal or start a child shell"));
-    assert!(!refused.contains("exec and re-sourcing cannot restore receipts"));
+    assert!(!refused.contains("re-sourcing cannot restore receipts"));
     assert!(registration(&env, 0).is_empty());
     fs::remove_file(directory.join(format!("{:064x}.json", 0))).unwrap();
     shell.send_line("retry");
@@ -384,36 +418,28 @@ builtin read finish'
 }
 
 #[test]
-fn exec_keeps_the_live_registration_and_a_fresh_process_recovers() {
+fn exec_registers_the_new_program_and_ends_the_authority_of_the_old_one() {
     let env = fixture();
     let (mut shell, original) = owner(&env);
     let issued = registration(&env, 1);
     let output = reject_foreign(&env, &mut shell, "replace");
-    assert_registration_refused(&output);
-    assert!(output.contains("evidence is degraded"));
-    assert!(output.contains("capability belongs to a different session"));
+    assert!(!output.contains("execution receipts unavailable"));
+    assert!(output.contains("capability secret is invalid"));
     assert!(output.contains("receipt belongs to a different shell session"));
-    assert!(
-        registration(&env, 1) == issued,
-        "exec replaced live authority"
-    );
-    let refused = receipts(&env);
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[&original], "armed");
-    shell.close();
-
-    // Only after the original process is reaped may registration collect its
-    // stale pair. The still-unexpired old receipt cannot move to the new owner.
-    let (mut fresh, recovered) = owner(&env);
-    assert_ne!(original, recovered);
-    let current = registration(&env, 1);
-    assert!(issued.keys().all(|path| !current.contains_key(path)));
-    fresh.send_line("consume");
-    stage(&mut fresh, "CONSUMED:owner");
+    // The unused approval of the old program cannot move to the new one.
+    let replaced = only_registered_session(&env);
+    assert_ne!(original, replaced);
     let states = receipts(&env);
     assert_eq!(states.len(), 2);
     assert_eq!(states[&original], "armed");
-    assert_eq!(states[&recovered], "acknowledged");
+    assert_eq!(states[&replaced], "acknowledged");
+    shell.close();
+
+    // An exit still frees the place, as before.
+    let (mut fresh, recovered) = owner(&env);
+    assert!(![&original, &replaced].contains(&&recovered));
+    let current = registration(&env, 1);
+    assert!(issued.keys().all(|path| !current.contains_key(path)));
     fresh.close();
     assert_capacity_recovery(
         &fixture_helpers::registration_bash(),
@@ -422,9 +448,9 @@ fn exec_keeps_the_live_registration_and_a_fresh_process_recovers() {
     );
 }
 
-// Zsh and fish share this subset of shell syntax. The replacement stays alive
-// while its child registers, so recovery cannot depend on deleting its record.
-fn child_after_exec(binary: &Path, no_config: &str, hook: &str) {
+// Zsh and fish share this subset of shell syntax. `reload` makes the loaded
+// hook register again in the same program, which must stay refused.
+fn exec_twice(binary: &Path, no_config: &str, hook: &str, reload: &str) {
     let mut env = shell_env(hook);
     env.set("FIXTURE_SHELL", binary.to_str().unwrap())
         .set("FIXTURE_NO_CONFIG", no_config);
@@ -445,18 +471,26 @@ builtin printf 'FRESH_PROCESS_REGISTERED\n'
 test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 13
 source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
 source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
-test "$_TIRITH_RECEIPT_PROTOCOL" = 0 || exit 14
-test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 15
-test "$TIRITH_STATUS" = degraded || exit 16
-_tirith_verification_probe start && exit 17
-test ! -e "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.execution" || exit 20
+test "$_TIRITH_RECEIPT_PROTOCOL" = 3 || exit 14
+test -n "$_TIRITH_RECEIPT_INSTANCE" || exit 15
+test "$TIRITH_STATUS" = blocks || exit 16
+builtin printf 'REPLACEMENT_REGISTERED\n'
+test -z "$FIXTURE_AGAIN" && export FIXTURE_AGAIN=1 && exec "$FIXTURE_SHELL" "$FIXTURE_NO_CONFIG" -i -c 'source ./replaced'
 "$FIXTURE_SHELL" "$FIXTURE_NO_CONFIG" -i -c 'source ./register' || exit 18
-test "$TIRITH_STATUS" = degraded || exit 19
+test "$TIRITH_STATUS" = blocks || exit 19
 builtin printf 'CHILD_RETURNED\n'
+builtin read again
+source ./reload
+source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
+test "$_TIRITH_RECEIPT_PROTOCOL" = 0 || exit 20
+test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 21
+test "$TIRITH_STATUS" = degraded || exit 22
+builtin printf 'RELOAD_REFUSED\n'
 builtin read finish
 "#,
     )
     .unwrap();
+    fs::write(env.workdir.join("reload"), reload).unwrap();
     let mut shell = PtySession::spawn(
         &env,
         binary,
@@ -468,35 +502,44 @@ builtin read finish
         ],
     );
     let output = stage(&mut shell, "CHILD_RETURNED");
-    assert_registration_refused(&output);
-    assert!(output.contains("running in legacy mode"));
+    assert!(!output.contains("execution receipts unavailable"));
+    assert_eq!(output.matches("REPLACEMENT_REGISTERED").count(), 2);
     assert_eq!(output.matches("FRESH_PROCESS_REGISTERED").count(), 2);
     assert!(receipts(&env).is_empty());
-    assert!(!store(&env)
-        .join("caller-verification")
-        .try_exists()
-        .unwrap());
-    assert!(!env.strict_execution_ledger_path().exists());
+    let current = registration_of_owner(&env);
+
+    // Without an exec, a second registration is refused as before, and the
+    // refusal leaves the first one in place.
+    shell.send_line("reload");
+    let refused = stage(&mut shell, "RELOAD_REFUSED");
+    assert_registration_refused(&refused);
+    assert!(refused.contains("running in legacy mode"));
+    assert!(registration_of_owner(&env) == current);
     shell.close();
     assert_capacity_recovery(binary, no_config, hook);
 }
 
 #[test]
-fn zsh_exec_reports_degraded_receipts_and_a_child_recovers() {
+fn zsh_exec_registers_again_and_a_reload_does_not() {
     let Some(binary) = pty_support::zsh_bin() else {
         eprintln!("skipping registration recovery: zsh unavailable");
         return;
     };
-    child_after_exec(&binary, "-f", "zsh-hook.zsh");
+    exec_twice(&binary, "-f", "zsh-hook.zsh", "unset _TIRITH_ZSH_LOADED");
 }
 
 #[test]
-fn fish_exec_reports_degraded_receipts_and_a_child_recovers() {
+fn fish_exec_registers_again_and_a_reload_does_not() {
     let Some(binary) = pty_support::fish_bin() else {
         eprintln!("skipping registration recovery: fish unavailable");
         return;
     };
-    child_after_exec(&binary, "--no-config", "fish-hook.fish");
+    exec_twice(
+        &binary,
+        "--no-config",
+        "fish-hook.fish",
+        "set -eg _TIRITH_FISH_LOADED",
+    );
 }
 
 #[test]

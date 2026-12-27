@@ -399,6 +399,18 @@ struct ShellHookCapability {
     secret_sha256: String,
     capability_seal_sha256: String,
     created_unix_ms: u64,
+    /// The program that received the bearer, see [`shell_image_fingerprint`].
+    /// Absent where the kernel does not say, and in records of 0.5.4 or older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_image_fingerprint: Option<String>,
+}
+
+/// A live shell process together with the program it runs right now.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellProgram {
+    process: ShellProcessIdentity,
+    image: Option<String>,
 }
 
 #[cfg(unix)]
@@ -966,6 +978,99 @@ fn shell_process_identity(
     ))
 }
 
+/// Kernel evidence of which program a live process runs. `exec` keeps the
+/// process ID and the start time, so these alone cannot tell a shell from the
+/// program that replaced it. This value stays the same until the process runs
+/// `exec`, and nothing else a process does changes it.
+///
+/// `None` means that the kernel gave no answer. It never counts as a change.
+#[cfg(target_os = "linux")]
+fn shell_image_fingerprint(shell_pid: u32) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // The kernel writes the auxiliary vector once per `exec`. Its addresses
+    // are randomized for every program start, separately for the stack, the
+    // program, its loader and the vDSO. Without randomization the vector can
+    // repeat; the replacement then looks unchanged and stays refused.
+    const CAP: u64 = 4 * 1024;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(format!("/proc/{shell_pid}/auxv"))
+        .ok()?;
+    let mut vector = Vec::new();
+    file.take(CAP + 1).read_to_end(&mut vector).ok()?;
+    let entry = 2 * std::mem::size_of::<libc::c_ulong>();
+    if vector.is_empty() || vector.len() as u64 > CAP || vector.len() % entry != 0 {
+        return None;
+    }
+    // Only the digest is stored: the addresses are private to the process.
+    Some(format!("linux-auxv:{}", sha256_hex(&vector)))
+}
+
+#[cfg(target_os = "macos")]
+fn shell_image_fingerprint(shell_pid: u32) -> Option<String> {
+    // `struct proc_uniqidentifierinfo` in XNU's `proc_info_private.h`, where a
+    // static assertion keeps its size.
+    #[repr(C)]
+    struct UniqueIdentifierInfo {
+        executable_uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        pid_version: i32,
+        original_parent_pid_version: i32,
+        reserved: [u64; 2],
+    }
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+    let pid = validate_shell_pid(shell_pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<UniqueIdentifierInfo>::zeroed();
+    let expected = std::mem::size_of::<UniqueIdentifierInfo>() as libc::c_int;
+    // SAFETY: the buffer is `expected` bytes long and writable.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDUNIQIDENTIFIERINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if read != expected {
+        return None;
+    }
+    // SAFETY: zeroed, then filled by the kernel; every bit pattern is valid.
+    let info = unsafe { info.assume_init() };
+    // The kernel counts this version up at every `fork` and `exec`. Releases
+    // that did not report it yet leave a reserved zero here.
+    (info.pid_version != 0).then(|| format!("macos-pidversion:{}", info.pid_version))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn shell_image_fingerprint(_shell_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn shell_program(shell_pid: u32) -> Result<ShellProgram, ShellProcessLookupError> {
+    let process = shell_process_identity(shell_pid)?;
+    let image = shell_image_fingerprint(shell_pid);
+    Ok(ShellProgram { process, image })
+}
+
+/// Whether both values are known, come from the same kind of evidence and
+/// differ. Anything else is no proof of an `exec`.
+#[cfg(unix)]
+fn shell_image_was_replaced(recorded: Option<&str>, current: Option<&str>) -> bool {
+    match (
+        recorded.and_then(|image| image.split_once(':')),
+        current.and_then(|image| image.split_once(':')),
+    ) {
+        (Some((kind, old)), Some((same_kind, new))) => kind == same_kind && old != new,
+        _ => false,
+    }
+}
+
 #[cfg(unix)]
 fn current_tirith_executable_identity() -> Result<TirithExecutableIdentity, String> {
     let path = std::env::current_exe()
@@ -1032,7 +1137,7 @@ fn executable_identity_at(path: &Path) -> Result<TirithExecutableIdentity, Strin
 
 #[cfg(unix)]
 fn capability_identity(capability: &ShellHookCapability) -> serde_json::Value {
-    serde_json::json!({
+    let mut identity = serde_json::json!({
         "schema_version": capability.schema_version,
         "effective_uid": capability.effective_uid,
         "shell_pid": capability.shell_pid,
@@ -1042,7 +1147,12 @@ fn capability_identity(capability: &ShellHookCapability) -> serde_json::Value {
         "tirith_executable": capability.tirith_executable,
         "secret_sha256": capability.secret_sha256,
         "created_unix_ms": capability.created_unix_ms,
-    })
+    });
+    // Records without the value keep the identity that their seal was made of.
+    if let Some(image) = &capability.shell_image_fingerprint {
+        identity["shell_image_fingerprint"] = image.as_str().into();
+    }
+    identity
 }
 
 #[cfg(unix)]
@@ -1193,8 +1303,9 @@ fn capability_paths(
     // receives an independent one-time bearer. Family, session, and executable
     // remain sealed inside the single record for this process. Changing any
     // of them cannot mint a second bearer for the same live shell. An in-place
-    // `exec` retains that identity. Because the bearer is non-exported,
-    // replacing a shell must use a new process rather than `exec $SHELL`.
+    // `exec` retains that identity and so this path, but not the program that
+    // held the bearer. Registration retires the old pair first, and only when
+    // the kernel proves the replacement (`shell_image_fingerprint`).
     let key = capability_key(effective_uid, shell_pid, shell_start_fingerprint);
     Ok(capability_paths_for_key(&directory, &key))
 }
@@ -1598,18 +1709,24 @@ fn validate_capability_record(
     shell_pid: u32,
     family: ShellHookFamily,
     session_id: &str,
-    shell_identity: &ShellProcessIdentity,
+    shell: &ShellProgram,
     executable_identity: &TirithExecutableIdentity,
 ) -> Result<(), String> {
     if capability.schema_version != HOOK_CAPABILITY_SCHEMA_VERSION {
         return Err("shell hook capability schema is unsupported".to_string());
     }
     if capability.effective_uid != unsafe { libc::geteuid() }
-        || capability.effective_uid != shell_identity.effective_uid
+        || capability.effective_uid != shell.process.effective_uid
         || capability.shell_pid != shell_pid
-        || capability.shell_start_fingerprint != shell_identity.start_fingerprint
+        || capability.shell_start_fingerprint != shell.process.start_fingerprint
     {
         return Err("shell hook capability process identity changed".to_string());
+    }
+    if shell_image_was_replaced(
+        capability.shell_image_fingerprint.as_deref(),
+        shell.image.as_deref(),
+    ) {
+        return Err("shell hook capability belongs to a program that exec replaced".to_string());
     }
     if capability.family != family {
         return Err("shell hook capability belongs to a different shell family".to_string());
@@ -1618,7 +1735,11 @@ fn validate_capability_record(
         return Err("shell hook capability belongs to a different session".to_string());
     }
     if &capability.tirith_executable != executable_identity {
-        return Err("shell hook capability belongs to a different Tirith executable".to_string());
+        return Err(
+            "shell hook capability belongs to a different Tirith executable. Tirith was \
+             updated or replaced while this terminal was open; open a new terminal"
+                .to_string(),
+        );
     }
     if !digest_is_valid(&capability.secret_sha256)
         || !digest_is_valid(&capability.capability_seal_sha256)
@@ -1657,6 +1778,18 @@ fn capability_process_is_stale(capability: &ShellHookCapability) -> bool {
         capability.effective_uid,
         capability.shell_pid,
         &capability.shell_start_fingerprint,
+    ) || capability_program_was_replaced(capability)
+}
+
+/// The process still runs, but `exec` replaced the program that registered.
+/// The bearer existed only in the memory of that program, so its registration
+/// is as finished as after an exit. A child of the same live shell cannot
+/// cause this: only the shell itself can run `exec` in its own process.
+#[cfg(unix)]
+fn capability_program_was_replaced(capability: &ShellHookCapability) -> bool {
+    shell_image_was_replaced(
+        capability.shell_image_fingerprint.as_deref(),
+        shell_image_fingerprint(capability.shell_pid).as_deref(),
     )
 }
 
@@ -1992,14 +2125,14 @@ where
                     .to_string(),
             );
         }
-        let shell_identity = shell_process_identity(shell_pid).map_err(|error| match error {
+        let shell = shell_program(shell_pid).map_err(|error| match error {
             ShellProcessLookupError::Missing => {
                 "shell hook registration target is not a live process".to_string()
             }
             ShellProcessLookupError::Rejected(detail) => detail,
         })?;
         let effective_uid = unsafe { libc::geteuid() };
-        if shell_identity.effective_uid != effective_uid {
+        if shell.process.effective_uid != effective_uid {
             return Err("shell hook registration target has a different effective UID".to_string());
         }
         let executable_identity = current_tirith_executable_identity()?;
@@ -2019,7 +2152,7 @@ where
         let _registry = open_capability_registry_lock(&directory)?;
         cleanup_hook_capabilities_locked(&directory)?;
         let (capability_path, anchor_path) =
-            capability_paths(effective_uid, shell_pid, &shell_identity.start_fingerprint)?;
+            capability_paths(effective_uid, shell_pid, &shell.process.start_fingerprint)?;
         match fs::symlink_metadata(&capability_path) {
             Ok(_) => {
                 return Err("shell hook process already has a protocol-v3 registration".to_string())
@@ -2029,11 +2162,8 @@ where
                 return Err(format!("inspect shell hook capability path: {error}"));
             }
         }
-        let prepared_anchor = prepared_capability_anchor(
-            effective_uid,
-            shell_pid,
-            &shell_identity.start_fingerprint,
-        )?;
+        let prepared_anchor =
+            prepared_capability_anchor(effective_uid, shell_pid, &shell.process.start_fingerprint)?;
         let (_anchor, anchor_record) =
             open_or_create_capability_anchor(&anchor_path, &prepared_anchor)?;
         let anchor_identity = secure_regular_identity(&_anchor, "shell hook capability anchor")?;
@@ -2053,14 +2183,13 @@ where
             }
         }
 
-        let confirmed_identity =
-            shell_process_identity(shell_pid).map_err(|error| match error {
-                ShellProcessLookupError::Missing => {
-                    "shell hook registration target exited during registration".to_string()
-                }
-                ShellProcessLookupError::Rejected(detail) => detail,
-            })?;
-        if confirmed_identity != shell_identity {
+        let confirmed_identity = shell_program(shell_pid).map_err(|error| match error {
+            ShellProcessLookupError::Missing => {
+                "shell hook registration target exited during registration".to_string()
+            }
+            ShellProcessLookupError::Rejected(detail) => detail,
+        })?;
+        if confirmed_identity != shell {
             return Err("shell hook registration target changed identity".to_string());
         }
 
@@ -2072,13 +2201,14 @@ where
             schema_version: HOOK_CAPABILITY_SCHEMA_VERSION,
             effective_uid,
             shell_pid,
-            shell_start_fingerprint: shell_identity.start_fingerprint.clone(),
+            shell_start_fingerprint: shell.process.start_fingerprint.clone(),
             family,
             session_id: session_id.to_string(),
             tirith_executable: executable_identity.clone(),
             secret_sha256: sha256_hex(secret.as_bytes()),
             capability_seal_sha256: String::new(),
             created_unix_ms: unix_time_ms()?,
+            shell_image_fingerprint: shell.image.clone(),
         };
         refresh_capability_seal(&mut capability, &secret);
         publish_capability(&capability_path, &capability)?;
@@ -2090,17 +2220,17 @@ where
             shell_pid,
             family,
             session_id,
-            &shell_identity,
+            &shell,
             &executable_identity,
         )?;
 
-        let final_identity = shell_process_identity(shell_pid).map_err(|error| match error {
+        let final_identity = shell_program(shell_pid).map_err(|error| match error {
             ShellProcessLookupError::Missing => {
                 "shell hook registration target exited before registration completed".to_string()
             }
             ShellProcessLookupError::Rejected(detail) => detail,
         })?;
-        if final_identity != shell_identity {
+        if final_identity != shell {
             return Err("shell hook registration target changed before completion".to_string());
         }
         if path_identity(&anchor_path, "shell hook capability anchor")? != anchor_identity
@@ -2146,7 +2276,7 @@ where
             shell_pid,
             family,
             session_id,
-            &shell_identity,
+            &shell,
             &executable_identity,
         )?;
         validate_issued_capability_anchor(
@@ -2155,14 +2285,13 @@ where
             completed_capability_identity,
         )?;
 
-        let completed_identity =
-            shell_process_identity(shell_pid).map_err(|error| match error {
-                ShellProcessLookupError::Missing => {
-                    "shell hook registration target exited after bearer delivery".to_string()
-                }
-                ShellProcessLookupError::Rejected(detail) => detail,
-            })?;
-        if completed_identity != shell_identity
+        let completed_identity = shell_program(shell_pid).map_err(|error| match error {
+            ShellProcessLookupError::Missing => {
+                "shell hook registration target exited after bearer delivery".to_string()
+            }
+            ShellProcessLookupError::Rejected(detail) => detail,
+        })?;
+        if completed_identity != shell
             || path_identity(&anchor_path, "shell hook capability anchor")? != anchor_identity
             || path_identity(&capability_path, "shell hook capability")? != capability_file_identity
         {
@@ -2277,6 +2406,10 @@ fn registered_hook(
         || !live
     {
         return RegisteredHook::Invalid;
+    }
+    // After `exec`, the program that runs now has not registered.
+    if capability_program_was_replaced(&capability) {
+        return RegisteredHook::Absent;
     }
     // A Prepared anchor is a registration that never delivered its bearer, so
     // the shell runs without a protocol-v3 hook instance.
@@ -2466,19 +2599,19 @@ fn validate_shell_hook_instance_inner(
                     .to_string(),
             );
         }
-        let shell_identity = shell_process_identity(shell_pid).map_err(|error| match error {
+        let shell = shell_program(shell_pid).map_err(|error| match error {
             ShellProcessLookupError::Missing => {
                 "registered shell process is no longer live".to_string()
             }
             ShellProcessLookupError::Rejected(detail) => detail,
         })?;
         let effective_uid = unsafe { libc::geteuid() };
-        if shell_identity.effective_uid != effective_uid {
+        if shell.process.effective_uid != effective_uid {
             return Err("registered shell process has a different effective UID".to_string());
         }
         let executable_identity = current_tirith_executable_identity()?;
         let (capability_path, anchor_path) =
-            existing_capability_paths(effective_uid, shell_pid, &shell_identity.start_fingerprint)?;
+            existing_capability_paths(effective_uid, shell_pid, &shell.process.start_fingerprint)?;
         let anchor = open_capability_anchor(&anchor_path)?;
         let anchor_record = anchor.read()?;
         let (capability, capability_file_identity) = read_capability(&capability_path)?;
@@ -2491,17 +2624,17 @@ fn validate_shell_hook_instance_inner(
             shell_pid,
             family,
             session_id,
-            &shell_identity,
+            &shell,
             &executable_identity,
         )?;
         validate_issued_capability_anchor(&anchor_record, &capability, capability_file_identity)?;
-        let final_identity = shell_process_identity(shell_pid).map_err(|error| match error {
+        let final_identity = shell_program(shell_pid).map_err(|error| match error {
             ShellProcessLookupError::Missing => {
                 "registered shell process exited during capability validation".to_string()
             }
             ShellProcessLookupError::Rejected(detail) => detail,
         })?;
-        if final_identity != shell_identity {
+        if final_identity != shell {
             return Err(
                 "registered shell process changed during capability validation".to_string(),
             );
@@ -7967,6 +8100,154 @@ mod tests {
             }
             mode => panic!("unexpected subprocess-helper mode: {mode:?}"),
         }
+    }
+
+    /// Store the active registration again with a changed record, sealed and
+    /// issued like the original.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reissue_active_capability(secret: &str, change: impl FnOnce(&mut ShellHookCapability)) {
+        let (path, anchor_path) = active_capability_paths();
+        let (mut capability, _) = read_capability(&path).unwrap();
+        change(&mut capability);
+        refresh_capability_seal(&mut capability, secret);
+        fs::remove_file(&path).unwrap();
+        publish_capability(&path, &capability).unwrap();
+        let (capability, identity) = read_capability(&path).unwrap();
+        let prepared = prepared_capability_anchor(
+            capability.effective_uid,
+            capability.shell_pid,
+            &capability.shell_start_fingerprint,
+        )
+        .unwrap();
+        let issued = issued_capability_anchor(&prepared, &capability, identity).unwrap();
+        let anchor = open_capability_anchor(&anchor_path).unwrap();
+        publish_capability_anchor(&anchor_path, &anchor.file, anchor.identity, &issued).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn only_exec_changes_the_program_evidence_of_a_live_process() {
+        use std::process::Stdio;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "echo; read go; cd /; (exit 0); echo; read go; exec cat",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let mut answer = |expected: &str| {
+            let mut read = vec![0u8; expected.len()];
+            output.read_exact(&mut read).unwrap();
+            assert_eq!(read, expected.as_bytes());
+        };
+        // `/bin/sh` can start another program first, so wait for its script.
+        answer("\n");
+        let shell = shell_program(pid).unwrap();
+        assert!(shell.image.is_some(), "no program evidence on this system");
+        input.write_all(b"\n").unwrap();
+        answer("\n");
+        assert_eq!(shell_program(pid).unwrap(), shell, "no exec has run yet");
+
+        input.write_all(b"\necho\n").unwrap();
+        answer("echo\n");
+        let replacement = shell_program(pid).unwrap();
+        assert_eq!(replacement.process, shell.process, "exec keeps both");
+        assert!(shell_image_was_replaced(
+            shell.image.as_deref(),
+            replacement.image.as_deref()
+        ));
+        assert_eq!(shell_program(pid).unwrap(), replacement);
+        drop(input);
+        child.wait().unwrap();
+        assert!(shell_program(pid).is_err());
+    }
+
+    #[test]
+    fn missing_or_foreign_program_evidence_never_proves_an_exec() {
+        let same = Some("linux-auxv:1");
+        for (recorded, current, replaced) in [
+            (same, same, false),
+            (same, Some("linux-auxv:2"), true),
+            (None, same, false),
+            (same, None, false),
+            (None, None, false),
+            (same, Some("macos-pidversion:2"), false),
+            (Some("unknown"), Some("other"), false),
+        ] {
+            assert_eq!(
+                shell_image_was_replaced(recorded, current),
+                replaced,
+                "{recorded:?} {current:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn registration_is_retired_only_for_a_program_that_exec_replaced() {
+        isolated_state(|_, session| {
+            let secret = std::env::var("_TIRITH_RECEIPT_INSTANCE").unwrap();
+            let pid = unsafe { libc::getppid() } as u32;
+            let family = ShellHookFamily::Zsh;
+            let directory = receipt_directory().unwrap();
+            let shell = Some((pid, HookRegistration::Capability));
+            let original = read_capability(&active_capability_path()).unwrap().0;
+            let image = original.shell_image_fingerprint.clone().unwrap();
+            let (kind, _) = image.split_once(':').unwrap();
+            let refuse_second = |case: &str| {
+                validate_shell_hook_instance(&secret, pid, family, session).unwrap();
+                cleanup_hook_capabilities(&directory).unwrap();
+                let before = fs::read(active_capability_path()).unwrap();
+                let error = register_shell_hook_instance(pid, family, session).unwrap_err();
+                assert!(error.contains("already has"), "{case}: {error}");
+                assert_eq!(fs::read(active_capability_path()).unwrap(), before);
+                assert_eq!(
+                    hook_freshness(shell).this_shell,
+                    HookFreshnessState::Current
+                );
+            };
+            refuse_second("live program");
+
+            // 0.5.4 and older recorded no program. Without proof the one-time
+            // rule stays, and the record keeps its old form.
+            reissue_active_capability(&secret, |record| record.shell_image_fingerprint = None);
+            let stored = fs::read_to_string(active_capability_path()).unwrap();
+            assert!(!stored.contains("shell_image_fingerprint"));
+            refuse_second("record of 0.5.4");
+
+            reissue_active_capability(&secret, |record| {
+                record.shell_image_fingerprint = Some("another-kind:1".to_string());
+            });
+            refuse_second("evidence of another kind");
+
+            // The same process now runs another program than the registered one.
+            reissue_active_capability(&secret, |record| {
+                record.shell_image_fingerprint = Some(format!("{kind}:0"));
+            });
+            let error = validate_shell_hook_instance(&secret, pid, family, session).unwrap_err();
+            assert!(error.contains("exec replaced"), "{error}");
+            assert_eq!(
+                hook_freshness(shell).this_shell,
+                HookFreshnessState::Unregistered
+            );
+            assert_eq!(hook_freshness(None).other_live_current, 0);
+
+            let fresh = register_shell_hook_instance(pid, family, session).unwrap();
+            assert_ne!(fresh, secret);
+            validate_shell_hook_instance(&fresh, pid, family, session).unwrap();
+            let error = validate_shell_hook_instance(&secret, pid, family, session).unwrap_err();
+            assert!(error.contains("secret is invalid"), "{error}");
+            assert_eq!(capability_artifact_count(&directory, false), 1);
+            assert_eq!(capability_artifact_count(&directory, true), 1);
+            let error = register_shell_hook_instance(pid, family, session).unwrap_err();
+            assert!(error.contains("already has"), "{error}");
+        });
     }
 
     #[test]
