@@ -228,6 +228,22 @@ impl DirCapability {
         }
     }
 
+    /// When this retained directory was created, as seconds and nanoseconds
+    /// since 1970. `None` when the system or the filesystem cannot tell.
+    pub(crate) fn created(&self) -> Option<(u64, u32)> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let file = File::from(self.fd.try_clone().ok()?);
+            crate::policy_team_connection::creation_time(&file)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let created = self.metadata().ok()?.created().ok()?;
+            let since = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((since.as_secs(), since.subsec_nanos()))
+        }
+    }
+
     /// Stable identity of this retained directory handle.
     pub(crate) fn identity(&self) -> std::io::Result<FileIdentity> {
         #[cfg(unix)]
@@ -1022,7 +1038,10 @@ impl DirStream {
         let entry = unsafe { libc::readdir(self.0) };
         if entry.is_null() {
             let error = std::io::Error::last_os_error();
-            return if error.raw_os_error() == Some(0) {
+            // Linux answers ENOENT for a directory that was deleted while it was
+            // open. POSIX calls that the end of the list. glibc and musl hide
+            // this error, Android's libc does not.
+            return if matches!(error.raw_os_error(), Some(0 | libc::ENOENT)) {
                 Ok(None)
             } else {
                 Err(error)
@@ -1170,6 +1189,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn a_hard_link_is_counted_from_the_open_descriptor() {
         let root = tempfile::tempdir().expect("tempdir");
         let target = root.path().join("target");

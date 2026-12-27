@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 #[path = "policy_team_connection_native.rs"]
 mod native;
 
+/// When an open file or directory was created, on Linux and Android. `None`
+/// when that is not known. Unlike `Metadata::created()`, this also works on
+/// Android and musl.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn creation_time(file: &File) -> Option<(u64, u32)> {
+    native::birth_time(file).ok().flatten()
+}
+
 pub const MAX_CONNECTION_BYTES: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectionError {
@@ -739,6 +747,10 @@ mod tests {
             assert!(witness.input.revalidate().is_err())
         }
         #[test]
+        #[cfg_attr(
+            target_os = "android",
+            ignore = "an Android app may not make hard links"
+        )]
         fn private_inputs_reject_symlink_hardlink_shared_mode_fifo_and_size() {
             let _shared_state = tirith_test_support::SharedStateGuard::acquire();
             let root = root();

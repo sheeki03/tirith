@@ -260,7 +260,7 @@ impl Facts {
 /// `std::fs::Metadata::created()`: Rust std uses statx only on glibc, so on
 /// musl and Android `created()` always fails. glibc std reads the same
 /// `stx_btime` field, so linux-gnu values are unchanged.
-fn birth_time(file: &File) -> Result<Option<(u64, u32)>, E> {
+pub(super) fn birth_time(file: &File) -> Result<Option<(u64, u32)>, E> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
