@@ -949,10 +949,6 @@ mod native {
         assert!(witness.revalidate().is_err());
     }
     #[test]
-    #[cfg_attr(
-        target_os = "android",
-        ignore = "an Android app may not make hard links"
-    )]
     fn native_enrollment_reader_refuses_shared_linked_special_and_oversized_records() {
         let (_guard, parent) = fixture();
         let path = parent.join("enrollment.json");
@@ -960,9 +956,12 @@ mod native {
         symlink(parent.join("target"), &path).unwrap();
         assert!(TeamEnrollment::capture_current().is_err());
         std::fs::remove_file(&path).unwrap();
-        std::fs::hard_link(parent.join("target"), &path).unwrap();
-        assert!(TeamEnrollment::capture_current().is_err());
-        std::fs::remove_file(&path).unwrap();
+        // An Android app may not make hard links.
+        if cfg!(not(target_os = "android")) {
+            std::fs::hard_link(parent.join("target"), &path).unwrap();
+            assert!(TeamEnrollment::capture_current().is_err());
+            std::fs::remove_file(&path).unwrap();
+        }
         private_file(&path, b"{}");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(TeamEnrollment::capture_current().is_err());

@@ -747,10 +747,6 @@ mod tests {
             assert!(witness.input.revalidate().is_err())
         }
         #[test]
-        #[cfg_attr(
-            target_os = "android",
-            ignore = "an Android app may not make hard links"
-        )]
         fn private_inputs_reject_symlink_hardlink_shared_mode_fifo_and_size() {
             let _shared_state = tirith_test_support::SharedStateGuard::acquire();
             let root = root();
@@ -759,9 +755,12 @@ mod tests {
             let link = root.path().join("link");
             symlink(&path, &link).unwrap();
             assert!(Input::capture(link, 65, true, false).is_err());
-            std::fs::hard_link(&path, root.path().join("hard")).unwrap();
-            assert!(Input::capture(path.clone(), 65, true, false).is_err());
-            std::fs::remove_file(root.path().join("hard")).unwrap();
+            // An Android app may not make hard links.
+            if cfg!(not(target_os = "android")) {
+                std::fs::hard_link(&path, root.path().join("hard")).unwrap();
+                assert!(Input::capture(path.clone(), 65, true, false).is_err());
+                std::fs::remove_file(root.path().join("hard")).unwrap();
+            }
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(Input::capture(path.clone(), 65, true, false).is_err());
             private_file(&path, &[b'a'; 66]);
