@@ -801,14 +801,17 @@ fn secret_seal(token: &str, domain: &str, value: &serde_json::Value) -> String {
 #[cfg(unix)]
 #[derive(Debug)]
 enum ShellProcessLookupError {
-    // Only the Linux and macOS identity readers can report a vanished shell;
-    // other Unix targets (Android, the BSDs) refuse registration outright.
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    // Only the Linux, Android and macOS identity readers can report a vanished shell;
+    // other Unix targets (the BSDs) refuse registration outright.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", target_os = "macos")),
+        allow(dead_code)
+    )]
     Missing,
     Rejected(String),
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn validate_shell_pid(shell_pid: u32) -> Result<libc::pid_t, String> {
     if shell_pid <= 1 || shell_pid > libc::pid_t::MAX as u32 {
         return Err("shell receipt registration has an invalid shell PID".to_string());
@@ -816,7 +819,7 @@ fn validate_shell_pid(shell_pid: u32) -> Result<libc::pid_t, String> {
     Ok(shell_pid as libc::pid_t)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_linux_process_file(path: &Path, cap: u64) -> Result<String, ShellProcessLookupError> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -851,7 +854,7 @@ fn read_linux_process_file(path: &Path, cap: u64) -> Result<String, ShellProcess
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_process_start(path: &Path) -> Result<(char, String), ShellProcessLookupError> {
     let stat = read_linux_process_file(path, 8 * 1024)?;
     let command_end = stat.rfind(')').ok_or_else(|| {
@@ -877,7 +880,7 @@ fn linux_process_start(path: &Path) -> Result<(char, String), ShellProcessLookup
     Ok((state, start_ticks.to_string()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn shell_process_identity(shell_pid: u32) -> Result<ShellProcessIdentity, ShellProcessLookupError> {
     validate_shell_pid(shell_pid).map_err(ShellProcessLookupError::Rejected)?;
     let process_root = PathBuf::from(format!("/proc/{shell_pid}"));
@@ -970,7 +973,10 @@ fn shell_process_identity(shell_pid: u32) -> Result<ShellProcessIdentity, ShellP
     })
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
 fn shell_process_identity(
     _shell_pid: u32,
 ) -> Result<ShellProcessIdentity, ShellProcessLookupError> {
@@ -985,7 +991,7 @@ fn shell_process_identity(
 /// `exec`, and nothing else a process does changes it.
 ///
 /// `None` means that the kernel gave no answer. It never counts as a change.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn shell_image_fingerprint(shell_pid: u32) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -1047,7 +1053,10 @@ fn shell_image_fingerprint(shell_pid: u32) -> Option<String> {
     (info.pid_version != 0).then(|| format!("macos-pidversion:{}", info.pid_version))
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
 fn shell_image_fingerprint(_shell_pid: u32) -> Option<String> {
     None
 }
@@ -8132,7 +8141,7 @@ mod tests {
 
     /// Store the active registration again with a changed record, sealed and
     /// issued like the original.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     fn reissue_active_capability(secret: &str, change: impl FnOnce(&mut ShellHookCapability)) {
         let (path, anchor_path) = active_capability_paths();
         let (mut capability, _) = read_capability(&path).unwrap();
@@ -8153,7 +8162,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     fn only_exec_changes_the_program_evidence_of_a_live_process() {
         use std::process::Stdio;
 
@@ -8217,7 +8226,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     fn registration_is_retired_only_for_a_program_that_exec_replaced() {
         isolated_state(|_, session| {
             let secret = std::env::var("_TIRITH_RECEIPT_INSTANCE").unwrap();
