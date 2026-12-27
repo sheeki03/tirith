@@ -703,6 +703,7 @@ fn a_same_size_in_place_mutation_during_streaming_is_refused() {
     let mutate = path.clone();
     FILE_HASH_CHUNK_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
+            tirith_test_support::wait_for_new_file_time();
             std::fs::write(mutate, vec![b'B'; 128 * 1024]).expect("rewrite in place");
         }));
     });
@@ -819,6 +820,10 @@ fn a_preexisting_windows_writable_mapping_refuses_the_tree_scan() {
 
 #[cfg(any(unix, windows))]
 #[test]
+#[cfg_attr(
+    target_os = "android",
+    ignore = "an Android app may not make hard links"
+)]
 fn a_file_with_an_external_hardlink_is_refused() {
     let _shared_state = tirith_test_support::SharedStateGuard::acquire();
     let parent = tempfile::tempdir().expect("tempdir");

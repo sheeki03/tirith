@@ -614,6 +614,7 @@ mod tests {
             original.sha256(),
             format!("{:x}", Sha256::digest(b"original bytes"))
         );
+        tirith_test_support::wait_for_new_file_time();
         std::fs::write(&path, b"modified bytes").unwrap();
         assert!(original.revalidate().is_err());
         let current = BinaryIdentity::capture(&path).unwrap();

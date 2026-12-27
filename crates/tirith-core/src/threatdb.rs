@@ -5939,6 +5939,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn periodic_cache_check_detects_resolved_primary_and_overlay_path_changes() {
         let guard = isolated_global_state();
         let primary = &guard.roots().threatdb;

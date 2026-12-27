@@ -949,6 +949,10 @@ mod native {
         assert!(witness.revalidate().is_err());
     }
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn native_enrollment_reader_refuses_shared_linked_special_and_oversized_records() {
         let (_guard, parent) = fixture();
         let path = parent.join("enrollment.json");

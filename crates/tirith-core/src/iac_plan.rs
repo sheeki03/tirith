@@ -865,8 +865,15 @@ mod tests {
         // buffer the child's complete stdout and check afterwards. 8 MiB far
         // exceeds any pipe buffer, so the child is still blocked mid-write when
         // the 1 KiB cap trips.
-        let executable = crate::trusted_child::resolve_system_helper("cat")
-            .expect("/bin/cat must resolve as a trusted system helper");
+        // Termux finds its own `cat` first, which is not a system helper.
+        #[cfg(target_os = "android")]
+        let executable = crate::trusted_child::resolve_system_helper_on_path(
+            "cat",
+            std::ffi::OsStr::new("/system/bin"),
+        );
+        #[cfg(not(target_os = "android"))]
+        let executable = crate::trusted_child::resolve_system_helper("cat");
+        let executable = executable.expect("/bin/cat must resolve as a trusted system helper");
         let fixture = tempfile::Builder::new()
             .prefix("tirith-iac-cap-")
             .tempfile()

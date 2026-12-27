@@ -2238,6 +2238,7 @@ mod tests {
         let path = root.path().join("hook");
         std::fs::write(&path, b"before").unwrap();
         let held = HeldShellInput::capture(&path, false).unwrap();
+        tirith_test_support::wait_for_new_file_time();
         let write = std::fs::write(&path, b"after!");
         #[cfg(windows)]
         {

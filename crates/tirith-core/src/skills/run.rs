@@ -794,7 +794,10 @@ mod tests {
         let found = check(&format!("node {globs} {script}"), project.path());
         assert_eq!(found, blocked, "a plain name is looked up first");
         assert!(started.elapsed() < Duration::from_secs(20));
-        assert!(may_run(&format!("node {globs}"), Some(project.path())));
+        // An Android app may not list `/`, so there the glob matches nothing.
+        if cfg!(not(target_os = "android")) {
+            assert!(may_run(&format!("node {globs}"), Some(project.path())));
+        }
 
         let cwd = Some(project.path());
         let runs = |input: &str, deadline| {

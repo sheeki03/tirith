@@ -427,7 +427,10 @@ mod tests {
 
         let provenance = provenance_of(&inspected);
         assert!(provenance.exists);
-        if Path::new("/usr/bin/file").is_file() || Path::new("/bin/file").is_file() {
+        // The `file` of Android 10 does not know `--brief`.
+        if cfg!(not(target_os = "android"))
+            && (Path::new("/usr/bin/file").is_file() || Path::new("/bin/file").is_file())
+        {
             // `file_brief` yields None both when the shadow is refused and when
             // the real utility misses its SHELL_TIMEOUT budget, and a loaded
             // runner does the latter often enough to redden CI. Retry so a
@@ -455,6 +458,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "the file utility of Android 10 does not know --brief"
+    )]
     fn provenance_file_probe_preserves_the_system_file_utility() {
         if !Path::new("/usr/bin/file").is_file() && !Path::new("/bin/file").is_file() {
             return;
