@@ -5,8 +5,8 @@ type in Bash, Zsh or Fish. It needs no root and no `sudo`.
 
 ## Install
 
-There is a download for 64-bit ARM devices with Android 7 or later. It starts
-with the first release after 0.5.4. In Termux:
+Since 0.5.5 there is a download for 64-bit ARM devices with Android 7 or later.
+In Termux:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/sheeki03/tirith/main/scripts/install.sh

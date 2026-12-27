@@ -66,10 +66,9 @@ every change in detail.
   repaired, and a record that was cut off no longer damages the next one.
 - **Offline mode** makes no audit upload and posts no webhook.
 
-Thank you to @jbhong, @waynesun09, @curryadmin and @MrPresidentWhite, who
-privately reported problems that this release fixes. The unchecked `PowerShell`
-tool in Claude Code is
+MrPresidentWhite reported the unchecked `PowerShell` tool in Claude Code:
 [GHSA-2f63-vmq6-854f](https://github.com/sheeki03/tirith/security/advisories/GHSA-2f63-vmq6-854f).
+Thanks to jbhong, waynesun09 and curryadmin for reporting missed patterns.
 
 ## Other fixes
 

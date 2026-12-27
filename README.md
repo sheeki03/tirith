@@ -689,8 +689,8 @@ TIRITH_ALLOW_UNSIGNED=1 sh install.sh
 tirith setup recommended
 ```
 
-This works in [Termux](https://termux.dev) on 64-bit ARM devices, from the first
-release after 0.5.4 on. It needs no root and no `sudo`. Termux has no package for
+This works in [Termux](https://termux.dev) on 64-bit ARM devices, from Tirith
+0.5.5 on. It needs no root and no `sudo`. Termux has no package for
 `cosign`, so the installer checks the checksum but not the signature. Update with
 `tirith update --allow-unsigned`. There is no npm package for Android.
 
@@ -972,9 +972,9 @@ See `mcp/clients/` for the host-specific guides that are available.
 **GitHub Action** with SARIF upload to GitHub Security tab:
 
 ```yaml
-- uses: sheeki03/tirith@v0.5.4
+- uses: sheeki03/tirith@v0.5.5
   with:
-    version: 0.5.4
+    version: 0.5.5
     fail_on: high
     sarif: true
 ```
@@ -1424,7 +1424,7 @@ Disable: `export TIRITH_LOG=0`
 - [Cookbook](docs/cookbook.md), policy examples for common setups
 - [Troubleshooting](docs/troubleshooting.md), shell quirks, latency, false positives
 - [Compatibility](docs/compatibility.md), stable vs experimental surface
-- [0.5.4 release notes](docs/release-notes-0.5.4.md), what the current release changes and how to upgrade, the [0.5.3 release notes](docs/release-notes-0.5.3.md) for agent skills and Rust 1.89, the [0.5.0 release notes](docs/release-notes-0.5.0.md) for the 0.5 line, and the [0.4.0 release notes](docs/release-notes-0.4.0.md) for the platform boundaries and publication contract it builds on
+- [0.5.5 release notes](docs/release-notes-0.5.5.md), what the current release changes and how to upgrade, the [0.5.4 release notes](docs/release-notes-0.5.4.md) for package lookups and the first setup, the [0.5.3 release notes](docs/release-notes-0.5.3.md) for agent skills and Rust 1.89, the [0.5.0 release notes](docs/release-notes-0.5.0.md) for the 0.5 line, and the [0.4.0 release notes](docs/release-notes-0.4.0.md) for the platform boundaries and publication contract it builds on
 - [Release checklist](docs/release-checklist.md), protected publication sequence and registry verification
 - [Security policy](SECURITY.md), vulnerability reporting
 - [Uninstall](docs/uninstall.md), clean removal per shell and package manager

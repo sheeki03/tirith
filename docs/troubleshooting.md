@@ -123,8 +123,8 @@ unauthenticated, or conflicting state still refuses; do not clear private
 receipt variables to bypass it.
 
 `exec zsh` and `exec fish` start a new shell in the same process. The private
-capability is lost with the old shell. Versions after 0.5.4 ask the kernel
-whether another program runs in that process now. If so, Tirith ends the
+capability is lost with the old shell. Since 0.5.5, Tirith asks the kernel
+whether another program runs in that process now. If so, it ends the
 registration of the old zsh or fish and registers the new shell. Unused
 approvals of the old shell stay invalid.
 
@@ -254,11 +254,13 @@ terminal refuses every command, `exec` too, and says so. If the file is gone, as
 after most Homebrew upgrades, Zsh and Fish refuse as well. Bash says once that
 protection is off and then runs commands without a check; with
 `TIRITH_BASH_PREEXEC_ENFORCE=1` it refuses them. A Zsh or Fish without receipts
-runs them too and says so each time.
+runs them too and says so each time. A Bash terminal that only warns, for example
+over SSH, prints the message for every command and keeps checking.
 
 Up to 0.5.4, Bash also remembered this as a failure of blocking: one Enter in an
 old terminal after `brew upgrade` left all later Bash terminals with warnings
-only. If `tirith doctor` reports the safe mode, run
+only. This can still happen once during the upgrade from 0.5.4, because open
+terminals keep the old hook. If `tirith doctor` reports the safe mode, run
 `tirith doctor --reset-bash-safe-mode` and open a new terminal.
 
 ## Wrong `tirith` binary on PATH

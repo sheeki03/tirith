@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-27
+
+Keeps full protection after `exec zsh` and `exec fish`, keeps Bash blocking after an upgrade, and protects the shells in Termux on Android. **Everyone who uses Bash should upgrade**: up to 0.5.4, one upgrade with an open Bash terminal could leave all later ones with warnings only.
+
 ### Added
 
 - **Android: a download for Termux (#261).** Releases contain a build for 64-bit ARM devices. `install.sh` installs it into Termux's own folder, without `sudo`, and `tirith update` updates it. Termux has no package for `cosign`, so both need the unsigned option and check the checksum only. There is no npm package for Android. Tirith now runs in Termux on an Android emulator and in Termux's ARM container for each change, with its shell hooks in real terminals. See [Android and Termux](docs/android-termux.md).
@@ -14,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`exec zsh` and `exec fish` keep full protection.** The new shell runs in the same process, so Tirith took it for the old one, refused to register it and fell back to an older mode without receipts. Tirith now asks the kernel whether another program runs in the process. If so, the registration of the old zsh or fish ends and the new shell gets its own. Loading the hook twice in the same shell is still refused, and unused approvals of the old shell stay invalid. A terminal that 0.5.4 or older registered needs to be opened again once. `exec` from Bash works as before: Tirith says that receipts are unavailable and asks for a new terminal. (#281)
-- **Bash: an upgrade with open terminals no longer turns blocking off.** Homebrew removes the old version during an upgrade. One Enter in a Bash terminal opened before it was enough: Tirith took the missing program for a failure of its Enter protection and remembered that, so every later Bash terminal only warned. If that happened to you, run `tirith doctor --reset-bash-safe-mode` and open a new terminal. `tirith doctor` shows whether you need it.
-- After an upgrade, an open terminal says that Tirith was updated or removed and that you need a new terminal. It said `invalid execution-receipt response`, `belongs to a different Tirith executable` or `No such file or directory`, for every command.
+- **Bash: an upgrade with open terminals no longer turns blocking off.** Homebrew removes the old version during an upgrade. One Enter in a Bash terminal opened before it was enough: Tirith took the missing program for a failure of its Enter protection and remembered that, so every later Bash terminal only warned. If that happened to you, run `tirith doctor --reset-bash-safe-mode` and open a new terminal. `tirith doctor` shows whether you need it. A terminal that is open during the upgrade to 0.5.5 still has the old hook, so close your Bash terminals first.
+- After the next upgrade, an open terminal says that Tirith was updated or removed and that you need a new terminal. It said `invalid execution-receipt response`, `belongs to a different Tirith executable` or `No such file or directory`, for every command.
 - Bash: when the protection of the Enter key had to stop, a `7` was added to the command on the line, so `kill 123` became `kill 1237`. The line now stays as you typed it.
 - **Android: Tirith can protect your shell.** `tirith init` and `tirith setup recommended` failed with "Permission denied", so no command was checked. Android lets an app pass through `/`, `/data` and `/data/data`, but not list them, and Tirith tried to. Restoring a checkpoint failed for the same reason. This also helps on Linux where you may not list `/home`. On Android 10, Tirith also refused every program, because the file system there has no access control lists.
 - **Android: Bash blocks.** The self-test had no folder for temporary files and failed, so Tirith only warned in Bash.
@@ -23,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Android and the static Linux build: `tirith trust add --scope project` works.** It failed with "project trust requires filesystem creation timestamps". It needs Android 11 or later.
 - **Android: `tirith daemon` answers.** It started, but refused every connection.
 - `tirith install` says on Android that it does not start package managers. It failed with an error about `/tmp`.
+- **The check of Git hooks reads only what is already on your computer.** With `tirith hooks guard on`, Git could download a missing hook while Tirith inspected a partial clone, with the program and the address from the repository's own settings. If a file is missing, the command is refused and the message says how to download it.
+- **A build receipt no longer starts the filters of a source folder.** Git runs the `clean` and `process` filters that the repository's own settings name to find out whether files were changed. If there are any, the receipt now says that this could not be determined. The same goes for a clean repository with submodules. Untracked files now count even if the repository turns them off in its settings.
+- `tirith check` and the other commands use the daemon only if it runs under your own account.
 
 ### Documentation
 
@@ -193,7 +200,8 @@ A security and reliability patch: no `tirith-core` library API is removed. Insta
 
 ### Thanks
 
-- @jbhong, @waynesun09, @curryadmin and @MrPresidentWhite privately reported problems that this release fixes. The unchecked `PowerShell` tool in Claude Code is [GHSA-2f63-vmq6-854f](https://github.com/sheeki03/tirith/security/advisories/GHSA-2f63-vmq6-854f).
+- MrPresidentWhite reported the unchecked `PowerShell` tool in Claude Code: [GHSA-2f63-vmq6-854f](https://github.com/sheeki03/tirith/security/advisories/GHSA-2f63-vmq6-854f).
+- Thanks to jbhong, waynesun09 and curryadmin for reporting missed patterns.
 
 ## [0.5.0] - 2026-11-02
 
@@ -702,7 +710,7 @@ documented release constraints rather than claims of complete enforcement.
 - SSRF bypass closed.
 - `allowlist_rules` policy field now enforced.
 - Webhook env-var hardening.
-- @juzleaf reported the SSRF bypass and the webhook problem: [GHSA-q9c3-8xjj-98h5](https://github.com/sheeki03/tirith/security/advisories/GHSA-q9c3-8xjj-98h5).
+- juzleaf reported the SSRF bypass and the webhook problem: [GHSA-q9c3-8xjj-98h5](https://github.com/sheeki03/tirith/security/advisories/GHSA-q9c3-8xjj-98h5).
 
 ## [0.2.8] - 2026-03-21
 
