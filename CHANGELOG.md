@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- `SECURITY.md` says how reports are handled: a shell, agent or tool that is never checked is a vulnerability. A dangerous command that Tirith misses in one spelling is a bug. It is fixed and credited here, without an advisory or a CVE.
+- The entries for 0.5.1 and 0.2.9 name the people who reported the problems.
+
 ## [0.5.4] - 2026-12-27
 
 Finds packages with known vulnerabilities, knows more malicious packages and sites, refuses fewer everyday commands, and leads from the installation to a working setup, in the terminal and in the dashboard. **Everyone on 0.5.3 should upgrade**: it dropped the answers about known vulnerabilities. Like 0.5.3, this patch number contains breaking changes for Rust callers of `tirith-core`; pin `tirith-core = "=0.5.3"` to stay on the old library. See the [release notes](docs/release-notes-0.5.4.md).
@@ -168,6 +173,10 @@ A security and reliability patch: no `tirith-core` library API is removed. Insta
 - The agent client guides state what `TIRITH_FAIL_OPEN=1` covers (checker errors, and hook input that cannot be parsed or carries no command), what the gateway entry registered by `tirith setup` covers, and the Windows pinned-interpreter exception. The 0.5.0 release notes say the same.
 - Corrected statements in the capsule, npm provenance, task envelope, output filter, prompt status, profiles, dashboard, ThreatDB freshness, LSP and cookbook guides, and refreshed the source line references in the enforcement coverage ledger.
 - Pull-request and research records under `docs/` carry a historical banner, and the remediation ledger READMEs state that their statuses were not reconciled with 0.5.0.
+
+### Thanks
+
+- @jbhong, @waynesun09, @curryadmin and @MrPresidentWhite privately reported problems that this release fixes. The unchecked `PowerShell` tool in Claude Code is [GHSA-2f63-vmq6-854f](https://github.com/sheeki03/tirith/security/advisories/GHSA-2f63-vmq6-854f).
 
 ## [0.5.0] - 2026-11-02
 
@@ -676,6 +685,7 @@ documented release constraints rather than claims of complete enforcement.
 - SSRF bypass closed.
 - `allowlist_rules` policy field now enforced.
 - Webhook env-var hardening.
+- @juzleaf reported the SSRF bypass and the webhook problem: [GHSA-q9c3-8xjj-98h5](https://github.com/sheeki03/tirith/security/advisories/GHSA-q9c3-8xjj-98h5).
 
 ## [0.2.8] - 2026-03-21
 
