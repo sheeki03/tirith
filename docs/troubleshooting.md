@@ -122,17 +122,18 @@ proven missing one is discarded without the old 30-second delay. Unreadable,
 unauthenticated, or conflicting state still refuses; do not clear private
 receipt variables to bypass it.
 
-`exec zsh`, `exec bash` and `exec fish` start a new shell in the same process.
-The private capability is lost with the old shell. Versions after 0.5.4 ask the
-kernel whether another program runs in that process now. If so, Tirith ends the
-old registration and registers the new shell. Unused approvals of the old shell
-stay invalid.
+`exec zsh` and `exec fish` start a new shell in the same process. The private
+capability is lost with the old shell. Versions after 0.5.4 ask the kernel
+whether another program runs in that process now. If so, Tirith ends the
+registration of the old zsh or fish and registers the new shell. Unused
+approvals of the old shell stay invalid.
 
 If you see `already has a protocol-v3 registration`, **open a new terminal or
 start a child shell** (`bash`, `zsh`, or `fish` without `exec`). Tirith won't
 issue a capability twice to the same shell, so re-sourcing the hook can't
-restore receipts. After an `exec` you see it only without the kernel's answer:
+restore receipts. After an `exec` you see it in these cases:
 
+- the old shell was Bash: Tirith keeps the registration of a live Bash process,
 - in a shell that 0.5.4 or an older version registered,
 - on Linux with address randomization turned off,
 - on a Unix system other than Linux and macOS.
@@ -250,8 +251,10 @@ files. Use `tirith doctor` to check which hook directory actually won.
 `exec zsh` and `exec bash` don't replace this step. An open terminal belongs to
 the Tirith program it started with. If an upgrade replaces that file, the
 terminal refuses every command, `exec` too, and says so. If the file is gone, as
-after most Homebrew upgrades, Zsh and Fish refuse as well; Bash warns once and
-then runs commands without a check.
+after most Homebrew upgrades, Zsh and Fish refuse as well. Bash says once that
+protection is off and then runs commands without a check; with
+`TIRITH_BASH_PREEXEC_ENFORCE=1` it refuses them. A Zsh or Fish without receipts
+runs them too and says so each time.
 
 Up to 0.5.4, Bash also remembered this as a failure of blocking: one Enter in an
 old terminal after `brew upgrade` left all later Bash terminals with warnings

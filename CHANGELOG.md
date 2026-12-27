@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`exec zsh`, `exec bash` and `exec fish` keep full protection.** The new shell runs in the same process, so Tirith took it for the old one, refused to register it and fell back to an older mode without receipts. Tirith now asks the kernel whether another program runs in the process. If so, the old registration ends and the new shell gets its own. Loading the hook twice in the same shell is still refused, and unused approvals of the old shell stay invalid. A terminal that 0.5.4 or older registered needs to be opened again once. (#281)
+- **`exec zsh` and `exec fish` keep full protection.** The new shell runs in the same process, so Tirith took it for the old one, refused to register it and fell back to an older mode without receipts. Tirith now asks the kernel whether another program runs in the process. If so, the registration of the old zsh or fish ends and the new shell gets its own. Loading the hook twice in the same shell is still refused, and unused approvals of the old shell stay invalid. A terminal that 0.5.4 or older registered needs to be opened again once. `exec` from Bash works as before: Tirith says that receipts are unavailable and asks for a new terminal. (#281)
 - **Bash: an upgrade with open terminals no longer turns blocking off.** Homebrew removes the old version during an upgrade. One Enter in a Bash terminal opened before it was enough: Tirith took the missing program for a failure of its Enter protection and remembered that, so every later Bash terminal only warned. If that happened to you, run `tirith doctor --reset-bash-safe-mode` and open a new terminal. `tirith doctor` shows whether you need it.
-- After an upgrade, an open terminal says that Tirith was updated or removed and that you need a new terminal. It said `invalid execution-receipt response` or `belongs to a different Tirith executable`, for every command.
+- After an upgrade, an open terminal says that Tirith was updated or removed and that you need a new terminal. It said `invalid execution-receipt response`, `belongs to a different Tirith executable` or `No such file or directory`, for every command.
+- Bash: when the protection of the Enter key had to stop, a `7` was added to the command on the line, so `kill 123` became `kill 1237`. The line now stays as you typed it.
 
 ## [0.5.4] - 2026-12-27
 
