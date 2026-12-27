@@ -760,6 +760,38 @@ mod tests {
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert!(Input::capture(fifo, 65, true, false).is_err())
         }
+        /// The walk passes a folder that may not be read. The private one at
+        /// its end must still have the right owner and mode.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[test]
+        fn private_parent_that_may_not_be_read_needs_the_right_owner_and_mode() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let root = root();
+            let parent = root.path().join("team-policy");
+            std::fs::create_dir(&parent).unwrap();
+            let path = parent.join("connection.json");
+            private_file(&path, &serde_json::to_vec(&record()).unwrap());
+            let capture = |mode| {
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+                Input::capture(path.clone(), MAX_CONNECTION_BYTES, true, true)
+            };
+            for wrong in [0o311, 0o310, 0o301, 0o333] {
+                assert!(
+                    matches!(capture(wrong), Err(ConnectionError::UnsafeStorage)),
+                    "{wrong:o}"
+                );
+            }
+            assert!(capture(0o300).unwrap().bytes().is_some());
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // Android's own `/data`: right on the way, wrong as the private one.
+            #[cfg(target_os = "android")]
+            for private_parent in [false, true] {
+                let path = PathBuf::from("/data/tirith-connection.json");
+                let input = Input::capture(path, MAX_CONNECTION_BYTES, true, private_parent);
+                assert_eq!(input.is_ok(), !private_parent);
+            }
+        }
         #[test]
         fn private_parent_and_mutated_ancestor_refuse() {
             let _shared_state = tirith_test_support::SharedStateGuard::acquire();

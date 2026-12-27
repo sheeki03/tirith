@@ -97,6 +97,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn retained_audit_handle_refuses_rebound_path_and_hardlinks() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let root = tempfile::tempdir().unwrap();

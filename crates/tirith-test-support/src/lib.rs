@@ -82,6 +82,14 @@ pub fn shared_global_state() -> SharedStateGuard {
     SharedStateGuard::acquire()
 }
 
+/// Wait until the next write gets a new file time.
+///
+/// Linux before 6.13, and so Android, stamps a file with the time of the last
+/// clock tick. Two writes within one tick (up to 10 ms) get the same time.
+pub fn wait_for_new_file_time() {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
 /// Exclusive side; tracks this thread's ownership for [`SharedStateGuard`].
 struct ExclusiveLock {
     _lock: RwLockWriteGuard<'static, ()>,

@@ -412,7 +412,7 @@ pub(super) fn facts(file: &File, private: bool) -> Result<Facts, E> {
 mod platform {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     pub(super) fn validate_aliases(path: &Path) -> Result<(), String> {
         // Permit only root-owned system aliases (for example macOS /var).
         // Every original ancestor is checked as well as the canonical chain;
@@ -428,29 +428,29 @@ mod platform {
         }
         Ok(())
     }
-    pub(super) fn directory(path: &Path) -> std::io::Result<File> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)
-    }
-    fn child(parent: &File, path: &Path, dir: bool) -> std::io::Result<File> {
+    fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
         use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::CString::new(
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| std::io::Error::other("component NUL"))
+    }
+    fn component(path: &Path) -> std::io::Result<std::ffi::CString> {
+        c_name(
             path.file_name()
-                .ok_or_else(|| std::io::Error::other("missing component"))?
-                .as_bytes(),
+                .ok_or_else(|| std::io::Error::other("missing component"))?,
         )
-        .map_err(|_| std::io::Error::other("component NUL"))?;
+    }
+    pub(super) fn directory(path: &Path) -> std::io::Result<File> {
+        crate::util::open_ancestor_directory(None, &c_name(path.as_os_str())?)
+    }
+    pub(super) fn directory_at(parent: &File, path: &Path) -> std::io::Result<File> {
+        crate::util::open_ancestor_directory(Some(parent), &component(path)?)
+    }
+    pub(super) fn file_at(parent: &File, path: &Path) -> std::io::Result<File> {
+        let name = component(path)?;
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY
-                    | libc::O_NOFOLLOW
-                    | libc::O_CLOEXEC
-                    | libc::O_NONBLOCK
-                    | if dir { libc::O_DIRECTORY } else { 0 },
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -458,12 +458,6 @@ mod platform {
         } else {
             Ok(unsafe { File::from_raw_fd(fd) })
         }
-    }
-    pub(super) fn directory_at(parent: &File, path: &Path) -> std::io::Result<File> {
-        child(parent, path, true)
-    }
-    pub(super) fn file_at(parent: &File, path: &Path) -> std::io::Result<File> {
-        child(parent, path, false)
     }
     pub(super) fn security(file: &File) -> Result<Vec<u8>, String> {
         let m = file.metadata().map_err(|_| "metadata")?;
@@ -477,6 +471,9 @@ mod platform {
     ) -> Result<(), String> {
         let m = file.metadata().map_err(|_| "metadata")?;
         let uid = unsafe { libc::geteuid() };
+        if directory && !private && crate::util::is_android_private_directory(&m) {
+            return validate_acl(file, private);
+        }
         if m.is_dir() != directory || (!directory && !m.is_file()) || ![0, uid].contains(&m.uid()) {
             return Err("type/owner".into());
         }

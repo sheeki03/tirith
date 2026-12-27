@@ -1259,7 +1259,8 @@ fn validate_unix_owner_and_mode(
 ) -> Result<(), TrustedExecutableError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    if metadata.uid() != 0 && metadata.uid() != effective_uid {
+    let android_private = directory && crate::util::is_android_private_directory(metadata);
+    if metadata.uid() != 0 && metadata.uid() != effective_uid && !android_private {
         return Err(TrustedExecutableError::InvalidPath {
             path: path.to_path_buf(),
             reason: format!(
@@ -1275,7 +1276,8 @@ fn validate_unix_owner_and_mode(
     // Only root:root group-write is treated as administrative, since ordinary
     // principals cannot join gid 0. All other group-writable components fail.
     let root_group_writable = metadata.uid() == 0 && metadata.gid() == 0;
-    let untrusted_group_writable = metadata.mode() & 0o020 != 0 && !root_group_writable;
+    let untrusted_group_writable =
+        metadata.mode() & 0o020 != 0 && !root_group_writable && !android_private;
     if world_writable || untrusted_group_writable {
         // A root-owned sticky directory (for example /tmp) protects entries
         // owned by another user. The resolver separately denies temp roots, but
