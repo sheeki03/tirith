@@ -103,29 +103,19 @@ impl DirectoryIdentity {
             .identity()
             .map_err(|_| "filesystem identity is unsupported")?;
         let created = directory
-            .metadata()
-            .and_then(|metadata| metadata.created())
-            .map_err(|_| "project trust requires filesystem creation timestamps")?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "filesystem creation timestamp is unsupported")?;
+            .created()
+            .ok_or("project trust requires filesystem creation timestamps")?;
         let current = crate::util::dirfd::DirCapability::open_root(&canonical_path)
             .map_err(|_| "directory changed while being identified")?;
-        if current.identity().ok() != Some((device, inode))
-            || current
-                .metadata()
-                .and_then(|metadata| metadata.created())
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                != Some(created)
-        {
+        if current.identity().ok() != Some((device, inode)) || current.created() != Some(created) {
             return Err("directory changed while being identified".into());
         }
         Ok(Self {
             canonical_path,
             device,
             inode,
-            created_seconds: created.as_secs(),
-            created_nanos: created.subsec_nanos(),
+            created_seconds: created.0,
+            created_nanos: created.1,
         })
     }
 }

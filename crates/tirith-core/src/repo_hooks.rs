@@ -1359,7 +1359,11 @@ fn trusted_git_executable() -> Result<crate::trusted_child::TrustedExecutable, &
         Path::new(r"C:\Program Files\Git\bin\git.exe"),
         Path::new(r"C:\Program Files (x86)\Git\cmd\git.exe"),
     ];
-    #[cfg(not(windows))]
+    // Android has no system Git. Termux's is the one that the inspected command
+    // will run, and no other app can change it.
+    #[cfg(target_os = "android")]
+    let candidates = [Path::new("/data/data/com.termux/files/usr/bin/git")];
+    #[cfg(not(any(windows, target_os = "android")))]
     let candidates = [Path::new("/usr/bin/git"), Path::new("/bin/git")];
     TRUSTED_GIT_EXECUTABLE
         .get_or_init(|| {
@@ -4668,6 +4672,26 @@ mod tests {
         let paths = incoming_surface_pathspecs(&[".hooks[1]*?\\literal".to_string()]);
         assert!(paths.iter().all(|path| path.starts_with(":(literal)")));
         assert!(paths.contains(&":(literal).hooks[1]*?\\literal".to_string()));
+    }
+
+    /// A Git that comes first in PATH must not be the one that inspects hooks.
+    #[cfg(unix)]
+    #[test]
+    fn trusted_git_is_not_taken_from_the_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let planted = state.roots().home.join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("git"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(planted.join("git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        state.set_env("PATH", &planted);
+
+        let used = trusted_git_path();
+        assert!(!used.as_ref().is_some_and(|path| path.starts_with(&planted)));
+        #[cfg(target_os = "android")]
+        assert!(used.is_none_or(|path| path.starts_with("/data/data/com.termux/files/usr")));
     }
 
     #[test]

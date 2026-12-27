@@ -2455,6 +2455,10 @@ fn the_read_gate_refuses_every_never_read_profile_store_by_name() {
 /// cookie jar and read it in full.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    target_os = "android",
+    ignore = "an Android app may not make hard links"
+)]
 fn a_hard_linked_file_inside_a_tree_is_refused_and_never_hashed() {
     let _shared_state = tirith_test_support::SharedStateGuard::acquire();
     let root = temp();

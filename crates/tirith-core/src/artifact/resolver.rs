@@ -916,6 +916,10 @@ fn validate_resolver_trust_directory(directory: &Path) -> Result<(), String> {
         for component in canonical.ancestors() {
             let metadata = std::fs::metadata(component)
                 .map_err(|error| format!("cannot stat {}: {error}", component.display()))?;
+            if crate::util::is_android_private_directory(&metadata) {
+                crate::trusted_child::reject_unix_extended_acl(component, true)?;
+                continue;
+            }
             if metadata.uid() != 0 && metadata.uid() != effective_uid {
                 return Err(format!(
                     "resolver trust directory ancestor {} has foreign owner uid {}",
@@ -1765,6 +1769,33 @@ mod tests {
 
         let error = validate_resolver_trust_directory(directory.path()).unwrap_err();
         assert!(error.contains("ACL grants mutation"), "{error}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn resolver_trust_directory_rejects_an_ancestor_that_others_can_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let environment = GlobalStateGuard::new().expect("isolate resolver environment");
+        let host_home = environment
+            .previous_env("HOME")
+            .expect("this test requires the pre-guard HOME")
+            .to_os_string();
+        // Not in the temporary folder, which is refused for its place alone.
+        let ancestor = tempfile::Builder::new()
+            .prefix("tirith-resolver-mode-")
+            .tempdir_in(PathBuf::from(host_home))
+            .unwrap();
+        let directory = ancestor.path().join("trust");
+        std::fs::create_dir(&directory).unwrap();
+        let validate = |mode| {
+            std::fs::set_permissions(ancestor.path(), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            validate_resolver_trust_directory(&directory)
+        };
+        assert!(validate(0o755).is_ok());
+        let error = validate(0o777).unwrap_err();
+        assert!(error.contains("group/world writable"));
     }
 
     // ---- fake executables (unix) -------------------------------------------

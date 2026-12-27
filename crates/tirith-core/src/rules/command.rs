@@ -24714,6 +24714,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "android", ignore = "Android has no /bin/bash")]
     fn c05_fd_order_controls_match_real_bash_descriptor_semantics() {
         let positive = std::process::Command::new("/bin/bash")
             .args([

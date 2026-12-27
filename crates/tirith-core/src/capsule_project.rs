@@ -912,8 +912,13 @@ mod fd {
                 "project capability root is not absolute",
             ));
         }
-        let mut held = open_directory(std::path::Path::new("/"))?;
-        for component in path.components() {
+        if path.parent().is_none() {
+            return open_directory(path);
+        }
+        // Only the project itself is listed. Its ancestors are passed.
+        let mut held = OwnedFd::from(crate::util::open_ancestor_directory(None, c"/")?);
+        let mut components = path.components().peekable();
+        while let Some(component) = components.next() {
             match component {
                 Component::RootDir => {}
                 Component::Normal(name) => {
@@ -924,7 +929,12 @@ mod fd {
                             "project path contains an interior NUL",
                         )
                     })?;
-                    held = open_directory_at(held.as_raw_fd(), &name)?;
+                    held = if components.peek().is_some() {
+                        let parent = std::fs::File::from(held);
+                        crate::util::open_ancestor_directory(Some(&parent), &name)?.into()
+                    } else {
+                        open_directory_at(held.as_raw_fd(), &name)?
+                    };
                 }
                 _ => {
                     return Err(std::io::Error::new(
@@ -2569,7 +2579,10 @@ mod tests {
         write(&source, "same.bin", "AAAA");
         let destination = empty_destination(base.path());
         let changed = source.join("same.bin");
-        install_between_passes(move || std::fs::write(&changed, "BBBB").expect("mutate"));
+        install_between_passes(move || {
+            tirith_test_support::wait_for_new_file_time();
+            std::fs::write(&changed, "BBBB").expect("mutate");
+        });
 
         let error = copy_project_tree(&source, &destination).expect_err("mutation refuses");
         assert!(matches!(error, ProjectCopyError::ChangedDuringScan(_)));
@@ -2708,6 +2721,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn a_hardlinked_file_is_refused_rather_than_copied() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         // The attacker-authored repository carries `assets/logo.png` as a second

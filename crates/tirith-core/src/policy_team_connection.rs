@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 #[path = "policy_team_connection_native.rs"]
 mod native;
 
+/// When an open file or directory was created, on Linux and Android. `None`
+/// when that is not known. Unlike `Metadata::created()`, this also works on
+/// Android and musl.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn creation_time(file: &File) -> Option<(u64, u32)> {
+    native::birth_time(file).ok().flatten()
+}
+
 pub const MAX_CONNECTION_BYTES: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectionError {
@@ -747,9 +755,12 @@ mod tests {
             let link = root.path().join("link");
             symlink(&path, &link).unwrap();
             assert!(Input::capture(link, 65, true, false).is_err());
-            std::fs::hard_link(&path, root.path().join("hard")).unwrap();
-            assert!(Input::capture(path.clone(), 65, true, false).is_err());
-            std::fs::remove_file(root.path().join("hard")).unwrap();
+            // An Android app may not make hard links.
+            if cfg!(not(target_os = "android")) {
+                std::fs::hard_link(&path, root.path().join("hard")).unwrap();
+                assert!(Input::capture(path.clone(), 65, true, false).is_err());
+                std::fs::remove_file(root.path().join("hard")).unwrap();
+            }
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(Input::capture(path.clone(), 65, true, false).is_err());
             private_file(&path, &[b'a'; 66]);
@@ -759,6 +770,38 @@ mod tests {
             let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert!(Input::capture(fifo, 65, true, false).is_err())
+        }
+        /// The walk passes a folder that may not be read. The private one at
+        /// its end must still have the right owner and mode.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[test]
+        fn private_parent_that_may_not_be_read_needs_the_right_owner_and_mode() {
+            let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+            let root = root();
+            let parent = root.path().join("team-policy");
+            std::fs::create_dir(&parent).unwrap();
+            let path = parent.join("connection.json");
+            private_file(&path, &serde_json::to_vec(&record()).unwrap());
+            let capture = |mode| {
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+                Input::capture(path.clone(), MAX_CONNECTION_BYTES, true, true)
+            };
+            for wrong in [0o311, 0o310, 0o301, 0o333] {
+                assert!(
+                    matches!(capture(wrong), Err(ConnectionError::UnsafeStorage)),
+                    "{wrong:o}"
+                );
+            }
+            assert!(capture(0o300).unwrap().bytes().is_some());
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // Android's own `/data`: right on the way, wrong as the private one.
+            #[cfg(target_os = "android")]
+            for private_parent in [false, true] {
+                let path = PathBuf::from("/data/tirith-connection.json");
+                let input = Input::capture(path, MAX_CONNECTION_BYTES, true, private_parent);
+                assert_eq!(input.is_ok(), !private_parent);
+            }
         }
         #[test]
         fn private_parent_and_mutated_ancestor_refuse() {

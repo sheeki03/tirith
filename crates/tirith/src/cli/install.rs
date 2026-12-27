@@ -862,6 +862,14 @@ impl TrustedInstallEnvironment {
             "NO_COLOR",
         ];
 
+        // Android has neither an account home nor a system package manager, and
+        // Tirith has no containment there to start one of Termux's safely.
+        if cfg!(target_os = "android") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "`tirith install` does not work on Android; run the package manager itself, the shell hook checks that command",
+            ));
+        }
         let account_home = trusted_account_home()?;
         let presentation = PRESENTATION_NAMES
             .iter()
@@ -5373,6 +5381,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn source_binding_rejects_config_created_or_changed_after_analysis() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let created_dir = tempfile::tempdir().unwrap();
@@ -5456,6 +5468,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn captured_manifest_analysis_and_pre_spawn_verification_share_one_snapshot() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5512,6 +5528,10 @@ mod tests {
 
     #[test]
     #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn source_binding_uses_lossless_non_utf8_cwd_for_npm_inputs() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use std::os::unix::ffi::OsStringExt as _;
@@ -5553,6 +5573,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn process_runner_rejects_source_race_before_the_child_executes() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5610,6 +5634,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn process_runner_rechecks_the_retained_permit_at_the_spawn_seam() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5671,6 +5699,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn source_binding_pins_npm_and_pip_to_official_sources() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5740,6 +5772,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn source_binding_isolates_cargo_config_and_preserves_install_root() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5769,6 +5805,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn cargo_runtime_executable_and_linker_overrides_are_scrubbed() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5825,6 +5865,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn every_install_manager_uses_a_minimal_execution_environment() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -5979,6 +6023,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn cargo_rustup_state_uses_os_home_not_environment_selection() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -6028,6 +6076,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn capture_ignores_hostile_ambient_path_and_profile_selectors() {
         const CHILD_MARKER: &str = "TIRITH_INSTALL_ENV_CAPTURE_CHILD";
         const ATTACKER_PATH_ROOT: &str = "TIRITH_INSTALL_ENV_ATTACKER_PATH_ROOT";
@@ -6162,6 +6214,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn cargo_output_paths_are_bound_before_isolating_project_build_config() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let directory = tempfile::tempdir().unwrap();
@@ -6455,6 +6511,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "tirith install does not run on Android"
+    )]
     fn executable_binding_rejects_unsealed_script_proxy_retargeting() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         use std::os::unix::fs::{symlink, PermissionsExt as _};

@@ -111,7 +111,10 @@ mod tests {
         assert!(lease.validate(identity).is_err());
         assert_eq!(file.metadata().unwrap().len(), 3);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::hard_link(&path, root.path().join("alias")).unwrap();
-        assert!(open_existing_in_place(&path, root.path()).is_err());
+        // An Android app may not make hard links.
+        if cfg!(not(target_os = "android")) {
+            fs::hard_link(&path, root.path().join("alias")).unwrap();
+            assert!(open_existing_in_place(&path, root.path()).is_err());
+        }
     }
 }
