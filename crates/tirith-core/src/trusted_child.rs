@@ -1632,6 +1632,8 @@ const ROOT_MANAGED_SYSTEM_HELPER_BINS: &[&str] = &[
     "/opt/local/sbin",
     "/run/current-system/sw/bin",
     "/nix/var/nix/profiles/default/bin",
+    #[cfg(target_os = "android")]
+    "/system/bin",
 ];
 
 #[cfg(unix)]

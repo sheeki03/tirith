@@ -67,6 +67,15 @@ installer=$here/install.sh
 [[ -e "$installer" ]] || installer=$here/../../scripts/install.sh
 cp "$archive" "$work/tirith-aarch64-linux-android.tar.gz"
 (cd "$work" && sha256sum tirith-aarch64-linux-android.tar.gz >checksums.txt)
+# Without `cosign` in Termux, only the documented option allows an installation.
+install_unsigned() { TIRITH_ALLOW_UNSIGNED=1 install_with_installer; }
+install_changed_archive() {
+  local work=$work/changed
+  mkdir "$work"
+  cp "$archive" "$work/tirith-aarch64-linux-android.tar.gz"
+  printf '%064d  tirith-aarch64-linux-android.tar.gz\n' 0 >"$work/checksums.txt"
+  install_unsigned
+}
 install_with_installer() {
   WORK=$work INSTALLER=$installer sh -c '
     TIRITH_INSTALL_SH_LIB=1 . "$INSTALLER"
@@ -74,13 +83,15 @@ install_with_installer() {
     resolve_latest_version() { :; }
     download_url() { printf "%s/%s\n" "$WORK" "$1"; }
     fetch() { cp "$1" "$2"; }
-    verify_cosign() { :; }
     run_root() { echo "asked for root"; exit 99; }
     main
   '
 }
 if [[ $(uname -m) == aarch64 ]]; then
-  expect 'install.sh installs it' 0 '' install_with_installer
+  expect 'install.sh asks for a signature check' 1 'cosign is required' install_with_installer
+  expect 'install.sh refuses a changed archive' 1 'Checksum verification failed' install_changed_archive
+  if [[ -e "$PREFIX/bin/tirith" ]]; then fail 'neither of them installed anything'; else pass 'neither of them installed anything'; fi
+  expect 'install.sh installs it' 0 'checksum only' install_unsigned
   if cmp -s "$work/tirith" "$PREFIX/bin/tirith"; then pass 'install.sh used $PREFIX/bin'; else fail 'install.sh used $PREFIX/bin'; fi
 else
   expect 'install.sh refuses a processor without a download' 1 '64-bit ARM' install_with_installer

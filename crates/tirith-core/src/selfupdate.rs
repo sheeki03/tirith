@@ -204,6 +204,20 @@ pub fn detect_install_method(canonical_path: &Path) -> InstallMethod {
         return InstallMethod::SelfManaged;
     }
 
+    // Termux on Android: install.sh puts the binary in `$PREFIX/bin`, where every
+    // file belongs to the app's own user. A binary that dpkg installed is not ours.
+    if components.ends_with(&["com.termux", "files", "usr", "bin", "tirith"]) {
+        let owned_by_dpkg = canonical_path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|prefix| prefix.join("var/lib/dpkg/info/tirith.list").exists());
+        return if owned_by_dpkg {
+            InstallMethod::Unknown
+        } else {
+            InstallMethod::SelfManaged
+        };
+    }
+
     // Anything else: unknown (non-replaceable).
     InstallMethod::Unknown
 }
@@ -276,6 +290,7 @@ fn published_release_target(target: &str) -> Option<&'static str> {
         "x86_64-unknown-linux-gnu" => Some("x86_64-unknown-linux-gnu"),
         "aarch64-unknown-linux-gnu" => Some("aarch64-unknown-linux-gnu"),
         "aarch64-unknown-linux-musl" => Some("aarch64-unknown-linux-musl"),
+        "aarch64-linux-android" => Some("aarch64-linux-android"),
         "x86_64-pc-windows-msvc" => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
@@ -554,6 +569,21 @@ mod tests {
     }
 
     #[test]
+    fn detect_termux_install_unless_dpkg_owns_it() {
+        let p = PathBuf::from("/data/data/com.termux/files/usr/bin/tirith");
+        assert_eq!(detect_install_method(&p), InstallMethod::SelfManaged);
+
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path().join("com.termux/files/usr");
+        let info = prefix.join("var/lib/dpkg/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let p = prefix.join("bin/tirith");
+        assert_eq!(detect_install_method(&p), InstallMethod::SelfManaged);
+        std::fs::write(info.join("tirith.list"), "").unwrap();
+        assert_eq!(detect_install_method(&p), InstallMethod::Unknown);
+    }
+
+    #[test]
     fn detect_system_path_is_unknown_not_self_managed() {
         // A /usr/bin binary is package-managed; must NOT be self-managed (else
         // `update` could clobber it).
@@ -775,6 +805,7 @@ mod tests {
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "aarch64-unknown-linux-musl",
+            "aarch64-linux-android",
             "x86_64-pc-windows-msvc",
         ] {
             assert_eq!(published_release_target(target), Some(target));
@@ -787,7 +818,7 @@ mod tests {
             "x86_64-unknown-linux-musl",
             "x86_64-unknown-linux-gnux32",
             "x86_64-pc-windows-gnu",
-            "aarch64-linux-android",
+            "x86_64-linux-android",
             "x86_64-unknown-freebsd",
             "unknown-target",
         ] {

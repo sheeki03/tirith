@@ -2895,13 +2895,17 @@ fn cosign_program() -> Option<PathBuf> {
 /// `TRUSTED_ZSH_SEARCH_DIRS`. Global root-owned locations only: no per-user
 /// profile, because a same-UID writer must not be able to choose the archiver
 /// that unpacks a release during self-update.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 const TRUSTED_TAR_SEARCH_DIRS: [&str; 4] = [
     "/bin",
     "/usr/bin",
     "/run/current-system/sw/bin",
     "/nix/var/nix/profiles/default/bin",
 ];
+
+/// Android ships `tar` here. Termux has its own, but the app can replace that one.
+#[cfg(target_os = "android")]
+const TRUSTED_TAR_SEARCH_DIRS: [&str; 1] = ["/system/bin"];
 
 /// Note the privileged installer below still calls `/usr/bin/tar` (alongside
 /// `/usr/bin/install` and `/usr/bin/sha256sum`) through `run_as_root`. That is a
@@ -2981,10 +2985,17 @@ fn extract_tirith_binary(
             let spec = ChildSpec::new(
                 [
                     std::ffi::OsString::from("--no-same-owner"),
+                    // The `tar` of Android 10 follows `../` and links in the
+                    // name of a member. Only `tirith` itself is unpacked: the
+                    // name at the end also stands for everything below it.
+                    #[cfg(target_os = "android")]
+                    format!("--exclude={binary_name}/*").into(),
                     "-xzf".into(),
                     archive.as_os_str().to_owned(),
                     "-C".into(),
                     extract_dir.as_os_str().to_owned(),
+                    #[cfg(target_os = "android")]
+                    binary_name.into(),
                 ],
                 ChildLimits::new(Duration::from_secs(120), 64 * 1024, 64 * 1024),
             );
@@ -3845,6 +3856,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn trusted_tar_search_is_fixed_to_global_root_managed_directories() {
+        #[cfg(not(target_os = "android"))]
         assert_eq!(
             TRUSTED_TAR_SEARCH_DIRS,
             [
@@ -3854,6 +3866,9 @@ mod tests {
                 "/nix/var/nix/profiles/default/bin",
             ]
         );
+        // Not Termux's folder: the app can change the programs in it.
+        #[cfg(target_os = "android")]
+        assert_eq!(TRUSTED_TAR_SEARCH_DIRS, ["/system/bin"]);
         assert!(TRUSTED_TAR_SEARCH_DIRS.iter().all(|path| {
             path.starts_with('/')
                 && !path.contains("per-user")
@@ -4231,6 +4246,16 @@ mod tests {
 
     #[cfg(unix)]
     fn write_test_targz(path: &Path, members: &[(&str, &[u8])]) {
+        write_test_targz_with_link(path, None, members);
+    }
+
+    /// `link` is the name and the target of a symbolic link before `members`.
+    #[cfg(unix)]
+    fn write_test_targz_with_link(
+        path: &Path,
+        link: Option<(&str, &str)>,
+        members: &[(&str, &[u8])],
+    ) {
         fn write_octal(field: &mut [u8], value: usize) {
             field.fill(b'0');
             let encoded = format!("{value:o}");
@@ -4252,7 +4277,11 @@ mod tests {
         }
 
         let mut tar = Vec::new();
-        for &(name, contents) in members {
+        let link = link.map(|(name, target)| (name, &b""[..], Some(target)));
+        let files = members
+            .iter()
+            .map(|&(name, contents)| (name, contents, None));
+        for (name, contents, target) in link.into_iter().chain(files) {
             let name = name.as_bytes();
             assert!(name.len() <= 100, "test tar member name is too long");
             let mut header = [0u8; 512];
@@ -4264,6 +4293,10 @@ mod tests {
             write_octal(&mut header[136..148], 0);
             header[148..156].fill(b' ');
             header[156] = b'0';
+            if let Some(target) = target {
+                header[156] = b'2';
+                header[157..157 + target.len()].copy_from_slice(target.as_bytes());
+            }
             header[257..263].copy_from_slice(b"ustar\0");
             header[263..265].copy_from_slice(b"00");
             let checksum: usize = header.iter().map(|byte| usize::from(*byte)).sum();
@@ -5151,28 +5184,35 @@ mod tests {
         );
     }
 
-    /// F21 / F1: a `../`-prefixed archive MEMBER must not write outside the
-    /// extraction dir. `tar` strips the leading `../`, so the member never lands
-    /// and extraction fails cleanly with nothing written to the parent.
+    /// F21 / F1: an archive MEMBER must not write outside the extraction dir,
+    /// neither with `../` in its name nor through a link that the archive has
+    /// brought along. The names below `tirith` are the ones that a `tar` still
+    /// unpacks when it was asked for `tirith` only.
     #[cfg(unix)]
     #[test]
     fn extract_tirith_binary_dotdot_member_writes_nothing_outside() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
-        let dir = tempfile::tempdir().unwrap();
-        // Archive the member under a `../escaped-tirith` name.
-        let archive = dir.path().join("tirith-x86_64-unknown-linux-gnu.tar.gz");
-        write_test_targz(&archive, &[("../escaped-tirith", b"PAYLOAD")]);
+        for (link, member) in [
+            (None, "../escaped-tirith"),
+            (None, "tirith/../../escaped-tirith"),
+            (None, "./tirith/../../escaped-tirith"),
+            (Some(("tirith", "..")), "tirith/escaped-tirith"),
+            (Some(("tirith", "../escaped-tirith")), "tirith"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("tirith-x86_64-unknown-linux-gnu.tar.gz");
+            write_test_targz_with_link(&archive, link, &[(member, b"PAYLOAD")]);
 
-        let workdir = dir.path().join("work");
-        std::fs::create_dir_all(&workdir).unwrap();
-        let leak = workdir.join("escaped-tirith");
-        let _ = extract_tirith_binary_for_test(&archive, "x86_64-unknown-linux-gnu", &workdir);
+            let workdir = dir.path().join("work");
+            std::fs::create_dir_all(&workdir).unwrap();
+            let _ = extract_tirith_binary_for_test(&archive, "x86_64-unknown-linux-gnu", &workdir);
 
-        // The `../`-prefixed member must not have escaped into `work/`.
-        assert!(
-            !leak.exists(),
-            "a `../`-prefixed archive member must not be written outside the extract dir"
-        );
+            let written: Vec<_> = std::fs::read_dir(&workdir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(written, ["extracted"], "{link:?} {member}");
+        }
     }
 
     /// F21 / F1: the containment check rejects ESCAPES, not in-bounds files — a
