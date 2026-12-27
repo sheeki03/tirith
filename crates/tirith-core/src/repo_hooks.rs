@@ -1450,6 +1450,9 @@ fn hardened_git_argv(repo_root: &Path, args: &[String], disable_hooks: bool) -> 
         OsString::from("core.untrackedCache=false"),
         OsString::from("-c"),
         OsString::from("credential.helper="),
+        // See `GIT_ALLOW_PROTOCOL` in `run_trusted_git_inner`.
+        OsString::from("-c"),
+        OsString::from("alias.remote-none=version"),
     ];
     if disable_hooks {
         hardened.splice(
@@ -1481,7 +1484,14 @@ fn run_trusted_git_inner(
     )
     .env("LC_ALL", "C")
     .env("GIT_OPTIONAL_LOCKS", "0")
-    .env("GIT_TERMINAL_PROMPT", "0");
+    .env("GIT_TERMINAL_PROMPT", "0")
+    // In a partial clone Git fetches a missing object, with the program and the
+    // address that the repository's own config names. An inspection must do
+    // neither. Older Git knows only the second variable, a list of the allowed
+    // protocols. For an address `none::x` it would start `git remote-none`, so
+    // `hardened_git_argv` sets that alias before the repository can.
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_ALLOW_PROTOCOL", "none");
     #[cfg(windows)]
     {
         // A custom Windows environment must retain the OS location needed by
@@ -1551,7 +1561,10 @@ fn resolve_object(repo_root: &Path, expression: &str) -> Result<String, &'static
     ];
     let output = run_trusted_git(repo_root, &args, 256)?;
     if !output.success {
-        return Err("Git destination object could not be resolved before update");
+        return Err(
+            "Git destination object could not be resolved before update. In a partial clone, \
+             `git show <branch>:<hook file>` downloads it; then try again",
+        );
     }
     let oid = std::str::from_utf8(&output.stdout)
         .ok()
@@ -1918,7 +1931,10 @@ fn scan_git_surface_blobs(
             let args = vec!["cat-file".to_string(), "blob".to_string(), blob.oid.clone()];
             let output = run_trusted_git(repo_root, &args, MAX_HOOK_BODY_SIZE as usize)?;
             if !output.success {
-                return Err("destination hook blob could not be read from the object database");
+                return Err(
+                    "destination hook blob could not be read from the object database. In a \
+                     partial clone, `git show <branch>:<hook file>` downloads it; then try again",
+                );
             }
             let body = String::from_utf8(output.stdout)
                 .map_err(|_| "destination hook blob is not valid UTF-8")?;
@@ -6041,6 +6057,129 @@ pre-commit:
             "a blocked lefthook.yml must surface a High fail-closed finding under a git leader, got {:?}",
             findings
         );
+    }
+
+    /// A repository can name the program that fetches a missing object. Reading
+    /// its hooks must not start that program.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_hook_blob_is_not_fetched_with_the_repositorys_program() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let root = tempdir().unwrap();
+        let repository = root.path().join("repository");
+        std::fs::create_dir(&repository).unwrap();
+        init_real_git_repo(&repository);
+        let base = current_branch(&repository);
+        git_ok(&repository, &["checkout", "-q", "-b", "incoming"]);
+        write(
+            &repository,
+            ".husky/post-checkout",
+            "#!/bin/sh\necho incoming\n",
+        );
+        git_ok(&repository, &["add", "--", "."]);
+        git_ok(&repository, &["commit", "-q", "-m", "incoming hook"]);
+        let blob = git_ok(&repository, &["rev-parse", "incoming:.husky/post-checkout"]);
+        let blob = String::from_utf8(blob).unwrap();
+        let blob = blob.trim();
+        git_ok(&repository, &["checkout", "-q", &base]);
+
+        let started = root.path().join("started");
+        let program = root.path().join("program");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", started.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", root.path().to_str().unwrap()),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", program.to_str().unwrap()),
+        ] {
+            git_ok(&repository, &["config", key, value]);
+        }
+        let object = format!(".git/objects/{}/{}", &blob[..2], &blob[2..]);
+        std::fs::remove_file(repository.join(object)).unwrap();
+
+        let findings = scan_triggered_by_command(
+            Some(&repository),
+            "git",
+            &["checkout".to_string(), "incoming".to_string()],
+        )
+        .expect("updating Git command must trigger");
+        assert!(!started.exists(), "the inspection started the program");
+        assert!(
+            findings.iter().any(|finding| finding.is_high()),
+            "a hook that cannot be read must stay refused: {findings:?}"
+        );
+    }
+
+    /// Older Git does not know `GIT_NO_LAZY_FETCH`, so this leaves it out.
+    #[cfg(unix)]
+    #[test]
+    fn older_git_does_not_start_a_transport_that_the_repository_defines() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let root = tempdir().unwrap();
+        let repository = root.path().join("repository");
+        std::fs::create_dir(&repository).unwrap();
+        init_real_git_repo(&repository);
+        write(&repository, "file", "content\n");
+        git_ok(&repository, &["add", "--", "."]);
+        git_ok(&repository, &["commit", "-q", "-m", "file"]);
+        let blob = String::from_utf8(git_ok(&repository, &["rev-parse", "HEAD:file"])).unwrap();
+        let blob = blob.trim();
+
+        let started = root.path().join("started");
+        let program = root.path().join("program");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", started.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.url", "none::x"),
+            ("alias.remote-none", &format!("!{}", program.display())),
+        ] {
+            git_ok(&repository, &["config", key, value]);
+        }
+        let object = format!(".git/objects/{}/{}", &blob[..2], &blob[2..]);
+        std::fs::remove_file(repository.join(object)).unwrap();
+
+        let read = |argv: Vec<OsString>| {
+            let git = trusted_git_executable().unwrap();
+            let output = std::process::Command::new(git.path())
+                .args(argv)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ALLOW_PROTOCOL", "none")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+        };
+        let args = ["cat-file", "blob", blob].map(str::to_string);
+        read(hardened_git_argv(&repository, &args, true));
+        assert!(!started.exists(), "the inspection started the program");
+
+        // Without the alias of its own, the same call starts it.
+        let mut unprotected = hardened_git_argv(&repository, &args, true);
+        let alias = unprotected
+            .iter()
+            .position(|arg| arg == "alias.remote-none=version")
+            .unwrap();
+        unprotected.drain(alias - 1..=alias);
+        read(unprotected);
+        assert!(started.exists(), "this test no longer shows the danger");
     }
 
     #[test]
