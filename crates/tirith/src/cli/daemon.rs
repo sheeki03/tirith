@@ -434,6 +434,16 @@ fn from_another_version(response: &DaemonResponse) -> Option<String> {
     }
 }
 
+/// The last-resort socket folder is in `/tmp`, where another user may have made it
+/// first. Only a daemon of the same user may decide about a command.
+#[cfg(unix)]
+fn is_own_daemon(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: geteuid has no preconditions.
+    peer_euid(stream.as_raw_fd()) == Some(unsafe { libc::geteuid() })
+}
+
 /// Connect to the daemon and run a check; `None` if unavailable or from another
 /// version (caller falls back to local analysis).
 #[cfg(unix)]
@@ -455,6 +465,9 @@ pub fn try_daemon_check(
     use std::time::Duration;
 
     let mut stream = UnixStream::connect(&sock).ok()?;
+    if !is_own_daemon(&stream) {
+        return None;
+    }
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
@@ -1132,7 +1145,7 @@ fn daemon_identity_confirmed(#[allow(unused_variables)] pid: u32, sock: &std::pa
     // Socket liveness is the strongest signal.
     if sock.exists() {
         use std::os::unix::net::UnixStream;
-        if UnixStream::connect(sock).is_ok() {
+        if UnixStream::connect(sock).is_ok_and(|stream| is_own_daemon(&stream)) {
             return true;
         }
     }
@@ -1431,6 +1444,9 @@ fn ping(sock: &std::path::Path, patience: std::time::Duration) -> Option<DaemonR
     payload.push('\n');
 
     let mut stream = UnixStream::connect(sock).ok()?;
+    if !is_own_daemon(&stream) {
+        return None;
+    }
     stream.set_read_timeout(Some(patience)).ok()?;
     stream.set_write_timeout(Some(patience)).ok()?;
     stream.write_all(payload.as_bytes()).ok()?;
@@ -2108,6 +2124,18 @@ mod tests {
             !accepts(None),
             "missing peer creds must be rejected (fail closed)"
         );
+    }
+
+    /// The client asks the same question about the daemon, right after it connects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_client_knows_its_own_daemon_before_it_answers() {
+        let tmp = TmpDir::new("own-daemon");
+        super::ensure_private_dir(&tmp.path).expect("dir");
+        let sock = tmp.path.join("daemon.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
+        assert!(super::is_own_daemon(&stream));
     }
 
     /// The runtime dir is the state dir when available, and `socket_path` /
