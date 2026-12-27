@@ -817,7 +817,11 @@ function _tirith_check_command
         if test -n "$output"
             _tirith_output "$output"
         end
-        _tirith_output "tirith: unexpected exit code $rc — running unprotected"
+        if test -x "$_TIRITH_BIN"
+            _tirith_output "tirith: unexpected exit code $rc — running unprotected"
+        else
+            _tirith_output "tirith: Tirith was updated or removed while this terminal was open — running unprotected. Open a new terminal."
+        end
         test -n "$approval_path"; and _tirith_v3_remove_capture_files "$approval_path" >/dev/null 2>&1
         test -n "$warn_ack_path"; and _tirith_v3_remove_capture_files "$warn_ack_path" >/dev/null 2>&1
         commandline -f execute

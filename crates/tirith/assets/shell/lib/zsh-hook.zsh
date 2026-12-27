@@ -761,7 +761,11 @@ _tirith_accept_line() {
     # Unexpected rc: warn + execute (fail-open to avoid terminal breakage)
     _tirith_output ""
     [[ -n "$output" ]] && _tirith_output "$output"
-    _tirith_output "tirith: unexpected exit code $rc — running unprotected"
+    if [[ -x "$_TIRITH_BIN" ]]; then
+      _tirith_output "tirith: unexpected exit code $rc — running unprotected"
+    else
+      _tirith_output "tirith: Tirith was updated or removed while this terminal was open — running unprotected. Open a new terminal."
+    fi
     [[ -n "$approval_path" ]] && _tirith_v3_remove_capture_files "$approval_path" >/dev/null 2>&1
     [[ -n "$warn_ack_path" ]] && _tirith_v3_remove_capture_files "$warn_ack_path" >/dev/null 2>&1
     zle _tirith_original_accept_line 2>/dev/null || zle .accept-line
