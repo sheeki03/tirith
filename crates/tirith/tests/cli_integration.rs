@@ -4001,9 +4001,16 @@ fn init_concurrent_first_run_materializes_hooks_for_every_shell() {
     let bin_dir = root.path().join("bin");
     fs::create_dir(&bin_dir).unwrap();
     let binary = bin_dir.join("tirith");
-    if fs::hard_link(env!("CARGO_BIN_EXE_tirith"), &binary).is_err() {
-        fs::copy(env!("CARGO_BIN_EXE_tirith"), &binary).expect("copy tirith");
-    }
+    // A hard link would change the ctime of the tested program, which is part
+    // of the identity that shells in parallel tests registered. `cp` closes the
+    // file before the first start; a copy made here could still be open in a
+    // child that another test is starting.
+    let copied = Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_tirith"))
+        .arg(&binary)
+        .status()
+        .expect("run cp");
+    assert!(copied.success(), "copy tirith");
     let data_dir = root.path().join("data");
     let template = tirith();
     let children: Vec<_> = (0..20)

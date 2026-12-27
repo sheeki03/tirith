@@ -186,6 +186,23 @@ fn registration(env: &IsolatedEnv, shells: usize) -> Records {
     pair
 }
 
+/// The record of the shell that the terminal started. Only one can exist.
+fn registration_of_owner(env: &IsolatedEnv) -> Vec<u8> {
+    let session = env.session_id();
+    let mut records = fs::read_dir(store(env))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "capability"))
+        .map(|path| fs::read(path).unwrap())
+        .filter(|bytes| {
+            let record: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            record["session_id"] == session.as_str()
+        });
+    let record = records.next().expect("the owner is registered");
+    assert!(records.next().is_none());
+    record
+}
+
 fn checked_slots(path: &Path, visit: impl FnMut(u64, &[u8], &[u8])) {
     let frames = pty_support::ledger_frames(path, visit);
     assert!(
@@ -422,9 +439,9 @@ fn exec_keeps_the_live_registration_and_a_fresh_process_recovers() {
     );
 }
 
-// Zsh and fish share this subset of shell syntax. The replacement stays alive
-// while its child registers, so recovery cannot depend on deleting its record.
-fn child_after_exec(binary: &Path, no_config: &str, hook: &str) {
+// Zsh and fish share this subset of shell syntax. `reload` makes the loaded
+// hook register again in the same program, which must stay refused.
+fn exec_twice(binary: &Path, no_config: &str, hook: &str, reload: &str) {
     let mut env = shell_env(hook);
     env.set("FIXTURE_SHELL", binary.to_str().unwrap())
         .set("FIXTURE_NO_CONFIG", no_config);
@@ -445,18 +462,26 @@ builtin printf 'FRESH_PROCESS_REGISTERED\n'
 test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 13
 source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
 source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
-test "$_TIRITH_RECEIPT_PROTOCOL" = 0 || exit 14
-test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 15
-test "$TIRITH_STATUS" = degraded || exit 16
-_tirith_verification_probe start && exit 17
-test ! -e "$XDG_STATE_HOME/tirith/sessions/$TIRITH_SESSION_ID.execution" || exit 20
+test "$_TIRITH_RECEIPT_PROTOCOL" = 3 || exit 14
+test -n "$_TIRITH_RECEIPT_INSTANCE" || exit 15
+test "$TIRITH_STATUS" = blocks || exit 16
+builtin printf 'REPLACEMENT_REGISTERED\n'
+test -z "$FIXTURE_AGAIN" && export FIXTURE_AGAIN=1 && exec "$FIXTURE_SHELL" "$FIXTURE_NO_CONFIG" -i -c 'source ./replaced'
 "$FIXTURE_SHELL" "$FIXTURE_NO_CONFIG" -i -c 'source ./register' || exit 18
-test "$TIRITH_STATUS" = degraded || exit 19
+test "$TIRITH_STATUS" = blocks || exit 19
 builtin printf 'CHILD_RETURNED\n'
+builtin read again
+source ./reload
+source "$FIXTURE_HOOK" --tirith-executable "$FIXTURE_BIN"
+test "$_TIRITH_RECEIPT_PROTOCOL" = 0 || exit 20
+test -z "$_TIRITH_RECEIPT_INSTANCE" || exit 21
+test "$TIRITH_STATUS" = degraded || exit 22
+builtin printf 'RELOAD_REFUSED\n'
 builtin read finish
 "#,
     )
     .unwrap();
+    fs::write(env.workdir.join("reload"), reload).unwrap();
     let mut shell = PtySession::spawn(
         &env,
         binary,
@@ -468,35 +493,46 @@ builtin read finish
         ],
     );
     let output = stage(&mut shell, "CHILD_RETURNED");
-    assert_registration_refused(&output);
-    assert!(output.contains("running in legacy mode"));
+    assert!(!output.contains("execution receipts unavailable"));
+    assert_eq!(output.matches("REPLACEMENT_REGISTERED").count(), 2);
     assert_eq!(output.matches("FRESH_PROCESS_REGISTERED").count(), 2);
     assert!(receipts(&env).is_empty());
-    assert!(!store(&env)
-        .join("caller-verification")
-        .try_exists()
-        .unwrap());
-    assert!(!env.strict_execution_ledger_path().exists());
+    let current = registration_of_owner(&env);
+
+    // Without an exec, a second registration is refused as before, and the
+    // refusal leaves the first one in place.
+    shell.send_line("reload");
+    let refused = stage(&mut shell, "RELOAD_REFUSED");
+    assert!(refused.contains("already has a protocol-v3 registration"));
+    assert!(refused.contains("Open a new terminal or start a child shell"));
+    assert!(refused.contains("re-sourcing cannot restore receipts"));
+    assert!(refused.contains("running in legacy mode"));
+    assert!(registration_of_owner(&env) == current);
     shell.close();
     assert_capacity_recovery(binary, no_config, hook);
 }
 
 #[test]
-fn zsh_exec_reports_degraded_receipts_and_a_child_recovers() {
+fn zsh_exec_registers_again_and_a_reload_does_not() {
     let Some(binary) = pty_support::zsh_bin() else {
         eprintln!("skipping registration recovery: zsh unavailable");
         return;
     };
-    child_after_exec(&binary, "-f", "zsh-hook.zsh");
+    exec_twice(&binary, "-f", "zsh-hook.zsh", "unset _TIRITH_ZSH_LOADED");
 }
 
 #[test]
-fn fish_exec_reports_degraded_receipts_and_a_child_recovers() {
+fn fish_exec_registers_again_and_a_reload_does_not() {
     let Some(binary) = pty_support::fish_bin() else {
         eprintln!("skipping registration recovery: fish unavailable");
         return;
     };
-    child_after_exec(&binary, "--no-config", "fish-hook.fish");
+    exec_twice(
+        &binary,
+        "--no-config",
+        "fish-hook.fish",
+        "set -eg _TIRITH_FISH_LOADED",
+    );
 }
 
 #[test]

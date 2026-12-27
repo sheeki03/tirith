@@ -60,7 +60,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 - Move the npm packages to trusted publishing before the current token ends, and the release jobs from Ubuntu 22.04 to 24.04 before GitHub removes the older image on 17 April 2027.
 - Watch the first unattended night of source adoption and the first scheduled dependency check.
 - Send audit uploads and webhook alerts from a background process, as package lookups now are.
-- `exec zsh` and `exec bash` leave a shell in its older mode until it is opened again (14, #281).
+- `exec` from Bash leaves the new shell in its older mode until a new terminal is opened. The reviewed contract INV-19 (`shell_registration`) requires this; a change needs an independently reviewed baseline first (14, #281).
 - Compare a package with its repository in `tirith install` and the project scan too, not only in `tirith package risk`.
 - Let the production label cover an account that a Terraform, OpenTofu or Pulumi command chooses itself, as in `AWS_PROFILE=prod terraform destroy`. Until then Tirith reads the account that is active in the terminal.
 - Check the hooks of every coding agent in the real program after a setup, above all Cursor, whose project hook never started before 0.5.4 (20).
@@ -1482,7 +1482,7 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 | Issue | Disposition and acceptance test |
 |---|---|
 | #285 | PERF-01–08. Require comparable default audit-enabled delivery and refusal results. Never substitute engine-only timings or degraded modes. |
-| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. |
+| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. **Done after 0.5.4:** the kernel shows whether another program runs in the process. Linux: a digest of `/proc/PID/auxv`. macOS: the PID version, which changes with every `exec`. Only this proof retires a registration; without it, registration is refused as before. Applies to zsh and fish. INV-19 (`shell_registration`) refuses to replace a live Bash registration, so `exec bash` stays degraded until an independently reviewed baseline changes that contract. |
 | #292 | DB-01–05 before feed expansion. Distinguish source age, observed lag, unknown comparison, failed adoption and publication age. Require a separate IP-source decision. |
 | #293 | The reported wheel result was on 0.4.1. Verify artifact and member identity and inspect statically without loading it. Pair OID identifiers and `self.node` with real contextual paths; distinguish loader capability from spawn plus separate argv, native payload evidence, known-malicious or ownership evidence, and partial coverage. Assert wording, confidence and caller action. Separately test delimiter-only constants vs synthetic key material. No package exception. |
 | #296 | Follow the [native checks](#immediate-evidence-crosswalk) for same-slot replacement, upgrade and rollback. Test repeated setup, manual and quoted activation, relocation, cleanup and undo against existing profiles. Require exactly one trusted activation or explicit refusal. No implicit trust on rollback or untrusted PATH fallback. |
@@ -1515,7 +1515,7 @@ Start from current upstream and independently stated requirements. Do not merge,
 |---|---|
 | #251, #252, #254, #256, #258 | Compare historical drafts with shipped behavior; retain distinct residual cases only. |
 | #262, #276, #279 | Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
-| #282 | Follow #281 authority requirements, not registration replacement. |
+| #282 | Follow #281 authority requirements, not registration replacement. Its replacement flag is not needed: registration itself retires a zsh or fish that `exec` replaced. |
 | #298, #299, #300, #301 | Use the Windows lifecycle and output requirements in section 7. Defer cosmetic redesign. |
 | #302 | Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
 | #253, #259 | Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
