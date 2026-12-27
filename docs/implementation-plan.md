@@ -1519,7 +1519,7 @@ Start from current upstream and independently stated requirements. Do not merge,
 | #282 | Follow #281 authority requirements, not registration replacement. |
 | #298, #299, #300 | Superseded by the released code. Closed on 2026-12-27 with thanks. |
 | #301 | Open. 0.5.4 has neither its colours nor its UTF-8 output. Use the output requirements in section 7. |
-| #302 | Shipped in 0.5.1. Closed on 2026-12-27 with thanks. Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
+| #302 | Shipped in 0.5.3. Closed on 2026-12-27 with thanks. Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
 | #253, #259 | Both closed. #253 held source pins of 4 December. Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
 | #304 | Replaces #259. All 12 pins match their upstream release tags. Ten are adopted here, in every workflow. CodeQL was already current, and `action-gh-release` is no longer used. Its three failed jobs come from `main`: Clippy, Cargo Deny and the Windows runner, all corrected here. Dependabot does not see `cosign-release`: it moves from 2.6.1 to 2.6.6, which verifies the signed 0.5.0 release and refuses a changed copy. |
 
