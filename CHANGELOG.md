@@ -7,12 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Android: a download for Termux (#261).** Releases contain a build for 64-bit ARM devices. `install.sh` installs it into Termux's own folder, without `sudo`, and `tirith update` updates it. Termux has no package for `cosign`, so both need the unsigned option and check the checksum only. There is no npm package for Android. Tirith now runs in Termux on an Android emulator and in Termux's ARM container for each change, with its shell hooks in real terminals. See [Android and Termux](docs/android-termux.md).
+
 ### Fixed
 
 - **`exec zsh` and `exec fish` keep full protection.** The new shell runs in the same process, so Tirith took it for the old one, refused to register it and fell back to an older mode without receipts. Tirith now asks the kernel whether another program runs in the process. If so, the registration of the old zsh or fish ends and the new shell gets its own. Loading the hook twice in the same shell is still refused, and unused approvals of the old shell stay invalid. A terminal that 0.5.4 or older registered needs to be opened again once. `exec` from Bash works as before: Tirith says that receipts are unavailable and asks for a new terminal. (#281)
 - **Bash: an upgrade with open terminals no longer turns blocking off.** Homebrew removes the old version during an upgrade. One Enter in a Bash terminal opened before it was enough: Tirith took the missing program for a failure of its Enter protection and remembered that, so every later Bash terminal only warned. If that happened to you, run `tirith doctor --reset-bash-safe-mode` and open a new terminal. `tirith doctor` shows whether you need it.
 - After an upgrade, an open terminal says that Tirith was updated or removed and that you need a new terminal. It said `invalid execution-receipt response`, `belongs to a different Tirith executable` or `No such file or directory`, for every command.
 - Bash: when the protection of the Enter key had to stop, a `7` was added to the command on the line, so `kill 123` became `kill 1237`. The line now stays as you typed it.
+- **Android: Tirith can protect your shell.** `tirith init` and `tirith setup recommended` failed with "Permission denied", so no command was checked. Android lets an app pass through `/`, `/data` and `/data/data`, but not list them, and Tirith tried to. Restoring a checkpoint failed for the same reason. This also helps on Linux where you may not list `/home`. On Android 10, Tirith also refused every program, because the file system there has no access control lists.
+- **Android: Bash blocks.** The self-test had no folder for temporary files and failed, so Tirith only warned in Bash.
+- **Android: the check of Git hooks works.** With `tirith hooks guard on`, Tirith reads the hooks that a `git checkout`, `git switch` or `git merge` brings in, with the system's own Git. Android has none, so every one of these commands was refused. Tirith uses Termux's Git there.
+- **Android and the static Linux build: `tirith trust add --scope project` works.** It failed with "project trust requires filesystem creation timestamps". It needs Android 11 or later.
+- **Android: `tirith daemon` answers.** It started, but refused every connection.
+- `tirith install` says on Android that it does not start package managers. It failed with an error about `/tmp`.
 
 ## [0.5.4] - 2026-12-27
 
