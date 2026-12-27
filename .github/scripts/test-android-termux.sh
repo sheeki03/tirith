@@ -192,9 +192,9 @@ for shell in bash zsh fish; do
     tirith doctor --simulate-enter 2>&1 | sed 's/^/        /'
   fi
   if python "$here/android-shell-hook.py" "$shell" "$attack"; then
-    pass "$shell: the terminal blocks the attack and runs a safe command"
+    pass "$shell: registers, runs a normal command once and blocks the attack, also after exec"
   else
-    fail "$shell: the terminal blocks the attack and runs a safe command"
+    fail "$shell: registers, runs a normal command once and blocks the attack, also after exec"
   fi
 done
 

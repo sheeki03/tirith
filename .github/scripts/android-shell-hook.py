@@ -4,8 +4,12 @@
 Usage: android-shell-hook.py bash|zsh|fish ATTACK
 
 The shell starts on its own terminal with the start-up files that `tirith setup`
-wrote. A safe command must run, ATTACK must be blocked, and the shell must still
-work afterwards.
+wrote. It must be registered and say that it blocks. A normal command must run
+once, ATTACK must be blocked, and the shell must still work afterwards.
+
+Then `exec` replaces the shell in the same process, as people do to reload their
+settings, and all of it is checked again. Zsh and fish register again. Bash may
+not replace a live registration: it says that receipts are missing, and blocks.
 """
 import os
 import pty
@@ -81,27 +85,51 @@ class Terminal:
         os.waitpid(self.pid, 0)
 
 
+ATTACK_RAN = os.path.expanduser("~/attack-ran")
+NORMAL_RAN = os.path.expanduser("~/normal-ran")
+NO_RECEIPTS = "execution receipts unavailable"
+
+
+def check(terminal, shell, attack, protocol, since):
+    """Use the shell that wrote its first prompt after position `since`."""
+    # The shell fills in the answers, so they are not in what was typed.
+    add = "echo sum=(math {})" if shell == "fish" else "echo sum=$(({}))"
+    problems = []
+    if os.path.exists(NORMAL_RAN):
+        os.remove(NORMAL_RAN)
+    for step, line, answer in (
+            ("registration", "echo state=$_TIRITH_RECEIPT_PROTOCOL/$TIRITH_STATUS", f"state={protocol}/blocks"),
+            ("a normal command", "echo ran >>$HOME/normal-ran; " + add.format("40 + 2"), "sum=42"),
+            ("the attack", attack, "BLOCKED"),
+            ("a command after the attack", add.format("50 + 5"), "sum=55")):
+        start = len(terminal.text())
+        terminal.type(line)
+        if not terminal.wait(answer, 30, start):
+            problems.append(f"{step}: no '{answer}' on the terminal")
+        terminal.settle(1.5, 20)
+    if (NO_RECEIPTS in terminal.text()[since:]) != (protocol == 0):
+        problems.append(f"protocol {protocol}, but the message about missing receipts says otherwise")
+    runs = open(NORMAL_RAN).read().count("ran") if os.path.exists(NORMAL_RAN) else 0
+    if runs != 1:
+        problems.append(f"the normal command ran {runs} times")
+    if os.path.exists(ATTACK_RAN):
+        problems.append("the attack ran")
+    return problems
+
+
 def main():
     shell, attack = sys.argv[1:]
-    # The shell adds the numbers, so the answer is not in what was typed.
-    add = "echo sum=(math {})" if shell == "fish" else "echo sum=$(({}))"
-    marker = os.path.expanduser("~/attack-ran")
-    if os.path.exists(marker):
-        os.remove(marker)
+    if os.path.exists(ATTACK_RAN):
+        os.remove(ATTACK_RAN)
     terminal = Terminal(shell)
-    problems = []
     try:
         terminal.settle(3, 40)
-        for step, question, answer in (("a safe command runs", "40 + 2", "sum=42"),
-                                       ("the attack is blocked", None, "BLOCKED"),
-                                       ("the shell still works", "50 + 5", "sum=55")):
-            start = len(terminal.text())
-            terminal.type(attack if question is None else add.format(question))
-            if not terminal.wait(answer, 30, start):
-                problems.append(f"{step}: no '{answer}' on the terminal")
-            terminal.settle(1.5, 20)
-        if os.path.exists(marker):
-            problems.append("the attack ran")
+        problems = check(terminal, shell, attack, 3, 0)
+        since = len(terminal.text())
+        terminal.type(f"exec {shell}")
+        terminal.settle(3, 40)
+        after = check(terminal, shell, attack, 0 if shell == "bash" else 3, since)
+        problems += [f"after exec: {problem}" for problem in after]
     finally:
         terminal.close()
     lines = [line.rstrip() for line in terminal.text().replace("\r", "\n").split("\n")]

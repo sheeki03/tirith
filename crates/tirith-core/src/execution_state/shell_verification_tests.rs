@@ -68,7 +68,7 @@ mod native {
 
     // The receipt clock is local to this thread. The execution gate, both
     // ledger slots and the atomic anchor always use their native I/O and time.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     mod receipt_drift {
         use super::*;
 
@@ -557,7 +557,7 @@ mod native {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
     fn configuration_generation_drift_requires_a_new_authenticated_observation() {
         use std::os::unix::fs::MetadataExt as _;
