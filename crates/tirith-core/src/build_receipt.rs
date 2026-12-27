@@ -1306,6 +1306,54 @@ fn lockfiles_from_tree_scan(scan: &TreeScan) -> Vec<LockfileDigest> {
         .collect()
 }
 
+/// Whether the working tree differs from `HEAD`. Untracked files count: a build
+/// that consumed a file the commit does not contain did not build the commit.
+///
+/// `git status` starts the `clean` and `process` filters that the repository's
+/// own config names, in its submodules too, and no option turns them off. So the
+/// answer is `None`, unknown, when a filter is configured, and when only a look
+/// inside a submodule could tell. The user's own Git settings are not read.
+fn working_tree_is_dirty(root: &Path) -> Option<bool> {
+    let git = |args: &[&str], cap: usize| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        crate::repo_hooks::run_trusted_git_bounded(root, &args, cap).ok()
+    };
+    let filters = git(
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process)$",
+        ],
+        64 * 1024,
+    )?;
+    if filters.success {
+        return None;
+    }
+    let status = git(
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",
+        ],
+        1024 * 1024,
+    )?;
+    if !status.success {
+        return None;
+    }
+    if !status.stdout.trim_ascii().is_empty() {
+        return Some(true);
+    }
+    // `:/` is the whole repository, like `git status`, also from a subfolder.
+    let entries = git(&["ls-files", "--stage", "--", ":/"], 16 * 1024 * 1024)?;
+    let has_submodule = entries
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .any(|entry| entry.starts_with(b"160000 "));
+    (entries.success && !has_submodule).then_some(false)
+}
+
 /// Resolve `HEAD` and the dirty flag through the SAME hardened git envelope the
 /// repository-hook inspector uses (`--no-pager`, `--no-replace-objects`, `-C`,
 /// `core.hooksPath` redirected to null, no system config, no terminal prompt,
@@ -1334,19 +1382,7 @@ pub fn capture_git_binding(root: &Path) -> GitBinding {
         looks_like_a_commit.then_some(text)
     });
 
-    // Untracked files count as dirty: a build that consumed a file the commit
-    // does not contain did not build the commit.
-    let dirty = crate::repo_hooks::run_trusted_git_bounded(
-        root,
-        &["status".to_string(), "--porcelain".to_string()],
-        1024 * 1024,
-    )
-    .ok()
-    .and_then(|output| {
-        output
-            .success
-            .then(|| !String::from_utf8_lossy(&output.stdout).trim().is_empty())
-    });
+    let dirty = working_tree_is_dirty(root);
 
     // Git answers from ANY directory inside a repository, so a `--source` that
     // is a subdirectory gets the containing repository's commit. That is git's
