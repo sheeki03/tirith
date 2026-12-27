@@ -400,7 +400,8 @@ struct ShellHookCapability {
     capability_seal_sha256: String,
     created_unix_ms: u64,
     /// The program that received the bearer, see [`shell_image_fingerprint`].
-    /// Absent where the kernel does not say, and in records of 0.5.4 or older.
+    /// Absent where the kernel does not say, for Bash (see
+    /// [`recorded_shell_image`]), and in records of 0.5.4 or older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell_image_fingerprint: Option<String>,
 }
@@ -1781,6 +1782,17 @@ fn capability_process_is_stale(capability: &ShellHookCapability) -> bool {
     ) || capability_program_was_replaced(capability)
 }
 
+/// The program evidence that a registration keeps. Bash keeps none: its reviewed
+/// contract (INV-19, `shell_registration`) refuses to replace the registration of
+/// a live process, also after `exec`. Without evidence that rule stays in force.
+#[cfg(unix)]
+fn recorded_shell_image(family: ShellHookFamily, shell: &ShellProgram) -> Option<String> {
+    match family {
+        ShellHookFamily::Bash => None,
+        ShellHookFamily::Zsh | ShellHookFamily::Fish => shell.image.clone(),
+    }
+}
+
 /// The process still runs, but `exec` replaced the program that registered.
 /// The bearer existed only in the memory of that program, so its registration
 /// is as finished as after an exit. A child of the same live shell cannot
@@ -1846,6 +1858,7 @@ fn remove_capability_pair_locked(
     capability_identity: FileIdentity,
     anchor_path: &Path,
     anchor: &File,
+    state: &ShellHookCapabilityAnchorState,
 ) -> Result<(), String> {
     if path_identity(capability_path, "stale shell hook capability")? != capability_identity {
         return Err("stale shell hook capability changed while locked".to_string());
@@ -1854,10 +1867,18 @@ fn remove_capability_pair_locked(
     if path_identity(anchor_path, "stale shell hook capability anchor")? != anchor_identity {
         return Err("stale shell hook capability anchor changed while locked".to_string());
     }
-    fs::remove_file(capability_path)
-        .map_err(|error| format!("remove stale shell hook capability: {error}"))?;
-    fs::remove_file(anchor_path)
-        .map_err(|error| format!("remove stale shell hook capability anchor: {error}"))?;
+    // An interruption can leave the second file behind. Keep the one that the
+    // next registration can still clear. A Prepared anchor can be resumed. An
+    // Issued one does not say which program it belonged to, so it would lock
+    // out a process that lives on after `exec`.
+    let order = match state {
+        ShellHookCapabilityAnchorState::Prepared { .. } => [capability_path, anchor_path],
+        ShellHookCapabilityAnchorState::Issued { .. } => [anchor_path, capability_path],
+    };
+    for path in order {
+        fs::remove_file(path)
+            .map_err(|error| format!("remove stale shell hook capability pair: {error}"))?;
+    }
     Flush::Order
         .parent(anchor_path)
         .map_err(|error| format!("sync stale shell hook capability removal: {error}"))
@@ -1972,7 +1993,13 @@ fn cleanup_hook_capabilities_locked(directory: &Path) -> Result<(), String> {
             }
         };
         if remove {
-            remove_capability_pair_locked(&path, current_identity, &anchor_path, &anchor.file)?;
+            remove_capability_pair_locked(
+                &path,
+                current_identity,
+                &anchor_path,
+                &anchor.file,
+                &anchor_record.state,
+            )?;
         }
         drop(anchor);
     }
@@ -2208,7 +2235,7 @@ where
             secret_sha256: sha256_hex(secret.as_bytes()),
             capability_seal_sha256: String::new(),
             created_unix_ms: unix_time_ms()?,
-            shell_image_fingerprint: shell.image.clone(),
+            shell_image_fingerprint: recorded_shell_image(family, &shell),
         };
         refresh_capability_seal(&mut capability, &secret);
         publish_capability(&capability_path, &capability)?;
@@ -2246,6 +2273,7 @@ where
                     capability_file_identity,
                     &anchor_path,
                     &_anchor,
+                    &anchor_record.state,
                 ) {
                     Ok(()) => Err(format!(
                         "deliver shell hook capability bearer: {delivery_error}"
@@ -8238,6 +8266,9 @@ mod tests {
             );
             assert_eq!(hook_freshness(None).other_live_current, 0);
 
+            // An interrupted clean-up leaves the capability without its anchor.
+            // That must not lock out the process either.
+            fs::remove_file(active_capability_paths().1).unwrap();
             let fresh = register_shell_hook_instance(pid, family, session).unwrap();
             assert_ne!(fresh, secret);
             validate_shell_hook_instance(&fresh, pid, family, session).unwrap();
