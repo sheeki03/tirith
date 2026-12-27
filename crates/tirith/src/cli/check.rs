@@ -2743,7 +2743,11 @@ fn parse_receipt_consume_frame(bytes: &[u8]) -> Result<(&str, &str), String> {
 }
 
 pub fn receipt_capability(new_session: bool) -> i32 {
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )) {
         const PROTOCOL: &str = "TIRITH_EXECUTION_RECEIPT_PROTOCOL=3";
         if new_session {
             println!("{PROTOCOL} {}", tirith_core::session::new_session_id());
@@ -3312,7 +3316,7 @@ mod receipt_interaction_tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
     fn indefinite_wait_cannot_arm_on_timeout_even_with_ack() {
         use execution_state::{arm_shell_execution_receipt, shell_execution_receipt_context};

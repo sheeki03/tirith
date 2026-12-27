@@ -216,13 +216,13 @@ fn set_socket_perms(sock: &std::path::Path) -> std::io::Result<()> {
 /// host attacker cannot drive the daemon (which the hook path trusts).
 ///
 /// Platform notes for integrators:
-/// - Linux: `getsockopt(SOL_SOCKET, SO_PEERCRED)` filling `libc::ucred`; read
+/// - Linux and Android: `getsockopt(SOL_SOCKET, SO_PEERCRED)` filling `libc::ucred`; read
 ///   `ucred.uid` (the peer's *effective* uid at `connect()` time).
 /// - macOS/BSD: `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` filling `libc::xucred`;
 ///   read `xucred.cr_uid`. NOTE: `libc` (0.2.x) does NOT export `getpeereuid`,
 ///   so we use `LOCAL_PEERCRED`/`xucred` instead of the `getpeereuid(3)` the
 ///   task hint mentioned. Verify `cr_version == XUCRED_VERSION` before trusting.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peer_euid(fd: std::os::unix::io::RawFd) -> Option<u32> {
     let mut cred = std::mem::MaybeUninit::<libc::ucred>::zeroed();
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -283,6 +283,7 @@ fn peer_euid(fd: std::os::unix::io::RawFd) -> Option<u32> {
 #[cfg(all(
     unix,
     not(target_os = "linux"),
+    not(target_os = "android"),
     not(target_os = "macos"),
     not(target_os = "ios"),
     not(target_os = "freebsd"),
@@ -1125,7 +1126,7 @@ fn process_alive(pid: u32) -> bool {
 
 /// repo-0216: confirm a PID belongs to OUR daemon before signaling it — a
 /// recycled PID must never receive our SIGTERM. Checks the daemon socket
-/// (a live tirith answers) and, on Linux, `/proc/<pid>/comm`.
+/// (a live tirith answers) and, on Linux and Android, `/proc/<pid>/comm`.
 #[cfg(unix)]
 fn daemon_identity_confirmed(#[allow(unused_variables)] pid: u32, sock: &std::path::Path) -> bool {
     // Socket liveness is the strongest signal.
@@ -1135,8 +1136,8 @@ fn daemon_identity_confirmed(#[allow(unused_variables)] pid: u32, sock: &std::pa
             return true;
         }
     }
-    // Linux-only: confirm the process name.
-    #[cfg(target_os = "linux")]
+    // Confirm the process name where /proc has it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
             return comm.trim().starts_with("tirith");
@@ -2086,10 +2087,10 @@ mod tests {
         let me = unsafe { libc::geteuid() };
 
         let peer = super::peer_euid(a.as_raw_fd());
-        // On Linux/macOS we expect a concrete answer equal to our own euid.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // Here we expect a concrete answer equal to our own euid.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
-            let peer = peer.expect("peer_euid should resolve on linux/macos");
+            let peer = peer.expect("peer_euid should resolve here");
             assert_eq!(peer, me, "a self-connected pair must report our euid");
         }
 

@@ -35,6 +35,8 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Packages are checked in more install commands, among them `python -m pip`, `uv add`, `uvx`, `pipx` and `poetry add` | #330 | 0.5.4 |
 | Fewer false alarms for everyday commands, and more dangerous ones caught, now also in Git Bash on Windows. Both kinds are pinned in [`command_forms.jsonl`](../tests/fixtures/command_forms.jsonl) | #329 | 0.5.4 |
 | The first setup and the [dashboard](dashboard.md) show every terminal, agent, setting and missing step, and say so when a shell refuses or only warns (20) | #331 | 0.5.4 |
+| `exec zsh` and `exec fish` keep full protection, and an upgrade with open terminals no longer turns blocking off in Bash (14, #281) | #333 | After 0.5.4 |
+| [Android](android-termux.md): Tirith protects the shells in Termux, and releases get a download for arm64 (#261) | #334 | After 0.5.4 |
 
 ### What is left
 
@@ -52,8 +54,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 **Needs somebody else's machine or answer**
 
 - #294 and #296 are fixed and closed. Nobody has confirmed them on the reporters' Windows installations, with Scoop and a later version, yet (08, 18).
-- #261: a real Android device. #266: a KDE desktop with the affected file system.
-- Homebrew's own repository offers 0.5.1 since 27 December. The project's tap has 0.5.4.
+- #261: a physical Android device; [an emulator runs in CI](../.github/workflows/android.yml). #266: a KDE desktop with the affected file system.
 
 **Can be done without a decision**
 
@@ -61,7 +62,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 - Watch the first scheduled dependency check on 30 December. The first unattended night of source adoption, 27 December, passed.
 - Show PowerShell messages in colour and without garbled characters in a console that does not use UTF-8 (#301, still open).
 - Send audit uploads and webhook alerts from a background process, as package lookups now are.
-- `exec zsh` and `exec bash` leave a shell in its older mode until it is opened again (14, #281). #282 stays open until this is solved.
+- `exec` from Bash leaves the new shell in its older mode until a new terminal is opened. The reviewed contract INV-19 (`shell_registration`) requires this; a change needs an independently reviewed baseline first (14, #281).
 - Compare a package with its repository in `tirith install` and the project scan too, not only in `tirith package risk`.
 - Let the production label cover an account that a Terraform, OpenTofu or Pulumi command chooses itself, as in `AWS_PROFILE=prod terraform destroy`. Until then Tirith reads the account that is active in the terminal.
 - Check the hooks of every coding agent in the real program after a setup, above all Cursor, whose project hook never started before 0.5.4 (20).
@@ -1483,7 +1484,7 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 | Issue | Disposition and acceptance test |
 |---|---|
 | #285 | PERF-01–08. Require comparable default audit-enabled delivery and refusal results. Never substitute engine-only timings or degraded modes. |
-| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. |
+| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. **Done after 0.5.4:** the kernel shows whether another program runs in the process. Linux: a digest of `/proc/PID/auxv`. macOS: the PID version, which changes with every `exec`. Only this proof retires a registration; without it, registration is refused as before. Applies to zsh and fish. INV-19 (`shell_registration`) refuses to replace a live Bash registration, so `exec bash` stays degraded until an independently reviewed baseline changes that contract. |
 | #292 | DB-01–05 before feed expansion. Distinguish source age, observed lag, unknown comparison, failed adoption and publication age. Require a separate IP-source decision. |
 | #293 | The reported wheel result was on 0.4.1. Verify artifact and member identity and inspect statically without loading it. Pair OID identifiers and `self.node` with real contextual paths; distinguish loader capability from spawn plus separate argv, native payload evidence, known-malicious or ownership evidence, and partial coverage. Assert wording, confidence and caller action. Separately test delimiter-only constants vs synthetic key material. No package exception. |
 | #296 | Follow the [native checks](#immediate-evidence-crosswalk) for same-slot replacement, upgrade and rollback. Test repeated setup, manual and quoted activation, relocation, cleanup and undo against existing profiles. Require exactly one trusted activation or explicit refusal. No implicit trust on rollback or untrusted PATH fallback. |
@@ -1492,7 +1493,7 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 | #288 | Keep the [Codex guide](../mcp/clients/codex.md) aligned with [installed-host results](#installed-host-observations). Interactive shell, host-native tool and routed MCP calls are independent. Test actual host denial with profile-free Bash, missing hook, malformed input, timeout, managed configuration and cross-user executable refusal. [Codex hooks](https://developers.openai.com/codex/hooks) can fail open on host errors. Neither a wire warning nor a refused harmless control proves the intended behavior. |
 | #289 | Compare the 0.4.2 report to current behavior. A 697 ms standalone HTTP success is not evidence the 500 ms inline package budget suffices. Measure per-provider requests and deadlines for single, repeated and mixed packages, slow first provider, hits/misses and offline mode. Preserve truncation, alternate readings, privacy, fair scheduling and explicit incomplete outcomes. Do not extend the ordinary command timeout. **2026-12-26:** a lookup that misses the 500 ms now finishes in a process of its own, and the next check has the answer. The limit did not change. |
 | #255 | Retain both real curl destinations: `curl -sv 134744072` means `8.8.8.8`; `curl -sv example.com 8080` has a second host `0.0.31.144`, not a port. Preserve spelling, independent policy findings and [curl semantics](https://curl.se/docs/url-syntax.html). Separately fix real option values such as `git clone --depth 1` and `wget -t 3`. Cover attached/equal forms, `--`, unknown options, later URLs, multiple commands and URL-valued options. |
-| #261 | Build portability shipped. Keep Android device/runtime and release asset qualification distinct from cross-compilation. |
+| #261 | Build portability shipped. The arm64 archive and [the runs on an emulator and in Termux's arm64 container](../.github/workflows/android.yml) follow 0.5.4. A physical device is still a separate, open check. |
 | #266 | Fix shipped; request KDE kio-fuse confirmation. Keep genuine policy errors fail-closed. |
 | #272 | Plugin and [catalog update](https://github.com/NousResearch/hermes-agent/pull/148337) shipped. The [isolated installed-host checks](#installed-host-observations) exclude the legacy gate. Keep the upstream loader fixture incompatibility and duplicate-enforcement risk separate from plugin behavior. |
 | #303 | Reproduced on signed 0.5.0 and corrected. zsh, fish and Bash enter mode refused every command, `cd` included, once the current directory was deleted. A rename did the same in zsh and fish. A receipt now names a deleted directory by device and inode, and the hooks pass the directory itself instead of `$PWD`. [Shell tests](../crates/tirith/tests/shell_conformance.rs) rename, delete, swap and recreate it, then require an allowed, a warned and a refused command. In a deleted directory the project's policy still applies, found by the name in `$PWD`. A receipt that a hook could not use can still be ended after its directory was lost, by the name that the shell has for it. A different directory stays refused, as the `consumption_drift` contract requires. Local runs of the first form, `5bc3bf0d`: Linux ARM64 10,897 passed, two failed for want of a kernel option; macOS 10,807 passed, seven failed because the session replaces `rm`, and those seven pass on Linux. |
@@ -1516,7 +1517,7 @@ Start from current upstream and independently stated requirements. Do not merge,
 |---|---|
 | #251, #252, #254, #256, #258 | Own drafts, closed on 2026-12-27. Nearly all of their code is in `main`. |
 | #262, #276, #279 | All closed; #262 and #279 on 2026-12-27 with thanks. Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
-| #282 | Follow #281 authority requirements, not registration replacement. |
+| #282 | Follow #281 authority requirements, not registration replacement. Its replacement flag is not needed: registration itself retires a zsh or fish that `exec` replaced. |
 | #298, #299, #300 | Superseded by the released code. Closed on 2026-12-27 with thanks. |
 | #301 | Open. 0.5.4 has neither its colours nor its UTF-8 output. Use the output requirements in section 7. |
 | #302 | Shipped in 0.5.3. Closed on 2026-12-27 with thanks. Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |

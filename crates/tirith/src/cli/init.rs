@@ -737,7 +737,7 @@ pub(crate) fn startup_mode_from_args(shell: &str, args: &[String]) -> &'static s
 
 #[cfg(unix)]
 fn process_arguments(pid: libc::pid_t) -> Option<Vec<String>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -759,7 +759,7 @@ fn process_arguments(pid: libc::pid_t) -> Option<Vec<String>> {
     {
         macos_process_arguments(pid)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         use tirith_core::trusted_child::{ChildLimits, ChildOutcome, ChildSpec, TrustedExecutable};
         let program = TrustedExecutable::from_system_candidates(&[
@@ -794,7 +794,7 @@ fn process_arguments(pid: libc::pid_t) -> Option<Vec<String>> {
 
 #[cfg(unix)]
 fn process_executable(pid: libc::pid_t) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         std::fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
@@ -814,7 +814,7 @@ fn process_executable(pid: libc::pid_t) -> Option<PathBuf> {
             .unwrap_or(length as usize);
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end])))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         let _ = pid;
         None
@@ -902,7 +902,23 @@ fn decode_macos_process_arguments(bytes: &[u8]) -> Option<Vec<String>> {
     Some(args)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+/// Android has no `ps` at a fixed place before version 10, but an app may read
+/// `/proc` for its own processes.
+#[cfg(target_os = "android")]
+fn read_process(pid: libc::pid_t) -> Option<(String, libc::pid_t)> {
+    name_and_parent(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// `42 (name) S 1 ...`: the name can contain spaces and brackets.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn name_and_parent(stat: &str) -> Option<(String, libc::pid_t)> {
+    let (start, rest) = stat.rsplit_once(')')?;
+    let (_, name) = start.split_once('(')?;
+    let parent = rest.split_whitespace().nth(1)?.parse().ok()?;
+    Some((name.to_owned(), parent))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 fn read_process(pid: libc::pid_t) -> Option<(String, libc::pid_t)> {
     use tirith_core::trusted_child::{ChildLimits, ChildOutcome, ChildSpec, TrustedExecutable};
 
@@ -1355,6 +1371,20 @@ mod tests {
             assert_eq!(powershell_literal_text(&literal).as_deref(), Some(path));
         }
         assert_eq!(powershell_literal_text("$other"), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_process_record_gives_the_name_and_the_parent() {
+        assert_eq!(
+            super::name_and_parent("42 (a) b (c) S 7 42 42 0 -1"),
+            Some(("a) b (c".to_owned(), 7))
+        );
+        assert_eq!(super::name_and_parent("42 (zsh"), None);
+        let own = std::fs::read_to_string("/proc/self/stat").unwrap();
+        // SAFETY: getppid has no preconditions and cannot fail.
+        let parent = unsafe { libc::getppid() };
+        assert_eq!(super::name_and_parent(&own).unwrap().1, parent);
     }
 
     #[cfg(target_os = "macos")]

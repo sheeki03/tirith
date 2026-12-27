@@ -2421,6 +2421,380 @@ fn zsh_protocol_v3_delivery_and_ledger_conformance() {
     assert!(!blocked.try_exists().unwrap(), "late blocked effect");
 }
 
+/// A shell and its own syntax for two lines: one sets the prompt, the other
+/// prints the receipt protocol.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct NativeShell<'a> {
+    binary: &'a Path,
+    args: &'a [&'a str],
+    hook: &'a str,
+    prompt: &'a str,
+    protocol: &'a str,
+    legacy: &'a str,
+    /// Typed before and after the new shell, to give it another first prompt.
+    exec: (&'a str, &'a str),
+    /// Bash keeps the registration of the live process, see INV-19.
+    registers_after_exec: bool,
+}
+
+/// The registration of the shell in the terminal; no other one may exist.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn only_registration(env: &IsolatedEnv) -> serde_json::Value {
+    let directory = env.state_home.join("tirith/sessions/execution-receipts");
+    let mut records = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "capability"));
+    let record = records.next().expect("registered shell");
+    assert!(records.next().is_none(), "one terminal, one registration");
+    serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap()
+}
+
+/// People type `exec zsh` to reload their settings (#281). The process stays,
+/// so its registration used to stay too, and the new shell got no receipts.
+/// In Bash that is still so, but it says so and keeps blocking.
+/// The approval of the `exec` line itself is still open at that moment.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_typed_exec_keeps_protection(env: &IsolatedEnv, shell: &NativeShell) {
+    let load = |sess: &mut PtySession, registers: bool| {
+        sess.send_line(shell.prompt);
+        sess.expect("TIRITH_PTY> ");
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        sess.clear_buffer();
+        let hook = embedded_hook(shell.hook);
+        sess.send_line(&format!("source '{}'", hook.display()));
+        sess.expect("TIRITH_PTY> ");
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        assert_eq!(
+            sess.output().contains("receipts unavailable"),
+            !registers,
+            "{}",
+            sess.output()
+        );
+        sess.clear_buffer();
+        sess.send_line(shell.protocol);
+        let protocol = if registers {
+            "TIRITH_PROTOCOL=3"
+        } else {
+            "TIRITH_PROTOCOL=0"
+        };
+        ordered_output(sess, &[protocol, "TIRITH_PTY> "]);
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        sess.clear_buffer();
+    };
+    let mut sess = PtySession::spawn(env, shell.binary, shell.args);
+    load(&mut sess, true);
+    let mut seen = vec![only_registration(env)];
+    for round in 1..=2 {
+        sess.send_line(&format!(
+            "{}exec '{}' {}{}",
+            shell.exec.0,
+            shell.binary.display(),
+            shell.args.join(" "),
+            shell.exec.1
+        ));
+        // Only the new shell prints this in one piece.
+        sess.expect("AFTER_EXEC> ");
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        sess.clear_buffer();
+        load(&mut sess, shell.registers_after_exec);
+        let current = only_registration(env);
+        for old in &seen {
+            assert_eq!(current["shell_pid"], old["shell_pid"], "exec keeps the PID");
+            if shell.registers_after_exec {
+                assert_ne!(current["session_id"], old["session_id"]);
+                assert_ne!(current["secret_sha256"], old["secret_sha256"]);
+            } else {
+                assert_eq!(&current, old, "the live registration was replaced");
+            }
+        }
+        seen.push(current);
+
+        let allowed = env.workdir.join(format!("allowed_{round}.txt"));
+        let blocked = env.workdir.join(format!("blocked_{round}.txt"));
+        sess.send_line(&format!("printf 'RAN\\n' >> '{}'", allowed.display()));
+        wait_for_marker(&allowed, "RAN", MARKER_MAX);
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        sess.clear_buffer();
+        sess.send_line(&format!(
+            "printf 'true' | sh; printf 'RAN' >> '{}'",
+            blocked.display()
+        ));
+        ordered_output(&mut sess, &["BLOCKED", "TIRITH_PTY> "]);
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        sess.clear_buffer();
+        assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "RAN\n");
+        assert!(!blocked.exists(), "round {round}: a blocked line ran");
+    }
+    sess.close();
+}
+
+/// When a line runs although no program can check it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum LineRuns {
+    Never,
+    AtOnce,
+    OnTheNextEnter,
+}
+
+/// A package manager removes the old version while terminals still use it. The
+/// terminal must name the cause, and must not weaken the ones opened later.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_removed_program_is_explained(
+    env: &IsolatedEnv,
+    shell: &NativeShell,
+    legacy: bool,
+    first: &str,
+    runs: LineRuns,
+) {
+    // Beside the tested program: Tirith does not trust one in a temp folder.
+    let tested = pty_support::tirith_bin();
+    let folder = tempfile::tempdir_in(tested.parent().unwrap()).unwrap();
+    let program = folder.path().join("tirith");
+    // `cp` closes the file before the first start; a copy made here could still
+    // be open in a child that another test is starting.
+    let copied = std::process::Command::new("cp")
+        .args([&tested, &program])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+
+    let mut sess = PtySession::spawn(env, shell.binary, shell.args);
+    sess.send_line(shell.prompt);
+    sess.expect("TIRITH_PTY> ");
+    sess.wait_idle(QUIET, SETTLE_MAX);
+    sess.clear_buffer();
+    sess.send_line(&format!(
+        "source '{}' --tirith-executable '{}'",
+        embedded_hook(shell.hook).display(),
+        program.display()
+    ));
+    sess.expect("TIRITH_PTY> ");
+    sess.wait_idle(QUIET, SETTLE_MAX);
+    sess.clear_buffer();
+    sess.send_line(shell.protocol);
+    ordered_output(&mut sess, &["TIRITH_PROTOCOL=3", "TIRITH_PTY> "]);
+    sess.wait_idle(QUIET, SETTLE_MAX);
+    sess.clear_buffer();
+
+    if legacy {
+        // What a shell uses after a refused registration.
+        sess.send_line(shell.legacy);
+        sess.expect("TIRITH_PTY> ");
+        sess.wait_idle(QUIET, SETTLE_MAX);
+        sess.clear_buffer();
+    }
+
+    std::fs::remove_file(&program).unwrap();
+    let effect = env.workdir.join("effect.txt");
+    let ran = || std::fs::read_to_string(&effect).unwrap_or_default();
+    sess.send_line(&format!("printf 'RAN\\n' >> '{}'", effect.display()));
+    ordered_output(
+        &mut sess,
+        &[
+            first,
+            "updated or removed while this terminal was open",
+            "Open a new terminal",
+            "TIRITH_PTY> ",
+        ],
+    );
+    sess.wait_idle(QUIET, SETTLE_MAX);
+    let output = sess.output().to_string();
+    assert!(!output.contains("No such file"), "{output}");
+    assert!(!output.contains("unexpected exit code"), "{output}");
+    match runs {
+        LineRuns::Never => assert_eq!(ran(), "", "an unchecked line ran"),
+        LineRuns::AtOnce => {
+            assert_eq!(ran(), "RAN\n");
+        }
+        LineRuns::OnTheNextEnter => {
+            // The line stays for the user, exactly as typed.
+            assert_eq!(ran(), "", "an unchecked line ran");
+            sess.clear_buffer();
+            sess.send_raw(b"\r");
+            wait_for_marker(&effect, "RAN", MARKER_MAX);
+            sess.wait_idle(QUIET, SETTLE_MAX);
+            assert_eq!(ran(), "RAN\n");
+            let again = sess.output();
+            assert!(!again.contains("No such file"), "{again}");
+            assert!(
+                !again.contains("Open a new terminal"),
+                "said twice: {again}"
+            );
+        }
+    }
+    assert!(
+        !env.bash_safe_mode_flag().exists(),
+        "a missing program says nothing about enter mode"
+    );
+    sess.close();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_native_zsh(test: impl FnOnce(&IsolatedEnv, &NativeShell)) {
+    let Some(binary) = zsh_bin() else {
+        eprintln!("skipping: zsh not installed");
+        return;
+    };
+    test(
+        &IsolatedEnv::new(),
+        &NativeShell {
+            binary: &binary,
+            args: &["-f", "-i"],
+            hook: "zsh-hook.zsh",
+            prompt: "PROMPT='TIRITH_PTY> '; RPROMPT=''",
+            protocol: "print -r -- \"TIRITH_PROTOCOL=$_TIRITH_RECEIPT_PROTOCOL\"",
+            legacy: "_TIRITH_RECEIPT_PROTOCOL=0",
+            exec: ("PS1='AFTER''_EXEC> ' ", ""),
+            registers_after_exec: true,
+        },
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_native_fish(test: impl FnOnce(&IsolatedEnv, &NativeShell)) {
+    let Some(binary) = fish_bin() else {
+        eprintln!("skipping: fish not installed");
+        return;
+    };
+    test(
+        &IsolatedEnv::new(),
+        &NativeShell {
+            binary: &binary,
+            args: &["--no-config", "-i"],
+            hook: "fish-hook.fish",
+            prompt: "function fish_prompt; printf 'TIRITH_PTY> '; end",
+            protocol: "printf 'TIRITH_PROTOCOL=%s\\n' \"$_TIRITH_RECEIPT_PROTOCOL\"",
+            legacy: "set -g _TIRITH_RECEIPT_PROTOCOL 0",
+            exec: (
+                "",
+                " -C \"function fish_prompt; printf 'AFTER''_EXEC> '; end\"",
+            ),
+            registers_after_exec: true,
+        },
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_native_bash(mode: &[(&str, &str)], test: impl FnOnce(&IsolatedEnv, &NativeShell)) {
+    let Some(binary) = modern_bash() else {
+        eprintln!("skipping: no modern bash (>= 5) found");
+        return;
+    };
+    let mut env = IsolatedEnv::new();
+    for (name, value) in mode {
+        env.set(name, value);
+    }
+    test(
+        &env,
+        &NativeShell {
+            binary: &binary,
+            args: &["--norc", "--noprofile", "-i"],
+            hook: "bash-hook.bash",
+            prompt: "export PS1='TIRITH_PTY> '",
+            protocol: "printf 'TIRITH_PROTOCOL=%s\\n' \"$_TIRITH_RECEIPT_PROTOCOL\"",
+            legacy: "_TIRITH_RECEIPT_PROTOCOL=0",
+            exec: ("PS1='AFTER''_EXEC> ' ", ""),
+            registers_after_exec: false,
+        },
+    );
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn zsh_typed_exec_keeps_receipts_and_blocking() {
+    with_native_zsh(assert_typed_exec_keeps_protection);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fish_typed_exec_keeps_receipts_and_blocking() {
+    with_native_fish(assert_typed_exec_keeps_protection);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bash_typed_exec_reports_missing_receipts_and_keeps_blocking() {
+    with_native_bash(
+        &[("TIRITH_BASH_MODE", "enter")],
+        assert_typed_exec_keeps_protection,
+    );
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn zsh_removed_program_is_explained() {
+    with_native_zsh(|env, shell| {
+        assert_removed_program_is_explained(env, shell, false, "", LineRuns::Never);
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn zsh_removed_program_is_explained_without_receipts() {
+    with_native_zsh(|env, shell| {
+        assert_removed_program_is_explained(env, shell, true, "tirith: ", LineRuns::AtOnce);
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fish_removed_program_is_explained() {
+    with_native_fish(|env, shell| {
+        assert_removed_program_is_explained(env, shell, false, "", LineRuns::Never);
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fish_removed_program_is_explained_without_receipts() {
+    with_native_fish(|env, shell| {
+        assert_removed_program_is_explained(env, shell, true, "tirith: ", LineRuns::AtOnce);
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bash_enter_removed_program_is_explained() {
+    with_native_bash(&[("TIRITH_BASH_MODE", "enter")], |env, shell| {
+        assert_removed_program_is_explained(
+            env,
+            shell,
+            false,
+            "protection is OFF",
+            LineRuns::OnTheNextEnter,
+        );
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bash_preexec_removed_program_is_explained() {
+    with_native_bash(&[("TIRITH_BASH_MODE", "preexec")], |env, shell| {
+        assert_removed_program_is_explained(
+            env,
+            shell,
+            false,
+            "protection is OFF",
+            LineRuns::AtOnce,
+        );
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bash_enforcing_removed_program_is_explained() {
+    with_native_bash(
+        &[
+            ("TIRITH_BASH_MODE", "preexec"),
+            ("TIRITH_BASH_PREEXEC_ENFORCE", "1"),
+        ],
+        |env, shell| {
+            assert_removed_program_is_explained(env, shell, false, "tirith: ", LineRuns::Never);
+        },
+    );
+}
+
 /// zsh runs the text after a word-start `#` unless `interactivecomments` is
 /// set, and `zsh -f -i` leaves it unset (zsh's default). The hook reports the
 /// option at every check, so a pipe to `sh` hidden behind `#` is blocked and

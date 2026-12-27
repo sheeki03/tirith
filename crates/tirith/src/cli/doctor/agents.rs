@@ -954,13 +954,20 @@ mod tests {
         });
     }
 
+    /// Where the system, or Termux, keeps `python3`.
+    const SYSTEM_PATH: &str = if cfg!(target_os = "android") {
+        "/data/data/com.termux/files/usr/bin"
+    } else {
+        "/usr/bin:/bin"
+    };
+
     /// A refresh would leave the person's settings alone and repair nothing.
     #[test]
     fn repairing_a_hook_that_is_not_started_registers_it_again() {
         with_fake_env(true, |home, cwd| {
             let _env = no_overrides();
             // Setup keeps only an interpreter that the system manages.
-            let _path = EnvGuard::set("PATH", Path::new("/usr/bin:/bin"));
+            let _path = EnvGuard::set("PATH", Path::new(SYSTEM_PATH));
             let status = || find(&agent_statuses_with(home, cwd), "cursor").clone();
             std::fs::create_dir_all(home.join(".cursor")).unwrap();
             let new = status();
@@ -987,7 +994,7 @@ mod tests {
     fn repairing_a_half_registered_claude_hook_corrects_the_old_entry() {
         with_fake_env(true, |home, cwd| {
             let _env = no_overrides();
-            let _path = EnvGuard::set("PATH", Path::new("/usr/bin:/bin"));
+            let _path = EnvGuard::set("PATH", Path::new(SYSTEM_PATH));
             let status = || find(&agent_statuses_with(home, cwd), "claude-code").clone();
             std::fs::create_dir_all(home.join(".claude")).unwrap();
             assert_eq!(status().set_up(), 0);

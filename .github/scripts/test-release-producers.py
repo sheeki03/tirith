@@ -78,6 +78,7 @@ class CandidateProducers(unittest.TestCase):
             "build": TARGETS,
             "smoke-test": ("aarch64-apple-darwin", LINUX_X64, WINDOWS),
             "native-arm-runtime": ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"),
+            "android-runtime": ("aarch64-linux-android",),
             "linux-runtime-compat": [f"{distro}-{arch}" for distro in distros for arch in ("aarch64", "x86_64")],
             "rpm-runtime-compat": distros,
         }
@@ -128,6 +129,7 @@ class CandidateProducers(unittest.TestCase):
         for name, key, changes in (
             ("build", WINDOWS, dict(run_attempt="1")),
             ("native-arm-runtime", "aarch64-unknown-linux-musl", dict(run_attempt="1")),
+            ("android-runtime", "aarch64-linux-android", dict(result="failure")),
             ("linux-runtime-compat", "rocky-9-aarch64", dict(target="linux-runtime-compat-rocky-9-x86_64")),
             ("rpm-runtime-compat", "amazonlinux-2023", dict(run_id="1")),
             ("smoke-test", LINUX_X64, dict(result="skipped")),

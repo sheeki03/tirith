@@ -1259,7 +1259,8 @@ fn validate_unix_owner_and_mode(
 ) -> Result<(), TrustedExecutableError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    if metadata.uid() != 0 && metadata.uid() != effective_uid {
+    let android_private = directory && crate::util::is_android_private_directory(metadata);
+    if metadata.uid() != 0 && metadata.uid() != effective_uid && !android_private {
         return Err(TrustedExecutableError::InvalidPath {
             path: path.to_path_buf(),
             reason: format!(
@@ -1275,7 +1276,8 @@ fn validate_unix_owner_and_mode(
     // Only root:root group-write is treated as administrative, since ordinary
     // principals cannot join gid 0. All other group-writable components fail.
     let root_group_writable = metadata.uid() == 0 && metadata.gid() == 0;
-    let untrusted_group_writable = metadata.mode() & 0o020 != 0 && !root_group_writable;
+    let untrusted_group_writable =
+        metadata.mode() & 0o020 != 0 && !root_group_writable && !android_private;
     if world_writable || untrusted_group_writable {
         // A root-owned sticky directory (for example /tmp) protects entries
         // owned by another user. The resolver separately denies temp roots, but
@@ -1330,6 +1332,36 @@ pub(crate) fn reject_unix_extended_acl(path: &Path, directory: bool) -> Result<(
     inspect_posix_acl(path, directory, None)
 }
 
+/// Whether a file system of this type is one where Android can answer "no
+/// ACLs" with `EOPNOTSUPP`.
+///
+/// Many Android kernels are built without POSIX ACLs. Such a file system
+/// neither stores nor applies one, so the mode bits are the whole truth. The
+/// app sandbox cannot be the origin of that answer: SELinux refuses with
+/// `EACCES`. The list has the file systems of Android's own partitions and of
+/// app data. Shared storage is not on it, because other apps can write there
+/// whatever the mode bits say.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn android_filesystem_may_lack_acls(filesystem_type: i128) -> bool {
+    const EXT4: i128 = 0xEF53;
+    const F2FS: i128 = 0xF2F5_2010;
+    const EROFS: i128 = 0xE0F5_E1E2;
+    // Android mounts one over /data/data to hide the other apps.
+    const TMPFS: i128 = 0x0102_1994;
+    matches!(filesystem_type, EXT4 | F2FS | EROFS | TMPFS)
+}
+
+#[cfg(target_os = "android")]
+fn filesystem_type(path: &std::ffi::CStr) -> Option<i128> {
+    let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and the output has the statfs layout.
+    if unsafe { libc::statfs(path.as_ptr(), filesystem.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: a successful statfs filled the structure.
+    Some(i128::from(unsafe { filesystem.assume_init() }.f_type))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn inspect_posix_acl(
     path: &Path,
@@ -1351,8 +1383,8 @@ fn inspect_posix_acl(
     // sizes far beyond any legitimate ACL.
     const MAX_ACL_BYTES: usize = 64 * 1024;
 
-    // Android's filesystem/LSM combinations are not part of the Linux tmpfs
-    // qualification. No unsupported-ACL exception is enabled there.
+    // Android has its own rule for a file system without ACLs, see
+    // `android_filesystem_may_lack_acls`.
     #[cfg(target_os = "android")]
     let _ = admitted_metadata;
 
@@ -1389,6 +1421,12 @@ fn inspect_posix_acl(
                     tmpfs_acl::verify_absence(path, directory, admitted, attribute)?;
                     continue;
                 }
+            }
+            #[cfg(target_os = "android")]
+            if error.raw_os_error() == Some(libc::EOPNOTSUPP)
+                && filesystem_type(&path_bytes).is_some_and(android_filesystem_may_lack_acls)
+            {
+                continue;
             }
             // ERANGE lands here too: an attribute larger than the bound above
             // is not something this rule will vouch for.
@@ -1630,6 +1668,8 @@ const ROOT_MANAGED_SYSTEM_HELPER_BINS: &[&str] = &[
     "/opt/local/sbin",
     "/run/current-system/sw/bin",
     "/nix/var/nix/profiles/default/bin",
+    #[cfg(target_os = "android")]
+    "/system/bin",
 ];
 
 #[cfg(unix)]
@@ -1846,6 +1886,12 @@ pub fn ambient_denied_roots() -> Vec<PathBuf> {
     #[cfg(unix)]
     roots.extend(
         ["/tmp", "/var/tmp", "/dev/shm", "/run/user", "/var/folders"]
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    #[cfg(target_os = "android")]
+    roots.extend(
+        ["/data/data/com.termux/files/usr/tmp", "/data/local/tmp"]
             .into_iter()
             .map(PathBuf::from),
     );
@@ -3458,7 +3504,9 @@ mod linux_acl_policy_tests {
         blob
     }
 
-    fn set_default_acl(path: &Path, blob: &[u8]) {
+    /// False on an Android without ACLs, where there is nothing to test.
+    #[must_use]
+    fn set_default_acl(path: &Path, blob: &[u8]) -> bool {
         let path_bytes = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: both pointers reference live NUL-terminated / sized buffers.
         let status = unsafe {
@@ -3470,7 +3518,109 @@ mod linux_acl_policy_tests {
                 0,
             )
         };
-        assert_eq!(status, 0, "setxattr: {}", std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        if cfg!(target_os = "android")
+            && status != 0
+            && error.raw_os_error() == Some(libc::EOPNOTSUPP)
+        {
+            return false;
+        }
+        assert_eq!(status, 0, "setxattr: {error}");
+        true
+    }
+
+    /// `/proc` has no ACLs either, but it is not on Android's list.
+    #[test]
+    fn another_file_system_without_acls_is_still_refused() {
+        let process = format!("/proc/{}", std::process::id());
+        let reason = reject_unix_extended_acl(Path::new(&process), true).unwrap_err();
+        assert!(reason.contains("cannot verify path ACL"), "{reason}");
+    }
+
+    #[test]
+    fn a_directory_that_others_can_change_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let accepted = |path: &Path, mode: u32, directory: bool| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let metadata = path.metadata().unwrap();
+            super::validate_unix_owner_and_mode(path, &metadata, euid, directory).is_ok()
+        };
+        assert!(!accepted(temp.path(), 0o777, true));
+        assert!(!accepted(temp.path(), 0o707, true));
+        // Android's exception is for directories only, not for a program.
+        let program = temp.path().join("program");
+        std::fs::write(&program, b"").unwrap();
+        assert!(!accepted(&program, 0o757, false));
+        #[cfg(target_os = "android")]
+        {
+            // The app's own group has no other member.
+            assert!(accepted(temp.path(), 0o770, true));
+            assert!(!accepted(&program, 0o775, false));
+        }
+        assert!(accepted(temp.path(), 0o700, true));
+        assert!(accepted(&program, 0o755, false));
+    }
+
+    /// `TMPDIR` comes from the environment and may name another folder.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn a_program_in_termuxs_temporary_folder_is_refused_whatever_tmpdir_says() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const TERMUX_TMP: &str = "/data/data/com.termux/files/usr/tmp";
+        let mut state = tirith_test_support::GlobalStateGuard::new().unwrap();
+        let planted = tempfile::tempdir_in(TERMUX_TMP).unwrap();
+        let program = planted.path().join("planted-tool");
+        std::fs::write(&program, b"#!/system/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let elsewhere = state.roots().home.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        state.set_env("TMPDIR", &elsewhere);
+
+        let denied = super::ambient_denied_roots();
+        assert!(denied.contains(&elsewhere));
+        assert!(denied.contains(&std::path::PathBuf::from("/data/local/tmp")));
+        let error = super::TrustedExecutable::resolve_on_path(
+            "planted-tool",
+            planted.path().as_os_str(),
+            &denied,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, super::TrustedExecutableError::Untrusted { root, .. }
+                if root.ends_with("com.termux/files/usr/tmp")),
+            "{error}"
+        );
+    }
+
+    /// The app can change Termux's programs, but not the ones of the system.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn only_androids_own_programs_are_system_helpers() {
+        let resolve =
+            |folder: &str| super::resolve_system_helper_on_path("sh", std::ffi::OsStr::new(folder));
+        resolve("/system/bin").expect("Android's own shell");
+        resolve("/data/data/com.termux/files/usr/bin").unwrap_err();
+        // The first match counts, also when it is refused.
+        resolve("/data/data/com.termux/files/usr/bin:/system/bin").unwrap_err();
+    }
+
+    #[test]
+    fn only_androids_own_file_systems_may_lack_acls() {
+        for own in [0xEF53, 0xF2F5_2010, 0xE0F5_E1E2, 0x0102_1994] {
+            assert!(super::android_filesystem_may_lack_acls(own), "{own:#x}");
+        }
+        // Shared storage (FUSE, sdcardfs), NFS and an unknown type.
+        for other in [0x6573_5546, 0x5DCA_2DF5, 0x6969, 0] {
+            assert!(
+                !super::android_filesystem_may_lack_acls(other),
+                "{other:#x}"
+            );
+        }
     }
 
     const UNDEFINED_ID: u32 = u32::MAX;
@@ -3481,7 +3631,7 @@ mod linux_acl_policy_tests {
         // SAFETY: geteuid has no preconditions.
         let euid = unsafe { libc::geteuid() };
         // The shape GitHub runners seed on /home: a self-grant plus base entries.
-        set_default_acl(
+        if !set_default_acl(
             temp.path(),
             &acl_blob(&[
                 (ACL_USER_OBJ, 7, UNDEFINED_ID),
@@ -3490,7 +3640,9 @@ mod linux_acl_policy_tests {
                 (ACL_MASK, 7, UNDEFINED_ID),
                 (ACL_OTHER, 5, UNDEFINED_ID),
             ]),
-        );
+        ) {
+            return;
+        }
         reject_unix_extended_acl(temp.path(), true).expect("self-grant default ACL is benign");
     }
 
@@ -3499,7 +3651,7 @@ mod linux_acl_policy_tests {
         let temp = tempfile::tempdir().expect("tempdir");
         // SAFETY: geteuid has no preconditions.
         let foreign = unsafe { libc::geteuid() }.wrapping_add(31_337);
-        set_default_acl(
+        if !set_default_acl(
             temp.path(),
             &acl_blob(&[
                 (ACL_USER_OBJ, 7, UNDEFINED_ID),
@@ -3508,7 +3660,9 @@ mod linux_acl_policy_tests {
                 (ACL_MASK, 7, UNDEFINED_ID),
                 (ACL_OTHER, 5, UNDEFINED_ID),
             ]),
-        );
+        ) {
+            return;
+        }
         let reason = reject_unix_extended_acl(temp.path(), true)
             .expect_err("foreign write grant must stay rejected");
         assert!(reason.contains("mutation authority"), "{reason}");
@@ -3519,7 +3673,7 @@ mod linux_acl_policy_tests {
         let temp = tempfile::tempdir().expect("tempdir");
         // SAFETY: geteuid has no preconditions.
         let foreign = unsafe { libc::geteuid() }.wrapping_add(31_337);
-        set_default_acl(
+        if !set_default_acl(
             temp.path(),
             &acl_blob(&[
                 (ACL_USER_OBJ, 7, UNDEFINED_ID),
@@ -3528,11 +3682,13 @@ mod linux_acl_policy_tests {
                 (ACL_MASK, 7, UNDEFINED_ID),
                 (ACL_OTHER, 5, UNDEFINED_ID),
             ]),
-        );
+        ) {
+            return;
+        }
         reject_unix_extended_acl(temp.path(), true)
             .expect("read-only foreign entries add no mutation authority");
 
-        set_default_acl(
+        if !set_default_acl(
             temp.path(),
             &acl_blob(&[
                 (ACL_USER_OBJ, 7, UNDEFINED_ID),
@@ -3541,7 +3697,9 @@ mod linux_acl_policy_tests {
                 (ACL_MASK, 7, UNDEFINED_ID),
                 (ACL_OTHER, 5, UNDEFINED_ID),
             ]),
-        );
+        ) {
+            return;
+        }
         let reason = reject_unix_extended_acl(temp.path(), true)
             .expect_err("named-group write must stay rejected");
         assert!(reason.contains("mutation authority"), "{reason}");

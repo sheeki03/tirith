@@ -63,8 +63,11 @@ fn relative_components<'a>(path: &'a Path, root: &Path) -> Result<Vec<&'a OsStr>
 }
 
 fn open_dir(path: &Path) -> Result<fs::File, String> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| format!("{} contains NUL", path.display()))?;
+    try_open_dir(path).map_err(|error| format!("open trusted root {}: {error}", path.display()))
+}
+
+fn try_open_dir(path: &Path) -> std::io::Result<fs::File> {
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
@@ -72,13 +75,18 @@ fn open_dir(path: &Path) -> Result<fs::File, String> {
         )
     };
     if fd < 0 {
-        return Err(format!(
-            "open trusted root {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+/// Open a trusted root that a walk only passes through. See
+/// [`tirith_core::util::open_ancestor_directory`].
+fn open_ancestor_dir(path: &Path) -> Result<fs::File, String> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("{} contains NUL", path.display()))?;
+    tirith_core::util::open_ancestor_directory(None, &c_path)
+        .map_err(|error| format!("open trusted root {}: {error}", path.display()))
 }
 
 fn open_dir_at(parent: &fs::File, name: &CString) -> std::io::Result<fs::File> {
@@ -134,16 +142,27 @@ fn scoped_parent_with_creation_mode(
     let canonical_root = anchor
         .canonicalize()
         .map_err(|e| format!("canonicalize trusted root {}: {e}", anchor.display()))?;
-    let mut dir = open_dir(&canonical_root)?;
-
-    for component in missing_root
+    let mut components = missing_root
         .iter()
         .rev()
         .map(|part| part.as_os_str())
         .chain(parents.iter().copied())
-    {
+        .peekable();
+    // Only the last directory is listed and synced. The others are passed.
+    let mut dir = if components.peek().is_some() {
+        open_ancestor_dir(&canonical_root)?
+    } else {
+        open_dir(&canonical_root)?
+    };
+
+    while let Some(component) = components.next() {
         let component = c_name(component)?;
-        match open_dir_at(&dir, &component) {
+        let opened = if components.peek().is_some() {
+            tirith_core::util::open_ancestor_directory(Some(&dir), &component)
+        } else {
+            open_dir_at(&dir, &component)
+        };
+        match opened {
             Ok(next) => dir = next,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
                 let rc =
@@ -159,11 +178,12 @@ fn scoped_parent_with_creation_mode(
                         ));
                     }
                 }
-                if created {
+                if created && !tirith_core::util::is_search_only(&dir) {
                     // `mkdirat` only makes the entry visible. Persist the
                     // containing directory before descending so a crash cannot
                     // leave a published file whose newly-created ancestor was
-                    // never committed to stable storage.
+                    // never committed to stable storage. A directory that may
+                    // not be read cannot be synced.
                     dir.sync_all().map_err(|error| {
                         format!(
                             "sync directory after creating component {} below {}: {error}",
@@ -978,14 +998,57 @@ pub fn atomic_write(
     Ok(())
 }
 
-fn open_lock_anchor(_scope_root: &Path) -> Result<fs::File, String> {
+fn open_lock_anchor(scope_root: &Path) -> Result<fs::File, String> {
     // The scope root may be created by the first writer. Locking the nearest
     // existing ancestor is therefore unstable: a contender that starts after
     // that mkdir can select the new root while the first writer still locks
     // its former ancestor. The filesystem root is an immutable identity for
     // every absolute setup path, so first-run and steady-state writers always
     // rendezvous on the same kernel lock without creating a lock artifact.
-    open_dir(Path::new("/"))
+    //
+    // An Android app may not open the filesystem root for reading, and only a
+    // directory opened for reading can be locked.
+    if cfg!(target_os = "android") {
+        open_first_readable_dir(scope_root)
+    } else {
+        open_dir(Path::new("/"))
+    }
+}
+
+/// Open the first directory on the way from `/` to `path` that may be read. In
+/// an Android app that is the app's own data directory for every path in it.
+/// Android creates it with the app, so all writers find the same one.
+fn open_first_readable_dir(path: &Path) -> Result<fs::File, String> {
+    use std::io::ErrorKind;
+
+    let path = absolute(path)?;
+    let existing = first_without(ErrorKind::NotFound, path.ancestors(), Path::canonicalize)?;
+    let mut from_root: Vec<&Path> = existing.ancestors().collect();
+    from_root.reverse();
+    first_without(ErrorKind::PermissionDenied, from_root, try_open_dir)
+}
+
+/// The first result of `attempt` that is not the `expected` error. Any other
+/// error ends the search: after an error that passes, the next writer would
+/// find another directory and hold another lock.
+fn first_without<'a, T>(
+    expected: std::io::ErrorKind,
+    paths: impl IntoIterator<Item = &'a Path>,
+    attempt: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<T, String> {
+    let mut last = String::from("no directory to lock");
+    for path in paths {
+        match attempt(path) {
+            Ok(found) => return Ok(found),
+            Err(error) => {
+                last = format!("find the directory to lock: {}: {error}", path.display());
+                if error.kind() != expected {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 pub(crate) struct PlatformLock {
@@ -2674,7 +2737,100 @@ mod tests {
         assert!(result.unwrap_err().contains("symlink"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
+    fn setup_passes_a_directory_that_may_not_be_read() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let root = tempfile::tempdir().unwrap();
+        let closed = root.path().join("closed");
+        let home = closed.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o311)).unwrap();
+
+        let saved = write_hook_script(&home.join("lib/hook.sh"), root.path(), "saved", true, false);
+        let below = write_hook_script(&home.join("other.sh"), &closed, "saved", true, false);
+        // A new directory in it, which cannot be synced.
+        let new = write_hook_script(
+            &closed.join("new/hook.sh"),
+            root.path(),
+            "saved",
+            true,
+            false,
+        );
+        let new_root = write_hook_script(
+            &closed.join("root/hook.sh"),
+            &closed.join("root"),
+            "saved",
+            true,
+            false,
+        );
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        saved.unwrap();
+        below.unwrap();
+        new.unwrap();
+        new_root.unwrap();
+        assert_eq!(fs::read(closed.join("new/hook.sh")).unwrap(), b"saved");
+        assert_eq!(fs::read(closed.join("root/hook.sh")).unwrap(), b"saved");
+        assert_eq!(fs::read(home.join("lib/hook.sh")).unwrap(), b"saved");
+        assert_eq!(fs::read(home.join("other.sh")).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn every_path_below_one_readable_directory_gets_the_same_lock() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let root = tempfile::tempdir().unwrap();
+        let identity = |path: &Path| {
+            let metadata = open_first_readable_dir(path).unwrap().metadata().unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let first = identity(root.path());
+        // A directory that does not exist yet must not change the lock.
+        let later = root.path().join("new/scope");
+        assert_eq!(identity(&later), first);
+        fs::create_dir_all(&later).unwrap();
+        assert_eq!(identity(&later), first);
+        // It can be locked. Another test may hold the lock at this moment.
+        let lock = open_first_readable_dir(&later).unwrap();
+        if let Err(error) = lock.try_lock_exclusive() {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+        }
+    }
+
+    /// Two writers must not get different locks because one of them met an
+    /// error that passes.
+    #[test]
+    fn search_for_the_lock_goes_on_after_the_expected_error_only() {
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let paths = ["/", "/data", "/data/app"].map(Path::new);
+        let search = |second: libc::c_int| {
+            first_without(
+                std::io::ErrorKind::PermissionDenied,
+                paths,
+                |path| match path.to_str().unwrap() {
+                    "/" => Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+                    "/data" => Err(std::io::Error::from_raw_os_error(second)),
+                    other => Ok(other.to_owned()),
+                },
+            )
+        };
+        assert_eq!(search(libc::EACCES).unwrap(), "/data/app");
+        for passing in [libc::EMFILE, libc::EIO, libc::EINTR, libc::ENOENT] {
+            assert!(search(passing).unwrap_err().contains("/data: "));
+        }
+
+        // The same for the path itself: only a missing part is skipped.
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("loop", root.path().join("loop")).unwrap();
+        open_first_readable_dir(&root.path().join("missing/scope")).unwrap();
+        open_first_readable_dir(&root.path().join("loop/scope")).unwrap_err();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn write_hook_script_rejects_hardlinked_destination_without_touching_external_link() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let root = tempfile::tempdir().unwrap();

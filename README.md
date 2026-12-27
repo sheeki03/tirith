@@ -683,16 +683,20 @@ nix profile install github:sheeki03/tirith      # from upstream flake
 
 ### Android (Termux)
 
-Android uses Bionic libc. A GNU/Linux release archive is not an Android build,
-and a Linux musl smoke test does not qualify Android behavior. The release
-installer therefore refuses Android/Termux before downloading or requesting
-administrator access.
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sheeki03/tirith/main/scripts/install.sh
+TIRITH_ALLOW_UNSIGNED=1 sh install.sh
+tirith setup recommended
+```
 
-Android source builds are experimental. See [Android/Termux](docs/android-termux.md)
-for build instructions, feature limits, and the checks needed before enabling a
-shell hook. No native Android release asset or continuously tested Android
-support is currently provided. Ordinary command analysis does not require sudo;
-sudo cannot supply the missing Android clipboard or containment backends.
+This works in [Termux](https://termux.dev) on 64-bit ARM devices, from the first
+release after 0.5.4 on. It needs no root and no `sudo`. Termux has no package for
+`cosign`, so the installer checks the checksum but not the signature. Update with
+`tirith update --allow-unsigned`. There is no npm package for Android.
+
+Tirith has no clipboard check and no containment on Android.
+[Android and Termux](docs/android-termux.md) lists what works, how it is tested
+and how to build it for other processors.
 
 ### Windows
 

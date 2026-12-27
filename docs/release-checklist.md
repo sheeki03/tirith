@@ -411,8 +411,10 @@ rows report `skipped` unless selected:
 
 - **#261:** `--android` requires an Android runtime, the no-backend clipboard
   behavior and working stdin checks. Record device versus emulator separately.
-  Cross-compilation, an emulator and a physical device are different evidence;
-  there is no Android release package.
+  Cross-compilation, an emulator and a physical device are different evidence.
+  The release publishes `tirith-aarch64-linux-android.tar.gz`. Its
+  `android-runtime` job runs that archive in Termux's arm64 container, which
+  has Android's C library but not its kernel.
 - **#266:** `--kio-root "$KIO_ROOT"` requires an isolated empty view on the
   affected Linux filesystem where an unlisted policy name resolves as a
   directory. Require the user policy to remain effective. Ordinary absence

@@ -181,7 +181,7 @@ the guarded dashboard ThreatDB refresh button remain.
 | #255 | Curl option roles and both DNS/numeric host readings are retained; ambiguous spellings do not acquire blanket trust |
 | #257 | Fresh interactive sessions have independent identity; stale receipts recover without losing replay protection; concurrent first-run `tirith init` materializes hooks for every shell |
 | #260 | Literal bracket conditions and bounded arithmetic work; executable substitutions remain inspected |
-| #261 | Android clipboard/errno portability and compile coverage are present; no claim of physical-device qualification or a compatible prebuilt installer |
+| #261 | Android clipboard/errno portability and compile coverage are present; no claim of physical-device qualification or a compatible prebuilt installer. After 0.5.4: a download for Termux, tested on an emulator |
 | #264 | Literal command indirection and safe Python data pipelines work within documented scope; dynamic rebinding, inspect mode and downloaded inline Python/Node source remain guarded |
 | #265 | Fish capture restores the caller's umask, including failure/interruption paths |
 | #266 | Proven-absent virtual-filesystem names are ignored conservatively; the reported KDE environment still needs native reproduction |
@@ -227,9 +227,9 @@ managed configurations or other hosts.
 ### Still open after 0.5.0
 
 - Complete production ThreatDB signing/feed rollout on released artifacts.
-- **Android (#261):** CI cross-compiles for `aarch64-linux-android`; it does
-  not run on a device. Physical Android/Termux qualification is pending.
-  There is no Android release asset; the arm64 Linux musl archive is not one.
+- **Android (#261):** the releases after 0.5.4 contain a build for arm64.
+  [CI](../.github/workflows/android.yml) runs Tirith in Termux on an emulator
+  and in Termux's arm64 container. A test on a physical device is pending.
 - **KDE (#266):** confirmation on the affected `kio-fuse` mount is pending.
   Ignoring a proven-absent name must not turn a real policy read or parse
   error into permission. See the [platform controls](release-checklist.md#platform-and-host-evidence).

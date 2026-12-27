@@ -5189,7 +5189,12 @@ mod tests {
         {
             r"C:\Python\python.exe"
         }
-        #[cfg(not(windows))]
+        // Some tests start it, so on Android it is the one that Termux has.
+        #[cfg(target_os = "android")]
+        {
+            "/data/data/com.termux/files/usr/bin/python3"
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
         {
             "/usr/bin/python3"
         }
@@ -6429,7 +6434,7 @@ mod tests {
                 "wrapper must exec the adapter it was installed beside: {body}"
             );
             assert!(
-                body.contains("exec /usr/bin/python3"),
+                body.contains(&format!("exec {}", test_python_bin())),
                 "wrapper must exec the pinned absolute interpreter, not resolve PATH: {body}"
             );
             assert!(!body.contains("exec python3"), "{body}");

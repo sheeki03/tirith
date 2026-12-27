@@ -1,0 +1,185 @@
+name: Android
+
+# Build Tirith for Android and run it there (issue #261). The emulator proves
+# the real Android kernel, SELinux and app sandbox on x86_64, because hosted
+# arm64 machines cannot start an emulator. The Termux container proves the arm64
+# program that people download, on arm64 with Android's own C library.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'shell/**'
+      - 'scripts/install.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/scripts/*android*'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
+    env:
+      TARGET: ${{ matrix.target }}
+      # Tests look for their fixtures at the path the source had when they were
+      # built. Build at a path that also exists inside Termux.
+      SOURCE: /data/data/com.termux/files/home/src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: "1.97.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Point Cargo and cc at the NDK toolchain
+        run: .github/scripts/android-toolchain.sh "$TARGET"
+      - name: Build the program
+        run: cargo build --release --locked --target "$TARGET" -p tirith --bin tirith
+      - name: Check that every supported device can load it
+        run: .github/scripts/verify-android-elf.sh "target/$TARGET/release/tirith" "$TARGET"
+      - name: Build the unit tests
+        if: matrix.target == 'x86_64-linux-android'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$SOURCE"
+          sudo chown "$USER" "$SOURCE"
+          mkdir -p out
+          git archive --format=tar HEAD > out/source.tar
+          tar xf out/source.tar -C "$SOURCE"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cd "$SOURCE"
+          for unit in 'tirith-core --lib' 'tirith --bin tirith'; do
+            # shellcheck disable=SC2086 # the crate and its target are two arguments
+            tests=$(cargo test --no-run --locked -p $unit --target "$TARGET" --message-format=json-render-diagnostics \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable')
+            test -x "$tests"
+            gzip -1 < "$tests" > "$GITHUB_WORKSPACE/out/${unit%% *}-tests.gz"
+          done
+          ls -l "$GITHUB_WORKSPACE/out"
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          tar czf "out/tirith-$TARGET.tar.gz" -C "target/$TARGET/release" tirith
+          sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml > out/version
+          grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' out/version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
+
+  emulator:
+    name: Emulator (Android API ${{ matrix.api }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Android 10 still ends a process that uses a newer system call.
+        api: [29, 36]
+    env:
+      API: ${{ matrix.api }}
+      TERMUX_VERSION: 0.118.3
+      TERMUX_SHA256: 3550e61f4d9eb49b712fd1bd9519dc37085a4d8eb597c57a340f0a64859b7144
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-x86_64-linux-android
+          path: out
+      - name: Allow this job to use KVM
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Start Android with Termux
+        id: start
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL -o termux.apk \
+            "https://github.com/termux/termux-app/releases/download/v${TERMUX_VERSION}/termux-app_v${TERMUX_VERSION}+github-debug_x86_64.apk"
+          printf '%s  termux.apk\n' "$TERMUX_SHA256" | sha256sum --check --strict
+          df -h /
+          .github/scripts/android-emulator.sh start "$API" termux.apk
+      - name: Use Tirith in Termux
+        run: |
+          set -euo pipefail
+          .github/scripts/android-emulator.sh push out/tirith-x86_64-linux-android.tar.gz \
+            .github/scripts/test-android-termux.sh .github/scripts/android-shell-hook.py scripts/install.sh
+          .github/scripts/android-emulator.sh run 1500 test-android-termux.sh \
+            tirith-x86_64-linux-android.tar.gz "$(cat out/version)" app
+      - name: Run the unit tests of the library in Termux
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          .github/scripts/android-emulator.sh push out/source.tar out/tirith-core-tests.gz \
+            .github/scripts/run-android-unit-tests.sh
+          .github/scripts/android-emulator.sh run 2400 run-android-unit-tests.sh source.tar tirith-core
+      - name: Run the unit tests of the program in Termux
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          .github/scripts/android-emulator.sh push out/source.tar out/tirith-tests.gz \
+            .github/scripts/run-android-unit-tests.sh
+          .github/scripts/android-emulator.sh run 2400 run-android-unit-tests.sh source.tar tirith
+      - name: Save what Android logged
+        if: always()
+        run: .github/scripts/android-emulator.sh log "$RUNNER_TEMP/logcat.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: android-log-api-${{ matrix.api }}
+          path: ${{ runner.temp }}/logcat.txt
+          if-no-files-found: warn
+          retention-days: 3
+
+  termux-arm64:
+    name: Termux container (arm64)
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-aarch64-linux-android
+          path: out
+      - name: Use Tirith in Termux
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          .github/scripts/android-container.sh out/tirith-aarch64-linux-android.tar.gz terminal

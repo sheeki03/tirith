@@ -5,12 +5,18 @@
 #   TIRITH_VERSION=0.1.3 curl -fsSL ... | sh
 set -eu
 
-# Detect Android before replacing PATH: Termux tools are outside the FHS paths
-# below, and uname reports Linux even though GNU release assets require glibc.
-# This refusal uses only shell builtins and never downloads or requests root.
+# Detect Android before replacing PATH. Android has no /usr/bin, and uname reports
+# Linux there. Termux keeps its programs in $PREFIX/bin, which belongs to the
+# ordinary Termux user, so nothing here needs or asks for root.
+TERMUX_PREFIX=""
 if [ -n "${TERMUX_VERSION:-}" ] || [ -e /system/bin/linker ] || [ -e /system/bin/linker64 ]; then
-  printf '%s\n' 'error: Android/Termux release installation is not supported by this installer. Build the Android target from source; see https://github.com/sheeki03/tirith/blob/main/docs/android-termux.md. Do not use sudo or a GNU/Linux release archive.' >&2
-  exit 1
+  case "${PREFIX:-}" in
+    /*) [ ! -x "$PREFIX/bin/sh" ] || TERMUX_PREFIX="$PREFIX" ;;
+  esac
+  if [ -z "$TERMUX_PREFIX" ]; then
+    printf '%s\n' 'error: on Android, run this installer in the Termux app. See https://github.com/sheeki03/tirith/blob/main/docs/android-termux.md. Do not use sudo or a GNU/Linux release archive.' >&2
+    exit 1
+  fi
 fi
 
 REPO="sheeki03/tirith"
@@ -20,6 +26,10 @@ INSTALL_DIR="${TIRITH_INSTALL_DIR:-$HOME/.local/bin}"
 # CALLER_PATH is only compared as text for the PATH advice at the end.
 CALLER_PATH="${PATH:-}"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+if [ -n "$TERMUX_PREFIX" ]; then
+  INSTALL_DIR="${TIRITH_INSTALL_DIR:-$TERMUX_PREFIX/bin}"
+  PATH="$TERMUX_PREFIX/bin:/system/bin"
+fi
 export PATH
 COSIGN_BIN=""
 
@@ -200,6 +210,21 @@ detect_platform() {
   OS="$(uname -s)"
   ARCH="$(uname -m)"
 
+  if [ -n "$TERMUX_PREFIX" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      err "run this installer as the ordinary Termux user, not as root"
+    fi
+    # A 64-bit phone can run a 32-bit Termux, which cannot start this program.
+    # The fifth byte of a program is 2 when it is a 64-bit one.
+    termux_class=$(od -An -tu1 -j4 -N1 "$TERMUX_PREFIX/bin/sh" | tr -d ' ')
+    if [ "$ARCH" != "aarch64" ] || [ "$termux_class" != "2" ]; then
+      err "the Android download is for 64-bit ARM (aarch64) only. Build Tirith from source instead; see https://github.com/sheeki03/tirith/blob/main/docs/android-termux.md"
+    fi
+    TARGET="aarch64-linux-android"
+    ARCHIVE="tirith-${TARGET}.tar.gz"
+    return 0
+  fi
+
   case "$OS" in
     Linux)
       # uname cannot distinguish a musl host from a glibc host. Select only
@@ -261,7 +286,7 @@ resolve_latest_version() {
 
   latest_json="${workdir}/latest-release.json"
   fetch "https://api.github.com/repos/${REPO}/releases/latest" "$latest_json"
-  latest_tags=$(/usr/bin/sed -n \
+  latest_tags=$(sed -n \
     's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"[,]*[[:space:]]*$/\1/p' \
     "$latest_json")
   latest_count=$(printf '%s\n' "$latest_tags" | grep -c . || true)
@@ -326,7 +351,11 @@ verify_cosign() {
     allow_unsigned=1
   fi
 
-  for candidate in /usr/bin/cosign /usr/local/bin/cosign /opt/homebrew/bin/cosign; do
+  set -- /usr/bin/cosign /usr/local/bin/cosign /opt/homebrew/bin/cosign
+  if [ -n "$TERMUX_PREFIX" ]; then
+    set -- "$TERMUX_PREFIX/bin/cosign"
+  fi
+  for candidate in "$@"; do
     if [ -x "$candidate" ] && [ ! -L "$candidate" ]; then
       # Linux is the only platform where bytes are promoted to a root helper.
       # There the verifier itself must be root-owned and non-writable by group
@@ -551,7 +580,10 @@ main() {
 
   # Download archive and checksums
   info "Downloading ${ARCHIVE}..."
-  fetch "$(download_url "$ARCHIVE")" "${tmpdir}/${ARCHIVE}"
+  if ! fetch "$(download_url "$ARCHIVE")" "${tmpdir}/${ARCHIVE}"; then
+    [ -z "$TERMUX_PREFIX" ] || err "could not download ${ARCHIVE}. Releases up to 0.5.4 have no Android download."
+    err "could not download ${ARCHIVE}"
+  fi
 
   info "Downloading checksums.txt..."
   fetch "$(download_url checksums.txt)" "${tmpdir}/checksums.txt"

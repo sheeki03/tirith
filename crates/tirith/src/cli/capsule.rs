@@ -7510,6 +7510,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "android", ignore = "Android has no containment backend")]
     fn supervised_stdin_delegates_only_output_and_wall_limits() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let spec = supervised_stdin_spec();

@@ -5952,7 +5952,12 @@ pub(crate) mod tests {
         // An identical signed file at the preferred path is still a different
         // source. Resolution accepts either format at the preferred v2 name.
         let preferred_primary = ThreatDb::default_path_v2().unwrap();
-        std::fs::hard_link(primary, &preferred_primary).unwrap();
+        if cfg!(target_os = "android") {
+            // An app may not make hard links. A rename keeps the same file too.
+            std::fs::rename(primary, &preferred_primary).unwrap();
+        } else {
+            std::fs::hard_link(primary, &preferred_primary).unwrap();
+        }
         cache.last_mtime_check.store(0, Ordering::Relaxed);
         let after_primary = cache.get().unwrap();
         assert!(!Arc::ptr_eq(&before, &after_primary));

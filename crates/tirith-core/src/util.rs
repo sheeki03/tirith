@@ -795,6 +795,100 @@ pub fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     dirfd::file_identity(file)
 }
 
+/// Open one ancestor directory on a walk from the filesystem root. `name` is
+/// relative to `parent`, or absolute when there is none. A link is refused.
+///
+/// Reading a directory and passing through it are different permissions.
+/// Android gives an app only the second one on `/`, `/data` and `/data/data`,
+/// which lead to every app's home, and a Linux host may do the same with
+/// `/home`. Such a directory is opened for search only: the handle resolves
+/// names and answers `fstat`, but it cannot be listed or synced.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn open_ancestor_directory(
+    parent: Option<&File>,
+    name: &std::ffi::CStr,
+) -> std::io::Result<File> {
+    let opened = open_directory_without_links(parent, name, libc::O_RDONLY);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(&opened, Err(error) if error.raw_os_error() == Some(libc::EACCES)) {
+        return open_directory_without_links(parent, name, libc::O_PATH);
+    }
+    opened
+}
+
+#[cfg(unix)]
+fn open_directory_without_links(
+    parent: Option<&File>,
+    name: &std::ffi::CStr,
+    access: libc::c_int,
+) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    // SAFETY: `name` is NUL-terminated and the parent is live, or AT_FDCWD.
+    let fd = unsafe {
+        libc::openat(
+            parent.map_or(libc::AT_FDCWD, |parent| parent.as_raw_fd()),
+            name.as_ptr(),
+            access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: openat returned a fresh descriptor that nothing else owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+/// Whether [`open_ancestor_directory`] opened this directory for search only.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn is_search_only(directory: &File) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        // SAFETY: F_GETFL only reads the flags of a live descriptor.
+        let flags = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_GETFL) };
+        flags >= 0 && flags & libc::O_PATH != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = directory;
+        false
+    }
+}
+
+/// Whether Android guarantees that no other app can change this directory,
+/// although the usual Unix owner and group rules would refuse it.
+///
+/// Android's `system` user owns `/data` and `/data/data`, and Android creates an
+/// app's own `files` directory with group write access. Every Android user has
+/// one group of the same number that no other app can join. Always false on
+/// other systems, where such a group can have more members.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn is_android_private_directory(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    cfg!(target_os = "android")
+        && metadata.is_dir()
+        && only_android_owner_can_write(
+            metadata.uid(),
+            metadata.gid(),
+            metadata.mode(),
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            unsafe { libc::geteuid() },
+        )
+}
+
+#[cfg(unix)]
+fn only_android_owner_can_write(uid: u32, gid: u32, mode: u32, effective_uid: u32) -> bool {
+    const ANDROID_SYSTEM: u32 = 1000;
+    (uid == ANDROID_SYSTEM || uid == effective_uid) && gid == uid && mode & 0o002 == 0
+}
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -1356,6 +1450,106 @@ mod no_follow_tests {
             !canonical_within(&escaping, &root),
             "an intermediate-dir symlink pointing outside root must be rejected"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ancestor_directory_tests {
+    use super::*;
+
+    /// Android's `/data` and a `/home` with mode 0711 let a user pass but not
+    /// look. A file below them must stay reachable and writable.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn walk_passes_a_directory_that_may_not_be_read() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let closed = base.join("closed");
+        let home = closed.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o311)).unwrap();
+
+        let base_name = std::ffi::CString::new(base.to_str().unwrap()).unwrap();
+        let base_dir = open_ancestor_directory(None, &base_name).unwrap();
+        let closed_dir = open_ancestor_directory(Some(&base_dir), c"closed").unwrap();
+        assert_eq!(closed_dir.metadata().unwrap().mode() & 0o777, 0o311);
+        assert!(is_search_only(&closed_dir));
+        assert!(!is_search_only(&base_dir));
+        open_ancestor_directory(Some(&closed_dir), c"home").unwrap();
+
+        let target = home.join("new/file");
+        create_dir_durable(target.parent().unwrap()).unwrap();
+        write_file_atomic_0600(&target, b"saved").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"saved");
+
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn walk_refuses_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        std::fs::create_dir(base.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", base.join("link")).unwrap();
+        let base_name = std::ffi::CString::new(base.to_str().unwrap()).unwrap();
+        let base_dir = open_ancestor_directory(None, &base_name).unwrap();
+        open_ancestor_directory(Some(&base_dir), c"real").unwrap();
+        open_ancestor_directory(Some(&base_dir), c"link").unwrap_err();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn walk_refuses_a_link_at_a_directory_that_may_not_be_read() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let closed = base.join("closed");
+        std::fs::create_dir_all(closed.join("real")).unwrap();
+        symlink("real", closed.join("link")).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let base_name = std::ffi::CString::new(base.to_str().unwrap()).unwrap();
+        let base_dir = open_ancestor_directory(None, &base_name).unwrap();
+
+        // A link below it.
+        let closed_dir = open_ancestor_directory(Some(&base_dir), c"closed").unwrap();
+        assert!(is_search_only(&closed_dir));
+        open_ancestor_directory(Some(&closed_dir), c"real").unwrap();
+        open_ancestor_directory(Some(&closed_dir), c"link").unwrap_err();
+
+        // A link in its place, also if it comes between the two attempts to open.
+        std::fs::rename(&closed, base.join("moved")).unwrap();
+        symlink("moved", &closed).unwrap();
+        open_ancestor_directory(Some(&base_dir), c"closed").unwrap_err();
+        open_directory_without_links(Some(&base_dir), c"moved", libc::O_PATH).unwrap();
+        open_directory_without_links(Some(&base_dir), c"closed", libc::O_PATH).unwrap_err();
+
+        let moved = base.join("moved");
+        std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn android_ownership_rule_accepts_only_the_system_and_the_app_itself() {
+        const APP: u32 = 10234;
+        // /data and /data/data, then the app's own files directory.
+        assert!(only_android_owner_can_write(1000, 1000, 0o40771, APP));
+        assert!(only_android_owner_can_write(APP, APP, 0o40771, APP));
+        // Another app, a shared group, and a directory open to everyone.
+        assert!(!only_android_owner_can_write(10235, 10235, 0o40771, APP));
+        assert!(!only_android_owner_can_write(APP, 1015, 0o40771, APP));
+        assert!(!only_android_owner_can_write(1000, 1015, 0o40771, APP));
+        assert!(!only_android_owner_can_write(1000, 1000, 0o40777, APP));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn android_ownership_rule_is_for_android_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!is_android_private_directory(
+            &root.path().metadata().unwrap()
+        ));
     }
 }
 

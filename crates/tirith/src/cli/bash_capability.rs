@@ -457,7 +457,7 @@ impl ProbeEnv {
         }
         let hook = write_probe_hook(&base)?;
 
-        let envs = vec![
+        let mut envs = vec![
             ("HOME".to_string(), home.display().to_string()),
             ("XDG_STATE_HOME".to_string(), state.display().to_string()),
             ("XDG_DATA_HOME".to_string(), data.display().to_string()),
@@ -471,6 +471,12 @@ impl ProbeEnv {
             // Audit log off — the probe asserts on behaviour.
             ("TIRITH_LOG".to_string(), "0".to_string()),
         ];
+        // The hook keeps short-lived files in this folder, else in /tmp, which
+        // Android does not have. Without it the test failed there, although a
+        // Termux terminal, which sets TMPDIR, can block.
+        if let Ok(dir) = std::env::var("TMPDIR") {
+            envs.push(("TMPDIR".to_string(), dir));
+        }
 
         Ok(Self {
             _root: root,
@@ -1254,6 +1260,16 @@ mod tests {
             "env_clear must not erase the diagnostic offline boundary"
         );
         assert!(!session.buf.contains("TIRITH_PROBE_OFFLINE=0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_uses_the_temporary_folder_of_the_terminal() {
+        let mut environment = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let folder = std::env::temp_dir().display().to_string();
+        environment.set_env("TMPDIR", &folder);
+        let fixture = ProbeEnv::new().expect("private probe fixture");
+        assert!(fixture.envs.contains(&("TMPDIR".to_string(), folder)));
     }
 
     fn isolated_state_home(dir: &Path) -> tirith_test_support::GlobalStateGuard {

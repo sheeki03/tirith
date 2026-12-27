@@ -750,6 +750,10 @@ _TIRITH_SAFE_MODE_FLAG="$_TIRITH_STATE_DIR/bash-safe-mode"
 _tirith_check_safe_mode() { [[ -f "$_TIRITH_SAFE_MODE_FLAG" ]]; }
 
 _tirith_persist_safe_mode() {
+  # Without its program this terminal cannot tell whether enter mode works.
+  # Package managers remove the old version during an upgrade, and terminals
+  # opened later use the new one.
+  [[ -x "$_TIRITH_BIN" ]] || return 0
   if [[ -z "$_TIRITH_MKDIR_BIN" ]] \
      || ! builtin command "$_TIRITH_MKDIR_BIN" -p -- "$_TIRITH_STATE_DIR" 2>/dev/null \
      || ! builtin printf '1\n' > "$_TIRITH_SAFE_MODE_FLAG" 2>/dev/null; then
@@ -1470,6 +1474,22 @@ _tirith_warn_degraded_once() {
   return 0
 }
 
+# True when the program this terminal pinned is gone. Package managers remove
+# the old version during an upgrade, and terminals opened later use the new one.
+# This terminal can check nothing any more: say so once and report it as off.
+_tirith_program_is_gone() {
+  [[ -x "$_TIRITH_BIN" ]] && return 1
+  _TIRITH_DEGRADE_WARNED=1
+  export TIRITH_BASH_EFFECTIVE_PROTECTION="off"
+  _tirith_set_status "degraded"
+  [[ -n "${_TIRITH_OFF_WARNED:-}" ]] && return 0
+  _TIRITH_OFF_WARNED=1
+  [[ $- == *i* ]] || return 0
+  _tirith_output "tirith: protection is OFF for this shell"
+  _tirith_output "  Tirith was updated or removed while this terminal was open; commands are no longer checked here. Open a new terminal."
+  return 0
+}
+
 # Cache-then-degrade: flip the session to warn-only mode and re-export the
 # effective protection string so a subsequent `tirith doctor` sees the truth.
 # Callers that already know a history index should pin the cache BEFORE
@@ -1819,7 +1839,10 @@ _tirith_preexec() {
 
     # Cache miss: fresh whole-line scan.
     _TIRITH_BASH_INTERNAL=1
-    if [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 \
+    if [[ ! -x "$_TIRITH_BIN" ]]; then
+      _tirith_output "tirith: Tirith was updated or removed while this terminal was open; command blocked. Open a new terminal."
+      rc=1
+    elif [[ $_TIRITH_RECEIPT_PROTOCOL -eq 3 \
           && "${_TIRITH_PREEXEC_RECEIPTS_TRUSTED:-0}" == "1" ]]; then
       _tirith_preexec_receipt_check "$history_line" no
       rc=$?
@@ -1896,6 +1919,11 @@ _tirith_preexec() {
   fi
   _tirith_last_cmd="$dedupe_key"
   builtin export -n _tirith_last_cmd
+
+  if _tirith_program_is_gone; then
+    _TIRITH_PREEXEC_ACTIVE_DECISION="allow"
+    return 0
+  fi
 
   _TIRITH_BASH_INTERNAL=1
   local need_plain_check=1
@@ -2046,10 +2074,13 @@ _tirith_degrade_to_preexec() {
     for _tirith_keymap in "${_TIRITH_PROTECTED_KEYMAPS[@]}"; do
       builtin bind -m "$_tirith_keymap" '"\C-m": accept-line' 2>/dev/null || true
       builtin bind -m "$_tirith_keymap" '"\C-j": accept-line' 2>/dev/null || true
-      # Unbind the macro-dispatch helper sequences (checker + guarded accept)
-      # so no stale binding survives the degrade in any switchable keymap.
+      # Unbind the checker sequence in every switchable keymap. The accept
+      # sequence stays bound to its no-op: the Enter macro that called the
+      # checker still has to play it, and without a binding Readline would type
+      # its last character into the command line.
       builtin bind -m "$_tirith_keymap" -r "$_TIRITH_ENTER_CHECK_KEYS" 2>/dev/null || true
-      builtin bind -m "$_tirith_keymap" -r "$_TIRITH_ENTER_ACCEPT_KEYS" 2>/dev/null || true
+      builtin bind -m "$_tirith_keymap" -x \
+        "\"$_TIRITH_ENTER_ACCEPT_KEYS\": _tirith_enter_accept_noop" 2>/dev/null || true
       # Restore bracketed paste to the Readline default if available.
       builtin bind -m "$_tirith_keymap" '"\e[200~": bracketed-paste-begin' \
         2>/dev/null || builtin bind -m "$_tirith_keymap" -r '\e[200~' 2>/dev/null || true
@@ -2120,7 +2151,7 @@ _tirith_degrade_to_preexec() {
   # One consolidated, one-shot degraded-protection banner — same wording as
   # every other degrade path. The enter-mode specifics (what failed, how to
   # re-enable) go on the detail line so the message stays a single clear shape.
-  _tirith_warn_degraded_once \
+  _tirith_program_is_gone || _tirith_warn_degraded_once \
     "enter mode failed ($reason); now warn-only. Persistent — restart your shell, or re-enable with TIRITH_BASH_MODE=enter."
 }
 
@@ -2619,6 +2650,11 @@ if [[ "$_TIRITH_BASH_MODE" == "enter" ]] && [[ $- == *i* ]]; then
         # Incomplete input: insert newline for continued editing
         READLINE_LINE+=$'\n'
         READLINE_POINT=${#READLINE_LINE}
+        return
+      fi
+
+      if [[ ! -x "$_TIRITH_BIN" ]]; then
+        _tirith_degrade_to_preexec "the Tirith program is gone"
         return
       fi
 

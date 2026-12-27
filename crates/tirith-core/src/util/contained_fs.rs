@@ -446,31 +446,25 @@ mod platform {
         CString::new(name.as_bytes()).map_err(|_| invalid_input("path component contains NUL"))
     }
 
-    fn open_root() -> io::Result<File> {
-        let root = c"/";
-        // SAFETY: `root` is a live NUL-terminated string and the returned fd is
-        // uniquely transferred into `File` on success.
-        let fd = unsafe {
-            libc::open(
-                root.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: `fd` is a newly owned descriptor.
-            Ok(unsafe { File::from_raw_fd(fd) })
-        }
-    }
-
-    fn open_dir_at(parent: &File, name: &CString) -> io::Result<File> {
-        #[cfg(test)]
+    #[cfg(test)]
+    fn run_directory_open_test_hook(name: &CString) {
         DIRECTORY_OPEN_TEST_HOOK.with(|slot| {
             if let Some(hook) = slot.borrow_mut().as_mut() {
                 hook(OsStr::from_bytes(name.as_bytes()));
             }
         });
+    }
+
+    /// Open a directory that the walk only passes through.
+    fn open_ancestor_dir_at(parent: &File, name: &CString) -> io::Result<File> {
+        #[cfg(test)]
+        run_directory_open_test_hook(name);
+        crate::util::open_ancestor_directory(Some(parent), name)
+    }
+
+    fn open_dir_at(parent: &File, name: &CString) -> io::Result<File> {
+        #[cfg(test)]
+        run_directory_open_test_hook(name);
         // SAFETY: both fd and C string stay valid for the duration of `openat`.
         let fd = unsafe {
             libc::openat(
@@ -579,7 +573,7 @@ mod platform {
         }
         pending.pop_front();
 
-        let mut stack = vec![open_root()?];
+        let mut stack = vec![crate::util::open_ancestor_directory(None, c"/")?];
         let mut resolved_links = 0usize;
         while let Some(part) = pending.pop_front() {
             match part {
@@ -597,7 +591,12 @@ mod platform {
                 TraversalPart::Normal(name) => {
                     let encoded = c_name(&name)?;
                     let parent = stack.last().expect("root directory capability exists");
-                    match open_dir_at(parent, &encoded) {
+                    let opened = if pending.is_empty() {
+                        open_dir_at(parent, &encoded)
+                    } else {
+                        open_ancestor_dir_at(parent, &encoded)
+                    };
+                    match opened {
                         Ok(directory) => stack.push(directory),
                         Err(open_error) => {
                             // `readlinkat` succeeds only for a symlink.  Do not
@@ -869,9 +868,14 @@ mod platform {
             }
             let root = secure_directory(&absolute_root, false)?;
             let mut parent = root.try_clone()?;
-            for component in parents {
+            for (index, component) in parents.iter().enumerate() {
                 let component = c_name(component)?;
-                match open_dir_at(&parent, &component) {
+                let opened = if index + 1 < parents.len() {
+                    open_ancestor_dir_at(&parent, &component)
+                } else {
+                    open_dir_at(&parent, &component)
+                };
+                match opened {
                     Ok(next) => parent = next,
                     Err(error) if error.kind() == io::ErrorKind::NotFound && create_parent => {
                         let created = mkdir_at(&parent, &component)?;
@@ -1033,7 +1037,13 @@ mod platform {
                 }
             });
             let after = file.metadata().map_err(OpenRegularError::Io)?;
-            if !stable_read_generation(&metadata, &after) {
+            // File times can be coarse, so a rename is also looked up by name.
+            let named = inspect_final(&self.parent, &self.name).map_err(OpenRegularError::Io)?;
+            let still_named = named.is_some_and(|entry| {
+                entry.device == metadata.dev() as libc::dev_t
+                    && entry.inode == metadata.ino() as libc::ino_t
+            });
+            if !still_named || !stable_read_generation(&metadata, &after) {
                 return Err(OpenRegularError::Io(super::stale_preimage()));
             }
             Ok(ContainedReadSnapshot {
@@ -1455,6 +1465,7 @@ mod platform {
             READ_SNAPSHOT_TEST_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     if !mutated_for_hook.replace(true) {
+                        tirith_test_support::wait_for_new_file_time();
                         std::fs::write(&destination_for_hook, b"later generation").unwrap();
                     }
                 }));
@@ -1580,6 +1591,10 @@ mod platform {
         }
 
         #[test]
+        #[cfg_attr(
+            target_os = "android",
+            ignore = "an Android app may not make hard links"
+        )]
         fn checked_atomic_write_safely_detaches_hardlink_added_at_final_seam() {
             let _shared_state = tirith_test_support::SharedStateGuard::acquire();
             let root = tempfile::tempdir().unwrap();
@@ -3048,6 +3063,10 @@ mod retained_child_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "an Android app may not make hard links"
+    )]
     fn existing_hardlinked_regular_file_is_safely_detached() {
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let root = tempfile::tempdir().unwrap();

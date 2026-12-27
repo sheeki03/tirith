@@ -107,6 +107,7 @@ fn load_owner_only_keyring(
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Component;
+    use tirith_core::util::open_ancestor_directory;
 
     let expected_uid = unsafe { libc::geteuid() };
     if !path.is_absolute() {
@@ -119,17 +120,8 @@ fn load_owner_only_keyring(
         .file_name()
         .ok_or(TrustedReceiptKeyringError::InvalidFile)?;
 
-    let root_name = CString::new("/").expect("root path contains no NUL");
-    let root_fd = unsafe {
-        libc::open(
-            root_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(TrustedReceiptKeyringError::ReadFailed);
-    }
-    let mut directory = unsafe { File::from_raw_fd(root_fd) };
+    let mut directory =
+        open_ancestor_directory(None, c"/").map_err(|_| TrustedReceiptKeyringError::ReadFailed)?;
     validate_keyring_directory(&directory, expected_uid, parent == Path::new("/"))?;
 
     let normal_components = parent.components().filter_map(|component| match component {
@@ -143,23 +135,15 @@ fn load_owner_only_keyring(
     for (index, component) in components.iter().enumerate() {
         let component = CString::new(component.as_bytes())
             .map_err(|_| TrustedReceiptKeyringError::InvalidFile)?;
-        let next_fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                component.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next_fd < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound {
+        let next = match open_ancestor_directory(Some(&directory), &component) {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(TrustedReceiptIssuerKeyring {
                     keys: BTreeMap::new(),
                 });
             }
-            return Err(TrustedReceiptKeyringError::UnsafePermissions);
-        }
-        let next = unsafe { File::from_raw_fd(next_fd) };
+            Err(_) => return Err(TrustedReceiptKeyringError::UnsafePermissions),
+        };
         validate_keyring_directory(&next, expected_uid, index + 1 == components.len())?;
         directory = next;
     }
@@ -217,6 +201,9 @@ fn validate_keyring_directory(
         .map_err(|_| TrustedReceiptKeyringError::ReadFailed)?;
     if !metadata.is_dir() {
         return Err(TrustedReceiptKeyringError::InvalidFile);
+    }
+    if !is_keyring_parent && tirith_core::util::is_android_private_directory(&metadata) {
+        return Ok(());
     }
     let owner_is_trusted = metadata.uid() == expected_uid || metadata.uid() == 0;
     let root_sticky_directory =
@@ -365,6 +352,37 @@ mod tests {
             TrustedReceiptIssuerKeyring::load_for_test(loose_parent.join(KEYRING_FILENAME)),
             Err(TrustedReceiptKeyringError::UnsafePermissions)
         ));
+    }
+
+    /// A folder on the way may be closed for reading, but not open for others.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn rejects_a_keyring_below_a_directory_that_others_can_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = std::fs::canonicalize(dir.path()).unwrap();
+        let parent = ancestor.join("tirith");
+        std::fs::create_dir(&parent).unwrap();
+        make_owner_private(&parent);
+        let path = parent.join(KEYRING_FILENAME);
+        write_keyring(
+            &path,
+            &serde_json::json!({"schema_version": 1, "issuers": {}}),
+        );
+        let load = |mode| {
+            std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(mode)).unwrap();
+            TrustedReceiptIssuerKeyring::load_for_test(path.clone())
+        };
+        for open_for_others in [0o777, 0o333] {
+            assert!(matches!(
+                load(open_for_others),
+                Err(TrustedReceiptKeyringError::UnsafePermissions)
+            ));
+        }
+        for own in [0o311, 0o755] {
+            assert!(load(own).unwrap().is_empty());
+        }
     }
 
     #[test]

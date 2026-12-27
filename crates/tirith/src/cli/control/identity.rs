@@ -256,21 +256,16 @@ fn open_binary_identity_file(path: &Path) -> Result<File, String> {
 mod native {
     use super::*;
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
     pub fn open_chain(path: &Path) -> Result<Vec<File>, String> {
-        let root = unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if root < 0 {
-            return Err("cannot retain filesystem root".into());
-        }
-        let mut files = vec![unsafe { File::from_raw_fd(root) }];
+        use tirith_core::util::open_ancestor_directory;
+
+        let root = open_ancestor_directory(None, c"/")
+            .map_err(|_| "cannot retain filesystem root".to_string())?;
+        let mut files = vec![root];
         for component in path.components() {
             let std::path::Component::Normal(name) = component else {
                 if component == std::path::Component::RootDir {
@@ -281,19 +276,10 @@ mod native {
                 );
             };
             let name = CString::new(name.as_bytes()).map_err(|_| "directory name contains NUL")?;
-            let fd = unsafe {
-                libc::openat(
-                    files.last().unwrap().as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(
-                    "cannot retain control directory ancestry without following links".into(),
-                );
-            }
-            files.push(unsafe { File::from_raw_fd(fd) });
+            let directory = open_ancestor_directory(files.last(), &name).map_err(|_| {
+                "cannot retain control directory ancestry without following links".to_string()
+            })?;
+            files.push(directory);
         }
         Ok(files)
     }
@@ -307,6 +293,9 @@ mod native {
             .metadata()
             .map_err(|_| "cannot inspect control directory")?;
         let uid = unsafe { libc::geteuid() };
+        if !private && tirith_core::util::is_android_private_directory(&metadata) {
+            return validate_acl(file, private);
+        }
         if !metadata.is_dir() || ![0, uid].contains(&metadata.uid()) {
             return Err("control directory ancestry has an untrusted owner".into());
         }
@@ -625,6 +614,7 @@ mod tests {
             original.sha256(),
             format!("{:x}", Sha256::digest(b"original bytes"))
         );
+        tirith_test_support::wait_for_new_file_time();
         std::fs::write(&path, b"modified bytes").unwrap();
         assert!(original.revalidate().is_err());
         let current = BinaryIdentity::capture(&path).unwrap();
@@ -811,6 +801,44 @@ mod tests {
                     .revalidate()
                     .unwrap();
             }
+        }
+    }
+
+    /// The walk passes a directory that may not be read. The private one at its
+    /// end must still have the right owner and mode.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn private_directory_that_may_not_be_read_needs_the_right_owner_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("control");
+        std::fs::create_dir(&root).unwrap();
+        let validate = |mode| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+            let chain = native::open_chain(&root).unwrap();
+            let last = chain.last().unwrap();
+            assert!(tirith_core::util::is_search_only(last));
+            let captured = DirectoryIdentity::capture(&root).is_ok();
+            let valid = native::validate_directory(last, true, false);
+            assert_eq!(captured, valid.is_ok(), "{mode:o}");
+            valid
+        };
+        for wrong in [0o311, 0o310, 0o301, 0o333] {
+            let error = validate(wrong).unwrap_err();
+            assert!(error.contains("owned by the operator and private"));
+        }
+        validate(0o300).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Android's own `/data`: right on the way, wrong as the private one.
+        #[cfg(target_os = "android")]
+        {
+            let chain = native::open_chain(Path::new("/data")).unwrap();
+            let data = chain.last().unwrap();
+            native::validate_directory(data, false, false).unwrap();
+            native::validate_directory(data, true, false).unwrap_err();
         }
     }
 
