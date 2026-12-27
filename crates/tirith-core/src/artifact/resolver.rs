@@ -1793,9 +1793,9 @@ mod tests {
                 .unwrap();
             validate_resolver_trust_directory(&directory)
         };
-        assert_eq!(validate(0o755), Ok(()));
+        assert!(validate(0o755).is_ok());
         let error = validate(0o777).unwrap_err();
-        assert!(error.contains("group/world writable"), "{error}");
+        assert!(error.contains("group/world writable"));
     }
 
     // ---- fake executables (unix) -------------------------------------------
