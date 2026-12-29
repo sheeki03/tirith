@@ -45,6 +45,18 @@ booted() {
   [[ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
 }
 
+# Android 10 can close the root request as adbd restarts. Wait for a new
+# shell to prove the service is ready, not for the request to return success.
+root_adb_ready() {
+  local uid
+  uid=$(timeout 10 "$adb" shell id -u) || return 1
+  if [[ ${uid%$'\r'} != 0 ]]; then
+    timeout 10 "$adb" root
+    return 1
+  fi
+  booted
+}
+
 unpackings() {
   "$adb" logcat -d | grep -c 'TermuxInstaller: Installing Termux bootstrap packages' || true
 }
@@ -80,9 +92,7 @@ start() {
   fi
   # Only the service that starts scripts in Termux needs a root adb. Nothing
   # that is tested runs as root.
-  "$adb" root
-  "$adb" wait-for-device
-  wait_for 60 'adb after its restart' booted
+  wait_for 60 'a root adb shell after restart' root_adb_ready
 
   "$adb" install -r -g "$apk"
   # Android 15 and later show a dialog for apps that target an old version.
