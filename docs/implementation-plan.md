@@ -2,7 +2,7 @@
 
 **2026-12-26 · version decision.** The owner named the next release **0.5.3** and approved publishing it after that day's ThreatDB run was checked. Where this register says *next minor line*, *next minor release* or *Rust 1.89 line*, it means the tree that is released as 0.5.3; where it says that 0.5.x keeps Rust 1.83, that holds for 0.5.0 and 0.5.1. The rule that a breaking library change needs a new minor number stays for later releases. [Its consequences for Rust callers](compatibility.md#compatibility-changes-in-053) are documented, and the published `tirith` crate now names its exact library version. The dated records below are unchanged.
 
-**2026-12-27 · version decision.** The owner named the following release **0.5.4** and asked for it after the dashboard and the first setup show the new features. It also changes the library interface, so it is the second exception to that rule.
+**2026-12-27 · version decision.** The owner named the following release **0.5.4** and asked for it after the dashboard and the first setup show the new features. It also changes the library interface, so it is the second exception to that rule. **0.5.5** changes no library interface.
 
 **Start with the [current state](#current-state).** It says what is released and what is left. The [32-item queue](#10-execution-order-and-working-procedure) holds the requirement and the state of each item. Everything under [handoff pause](#handoff-pause) and the [checkpoint of 23 December](#current-checkpoint) is the record of the work before 0.5.1 and is kept as it was written. This register grants no authority to push, merge, change settings, sign, tag or publish.
 
@@ -12,7 +12,7 @@ This is the decision register for the 12 areas below, not the [published roadmap
 
 ## Current state
 
-**2026-12-27 UTC.** Signed [v0.5.4](https://github.com/sheeki03/tirith/releases/tag/v0.5.4) is the current release. It followed [v0.5.3](release-notes-0.5.3.md) of 26 December, source `de3b4515`, [v0.5.1](release-notes-0.5.1.md) of 25 December and [v0.5.0](release-notes-0.5.0.md) of 2 November; there is no 0.5.2.
+**2026-12-29 UTC.** Signed [v0.5.5](https://github.com/sheeki03/tirith/releases/tag/v0.5.5) is the current release. It followed [v0.5.4](release-notes-0.5.4.md) of 27 December, [v0.5.3](release-notes-0.5.3.md) of 26 December, source `de3b4515`, [v0.5.1](release-notes-0.5.1.md) of 25 December and [v0.5.0](release-notes-0.5.0.md) of 2 November; there is no 0.5.2.
 
 ### What is done
 
@@ -35,6 +35,8 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Packages are checked in more install commands, among them `python -m pip`, `uv add`, `uvx`, `pipx` and `poetry add` | #330 | 0.5.4 |
 | Fewer false alarms for everyday commands, and more dangerous ones caught, now also in Git Bash on Windows. Both kinds are pinned in [`command_forms.jsonl`](../tests/fixtures/command_forms.jsonl) | #329 | 0.5.4 |
 | The first setup and the [dashboard](dashboard.md) show every terminal, agent, setting and missing step, and say so when a shell refuses or only warns (20) | #331 | 0.5.4 |
+| `exec zsh` and `exec fish` keep full protection, and an upgrade with open terminals no longer turns blocking off in Bash (14, #281) | #333 | 0.5.5 |
+| [Android](android-termux.md): Tirith protects the shells in Termux, and releases get a download for arm64 (#261) | #334 | 0.5.5 |
 
 ### What is left
 
@@ -46,19 +48,18 @@ This is the decision register for the 12 areas below, not the [published roadmap
 | Independent acceptance of the 26 pending contract rows | 26, 27, 30 | The person who wrote the work cannot accept it. The review package is ready and unsent. |
 | A dedicated Mac and a dedicated Linux machine, and the version to compare with | 03, 11–13, 21 | No speed claim without them. The harness still compares with 0.5.0. |
 | A live VS Code window and a live Kiro session | 20 | Both need a signed-in account. |
-| Another source of IP addresses, or none | 28, #292 | Feodo Tracker still lists five addresses. |
 | The date for turning on the v2 threat feed | 28 | Built and off. |
 
 **Needs somebody else's machine or answer**
 
-- #294 and #296: confirmation on the reporters' Windows installations, with Scoop and a later version (08, 18).
-- #261: a physical Android device; [an emulator runs in CI](../.github/workflows/android.yml). #266: a KDE desktop with the affected file system.
-- Homebrew's own repository still offers 0.5.0. The project's tap has 0.5.4.
+- #294 and #296 are fixed and closed. Nobody has confirmed them on the reporters' Windows installations, with Scoop and a later version, yet (08, 18).
+- #261: a physical Android device; [an emulator runs in CI](../.github/workflows/android.yml). #266, closed: a KDE desktop with the affected file system.
 
 **Can be done without a decision**
 
 - Move the npm packages to trusted publishing before the current token ends, and the release jobs from Ubuntu 22.04 to 24.04 before GitHub removes the older image on 17 April 2027.
-- Watch the first unattended night of source adoption and the first scheduled dependency check.
+- Watch the first scheduled dependency check on 30 December. The first unattended night of source adoption, 27 December, passed.
+- Show PowerShell messages in colour and without garbled characters in a console that does not use UTF-8 (#301, still open).
 - Send audit uploads and webhook alerts from a background process, as package lookups now are.
 - `exec` from Bash leaves the new shell in its older mode until a new terminal is opened. The reviewed contract INV-19 (`shell_registration`) requires this; a change needs an independently reviewed baseline first (14, #281).
 - Compare a package with its repository in `tirith install` and the project scan too, not only in `tirith package risk`.
@@ -186,7 +187,7 @@ Still open, and still blocking a successor release:
 
 | Subject | Identity and permitted use |
 |---|---|
-| Shipping behavior | **0.5.4 is the current release; the comparisons in this file were made with 0.5.0, and the owner still has to choose the next reference.** Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3`. Use the verified archive, executable and its own hooks, not a source rebuild or a matching version string. Older releases are historical inputs only. |
+| Shipping behavior | **0.5.5 is the current release; the comparisons in this file were made with 0.5.0, and the owner still has to choose the next reference.** Signed [v0.5.0](https://github.com/sheeki03/tirith/releases/tag/v0.5.0), source `474eb36e848db48df42dd3522900ebf1dfb938b3`. Use the verified archive, executable and its own hooks, not a source rebuild or a matching version string. Older releases are historical inputs only. |
 | Upstream source | Reviewed `main` at [`ff8ede81938ec2550e8db4e5ce5675ea02531571`](https://github.com/sheeki03/tirith/commit/ff8ede81938ec2550e8db4e5ce5675ea02531571). Only `threatdb-manifest.json` changed from the [branch base](https://github.com/sheeki03/tirith/commit/6f406e88267e0b658eae5820fcc6a7bd73b6a6ee). The [signed generation](#4-threatdb-recovery) was verified separately. Do not transfer branch evidence to a different commit. |
 | Technical comparisons | Keep the separate #295 patch, the integrated Rust 1.83 changes, the earlier Rust 1.89 trial and the [next minor line](#next-minor-branch) distinct. None is a shipping artifact or an approved inventory base. If the exact source is unavailable, record that gap; do not substitute another revision. |
 | Qualification | Pin the exact candidate and workflow revision, an [independently reviewed ancestor](#verification-levels-and-independent-inventory), and the toolchain, locks, harnesses and artifacts used. Do not transfer results between subjects. |
@@ -854,7 +855,7 @@ Start from the reviewed upstream revision in a clean checkout. Select one item f
 
 | Area | Pre-freeze status | Required decision or stop condition |
 |---|---|---|
-| [1. Release](#1-release-strategy) | 0.5.1, 0.5.3 and 0.5.4 shipped; #295 is part of all three. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
+| [1. Release](#1-release-strategy) | 0.5.1, 0.5.3, 0.5.4 and 0.5.5 shipped; #295 is part of all four. | Choose the class, establish all applicable gates and verify the exact default-branch head. Do not mix migration work into the patch. |
 | [2. Latency](#2-shell-latency-and-modular-execution) | Protected samples and allocation comparisons are diagnostic. So are the local measurements of the [speed work](#speed-work-on-the-next-minor-line). | Require full paired cohorts and resources. Audit-disabled timing and refusal without a recovery control do not count. |
 | [3. Rust contracts](#3-rust-only-security-contracts) | Independent local review, 26 formally pending. | Require the accepted prior inventory, each decision and obligation witness, and native evidence beyond finite bounds. |
 | [4. ThreatDB](#4-threatdb-recovery) | New pins and compiler published on 2026-12-26. Tested updates are adopted every night. | Keep the last good revision when a trial fails or something unusual would be blocked. Three Go records stay partial. |
@@ -1393,7 +1394,7 @@ The five missing proofs are not a download retry. The [trial producer](../.githu
 
 If any production prerequisite fails, withhold the new pointer and keep the prior verified generation available. If interruption occurs after a pointer changes, reconcile both discovery surfaces using the rollout runbook before retrying. Record partial failures even when a separately qualified subset can advance. A successful v1 refresh is not authority to enable v2.
 
-For #292, distinguish five Feodo IPs from all network indicators. NetAPI was evaluated on 2026-12-26 and [is not used](#4-threatdb-recovery). Keep observed attack infrastructure separate from confirmed C2. No new blocking source without qualification.
+For #292, distinguish five Feodo IPs from all network indicators. NetAPI was evaluated on 2026-12-26 and [is not used](#4-threatdb-recovery); the issue was closed for that reason, and no other IP source is planned. Keep observed attack infrastructure separate from confirmed C2. No new blocking source without qualification.
 
 ## 5. Security operations and repository controls
 
@@ -1481,9 +1482,9 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 
 | Issue | Disposition and acceptance test |
 |---|---|
-| #285 | PERF-01–08. Require comparable default audit-enabled delivery and refusal results. Never substitute engine-only timings or degraded modes. |
-| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. **Done after 0.5.4:** the kernel shows whether another program runs in the process. Linux: a digest of `/proc/PID/auxv`. macOS: the PID version, which changes with every `exec`. Only this proof retires a registration; without it, registration is refused as before. Applies to zsh and fish. INV-19 (`shell_registration`) refuses to replace a live Bash registration, so `exec bash` stays degraded until an independently reviewed baseline changes that contract. |
-| #292 | DB-01–05 before feed expansion. Distinguish source age, observed lag, unknown comparison, failed adoption and publication age. Require a separate IP-source decision. |
+| #285 | PERF-01–08. Require comparable default audit-enabled delivery and refusal results. Never substitute engine-only timings or degraded modes. **2026-12-27:** the reporter repeated their measurement with 0.5.4 on the same MacBook Air M2 and confirmed the fix: 48 ms per Enter in zsh instead of 249 ms, and no delay that they notice. This is one computer, not the comparison above. |
+| #281 | In-place exec can retain PID/start identity but lose the bearer. Preserve one-time registration; require authenticated handover or a fresh process. Test double sourcing, concurrent shells, stale cleanup, expiry, visible failure and old-token rejection. Never replace a live registration solely by PID. **Done in 0.5.5:** the kernel shows whether another program runs in the process. Linux: a digest of `/proc/PID/auxv`. macOS: the PID version, which changes with every `exec`. Only this proof retires a registration; without it, registration is refused as before. Applies to zsh and fish. INV-19 (`shell_registration`) refuses to replace a live Bash registration, so `exec bash` stays degraded until an independently reviewed baseline changes that contract. |
+| #292 | DB-01–05 before feed expansion. Distinguish source age, observed lag, unknown comparison, failed adoption and publication age. No new IP source was selected. |
 | #293 | The reported wheel result was on 0.4.1. Verify artifact and member identity and inspect statically without loading it. Pair OID identifiers and `self.node` with real contextual paths; distinguish loader capability from spawn plus separate argv, native payload evidence, known-malicious or ownership evidence, and partial coverage. Assert wording, confidence and caller action. Separately test delimiter-only constants vs synthetic key material. No package exception. |
 | #296 | Follow the [native checks](#immediate-evidence-crosswalk) for same-slot replacement, upgrade and rollback. Test repeated setup, manual and quoted activation, relocation, cleanup and undo against existing profiles. Require exactly one trusted activation or explicit refusal. No implicit trust on rollback or untrusted PATH fallback. |
 | #294 | Real Windows PSReadLine: wrapped and multiline input, wide and combining characters, cursor, selection, paste, narrow output, block, cancel and redraw. Assert buffer contents and cursor position as well as terminal output. |
@@ -1491,11 +1492,11 @@ Numbers refer to the [public issue tracker](https://github.com/sheeki03/tirith/i
 | #288 | Keep the [Codex guide](../mcp/clients/codex.md) aligned with [installed-host results](#installed-host-observations). Interactive shell, host-native tool and routed MCP calls are independent. Test actual host denial with profile-free Bash, missing hook, malformed input, timeout, managed configuration and cross-user executable refusal. [Codex hooks](https://developers.openai.com/codex/hooks) can fail open on host errors. Neither a wire warning nor a refused harmless control proves the intended behavior. |
 | #289 | Compare the 0.4.2 report to current behavior. A 697 ms standalone HTTP success is not evidence the 500 ms inline package budget suffices. Measure per-provider requests and deadlines for single, repeated and mixed packages, slow first provider, hits/misses and offline mode. Preserve truncation, alternate readings, privacy, fair scheduling and explicit incomplete outcomes. Do not extend the ordinary command timeout. **2026-12-26:** a lookup that misses the 500 ms now finishes in a process of its own, and the next check has the answer. The limit did not change. |
 | #255 | Retain both real curl destinations: `curl -sv 134744072` means `8.8.8.8`; `curl -sv example.com 8080` has a second host `0.0.31.144`, not a port. Preserve spelling, independent policy findings and [curl semantics](https://curl.se/docs/url-syntax.html). Separately fix real option values such as `git clone --depth 1` and `wget -t 3`. Cover attached/equal forms, `--`, unknown options, later URLs, multiple commands and URL-valued options. |
-| #261 | Build portability shipped. The arm64 archive and [the runs on an emulator and in Termux's arm64 container](../.github/workflows/android.yml) follow 0.5.4. A physical device is still a separate, open check. |
-| #266 | Fix shipped; request KDE kio-fuse confirmation. Keep genuine policy errors fail-closed. |
+| #261 | Build portability shipped. The arm64 archive and [the runs on an emulator and in Termux's arm64 container](../.github/workflows/android.yml) came with 0.5.5. A physical device is still a separate, open check. |
+| #266 | Fix shipped, not confirmed on a KDE desktop. Keep genuine policy errors fail-closed. |
 | #272 | Plugin and [catalog update](https://github.com/NousResearch/hermes-agent/pull/148337) shipped. The [isolated installed-host checks](#installed-host-observations) exclude the legacy gate. Keep the upstream loader fixture incompatibility and duplicate-enforcement risk separate from plugin behavior. |
 | #303 | Reproduced on signed 0.5.0 and corrected. zsh, fish and Bash enter mode refused every command, `cd` included, once the current directory was deleted. A rename did the same in zsh and fish. A receipt now names a deleted directory by device and inode, and the hooks pass the directory itself instead of `$PWD`. [Shell tests](../crates/tirith/tests/shell_conformance.rs) rename, delete, swap and recreate it, then require an allowed, a warned and a refused command. In a deleted directory the project's policy still applies, found by the name in `$PWD`. A receipt that a hook could not use can still be ended after its directory was lost, by the name that the shell has for it. A different directory stays refused, as the `consumption_drift` contract requires. Local runs of the first form, `5bc3bf0d`: Linux ARM64 10,897 passed, two failed for want of a kernel option; macOS 10,807 passed, seven failed because the session replaces `rm`, and those seven pass on Linux. |
-| #280 | Defer Packslip metadata until artifact naming, verification and rollback contracts are stable. |
+| #280 | No Packslip metadata until artifact naming, verification and rollback contracts are stable. |
 
 **Adapter acceptance matrix for #288 and INV-03/04.** Cross the [stable check contract](compatibility.md) with each supported host's [decision protocol](../mcp/clients/mcp-only-agents.md). Exercise schemas 3 and 4, actual refusal and a harmless allowed control. Capture host/version, response category and side-effect count, not command text.
 
@@ -1513,12 +1514,13 @@ Start from current upstream and independently stated requirements. Do not merge,
 
 | Proposal references | Owner action, not a merge instruction |
 |---|---|
-| #251, #252, #254, #256, #258 | Compare historical drafts with shipped behavior; retain distinct residual cases only. |
-| #262, #276, #279 | Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
-| #282 | Follow #281 authority requirements, not registration replacement. Its replacement flag is not needed: registration itself retires a zsh or fish that `exec` replaced. |
-| #298, #299, #300, #301 | Use the Windows lifecycle and output requirements in section 7. Defer cosmetic redesign. |
-| #302 | Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
-| #253, #259 | Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
+| #251, #252, #254, #256, #258 | Own drafts, closed on 2026-12-27. Nearly all of their code is in `main`. |
+| #262, #276, #279 | All closed; #262 and #279 on 2026-12-27 with thanks. Portability, npm handling and shell escaping already have shipped work. Check residual scope and preserve acknowledgements. The author closed #276 on 2026-12-24. Signed 0.5.0 and this branch both give the right answer in all 37 situations taken from it and its review. |
+| #282 | **Replaced by 0.5.5.** Follow #281 authority requirements, not registration replacement. Its replacement flag is not needed: registration itself retires a zsh or fish that `exec` replaced. |
+| #298, #299, #300 | Superseded by the released code. Closed on 2026-12-27 with thanks. |
+| #301 | Open. 0.5.5 has neither its colours nor its UTF-8 output. Use the output requirements in section 7. |
+| #302 | Shipped in 0.5.3. Closed on 2026-12-27 with thanks. Independently assess a genuinely empty library-path assignment vs search lists containing empty components, expansion, whitespace, nonempty values and mixed assignments. No unrelated rule suppression. |
+| #253, #259 | Both closed. #253 held source pins of 4 December. Generate current source evidence and select current reviewed SHA-pinned tooling independently. Neither proposal establishes successful CI. |
 | #304 | Replaces #259. All 12 pins match their upstream release tags. Ten are adopted here, in every workflow. CodeQL was already current, and `action-gh-release` is no longer used. Its three failed jobs come from `main`: Clippy, Cargo Deny and the Windows runner, all corrected here. Dependabot does not see `cosign-release`: it moves from 2.6.1 to 2.6.6, which verifies the signed 0.5.0 release and refuses a changed copy. |
 
 Keep reporting channels open. Before restricting public PR creation to collaborators, confirm owner intent and test desired bot behavior. A nonpublishing qualification run grants no authority to change branches, proposals or permissions. SEC-04 applies even to a watcher test: never refresh #253 or reuse its branch. Any future authorized publication must use a fresh owner-controlled destination and stop on an existing proposal or branch collision.

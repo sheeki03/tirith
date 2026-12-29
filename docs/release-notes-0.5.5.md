@@ -1,0 +1,130 @@
+# Tirith 0.5.5 release notes
+
+Tirith 0.5.5 keeps full protection when you restart your shell with `exec zsh` or
+`exec fish`, keeps Bash blocking after an upgrade, and protects the shells in
+Termux on Android.
+
+The [0.5.4 release notes](https://github.com/sheeki03/tirith/blob/v0.5.5/docs/release-notes-0.5.4.md)
+describe the previous release. The
+[CHANGELOG](https://github.com/sheeki03/tirith/blob/v0.5.5/CHANGELOG.md) lists
+every change in detail.
+
+**Everyone who uses Bash should upgrade.** Up to 0.5.4, one upgrade with an open
+Bash terminal could leave all later Bash terminals with warnings only.
+
+## Read this before upgrading
+
+- **Close your open terminals and open new ones** after the upgrade. An open
+  terminal belongs to the program that it started with. In Bash this matters
+  most, because the old terminals still have the old error: one Enter in them
+  after `brew upgrade` can turn blocking off for later ones.
+- **Run `tirith doctor`.** If it reports the safe mode of Bash, run
+  `tirith doctor --reset-bash-safe-mode` and open a new terminal. It also names
+  each coding agent whose hook needs an update, with the command.
+- **PowerShell refuses the new program until you approve it.** That is on
+  purpose: another program could have taken its place. New PowerShell windows show
+  `tirith: activation refused` and are not checked until then. Follow
+  [these steps](https://github.com/sheeki03/tirith/blob/v0.5.5/docs/user-journeys.md#refresh-a-managed-powershell-profile).
+- **Restart the daemon,** if you use it: `tirith daemon stop`, then
+  `tirith daemon start --detach`.
+- **You can go back to 0.5.4.** If you upgraded with `tirith update`, run
+  `tirith update --rollback`. Otherwise install 0.5.4 with your package manager,
+  for example `npm install -g tirith@0.5.4`. Then open a new terminal.
+- **Coming from 0.5.3 or older?** Read
+  [these points](https://github.com/sheeki03/tirith/blob/v0.5.5/docs/release-notes-0.5.4.md#read-this-before-upgrading)
+  too. They still apply.
+
+## Shells
+
+- **`exec zsh` and `exec fish` keep full protection.** Many people type this to
+  reload their settings. Tirith took the new shell for the old one, refused to
+  register it and fell back to an older mode
+  ([#281](https://github.com/sheeki03/tirith/issues/281)). Tirith now asks the
+  system whether another program runs in the process. A terminal that you opened
+  with 0.5.4 or older needs to be opened again once.
+- After `exec` from Bash, Tirith still checks and blocks, but says that receipts
+  are unavailable. Open a new terminal for full protection.
+- **Bash keeps blocking after an upgrade.** Homebrew removes the old version
+  during an upgrade. Tirith took the missing program for a failure of its own
+  protection and remembered that.
+- From the next upgrade on, an open terminal says that Tirith was updated or
+  removed and that you need a new one. The old messages did not tell you what to do.
+- When Bash had to give up the protection of the Enter key, it added a `7` to the
+  command, so `kill 123` became `kill 1237`. The line now stays as you typed it.
+
+## Android
+
+- **Tirith protects Bash, zsh and fish in [Termux](https://termux.dev)**
+  ([#261](https://github.com/sheeki03/tirith/issues/261)). There is a download for
+  64-bit ARM devices, and `tirith update` works there. The
+  [guide](https://github.com/sheeki03/tirith/blob/v0.5.5/docs/android-termux.md)
+  has the three commands for the installation.
+- **The installation checks the checksum only.** Termux has no package for
+  `cosign`, which checks the signature. This finds a damaged download, but not a
+  forged release.
+- We tested it on Android emulators and in Termux's ARM container, not on a phone.
+  If something does not work on yours, please open an issue.
+- The clipboard check, containment and starting package managers with
+  `tirith install` are not available on Android.
+
+## Git and the daemon
+
+- **The check of Git hooks reads only what is already on your computer.** This
+  concerns you if you turned it on with `tirith hooks guard on`. Before, Git could
+  download a missing hook during the check, with the program and the address from
+  the repository's own settings. If you use a partial clone (`git clone --filter`),
+  a checkout or merge that brings a new hook is now refused until the file is
+  there: `git show <branch>:<hook file>` downloads it.
+- **A build receipt does not start filters any more.** Git runs the filters that a
+  repository's own settings name to find out whether files were changed. For such
+  a folder, and for a clean one with submodules, the receipt now says that this
+  could not be determined.
+- Tirith uses the daemon only if it runs under your own account.
+
+## Known gaps
+
+Tirith reads a command before it runs. It cannot follow everything. The
+[list for 0.5.4](https://github.com/sheeki03/tirith/blob/v0.5.5/docs/release-notes-0.5.4.md#known-gaps)
+still applies.
+
+A loaded hook is not proof that Tirith can block.
+`tirith doctor --verify-shell` tests it in Bash, Zsh and fish.
+
+## Upgrade
+
+Use the package manager that owns your installation:
+
+```bash
+npm install -g tirith@0.5.5
+cargo install tirith --version 0.5.5 --locked   # needs Rust 1.89
+brew update && brew upgrade tirith
+```
+
+```powershell
+scoop update
+scoop update tirith
+choco upgrade tirith --version=0.5.5
+```
+
+Standalone installations can use `tirith update`, which verifies the release
+before replacing the executable. In Termux it is `tirith update --allow-unsigned`.
+Signed platform archives, the installer, Debian/RPM packages, and verification
+material are available from
+[GitHub Releases](https://github.com/sheeki03/tirith/releases/tag/v0.5.5).
+Homebrew core, Chocolatey community moderation and distribution packages such as
+nixpkgs may update later; if your package manager does not offer 0.5.5 yet, use
+the project tap or a signed GitHub release artifact.
+
+After updating, open a new terminal (not `exec $SHELL`), then run:
+
+```bash
+tirith --version
+tirith doctor                                 # names what needs an update
+tirith threat-db update
+tirith daemon stop                            # only if you use it; then start it again
+```
+
+Run `tirith doctor` from your home directory, and again inside each project
+where you ran setup. Restart each agent host after refreshing its hook.
+
+Thanks to everyone who reported these problems.

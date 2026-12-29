@@ -66,6 +66,10 @@ every change in detail.
   repaired, and a record that was cut off no longer damages the next one.
 - **Offline mode** makes no audit upload and posts no webhook.
 
+MrPresidentWhite reported the unchecked `PowerShell` tool in Claude Code:
+[GHSA-2f63-vmq6-854f](https://github.com/sheeki03/tirith/security/advisories/GHSA-2f63-vmq6-854f).
+Thanks to jbhong, waynesun09 and curryadmin for reporting missed patterns.
+
 ## Other fixes
 
 - zsh, fish and Bash's enter mode keep working after the current folder is

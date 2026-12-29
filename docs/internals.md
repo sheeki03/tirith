@@ -85,7 +85,7 @@ before another publication.
 | Operation journal | Schema 1 with the exact originating client version | Another client version cannot silently replay or undo an old mutation. |
 | Local control service | Protocol 1, exact binary version and SHA-256 | Reuse requires the full identity; an update must quiesce writes and reconcile pending jobs. |
 | Team connection, enrollment, report and rollout records | Each schema 1; team policy semantics 1 | Candidates must retain team Runtime enforcement and explicit report/rollout recovery. A missing reader or capability refuses update and rollback, even if the old binary has the same package version. |
-| Shell execution receipts | Online 3 → 4; offline 5 → 6 | The first schema holds active or unacknowledged records, the second acknowledged terminal answers. Schemas 1/2 are authenticated retirement inputs only. Hook capability schema 3 is unchanged. |
+| Shell execution receipts | Online 3 → 4; offline 5 → 6 | The first schema holds active or unacknowledged records, the second acknowledged terminal answers. Schemas 1/2 are authenticated retirement inputs only. Hook capability schema 3 has an optional field since 0.5.5, `shell_image_fingerprint`, in the records of zsh and fish. 0.5.5 reads the records of 0.5.4. 0.5.4 cannot read one with this field: after a rollback, an open terminal refuses commands until you open a new one. |
 
 **Persisted-state contract 2** covers the journal, control service, team Runtime
 enforcement and recovery, shell receipts and byte-preserving configuration

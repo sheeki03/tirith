@@ -26,11 +26,15 @@ Please include:
 
 The following are considered security vulnerabilities in tirith:
 
-- **Bypass of detection**: A command or URL that should trigger a rule but doesn't (false negative)
+- **Missing check**: A shell, coding agent or tool that Tirith says it covers, but whose commands it never sees
 - **Shell injection via hooks**: tirith's shell hooks introducing command injection vectors
 - **Audit log tampering**: Ability to suppress or forge audit log entries
 - **Policy bypass**: Circumventing blocklist/allowlist enforcement
 - **Information disclosure**: tirith leaking sensitive data (command contents, file paths) beyond the audit log
+
+A command, URL or file that an existing rule should catch, but does not in one
+particular spelling, is a bug. Please report it privately too. It is fixed in a
+normal release, without an advisory or a CVE of its own.
 
 The following are **not** in scope:
 

@@ -38,6 +38,13 @@ a repository, the lockfile digests, the policy projection hash, a digest of the
 REDACTED argv, the per-file output manifest, and the identity of the one
 external tool tirith itself ran.
 
+The dirty state is missing if Tirith cannot determine it: when the repository's
+own Git settings name a `clean` or `process` filter, because Git would start that
+program, and when only a look inside a submodule could tell. A missing value does
+not mean clean. Tirith does not read your own Git settings. If they contain the
+filter, as after `git lfs install`, a fresh clone with Git LFS files can be
+recorded as dirty although nothing changed.
+
 What it refuses, and every refusal is a refusal rather than a silently skipped
 entry: a symlink anywhere in either tree, a non-regular entry, a non-UTF-8 path,
 two paths that collide under case folding or Unicode normalization, a file that

@@ -1,13 +1,34 @@
 # Compatibility and Stability
 
-This matrix describes Tirith 0.5.4. The
-[0.5.4 release notes](release-notes-0.5.4.md) cover what that release changes
-and how to upgrade, the [0.5.3 release notes](release-notes-0.5.3.md) describe
+This matrix describes Tirith 0.5.5. The
+[0.5.5 release notes](release-notes-0.5.5.md) cover what that release changes
+and how to upgrade, the [0.5.4 release notes](release-notes-0.5.4.md) describe
+package lookups and the first setup, the [0.5.3 release notes](release-notes-0.5.3.md) describe
 agent skills and the move to Rust 1.89, the [0.5.0 release notes](release-notes-0.5.0.md) describe
 the 0.5 line, and the [0.4.0 release notes](release-notes-0.4.0.md)
 summarize the platform boundaries and publication contract it builds on.
 [Everyday workflows](user-journeys.md) and [internals](internals.md) describe
 the profiles, rollouts, trust grants, dashboard and team policy added in 0.5.0.
+
+## Compatibility changes in 0.5.5
+
+The policy format, the exit codes and the `tirith-core` functions of 0.5.4 did
+not change. Rust callers need no change.
+
+You can go back to 0.5.4: with `tirith update --rollback` if you upgraded with
+`tirith update`, otherwise with your package manager. New terminals work right
+away, in both directions. A terminal that was open during the change refuses
+commands until you open a new one, as after every change of the program; in Bash
+it can also stop checking, and says so.
+
+- A build receipt leaves out `git.dirty` if the repository's own Git settings
+  name a `clean` or `process` filter. Before, it started those filters to find
+  out. It is also left out for a clean repository with submodules. A missing value
+  means "unknown", not "clean".
+- With `tirith hooks guard on`, Tirith does not download missing hooks of a
+  partial clone (`git clone --filter`) any more. It refuses a checkout or merge
+  that needs one. `git show <branch>:<hook file>` downloads the file; then try
+  again.
 
 ## Compatibility changes in 0.5.4
 

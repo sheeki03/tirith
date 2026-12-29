@@ -46,9 +46,13 @@ class Tirith < Formula
       Then open a new terminal and run:
         tirith status
 
-      After an upgrade: open a new terminal, then run
+      After an upgrade: close the open terminals, open a new one, then run
         tirith doctor
-      It names the agent hooks that need a refresh.
+      It names the agent hooks that need a refresh. If new Bash terminals
+      only warn, run:
+        tirith doctor --reset-bash-safe-mode
+      Then open another Bash terminal and check blocking with:
+        tirith doctor --verify-shell
     EOS
   end
 

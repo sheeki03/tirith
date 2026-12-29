@@ -29,11 +29,18 @@ We will coordinate disclosure timing with you. We won't publish details until a 
 
 **In scope** — these are security vulnerabilities:
 
-- **Detection bypass**: A command or URL that should trigger a rule but doesn't (false negative in a security-critical path)
+- **Missing check**: A shell, coding agent or tool that Tirith says it covers, but whose commands it never sees
 - **Shell injection via hooks**: Tirith's shell hooks introducing command injection vectors
 - **Audit log tampering**: Ability to suppress or forge audit log entries
 - **Policy bypass**: Circumventing blocklist/allowlist enforcement
 - **Information disclosure**: Tirith leaking sensitive data beyond the local audit log
+
+**Missed patterns** — bugs, but please report them privately too:
+
+- A command, URL or file that an existing rule should catch, but does not in one
+  particular spelling. Tirith looks for known patterns, so it cannot recognize
+  every form. We fix these in a normal release and credit you in the changelog.
+  They get no advisory and no CVE of their own.
 
 **Not in scope**:
 
@@ -124,5 +131,5 @@ lines receive best-effort support only; upgrade before reporting a result as a
 current-version vulnerability. Code on an unreleased branch or integration
 stack is not a supported release until its protected tag and artifacts exist.
 
-Beginning with v0.5.0, 0.5.x is the supported release line, and v0.5.4 is the
+Beginning with v0.5.0, 0.5.x is the supported release line, and v0.5.5 is the
 current published release. The 0.4.x line now receives best-effort support only.

@@ -1055,6 +1055,75 @@ fn a_subdirectory_commit_is_labelled_as_not_the_repository_root() {
     );
 }
 
+/// Git starts the filters that a repository's own config names. A receipt must
+/// not run them, and must not guess what they would have answered.
+#[cfg(unix)]
+#[test]
+fn the_dirty_flag_never_starts_a_filter_of_the_repository() {
+    let _shared_state = tirith_test_support::SharedStateGuard::acquire();
+    let git = |root: &Path, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let output = crate::repo_hooks::run_trusted_git_bounded(root, &args, 64 * 1024).unwrap();
+        assert!(output.success, "{args:?}");
+    };
+    let commit = |root: &Path| {
+        git(root, &["init", "-q"]);
+        git(
+            root,
+            &["config", "user.email", "tirith-tests@example.invalid"],
+        );
+        git(root, &["config", "user.name", "Tirith Tests"]);
+        git(root, &["add", "--", "."]);
+        git(root, &["commit", "-q", "-m", "initial"]);
+    };
+    let folder = tempfile::tempdir().expect("tempdir");
+    let started = folder.path().join("started");
+    let filter = format!(": > '{}'; cat", started.display());
+    // The same content with another time makes Git read the file again.
+    let touch = |path: &Path| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        file.set_modified(past).unwrap();
+    };
+
+    let plain = folder.path().join("plain");
+    write(&plain, "file", "one\n");
+    write(&plain, ".gitattributes", "file filter=probe\n");
+    commit(&plain);
+    touch(&plain.join("file"));
+    assert_eq!(capture_git_binding(&plain).dirty, Some(false));
+
+    // A submodule with a filter: only its recorded commit may be compared.
+    let outer = folder.path().join("outer");
+    let inner = outer.join("inner");
+    write(&inner, "file", "one\n");
+    write(&inner, ".gitattributes", "file filter=probe\n");
+    commit(&inner);
+    write(&outer, "package/file", "one\n");
+    commit(&outer);
+    git(&inner, &["config", "filter.probe.clean", &filter]);
+    touch(&inner.join("file"));
+    assert_eq!(capture_git_binding(&outer).dirty, None);
+    // The submodule is outside of this folder, but in the same repository.
+    let package = outer.join("package");
+    assert_eq!(capture_git_binding(&package).dirty, None);
+    assert!(!started.exists(), "the filter of a submodule ran");
+    git(&outer, &["config", "status.showUntrackedFiles", "no"]);
+    write(&outer, "new", "untracked\n");
+    assert_eq!(capture_git_binding(&outer).dirty, Some(true));
+    assert!(!started.exists(), "the filter of a submodule ran");
+
+    for key in ["filter.probe.clean", "filter.Probe.process"] {
+        git(&plain, &["config", key, &filter]);
+        touch(&plain.join("file"));
+        assert_eq!(capture_git_binding(&plain).dirty, None, "{key}");
+        assert!(!started.exists(), "{key} ran");
+        git(&plain, &["config", "--unset", key]);
+    }
+    write(&plain, "file", "two\n");
+    assert_eq!(capture_git_binding(&plain).dirty, Some(true));
+}
+
 #[test]
 fn lockfiles_are_digested_from_the_root_only() {
     let root = tempfile::tempdir().expect("tempdir");
