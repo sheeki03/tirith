@@ -4,11 +4,15 @@
 import base64
 import copy
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
+import ssl
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -207,6 +211,47 @@ class OperationsTests(unittest.TestCase):
         return VERIFY.verify_with_propagation_retry(
             7, False, self.key, lambda url, cap: self.documents[url], sleeps.append,
             expected_directory=self.root, previous_directory=before, probe=probe)
+
+    def test_public_index_retries_only_transient_http_and_keeps_the_final_body(self):
+        cert, key = self.root / "localhost.pem", self.root / "localhost.key"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", key, "-out", cert], check=True, timeout=20, stderr=subprocess.DEVNULL)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        index = self.documents[VERIFY.PRIMARY + "threatdb-index-v2.json"]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                code = pending.pop(0) if pending else 500
+                seen.append(code)
+                body = index if code == 200 else b"not an index"
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server, patch.dict(os.environ, {
+            "CURL_CA_BUNDLE": str(cert), "CURL_HOME": str(self.root), "no_proxy": "127.0.0.1",
+        }):
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"https://127.0.0.1:{server.server_port}/threatdb-index-v2.json"
+                for codes in ([503, 404], [503, 200], [429, 404], [403], [503, 503, 503]):
+                    with self.subTest(codes=codes):
+                        pending, seen = list(codes), []
+                        status, body = VERIFY.public_index(url)
+                        self.assertEqual(seen, codes)
+                        self.assertEqual(status, str(codes[-1]).encode())
+                        self.assertEqual(body, index if codes[-1] == 200 else None)
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_cached_retired_index_waits_for_two_public_404s(self):
         previous = self.signed({"assets": self.assets, "sequence": 6, "manifest_version": 2})

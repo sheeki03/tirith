@@ -126,6 +126,16 @@ checked `main` commit. With the gate on, the v2 step separately verifies both
 databases, publishes the retained baseline, and advances the fallback and
 primary indexes in that order. A successful v1 refresh does not enable v2.
 
+**If only the fresh-install check failed on a v1-only build**, the next
+scheduled build checks the published generation again before starting a new
+one. It requires the original run's confirmation, the same release asset IDs
+and digests, and the same signed manifests in Git and on the release. It
+verifies the previous database, checks both public downloads and both v2
+404s, and installs the current database into an empty directory. Only then
+does it remove the old manifest backup. It never rolls back `main` or
+deletes a database during recovery. Missing evidence, v2 state or a second
+pending asset still requires owner reconciliation.
+
 **If either surface changes unexpectedly, stop.** A release asset exchange and
 a Git push are not a single atomic operation. Inspect the run's
 `threatdb-transaction-readback.json` when available. Compare the current `main`

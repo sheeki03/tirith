@@ -202,8 +202,9 @@ def public_index(url):
         status = subprocess.check_output([
             "curl", "-sSL", "--proto", "=https", "--proto-redir", "=https",
             "--connect-timeout", "15", "--max-time", "45", "--max-filesize", str(MAX_POINTER),
+            "--retry", "2", "--retry-connrefused", "--retry-max-time", "45",
             "--output", str(output), "--write-out", "%{http_code}", url,
-        ], timeout=50, stderr=subprocess.DEVNULL)
+        ], timeout=95, stderr=subprocess.DEVNULL)
         if status != b"200":
             return status, None
         with output.open("rb") as response:
@@ -218,8 +219,9 @@ def verify_retirement(sequence, key, previous_directory, probe):
         status, data = probe(prefix + "threatdb-index-v2.json")
         if status == b"404":
             continue
+        code = status.decode("ascii") if re.fullmatch(rb"[0-9]{3}", status) else "unknown"
         require(status == b"200" and previous_directory is not None,
-                label + " v2 retirement is not confirmed by a public 404")
+                f"{label} v2 retirement is not confirmed by a public 404 (HTTP {code})")
         if retired is None:
             path = previous_directory / "threatdb-index-v2.json"
             require(path.is_file(), "unexpected public v2 index without a prior discovery pointer")
