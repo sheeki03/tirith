@@ -1327,7 +1327,9 @@ fn working_tree_is_dirty(root: &Path) -> Option<bool> {
         ],
         64 * 1024,
     )?;
-    if filters.success {
+    // Only exit 1 means no matching keys. A failed or interrupted probe
+    // cannot establish that running status is safe.
+    if filters.code != Some(1) || !filters.stdout.is_empty() {
         return None;
     }
     let status = git(

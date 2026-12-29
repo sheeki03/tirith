@@ -1392,6 +1392,7 @@ fn run_trusted_git(
 /// contract.
 pub(crate) struct BoundedGitOutput {
     pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
 }
 
@@ -1410,6 +1411,7 @@ pub(crate) fn run_trusted_git_bounded(
 ) -> Result<BoundedGitOutput, &'static str> {
     run_trusted_git(repo_root, args, stdout_cap).map(|output| BoundedGitOutput {
         success: output.success,
+        code: output.code,
         stdout: output.stdout,
     })
 }
@@ -6122,11 +6124,9 @@ pre-commit:
     #[cfg(unix)]
     #[test]
     fn older_git_does_not_start_a_transport_that_the_repository_defines() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let _shared_state = tirith_test_support::SharedStateGuard::acquire();
         let root = tempdir().unwrap();
-        let repository = root.path().join("repository");
+        let repository = root.path().join("test repository");
         std::fs::create_dir(&repository).unwrap();
         init_real_git_repo(&repository);
         write(&repository, "file", "content\n");
@@ -6135,20 +6135,13 @@ pre-commit:
         let blob = String::from_utf8(git_ok(&repository, &["rev-parse", "HEAD:file"])).unwrap();
         let blob = blob.trim();
 
-        let started = root.path().join("started");
-        let program = root.path().join("program");
-        std::fs::write(
-            &program,
-            format!("#!/bin/sh\n: > '{}'\nexit 1\n", started.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = repository.join("transport started");
         for (key, value) in [
             ("core.repositoryformatversion", "1"),
             ("extensions.partialClone", "origin"),
             ("remote.origin.promisor", "true"),
             ("remote.origin.url", "none::x"),
-            ("alias.remote-none", &format!("!{}", program.display())),
+            ("alias.remote-none", r#"!: > "$TEST_MARKER"; false"#),
         ] {
             git_ok(&repository, &["config", key, value]);
         }
@@ -6163,6 +6156,7 @@ pre-commit:
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_ALLOW_PROTOCOL", "none")
+                .env("TEST_MARKER", &started)
                 .output()
                 .unwrap();
             assert!(!output.status.success());
