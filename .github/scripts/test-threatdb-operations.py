@@ -225,9 +225,11 @@ class OperationsTests(unittest.TestCase):
             def do_GET(self):
                 code = pending.pop(0) if pending else 500
                 seen.append(code)
+                body = index if code == 200 else b"not an index"
                 self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(index if code == 200 else b"not an index")
+                self.wfile.write(body)
 
             def log_message(self, *args):
                 pass
