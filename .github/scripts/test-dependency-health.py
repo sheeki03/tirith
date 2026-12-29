@@ -540,10 +540,11 @@ class ConsumerSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             HEALTH.registry_identity(lock, self.version, None)
 
-    def cli_archive(self, checksum, dependency=None, extra=None):
+    def cli_archive(self, checksum, dependency=None, extra=None, *, build=False):
         dependency = dependency or f'version = "{self.version}"'
+        script = 'build = "build.rs"\n' if build else ''
         manifest = (f'[package]\nname = "tirith"\nversion = "{self.version}"\nedition = "2021"\n'
-                    f'[features]\ndefault = []\n[dependencies.tirith-core]\n{dependency}\n')
+                    f'{script}[features]\ndefault = []\n[dependencies.tirith-core]\n{dependency}\n')
         embedded = (f'version = 4\n[[package]]\nname = "tirith"\nversion = "{self.version}"\n'
                     f'dependencies = ["tirith-core"]\n[[package]]\nname = "tirith-core"\n'
                     f'version = "{self.version}"\nsource = "registry+{HEALTH.CRATES_IO}"\n'
@@ -552,6 +553,8 @@ class ConsumerSource(unittest.TestCase):
         program = b"fn main() { let _: u8 = tirith_core::SAMPLE; }\n"
         payload = {"Cargo.toml": manifest.encode(), "Cargo.lock": embedded.encode(), "src/main.rs": program,
                    "src/bin/tirith-threatdb-compile.rs": program, "src/bin/tirith-package-approval-authority.rs": program}
+        if build:
+            payload["build.rs"] = b'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n'
         with tarfile.open(archive, "w:gz") as package:
             for name, data in payload.items():
                 member = tarfile.TarInfo(f"tirith-{self.version}/{name}")
@@ -578,9 +581,10 @@ class ConsumerSource(unittest.TestCase):
                 stream.write(public + 'directory = "public/vendor"\n')
         else:
             config.write_text(public + 'directory = "vendor"\n')
-        archive = self.cli_archive(checksum)
+        archive = self.cli_archive(checksum, build=staged)
         embedded = self.root / f"{case}-cli.packaged.Cargo.lock"
-        embedded.write_bytes(HEALTH.cli_package(archive, self.version, project))
+        lock, cli_build = HEALTH.cli_package(archive, self.version, project)
+        embedded.write_bytes(lock)
         self.assertFalse((project / "Cargo.lock").exists())
         self.core_pin, self.cli_pin = checksum, HEALTH.sha256(archive)
         if not staged:
@@ -601,7 +605,7 @@ class ConsumerSource(unittest.TestCase):
         source = "registry+" + (HEALTH.CANDIDATE if staged else HEALTH.CRATES_IO)
         identity = HEALTH.cli_registry_identity(resolved, self.version, source, checksum)
         artifacts = list(HEALTH.compiler_artifacts(commands[-1]["output"]))
-        features = HEALTH.compiled_features(artifacts, self.version, source, "tirith")
+        features = HEALTH.compiled_features(artifacts, self.version, source, "tirith", cli_build=cli_build)
         self.assertEqual(features, {"tirith": ["default"], "tirith-core": ["default"]})
         if staged:
             checker = self.root / "consumer-check"
@@ -609,7 +613,7 @@ class ConsumerSource(unittest.TestCase):
             HEALTH.project_graph(graph, resolved, artifacts)
             subprocess.run(["rustc", "--edition=2021", Path(__file__).with_name("dependency-consumer.rs"),
                             "-o", checker], timeout=30, check=True)
-            subprocess.run([checker, graph, self.version, source, checksum], timeout=10, check=True)
+            subprocess.run([checker, graph, self.version, source, checksum, "cli-build"], timeout=10, check=True)
         cli = dict(commands=commands, version=self.version, package_sha256=self.cli_pin, features=features,
                    packaged_lock=dict(path=embedded.name, sha256=HEALTH.sha256(embedded)),
                    resolved_lock=dict(path=resolved.name, sha256=HEALTH.sha256(resolved)), core=identity)
@@ -702,13 +706,26 @@ class ConsumerSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "embedded lock"):
             self.admit(detail)
 
+    def test_cli_build_script_evidence_is_bound_to_the_packaged_source(self):
+        detail = self.cli_evidence("packaged")
+        command = detail["cli"]["commands"][-1]
+        output = command["output"]
+        script, = (line for line in output.splitlines(keepends=True)
+                   if '"compiler-artifact"' in line and '<temp>/consumer/build.rs' in line)
+        for replacement in ("", script * 2, script.replace("consumer/build.rs", "other/build.rs"),
+                            script.replace("build-script-build", "different"), script.replace("custom-build", "bin")):
+            with self.subTest(replacement=replacement[:60]), patch.dict(command, output=output.replace(script, replacement)):
+                with self.assertRaises(ValueError):
+                    self.admit(detail)
+
     def test_a_candidate_cli_names_its_exact_library_and_the_published_one_a_caret(self):
         caret, exact = f'version = "{self.version}"', f'version = "={self.version}"'
-        self.assertTrue(HEALTH.cli_package(self.cli_archive("a" * 64, caret), self.version))
+        self.assertFalse(HEALTH.cli_package(self.cli_archive("a" * 64, caret), self.version)[1])
         with self.assertRaisesRegex(ValueError, "normalized"):
             HEALTH.cli_package(self.cli_archive("a" * 64, exact), self.version)
         self.version = "9.8.7"
-        self.assertTrue(HEALTH.cli_package(self.cli_archive("a" * 64, 'version = "=9.8.7"'), self.version))
+        archive = self.cli_archive("a" * 64, 'version = "=9.8.7"', build=True)
+        self.assertTrue(HEALTH.cli_package(archive, self.version)[1])
         for loose in ('version = "9.8.7"', 'version = "=9.8.6"', 'version = ">=9.8.7"'):
             with self.subTest(loose=loose), self.assertRaisesRegex(ValueError, "normalized"):
                 HEALTH.cli_package(self.cli_archive("a" * 64, loose), self.version)
