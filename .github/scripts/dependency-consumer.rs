@@ -25,7 +25,7 @@ fn check(
     graph: Option<&str>,
 ) -> Result<(), &'static str> {
     let (root, root_version, root_features, targets): (_, _, _, &[&str]) = match graph {
-        None => ("tirith", version, r#"["default"]"#, &BINS),
+        None | Some("cli-build") => ("tirith", version, r#"["default"]"#, &BINS),
         Some(DOWNSTREAM) => (DOWNSTREAM, "0.0.0", "[]", &[DOWNSTREAM]),
         Some("published") => (API, "0.0.0", r#"["published"]"#, &[API]),
         Some("supported" | "proposed") => (API, "0.0.0", "[]", &[API]),
@@ -41,6 +41,7 @@ fn check(
     };
     let mut remaining = targets.iter().copied().collect::<HashSet<_>>();
     let mut library = false;
+    let mut needs_build_script = graph == Some("cli-build");
     for line in input.lines() {
         let mut fields = line.split('\t');
         let (Some(record), Some(first), Some(second), Some(third), Some(last), None) = (
@@ -92,7 +93,12 @@ fn check(
                     if features != root_features {
                         return Err("unexpected production features");
                     }
-                    if kind != root_kind || !remaining.remove(name) {
+                    if needs_build_script
+                        && kind == r#"["custom-build"]"#
+                        && name == "build-script-build"
+                    {
+                        needs_build_script = false;
+                    } else if kind != root_kind || !remaining.remove(name) {
                         return Err("unexpected consumer target");
                     }
                 } else if id == core {
@@ -109,7 +115,7 @@ fn check(
             _ => return Err("unknown Cargo projection"),
         }
     }
-    if !library || !remaining.is_empty() {
+    if !library || needs_build_script || !remaining.is_empty() {
         return Err("missing compiled core or consumer target");
     }
     Ok(())
@@ -189,6 +195,23 @@ mod tests {
         assert_eq!(
             check(&missing, "1.2.3", SOURCE, SUM, None),
             Err("missing compiled core or consumer target")
+        );
+    }
+
+    #[test]
+    fn declared_cli_build_script_is_required_once_and_never_replaces_a_binary() {
+        let input = graph();
+        let script = "artifact\tpath+file://<temp>/consumer#tirith@1.2.3\tbuild-script-build\t[\"custom-build\"]\t[\"default\"]\n";
+        let verify = |text: &str| check(text, "1.2.3", SOURCE, SUM, Some("cli-build"));
+        let complete = format!("{input}{script}");
+        assert_eq!(verify(&complete), Ok(()));
+        assert!(check(&complete, "1.2.3", SOURCE, SUM, None).is_err());
+        assert!(verify(&input).is_err());
+        assert!(verify(&format!("{complete}{script}")).is_err());
+        assert!(verify(&complete.replace("build-script-build", "other")).is_err());
+        assert!(verify(&complete.replace("custom-build", "bin")).is_err());
+        assert!(
+            verify(&complete.replace("tirith-threatdb-compile", "build-script-build")).is_err()
         );
     }
 

@@ -296,8 +296,11 @@ def stage_cli_core(archive, project, version):
 def cli_package(archive, version, project=None):
     """Inspect the normalized CLI. Only the producer materializes files, never its lock."""
     metadata = {}
+    has_build = False
     for relative, source in crate_members(archive, "tirith", version):
         name = relative.as_posix()
+        if name == "build.rs":
+            has_build = True
         if name in (".cargo/config", ".cargo/config.toml"):
             raise ValueError("unexpected packaged Cargo configuration")
         if name in ("Cargo.toml", "Cargo.lock"):
@@ -323,7 +326,10 @@ def cli_package(archive, version, project=None):
             or not isinstance(dependencies, dict) or dependencies.get("tirith-core") != {"version": exact}
             or not isinstance(features, dict) or features.get("default") != [] or not metadata.get("Cargo.lock")):
         raise ValueError("wrong normalized CLI package, core dependency or default features")
-    return metadata["Cargo.lock"]
+    if (has_build and package.get("build") != "build.rs") or (
+            not has_build and package.get("build", False) is not False):
+        raise ValueError("CLI build script does not match the normalized archive")
+    return metadata["Cargo.lock"], has_build
 
 
 def consumer(project, version, archive=None):
@@ -663,12 +669,15 @@ def compiler_artifacts(output):
                     message["target"].get("src_path") != "<temp>/consumer/src/lib.rs"
                     or message.get("executable") is not None):
                 raise ValueError("wrong downstream library source or executable")
+            if artifact[0].startswith("path+file://<temp>/consumer#tirith@") and artifact[2] == ["custom-build"]:
+                if message["target"].get("src_path") != "<temp>/consumer/build.rs" or message.get("executable") is not None:
+                    raise ValueError("wrong CLI build script source or executable")
             yield artifact
     if not finished:
         raise ValueError("missing Cargo build completion")
 
 
-def compiled_features(artifacts, version, source, root):
+def compiled_features(artifacts, version, source, root, *, cli_build=False):
     core = f"{source}#tirith-core@{version}"
     if root == "downstream":
         local = "path+file://<temp>/consumer#downstream@0.0.0"
@@ -683,6 +692,11 @@ def compiled_features(artifacts, version, source, root):
     for package, name, kind, features in artifacts:
         if package == core and kind == ["custom-build"] and features == ["default"]:
             continue
+        if cli_build and package == local and name == "build-script-build" and kind == ["custom-build"]:
+            if features != ["default"]:
+                raise ValueError("wrong CLI build script features")
+            cli_build = False
+            continue
         if name in required:
             if required.pop(name) != (package, kind, features):
                 raise ValueError("wrong compiled target, package or features")
@@ -690,7 +704,7 @@ def compiled_features(artifacts, version, source, root):
         elif (package == local or package == core or "#tirith-core@" in package or f"#{root}@" in package
               or not package.startswith("registry+" + CRATES_IO + "#")):
             raise ValueError("unexpected compiled package")
-    if required:
+    if required or cli_build:
         raise ValueError("missing consumer or core compiler artifact")
     return observed
 
@@ -740,6 +754,7 @@ def check_cli_evidence(root, case, detail, version, toolchain, packager, expecte
                 or expected_cli_sha256 == PUBLISHED_CLI_SHA256):
             raise ValueError("wrong staged package pins")
         source = "registry+" + CANDIDATE
+    cli_build = False  # The pinned published comparator has no CLI build script.
     for key, suffix, registry in (("packaged_lock", ".packaged", public), ("resolved_lock", "", source)):
         path = bounded_file(root / f"{case}-cli{suffix}.Cargo.lock", MAX_LOCK)
         if cli[key] != {"path": path.name, "sha256": sha256(path)}:
@@ -750,12 +765,15 @@ def check_cli_evidence(root, case, detail, version, toolchain, packager, expecte
             raise ValueError("wrong published CLI lock")
         if key == "packaged_lock" and case == "packaged":
             archive = bounded_file(root / "packaged-cli.crate", MAX_CRATE)
-            if sha256(archive) != expected_cli_sha256 or cli_package(archive, version) != path.read_bytes():
+            if sha256(archive) != expected_cli_sha256:
+                raise ValueError("wrong normalized CLI archive or embedded lock")
+            embedded, cli_build = cli_package(archive, version)
+            if embedded != path.read_bytes():
                 raise ValueError("wrong normalized CLI archive or embedded lock")
     if cli["core"] != identity or detail["core"] != identity:
         raise ValueError("CLI and library resolved different core packages")
     artifacts = locked_artifacts(commands[-1]["output"], packages, "tirith")
-    if cli["features"] != compiled_features(artifacts, version, source, "tirith"):
+    if cli["features"] != compiled_features(artifacts, version, source, "tirith", cli_build=cli_build):
         raise ValueError("wrong CLI feature evidence")
 
 
@@ -909,7 +927,7 @@ def project_graph(graph, lock, artifacts):
             record("artifact", package, name, json.dumps(kind), json.dumps(features))
 
 
-def compiled_graph(scratch, toolchain, deadline, lock, commands, version, core, *, consumer="tirith"):
+def compiled_graph(scratch, toolchain, deadline, lock, commands, version, core, *, consumer="tirith", cli_build=False):
     """Project structured Cargo output for the selected compiler's offline Rust check."""
     graph = scratch / "consumer.graph"
     output = commands[-1]["output"]
@@ -921,9 +939,9 @@ def compiled_graph(scratch, toolchain, deadline, lock, commands, version, core, 
     binary = scratch / ("dependency-consumer.exe" if os.name == "nt" else "dependency-consumer")
     source = Path(__file__).with_name("dependency-consumer.rs").resolve()
     env = {key: os.environ[key] for key in ("HOME", "PATH", "RUSTUP_HOME") if key in os.environ}
+    mode = ["cli-build"] if cli_build else ([] if consumer == "tirith" else [consumer])
     for argv in (["rustc", "+" + toolchain, "--edition=2021", str(source), "-o", str(binary)],
-                 [str(binary), str(graph), version, core["source"], core["checksum"],
-                  *([] if consumer == "tirith" else [consumer])]):
+                 [str(binary), str(graph), version, core["source"], core["checksum"], *mode]):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ValueError("probe budget exhausted before compiled graph check")
@@ -935,7 +953,7 @@ def compiled_graph(scratch, toolchain, deadline, lock, commands, version, core, 
             raise ValueError("compiled graph check failed: " + scrub(result.stdout[:1024].decode(errors="replace"), scratch))
     if consumer in API_TYPES:
         return api_features(consumer)
-    return compiled_features(artifacts, version, core["source"], consumer)
+    return compiled_features(artifacts, version, core["source"], consumer, cli_build=cli_build)
 
 
 def cli_check(case, detail, scratch, toolchain, output, version, deadline):
@@ -965,7 +983,8 @@ def cli_check(case, detail, scratch, toolchain, output, version, deadline):
     if case == "packaged":
         shutil.copyfile(archive, output / "packaged-cli.crate")
     embedded = output / f"{case}-cli.packaged.Cargo.lock"
-    embedded.write_bytes(cli_package(archive, version, project))
+    lock, cli_build = cli_package(archive, version, project)
+    embedded.write_bytes(lock)
     cli["packaged_lock"] = {"path": embedded.name, "sha256": sha256(embedded)}
     if case == "published" and cli["packaged_lock"]["sha256"] != PUBLISHED_CLI_LOCK_SHA256:
         raise ValueError("wrong published CLI lock")
@@ -977,7 +996,8 @@ def cli_check(case, detail, scratch, toolchain, output, version, deadline):
     cli["resolved_lock"] = {"path": retained.name, "sha256": sha256(retained)}
     cli["core"] = cli_registry_identity(retained, version, source, checksum)
     cargo(cli, scratch, toolchain, check[2:], deadline, cwd=project)
-    cli["features"] = compiled_graph(scratch, toolchain, deadline, retained, cli["commands"], version, cli["core"])
+    cli["features"] = compiled_graph(scratch, toolchain, deadline, retained, cli["commands"], version, cli["core"],
+                                     cli_build=cli_build)
 
 
 def fresh_check(case, detail, scratch, toolchain, output, version, deadline):
