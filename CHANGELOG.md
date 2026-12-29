@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.5] - 2026-12-27
+## [0.5.5] - 2026-12-29
 
 Keeps full protection after `exec zsh` and `exec fish`, keeps Bash blocking after an upgrade, and protects the shells in Termux on Android. **Everyone who uses Bash should upgrade**: up to 0.5.4, one upgrade with an open Bash terminal could leave all later ones with warnings only.
 

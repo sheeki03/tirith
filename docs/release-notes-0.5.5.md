@@ -5,7 +5,7 @@ Tirith 0.5.5 keeps full protection when you restart your shell with `exec zsh` o
 Termux on Android.
 
 The [0.5.4 release notes](https://github.com/sheeki03/tirith/blob/v0.5.5/docs/release-notes-0.5.4.md)
-describe the release before this one, which came out on the same day. The
+describe the previous release. The
 [CHANGELOG](https://github.com/sheeki03/tirith/blob/v0.5.5/CHANGELOG.md) lists
 every change in detail.
 
