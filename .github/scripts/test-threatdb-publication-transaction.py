@@ -83,6 +83,11 @@ class ReleaseStore(TX.GitHub):
     def files(self):
         return dict(self.rows.values())
 
+    def cold_failure(self, generation):
+        if not hasattr(self, "readback") or self.readback["generation"] != generation:
+            raise ValueError("missing proof; reconcile both surfaces first")
+        return self.readback
+
     def get(self, ident):
         return self.rows[ident][1]
 
@@ -1338,6 +1343,117 @@ class TransactionTests(unittest.TestCase):
         self.assertIn("threatdb-source-provenance-1-1.json", tx.api.files())
         self.assertIn("tirith-threatdb-1-1.dat", tx.api.files())
         self.assertIn(TX.BACKUP + MANIFEST, tx.api.files())
+
+    def interrupted_refresh(self):
+        tx = self.workflow("false")
+        tx.publish("manifest", 8)
+        tx.publish("retire", 8)
+        tx.api.readback = tx.observe()
+        return self.next_attempt(tx)
+
+    def resume(self, attempt, *, status=b"404", installed=None, during=lambda: None):
+        def download(url, cap):
+            if url.startswith(TX.VERIFY.PRIMARY):
+                return self.git(self.remote, "show", "main:" + url.removeprefix(TX.VERIFY.PRIMARY)).stdout
+            return attempt.api.files()[url.removeprefix(TX.VERIFY.FALLBACK)]
+
+        def install(cold):
+            directory = cold / "data"
+            directory.mkdir(parents=True)
+            path = directory / "tirith-threatdb.dat"
+            path.write_bytes(self.new["tirith-threatdb-80-1.dat"] if installed is None else installed)
+            during()
+            return {"build_sequence": 8, "signature_valid": True, "installed": True,
+                    "path": str(path), "error": None}
+
+        with patch.object(TX.VERIFY, "fetch", download), \
+                patch.object(TX.VERIFY, "public_index", return_value=(status, None)), \
+                patch.object(attempt, "install_cold", install):
+            attempt.capture()
+
+    def test_next_day_rechecks_interrupted_v1_before_continuing_publication(self):
+        attempt = self.interrupted_refresh()
+        old = attempt.api.view().assets.copy()
+        marker = TX.BACKUP + MANIFEST
+        del old[marker]
+        # Overnight source adoption is allowed, changing discovery is not.
+        attempt.source = self.commit({"NOTICE": b"new source\n"}, attempt.repo)
+        self.git(attempt.repo, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+        self.resume(attempt)
+        self.assertEqual(attempt.api.deleted, [marker])
+        self.assertEqual(attempt.api.view().assets, old)
+        self.assertEqual(self.head(), attempt.source)
+        self.assertEqual(TX.release(attempt.before, self.key).pointers[MANIFEST].sequence, 8)
+        next_files = legacy(self.generation(9, "80-2"))
+        for name, data in next_files.items():
+            (attempt.repo / name).write_bytes(data)
+        (attempt.repo / "threatdb-source-provenance-80-2.json").write_bytes(b"{}")
+        attempt.publish("manifest", 9)
+        self.assertEqual(attempt.api.files()[marker], self.new[MANIFEST])
+        self.assertEqual(attempt.api.files()[MANIFEST], next_files[MANIFEST])
+        self.assertEqual(self.git(self.remote, "show", "main:" + MANIFEST).stdout, next_files[MANIFEST])
+
+    def test_recovery_cannot_accept_a_recreated_backup_or_missing_confirmation(self):
+        attempt = self.interrupted_refresh()
+        proof = attempt.api.readback
+        attempt.api.readback = {k: v for k, v in proof.items() if k != "confirmed_inventory_sha256"}
+        with self.assertRaisesRegex(ValueError, "reconcile"):
+            self.resume(attempt)
+        attempt.api.readback = proof
+        marker = TX.BACKUP + MANIFEST
+        attempt.api.remove(attempt.api.view().assets[marker]["id"])
+        attempt.api.put(marker, self.old[MANIFEST])
+        before = attempt.api.view()
+        with self.assertRaisesRegex(ValueError, "reconcile"):
+            self.resume(attempt)
+        self.assertEqual(attempt.api.view(), before)
+
+    def test_recovery_rechecks_public_retirement_cold_bytes_and_authority(self):
+        attempt = self.interrupted_refresh()
+        before = attempt.api.view()
+        for reason, options in (("public 404", {"status": b"503"}),
+                                ("size/digest mismatch", {"installed": self.old["tirith-threatdb-70-1.dat"]}),
+                                ("protected or unknown main", {"during": lambda: attempt.api.branch.update(protected=True)})):
+            with self.subTest(reason=reason):
+                attempt.state = Path(tempfile.mkdtemp(dir=self.root))
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.resume(attempt, **options)
+                self.assertEqual(attempt.api.view(), before)
+                self.assertEqual(self.head(), attempt.source)
+
+    def test_recovery_does_not_delete_after_inventory_drift(self):
+        attempt = self.interrupted_refresh()
+        with self.assertRaisesRegex(ValueError, "rolling release changed"):
+            self.resume(attempt, during=lambda: attempt.api.put("concurrent.json", b"new"))
+        self.assertEqual(attempt.api.deleted, [])
+        self.assertEqual(attempt.api.files()[TX.BACKUP + MANIFEST], self.old[MANIFEST])
+
+    def test_recovery_evidence_must_be_from_the_exact_failed_cold_attempt(self):
+        attempt = self.interrupted_refresh()
+        origin = {"id": 80, "run_attempt": 1, "path": ".github/workflows/threatdb.yml",
+                  "repository": {"full_name": TX.REPOSITORY}, "head_repository": {"full_name": TX.REPOSITORY},
+                  "head_branch": "main", "head_sha": self.source, "event": "schedule",
+                  "status": "completed", "conclusion": "failure"}
+        report = {"run_id": "80", "run_attempt": 1, "failed_phases": ["cold_verify"]}
+
+        def download(command, **kwargs):
+            directory = Path(command[-1])
+            (directory / "threatdb-run-report.json").write_bytes(TX.VERIFY.canonical(report))
+            (directory / "threatdb-transaction-readback.json").write_bytes(TX.VERIFY.canonical(attempt.api.readback))
+
+        with patch.object(subprocess, "check_output", side_effect=lambda *a, **kw: TX.VERIFY.canonical(origin)), \
+                patch.object(subprocess, "run", download):
+            api = TX.GitHub()
+            self.assertEqual(api.cold_failure("80-1")["main"], attempt.source)
+            with self.assertRaises(ValueError):
+                api.cold_failure("80-2")
+            report["failed_phases"] = ["publish_legacy"]
+            with self.assertRaises(ValueError):
+                api.cold_failure("80-1")
+            origin["event"] = "pull_request"
+            report["failed_phases"] = ["cold_verify"]
+            with self.assertRaises(ValueError):
+                api.cold_failure("80-1")
 
     def test_public_rollback_requires_two_404s_and_exact_manifest_bytes(self):
         for failed in (TX.VERIFY.PRIMARY, TX.VERIFY.FALLBACK):

@@ -727,15 +727,7 @@ jobs:
             --previous-directory "$THREATDB_TRANSACTION_DIR/before" \
             --verify-key crates/tirith/assets/keys/threatdb-verify.pub \
             --output "$RUNNER_TEMP/threatdb-publication-verification.json"
-          # Fresh, attempt-private paths that prune can independently reopen.
-          cold="$THREATDB_TRANSACTION_DIR/cold"
-          mkdir -m 700 "$cold"
-          mkdir "$cold/config" "$cold/data" "$cold/state"
-          export XDG_CONFIG_HOME="$cold/config" XDG_DATA_HOME="$cold/data" XDG_STATE_HOME="$cold/state"
-          export TIRITH_THREATDB_PATH="$cold/data/tirith-threatdb.dat"
-          export TIRITH_THREATDB_SUPPLEMENTAL_PATH="$cold/data/supplemental.dat"
-          ./target/release/tirith threat-db update
-          ./target/release/tirith threat-db health --json > "$RUNNER_TEMP/threatdb-cold-client-health.json"
+          # Use the same isolated install as recovery. Prune reopens its bytes.
           python3 .github/scripts/threatdb-publication-transaction.py workflow cold
 
       - name: Prune old threatdb assets

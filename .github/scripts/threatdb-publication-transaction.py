@@ -38,6 +38,7 @@ import selectors
 import stat
 import subprocess
 import sys
+import tempfile
 from time import monotonic, time
 from typing import NamedTuple
 from urllib.parse import quote
@@ -101,6 +102,10 @@ class Inventory(NamedTuple):
 
     def size(self, name):
         return self.assets.get(name, {}).get("size")
+
+    def fingerprint(self):
+        # Bind all asset IDs, sizes, states and digests, independent of API order.
+        return hashlib.sha256(VERIFY.canonical(self)).hexdigest()
 
 
 class Release(NamedTuple):
@@ -442,6 +447,33 @@ class GitHub:
         return Inventory.parse({"id": ident, "tagName": TAG, "assets": [r for page in pages for r in page]},
                                live=True)
 
+    def cold_failure(self, generation):
+        # The run and attempt come from the signed immutable filename, not
+        # from the last failed build (which may itself have failed at snapshot).
+        run, attempt = generation.split("-")
+        origin = VERIFY.object_document(subprocess.check_output([
+            "gh", "api", f"repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}",
+        ], timeout=45, stderr=subprocess.DEVNULL))
+        require(origin["id"] == int(run) and origin["run_attempt"] == int(attempt) and
+                origin["repository"]["full_name"] == origin["head_repository"]["full_name"] == REPOSITORY and
+                origin["head_branch"] == "main" and origin["event"] in ("schedule", "workflow_dispatch") and
+                origin["path"] == ".github/workflows/threatdb.yml" and origin["status"] == "completed" and
+                origin["conclusion"] == "failure", "not a failed main publication attempt")
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["gh", "run", "download", run, "--repo", REPOSITORY,
+                            "--name", f"threatdb-operations-{generation}", "--dir", directory],
+                           check=True, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def evidence(name):
+                return VERIFY.object_document(CHECK.read_file(Path(directory) / name, EVIDENCE_LIMIT))
+
+            report = evidence("threatdb-run-report.json")
+            readback = evidence("threatdb-transaction-readback.json")
+        require(report["run_id"] == run and report["run_attempt"] == int(attempt) and
+                report["failed_phases"] == ["cold_verify"] and readback["generation"] == generation and
+                readback["source"] == origin["head_sha"], "missing matching cold verification failure")
+        return readback
+
     def get(self, ident):
         return subprocess.check_output(["gh", "api", "-H", "Accept: application/octet-stream",
                                         f"{self.root}/assets/{ident}"], timeout=150, stderr=subprocess.DEVNULL)
@@ -594,8 +626,8 @@ class Publication:
         require(self.git.head() == self.source, "checkout is not the workflow source")
         primary = CHECK.primary(self.repo, self.source, self.key)
         listing = self.api.view()
-        require(not any(name.startswith(PENDING) for name in listing.assets),
-                "interrupted pointer exchange; reconcile both surfaces first")
+        if any(name.startswith(PENDING) for name in listing.assets):
+            listing = self._resume_v1(primary, listing)
         Rolling(self.git, self.api, listing, self.source).snapshot(self.before)
         prior = release(self.before, self.key)
         # Also catch interruptions predating the durable marker. Compare each
@@ -609,6 +641,62 @@ class Publication:
         main.mkdir()
         for name, pointer in primary.items():
             (main / name).write_bytes(pointer.raw)
+
+    def _resume_v1(self, primary, listing):
+        """Finish only a confirmed v1-only exchange that failed at cold verification."""
+        hold = "interrupted pointer exchange; reconcile both surfaces first"
+        marker = BACKUP + MANIFEST
+        require(self.v2 == "false" and set(primary) == {MANIFEST} and
+                listing.assets.keys() & CHECK.PROTECTED == {MANIFEST} and
+                {n for n in listing.assets if n.startswith(PENDING)} == {marker}, hold)
+        rolling = Rolling(self.git, self.api, listing, self.source)
+        current = primary[MANIFEST]
+        previous = CHECK.signed_pointer(MANIFEST, rolling.read(marker), self.key)
+        require(previous.sequence < current.sequence and rolling.read(MANIFEST) == current.raw, hold)
+        generation = VERIFY.asset_declaration(current.assets[0], 1)
+        proof = self.api.cold_failure(generation)
+        require(proof.get("confirmed_inventory_sha256") == listing.fingerprint(), hold)
+        # Source pins and watch lists may advance main overnight. The most
+        # recent discovery change must still be the exact confirmed commit.
+        published = CHECK.commit_id(proof["main"])
+        parent = CHECK.commit_id(proof["source"])
+        require(CHECK.git(self.repo, "log", "--first-parent", "-1", "--format=%H",
+                          self.source, "--", MANIFEST, INDEX).strip() == published.encode(), hold)
+        single_change(self.repo, parent, published, MANIFEST)
+        require(CHECK.primary(self.repo, parent, self.key) == {MANIFEST: previous} and
+                CHECK.primary(self.repo, published, self.key) == primary, hold)
+
+        recovery = self.state / "recovery"
+        rolling.snapshot(recovery)
+        asset = previous.assets[0]
+        VERIFY.validate_asset(asset, previous.sequence, self.key,
+                              lambda url, cap: rolling.read(asset["filename"], asset["size"]))
+        VERIFY.verify_with_propagation_retry(current.sequence, False, self.key, VERIFY.fetch,
+                                            expected_directory=recovery, probe=VERIFY.public_index)
+        cold = recovery / "cold"
+        health = self.install_cold(cold)
+        VERIFY.verify_cold_client(health, cold / "data", current.assets[0], current.sequence,
+                                  self.key, CHECK.read_file)
+        authorize(self.git, self.api, self.source)
+        rolling.move(marker)
+        print(f"Reverified {generation} on both public surfaces and a fresh client; cleared its v1 backup.")
+        return rolling.listing
+
+    def install_cold(self, cold):
+        # Recovery runs during snapshot. Never forward its write token, user
+        # configuration or a cached installation to the public client.
+        cold.mkdir(mode=0o700)
+        for name in ("config", "data", "state"):
+            (cold / name).mkdir()
+        env = {"PATH": os.environ["PATH"], "HOME": str(cold),
+               "XDG_CONFIG_HOME": str(cold / "config"), "XDG_DATA_HOME": str(cold / "data"),
+               "XDG_STATE_HOME": str(cold / "state"),
+               "TIRITH_THREATDB_PATH": str(cold / "data/tirith-threatdb.dat"),
+               "TIRITH_THREATDB_SUPPLEMENTAL_PATH": str(cold / "data/supplemental.dat")}
+        command = [str(self.repo / "target/release/tirith"), "threat-db"]
+        subprocess.run([*command, "update"], cwd=cold, env=env, check=True, timeout=300)
+        return VERIFY.object_document(subprocess.check_output([*command, "health", "--json"],
+                                                              cwd=cold, env=env, timeout=60))
 
     def receipt(self, phase):
         return VERIFY.object_document(CHECK.read_file(self.state / (phase + ".confirmed")))
@@ -762,6 +850,13 @@ class Publication:
             report["release_id"] = listing.release_id
             report["pending"] = [name for name in listing.assets if name.startswith(PENDING)]
             report["present"] = sorted(CHECK.PROTECTED & listing.assets.keys())
+            # A live listing alone cannot prove which ID the failed run
+            # displaced. Only the checked, post-push snapshot can do that.
+            if self.v2 == "false" and (self.state / "retire.confirmed").is_file():
+                receipt = self.receipt("retire")
+                if receipt["main"] == receipt["candidate"] == report.get("main"):
+                    confirmed = release(self.state / "retire-post", self.key)
+                    report["confirmed_inventory_sha256"] = confirmed.inventory.fingerprint()
             rolling = Rolling(self.git, self.api, listing, self.source)
             report["fallback"] = summary({name: CHECK.signed_pointer(name, rolling.read(name), self.key)
                                           for name in report["present"]})
@@ -786,9 +881,12 @@ def workflow(step):
         output.write_bytes(VERIFY.canonical(tx.observe()) + b"\n")
     elif step in ("cold", "prune"):
         temp = Path(env["RUNNER_TEMP"])
+        health = temp / "threatdb-cold-client-health.json"
+        if step == "cold":
+            health.write_bytes(VERIFY.canonical(tx.install_cold(tx.state / "cold")) + b"\n")
         check = tx.verify_cold if step == "cold" else tx.prune
         check(VERIFY.object_document(CHECK.read_file(temp / "threatdb-publication-verification.json", EVIDENCE_LIMIT)),
-              VERIFY.object_document(CHECK.read_file(temp / "threatdb-cold-client-health.json", EVIDENCE_LIMIT)))
+              VERIFY.object_document(CHECK.read_file(health, EVIDENCE_LIMIT)))
     else:
         tx.publish(step, int(env["BUILD_SEQUENCE"]))
 
