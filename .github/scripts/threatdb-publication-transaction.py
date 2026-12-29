@@ -454,10 +454,11 @@ class GitHub:
         origin = VERIFY.object_document(subprocess.check_output([
             "gh", "api", f"repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}",
         ], timeout=45, stderr=subprocess.DEVNULL))
+        path = ".github/workflows/threatdb.yml"
         require(origin["id"] == int(run) and origin["run_attempt"] == int(attempt) and
                 origin["repository"]["full_name"] == origin["head_repository"]["full_name"] == REPOSITORY and
                 origin["head_branch"] == "main" and origin["event"] in ("schedule", "workflow_dispatch") and
-                origin["path"] == ".github/workflows/threatdb.yml" and origin["status"] == "completed" and
+                origin["path"] in (path, path + "@main") and origin["status"] == "completed" and
                 origin["conclusion"] == "failure", "not a failed main publication attempt")
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run(["gh", "run", "download", run, "--repo", REPOSITORY,
@@ -658,7 +659,7 @@ class Publication:
         require(proof.get("confirmed_inventory_sha256") == listing.fingerprint(), hold)
         # Source pins and watch lists may advance main overnight. The most
         # recent discovery change must still be the exact confirmed commit.
-        published = CHECK.commit_id(proof["main"])
+        published = CHECK.commit_id(proof["confirmed_main"])
         parent = CHECK.commit_id(proof["source"])
         require(CHECK.git(self.repo, "log", "--first-parent", "-1", "--format=%H",
                           self.source, "--", MANIFEST, INDEX).strip() == published.encode(), hold)
@@ -854,8 +855,9 @@ class Publication:
             # displaced. Only the checked, post-push snapshot can do that.
             if self.v2 == "false" and (self.state / "retire.confirmed").is_file():
                 receipt = self.receipt("retire")
-                if receipt["main"] == receipt["candidate"] == report.get("main"):
+                if receipt["main"] == receipt["candidate"]:
                     confirmed = release(self.state / "retire-post", self.key)
+                    report["confirmed_main"] = receipt["candidate"]
                     report["confirmed_inventory_sha256"] = confirmed.inventory.fingerprint()
             rolling = Rolling(self.git, self.api, listing, self.source)
             report["fallback"] = summary({name: CHECK.signed_pointer(name, rolling.read(name), self.key)

@@ -1393,6 +1393,29 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(attempt.api.files()[MANIFEST], next_files[MANIFEST])
         self.assertEqual(self.git(self.remote, "show", "main:" + MANIFEST).stdout, next_files[MANIFEST])
 
+    def test_recovery_distinguishes_confirmed_publication_from_later_observation(self):
+        tx = self.workflow("false")
+        tx.publish("manifest", 8)
+        tx.publish("retire", 8)
+        attempt = self.next_attempt(tx)
+        published = attempt.source
+        attempt.source = self.commit({"NOTICE": b"overnight\n"}, attempt.repo)
+        self.git(attempt.repo, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+        tx.api.readback = tx.observe()
+        self.assertEqual(tx.api.readback["main"], attempt.source)
+        self.assertEqual(tx.api.readback["confirmed_main"], published)
+        self.resume(attempt)
+        self.assertEqual(attempt.api.deleted, [TX.BACKUP + MANIFEST])
+
+    def test_recovery_refuses_replayed_manifest_even_when_current_bytes_match(self):
+        attempt = self.interrupted_refresh()
+        self.commit({MANIFEST: self.old[MANIFEST]}, attempt.repo)
+        attempt.source = self.commit({MANIFEST: self.new[MANIFEST]}, attempt.repo)
+        self.git(attempt.repo, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+        with self.assertRaisesRegex(ValueError, "reconcile"):
+            self.resume(attempt)
+        self.assertEqual(attempt.api.deleted, [])
+
     def test_recovery_cannot_accept_a_recreated_backup_or_missing_confirmation(self):
         attempt = self.interrupted_refresh()
         proof = attempt.api.readback
@@ -1444,7 +1467,13 @@ class TransactionTests(unittest.TestCase):
         with patch.object(subprocess, "check_output", side_effect=lambda *a, **kw: TX.VERIFY.canonical(origin)), \
                 patch.object(subprocess, "run", download):
             api = TX.GitHub()
-            self.assertEqual(api.cold_failure("80-1")["main"], attempt.source)
+            path = origin["path"]
+            for origin["path"] in (path, path + "@main"):
+                self.assertEqual(api.cold_failure("80-1")["confirmed_main"], attempt.source)
+            origin["path"] = path + "@main-extra"
+            with self.assertRaises(ValueError):
+                api.cold_failure("80-1")
+            origin["path"] = path
             with self.assertRaises(ValueError):
                 api.cold_failure("80-2")
             report["failed_phases"] = ["publish_legacy"]
