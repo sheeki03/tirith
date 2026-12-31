@@ -21,7 +21,7 @@ Mozilla Foundation — Public Suffix List
 
 OpenSSF — malicious-packages
   Source: https://github.com/ossf/malicious-packages
-  Pinned revision: f605152b0d7b3a21569cd5e4acc8df39052b61d6
+  Pinned revision: 6cb334bdc6a555725fa11ed9da973307242f8739
   License: Apache License 2.0; records imported from the GitHub Advisory Database, Creative Commons Attribution 4.0 (Apache-2.0 AND CC-BY-4.0)
   Used for: Confirmed malicious package, artifact, and network records
 
